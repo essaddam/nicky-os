@@ -156,3 +156,11 @@ Garde-fous de l'import (détail dans [moli.md](moli.md)) :
 
 Annonces vocales Sonos (TTS + `audioClip`), présence
 (appli mobile), suggestions d'automatismes tirées de l'historique, Telegram testé en réel.
+
+## Extension des primitives et reprise HA : cadrage
+
+Le [cadrage des primitives](automatismes-primitives.md) distingue les capacités présentes
+des travaux à réaliser : aides temporelles, compteur, bouton, planning, scènes, points
+calculés et traduction des usages HA. Il décrit les contrats de reprise et les critères
+de test de chaque lot. **Ce document n'annonce pas leur disponibilité** : les aides
+actuelles restent `select`, `switch`, `number` et `text`.
