@@ -3,6 +3,7 @@
 Statut : proposition à relire avant implémentation. Le présent lot livre l'audit et le
 découpage ; aucune primitive ci-dessous n'est ajoutée par ce document. Les sous-tickets
 du backlog portent chacun une tranche complète, vérifiable sans appareil physique.
+Sa publication ne modifie implicitement aucune règle de validation ou d'exécution.
 
 ## Objectif et périmètre
 
@@ -13,7 +14,7 @@ sa relève n'est pas qualifiée et validée ; deux moteurs ne possèdent jamais 
 le même usage.
 
 Cette extension ne dépend pas du remplacement du stockage d'historique. Elle ne porte
-ni migration Recorder, ni services scolaires, alarme, shell arbitraire ou orchestration
+ni migration Recorder, ni services tiers, alarme, shell arbitraire ou orchestration
 externe. La capture privée reste en lecture seule ; sources, noms, identifiants et
 correspondances de reprise ne vont jamais dans le dépôt public.
 
@@ -39,10 +40,10 @@ Points de lecture : `crates/moli-helpers/src/lib.rs`, `moli-runtime/src/{driver,
 
 - Garder les configurations des quatre aides existantes compatibles. Ajouter des types
   explicites plutôt que déguiser un événement en texte ou un incrément en affectation.
-- Séparer définition, version validée et état d'exécution. L'empreinte couvre aussi les
-  dépendances exécutables : planning, scène ou calcul modifié par un agent ne doit pas
-  changer silencieusement le comportement d'un graphe déjà validé. Le lot concerné doit
-  prouver l'invalidation ou l'utilisation de la version figée.
+- Séparer définition, version validée et état d'exécution. Le contrat proposé pour les
+  dépendances exécutables est décrit ci-dessous ; il ne découle pas du modèle actuel.
+- Aucun LLM dans le chemin d'exécution des aides, scènes, calculs et usages repris.
+  La création, la traduction et l'explication par l'IA restent hors de cette exécution.
 - Toute commande passe par le hub, sa garde, ses échéances et son journal ; aucune
   nouvelle route ne permet à un appelant de choisir `Origin::Automation` ou `System`.
   L'origine et l'acteur suivent les commandes dérivées. Une cible retenue par la garde
@@ -55,15 +56,48 @@ Points de lecture : `crates/moli-helpers/src/lib.rs`, `moli-runtime/src/{driver,
   affiche brouillon, validation et erreurs ; chaque texte visible existe en français
   et en anglais dès son écriture.
 
+### Versions des dépendances : proposition à arbitrer
+
+Aujourd'hui, `Automation::fingerprint` couvre le mode, les nœuds et les liens du graphe,
+et `Version` ne conserve que mode et graphe. Les étapes nomment leurs références par
+identifiant : l'empreinte couvre donc déjà ces identités. Il n'existe pas de registre
+de versions validées de dépendances exécutables. Le contrat ci-dessous étend les validations
+actuelles : il est validé à la revue du premier lot qui l'implémente (relecteur du lot et
+architecte) ; seul un conflit avec la garde actuelle remonte au propriétaire. La publication
+de ce document n'assouplit aucune vérification existante. Cet arbitrage concerne ce contrat
+seulement et ne réduit aucun autre arbitrage réservé au propriétaire.
+
+- Chaque planning, scène ou calcul possède un brouillon et une version validée courante.
+  Un graphe validé utilise cette version validée courante, jamais le brouillon.
+- Les nouvelles dépendances sont aussi référencées par identifiant stable dans les
+  étapes. L'empreinte couvre ainsi structure, mode et identités, sans figer les versions
+  de ces dépendances. Leur résolution à la version validée courante et la propagation
+  de leurs mises à jour validées doivent être définies et testées.
+- Une modification par agent reste un brouillon sans effet sur la version courante et
+  sur les graphes qui l'utilisent. Elle ne remplace ni ne valide cette version.
+- Une édition humaine destinée à remplacer la version courante est explicitement
+  autorisée et validée, avec les graphes concernés montrés avant confirmation et la
+  version attendue vérifiée pour éviter une validation périmée. Son effet est journalisé.
+- « Humaine » signifie autorisée par les mécanismes existants de garde, de session et
+  de validation. Un appel UI quelconque ne prouve pas cette autorisation ; le PIN reste
+  exigé partout où les règles actuelles le demandent. Aucun nouveau chemin de confiance.
+
+Le premier lot qui introduit une dépendance exécutable référencée par un graphe
+(`AUTO-H5`, `AUTO-S1` ou `AUTO-K1`, selon l'ordre de passage) réalise ce mécanisme commun ;
+les suivants le réutilisent. Les valeurs des aides actuelles restent de l'état, sans
+version : ce contrat n'impose pas une validation de définition à chaque changement de valeur.
+
 ### Persistance et temps
 
 - Une mutation annoncée durable n'est acquittée qu'après écriture de son état métier.
   Le cache périodique du hub ne constitue pas cet acquittement. Une erreur de stockage
   doit être visible et ne doit pas créer un succès ni une réinitialisation silencieuse.
-- Chaque lot persistant fournit un état versionné borné, une restauration validée et
-  un test de coupure avant/après écriture. Le choix du support respecte D13 sans attendre
-  la migration de l'historique ni créer une seconde base historique ; préciser ce choix
-  dans le sous-ticket avant implémentation.
+- Contrat commun : un fichier d'état métier par brique, versionné et borné, avec un seul
+  rédacteur. Écrire l'état entier dans un fichier temporaire, le synchroniser (`fsync`),
+  puis le renommer atomiquement et synchroniser le répertoire avant acquittement. Fournir
+  une restauration validée et des tests de coupure avant/après écriture et renommage.
+  Aucun lot ne choisit une nouvelle base SQLite ; aucune dépendance à `moli.db` ni à la
+  migration historique. Ce contrat ne redéfinit pas la cible de stockage de D13.
 - En exécution, les durées utilisent une horloge monotone ; une échéance persistée est
   un instant absolu. Tester le calcul du restant après redémarrage, les sauts d'horloge
   et les dépassements arithmétiques. Les calendriers utilisent le fuseau configuré.
@@ -90,30 +124,35 @@ si la brique n'est pas configurée. Mesurer les chemins actifs contre
 
 ## Lots verticaux
 
+Tous les codes de ce chantier portent le préfixe `AUTO-`, y compris dans les
+références entre tickets. `AUTO-H1` désigne le minuteur ; il est distinct du jalon
+humain `H1` d’installation et de qualification. Les calculs utilisent `AUTO-K1` à
+`AUTO-K4` et la reprise `AUTO-M1` à `AUTO-M2`, sans réutiliser les codes du stockage.
+
 Chaque lot inclut modèle, validation, exécution, persistance nécessaire, surfaces de
 configuration/lecture/commande, documentation, traductions et tests. Les estimations
 ci-dessous sont des jours de développement, hors qualification physique et revue.
 
 | Lot | Livrable | Effort | Prérequis |
 |---|---|---|---|
-| H1 | Minuteur durable : démarrer, annuler, restant, expiration et reprise | 3–5 j | Aucun |
-| H2 | Compteur : incrément atomique et remise à zéro durables | 1–3 j | Aucun |
-| H3 | Aides date, heure et date-heure validées | 1–2 j | Aucun |
-| H4 | Bouton : occurrence distincte par appui et déclencheur de graphe | 2–3 j | Aucun |
-| H5 | Planning hebdomadaire éditable, versionné et validé | 2–4 j | Aucun |
-| S1 | Scène d'état voulu, confirmation et concurrence bornée | 3–5 j | Aucun |
-| C1 | Points calculés : min, max, moyenne avec fraîcheur | 2–4 j | Aucun |
-| C2 | Compteur périodique : cycle, reset, correction et tarif | 3–5 j | C1 |
-| C3 | Temps passé dans un état avec couverture connue | 2–4 j | C1 |
-| C4 | Estimation par profils des seuls modèles requis | 2–5 j | Aucun |
-| R1 | Gabarits utiles traduits en calculs ou graphes, brouillons | 2–5 j | H1–H5, C1–C4 |
-| R2 | Scripts utiles traduits en graphes, brouillons | 2–3 j | H1–H5, S1, R1 |
+| AUTO-H1 | Minuteur durable : démarrer, annuler, restant, expiration et reprise | 3–5 j | Aucun |
+| AUTO-H2 | Compteur : incrément atomique et remise à zéro durables | 1–3 j | Aucun |
+| AUTO-H3 | Aides date, heure et date-heure validées | 1–2 j | Aucun |
+| AUTO-H4 | Bouton : occurrence distincte par appui et déclencheur de graphe | 2–3 j | Aucun |
+| AUTO-H5 | Planning hebdomadaire éditable, versionné et validé | 2–4 j | Aucun |
+| AUTO-S1 | Scène d'état voulu, confirmation et concurrence bornée | 3–5 j | Aucun |
+| AUTO-K1 | Points calculés : min, max, moyenne avec fraîcheur | 2–4 j | Aucun |
+| AUTO-K2 | Compteur périodique : cycle, reset, correction et tarif | 3–5 j | AUTO-K1 |
+| AUTO-K3 | Temps passé dans un état avec couverture connue | 2–4 j | AUTO-K1 |
+| AUTO-K4 | Estimation par profils des seuls modèles requis | 2–5 j | Aucun |
+| AUTO-M1 | Gabarits utiles traduits en calculs ou graphes, brouillons | 2–5 j | AUTO-H1–AUTO-H5, AUTO-K1–AUTO-K4 |
+| AUTO-M2 | Scripts utiles traduits en graphes, brouillons | 2–3 j | AUTO-H1–AUTO-H5, AUTO-S1, AUTO-M1 |
 
 Les prérequis de reprise sont conservateurs : ils évitent de lancer une conversion
 avant que ses primitives existent. Ils pourront être réduits, preuves à l'appui, lors
 du tri privé des usages. Aucun lot n'attend le chantier de stockage historique.
 
-### H1 — Minuteur
+### AUTO-H1 — Minuteur
 
 Définir les états inactif, actif, annulé et terminé, les commandes de démarrage et
 d'annulation, et le restant en secondes, borné à zéro. Redémarrer un minuteur remplace
@@ -125,7 +164,7 @@ Preuves : limites de durée, annulation à l'échéance, démarrages concurrents
 avant/après expiration et consommation, plusieurs redémarrages après échéance, échec
 d'écriture et retard du bus. Aucun graphe en brouillon ne reçoit un droit d'exécution.
 
-### H2 — Compteur
+### AUTO-H2 — Compteur
 
 Un incrément est une opération sérialisée par compteur, jamais une lecture puis une
 affectation côté client. Définir la valeur initiale, le pas entier, les bornes et le
@@ -135,7 +174,7 @@ la répétition volontaire d'un incrément du rejeu d'une même requête identif
 Preuves : incréments simultanés sans perte, ordre incrément/reset, overflow, bornes,
 rejet sans mutation, état restauré, échec d'écriture et requête répétée après reconnexion.
 
-### H3 — Date et heure
+### AUTO-H3 — Date et heure
 
 Types explicites pour date seule, heure seule et date-heure. Valider calendrier et
 format ; refuser les dates impossibles. Définir comment une date-heure locale ambiguë
@@ -145,7 +184,7 @@ de saisie ne déclenche pas à elle seule un automatisme.
 Preuves : année bissextile, changement de jour, heure d'été/hiver, sérialisation et
 restauration, configuration antérieure toujours lisible, erreurs localisées.
 
-### H4 — Bouton
+### AUTO-H4 — Bouton
 
 Chaque commande d'appui produit une occurrence distincte, y compris deux appuis de
 même contenu dans la même milliseconde. Fournir un déclencheur d'occurrence qui ne
@@ -157,18 +196,22 @@ Preuves : deux appuis identiques déclenchent deux fois un graphe validé, aucun
 redémarrage, aucun en brouillon, garde respectée, perte du bus traitée sans inventer
 une occurrence et compteur de séquence sans collision.
 
-### H5 — Planning
+### AUTO-H5 — Planning
 
 Créneaux hebdomadaires dans le fuseau de configuration ; jours 1 à 7 et intervalles
 semi-ouverts `[début, fin)`. Découper explicitement un créneau traversant minuit ;
 refuser les chevauchements. Édition avec contrôle de version : une écriture périmée
 renvoie un conflit. Une modification par agent reste un brouillon et n'affecte pas
-les graphes validés avant validation humaine de leur nouvelle dépendance.
+la version validée courante utilisée par les graphes. Une édition humaine de cette
+version suit le contrat proposé des dépendances, avec autorisation, validation et
+présentation des graphes concernés.
 
 Preuves : dimanche/lundi, minuit, limites et chevauchements, heure sautée/doublée,
 édition concurrente, restauration de la bonne version et transition sans doublon.
+Prouver aussi qu'un brouillon d'agent n'affecte aucun graphe actif et qu'un simple appel
+UI ne peut remplacer une validation humaine requise.
 
-### S1 — Scène
+### AUTO-S1 — Scène
 
 La scène décrit des valeurs cibles typées, pas des bascules. Prévalider toutes les
 cibles, refuser les doublons contradictoires et montrer la portée réelle à l'humain.
@@ -180,7 +223,7 @@ Preuves : cible déjà conforme, cible absente ou hors ligne, garde sur un membr
 confirmation ancienne, commande concurrente extérieure, annulation, panne partielle
 et reprise sans rejouer une commande physique. Pas de rollback physique automatique.
 
-### C1 — Min, max et moyenne
+### AUTO-K1 — Min, max et moyenne
 
 Créer une définition déclarative bornée avec sources numériques compatibles, unité,
 durée de fraîcheur et publication en lecture seule. Exclure absences, valeurs nulles,
@@ -190,9 +233,9 @@ Garder l'horodatage des données sources lors d'une restauration.
 
 Preuves : moyenne sur les seules sources valides, unité incompatible, échéance exacte
 de fraîcheur, disparition/retour d'une source, cycle de dépendances, propagation
-déterministe et limites de coût. Ce lot fournit le socle de publication utilisé par C2/C3.
+déterministe et limites de coût. Ce lot fournit le socle de publication utilisé par AUTO-K2/AUTO-K3.
 
-### C2 — Compteurs périodiques
+### AUTO-K2 — Compteurs périodiques
 
 Définir les cycles calendaires, leur fuseau et les frontières, la source cumulative
 ou delta, les resets de source, les corrections signées explicites et la ventilation
@@ -204,7 +247,7 @@ Preuves : changement de cycle et tarif, baisse de source, lecture dupliquée ou 
 retard, correction, trou de disponibilité, jours de 23/25 heures, redémarrages autour
 de la frontière et absence de double comptage. Pas d'import de l'historique dans ce lot.
 
-### C3 — Temps dans un état
+### AUTO-K3 — Temps dans un état
 
 Accumuler sur des intervalles connus et bornés, avec instant d'entrée, durée acquise
 et couverture. Un état absent, périmé ou hors ligne termine la couverture connue ;
@@ -215,7 +258,7 @@ Preuves : événements égaux ou désordonnés, changement à la frontière, pan
 trou de télémétrie, horloge reculée et écriture échouée. La durée et les périodes
 inconnues restent distinguables pour l'utilisateur.
 
-### C4 — Profils d'estimation
+### AUTO-K4 — Profils d'estimation
 
 Établir hors dépôt la correspondance des entités utiles et de leurs modèles ; seules
 les courbes ou règles publiques de modèles effectivement requis entrent au catalogue.
@@ -227,7 +270,7 @@ Preuves : veille, extinction, luminosité, mode blanc/couleur et entrée manquan
 une absence de télémétrie n'est pas à elle seule une mesure de zéro watt. Marquage
 explicite « estimation », unités correctes et absence d'addition aux totaux mesurés.
 
-### R1 et R2 — Reprise utile en brouillons
+### AUTO-M1 et AUTO-M2 — Reprise utile en brouillons
 
 Trier chaque source privée : utile et représentable, dépendance manquante, service
 externe à conserver ou décision humaine nécessaire. Le relevé exhaustif et la
@@ -246,6 +289,8 @@ La qualification réelle et la bascule ont lieu seulement après validation huma
 désactiver l'usage HA, vérifier son arrêt, puis autoriser sa version Moli. Le retour
 arrière éteint et annule Moli avant de réactiver HA. Conserver la preuve du propriétaire
 unique et du résultat, sans inclure de données privées dans le dépôt.
+Toute qualification physique se fait sur une cible neutre, avec un humain présent,
+jamais dans une pièce protégée, et remet la cible dans son état initial.
 
 ## Validation d'une livraison
 
@@ -256,6 +301,6 @@ Si l'interface change : `cd web && npm ci && npm run build`, puis
 `node scripts/i18n-check.mjs` à la racine. Un contrôle ciblé ne remplace pas le garde-fou.
 
 La revue vérifie aussi les délais et les plafonds, la reprise après coupure, le retard
-du bus, l'invalidation de la version humaine, la confidentialité et le budget de
+du bus, l'usage exclusif des versions validées, la confidentialité et le budget de
 performance. Elle distingue livraison des primitives, conversion privée et autorisation
 d'exécuter : aucune de ces étapes ne vaut automatiquement pour les suivantes.

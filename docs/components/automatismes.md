@@ -164,3 +164,5 @@ des travaux à réaliser : aides temporelles, compteur, bouton, planning, scène
 calculés et traduction des usages HA. Il décrit les contrats de reprise et les critères
 de test de chaque lot. **Ce document n'annonce pas leur disponibilité** : les aides
 actuelles restent `select`, `switch`, `number` et `text`.
+Les contrats proposés restent à relire avant implémentation ; leur publication ne
+modifie aucune des règles de validation et d'exécution décrites ci-dessus.
