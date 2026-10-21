@@ -297,6 +297,22 @@ fn assistant_routes() -> Router<Hub> {
         .route("/api/assistant/key", put(assistant::set_key))
 }
 
+/// History, energy and their storage diagnostics share the outer caller/session layers.
+fn storage_routes() -> Router<Hub> {
+    Router::new()
+        .route("/api/history", get(rest::history))
+        .route("/api/history/retention", get(rest::retention))
+        .route(
+            "/api/history/retention/validate",
+            post(rest::validate_retention),
+        )
+        .route("/api/bench", get(rest::bench))
+        .route("/api/system", get(system::system))
+        .merge(recent::routes())
+        .route("/api/energy", get(rest::energy))
+        .route("/api/energy/series", get(rest::energy_series))
+}
+
 pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Router {
     let allowed = guard::AllowedHosts::new(&options.allowed_hosts);
     let (humans, gate, persons) = people(&hub, options);
@@ -320,19 +336,9 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
             "/api/session",
             get(rest::session).post(rest::login).delete(rest::logout),
         )
-        .route("/api/history", get(rest::history))
-        .route("/api/history/retention", get(rest::retention))
-        .route(
-            "/api/history/retention/validate",
-            post(rest::validate_retention),
-        )
-        .route("/api/bench", get(rest::bench))
+        .merge(storage_routes())
         .route("/api/home", get(rest::home))
         .merge(house_routes(&humans, options))
-        .route("/api/system", get(system::system))
-        .merge(recent::routes())
-        .route("/api/energy", get(rest::energy))
-        .route("/api/energy/series", get(rest::energy_series))
         .merge(assistant_routes())
         .route(
             "/api/automations",
