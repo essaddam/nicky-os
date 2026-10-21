@@ -1,6 +1,5 @@
-mod server {
-    include!("archive_http/server.rs");
-}
+#[path = "archive_http/server.rs"]
+mod server;
 use moli_storage::{
     HotStore, Limits,
     archive::ArchiveClient,
@@ -157,6 +156,9 @@ fn invalid_archive_addresses_and_header_values_are_rejected_before_any_connectio
     let (_dir, hot) = fixture();
     for url in [
         "ftp://127.0.0.1/archive",
+        "http://127.0.0.1:0/",
+        "http://127.0.0.1:65536/",
+        "http://127.0.0.1:abc/",
         "http://203.0.113.2/",
         "https://user:password@example.com/",
         "https://example.com/?query=1",

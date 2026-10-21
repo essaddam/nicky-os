@@ -41,6 +41,9 @@ impl<'a> Collector<'a> {
         at: u64,
         value: &Value,
     ) -> Result<bool, HistoryError> {
+        if matches!(value, Value::Float(number) if !number.is_finite()) {
+            return Err(HistoryError::QueryLimit);
+        }
         let public = value.to_json();
         match self.query.operation {
             Operation::Values => {

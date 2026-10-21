@@ -2485,3 +2485,97 @@ async fn auto_k3_http_duration_is_draft_until_pin_and_exposes_durable_coverage()
     assert!(summary["as_of_ms"].as_u64().is_some());
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
+    let dir = std::env::temp_dir().join(format!("moli-api-recent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shared =
+        moli_storage::HotStore::open(&dir.join("moli.db"), "UTC", moli_storage::Limits::default())
+            .unwrap();
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let config:moli_energy::Config=serde_json::from_value(json!({"timezone":"UTC","meter":[{"id":"total","name":"Total","point":"fixture:meter/e","role":"total","price":0.2}]})).unwrap();
+    let cancel = CancellationToken::new();
+    let (energy, metering) =
+        moli_energy::Energy::start_hot(&hub, shared.clone(), config, cancel.clone()).unwrap();
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            energy: Some(energy),
+            recent: moli_api::Recent {
+                selected: true,
+                store: Some(shared.clone()),
+                ..moli_api::Recent::default()
+            },
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let target = dir.join("copy").join("moli.db");
+    std::fs::create_dir(target.parent().unwrap()).unwrap();
+    let body = json!({"target":target});
+    let (status, _) = request_with(
+        &addr,
+        "POST",
+        "/api/storage/snapshot",
+        Some(&body),
+        "x-forwarded-for: 203.0.113.8\r\n",
+    )
+    .await;
+    assert!(matches!(status, 401 | 403));
+    assert!(!target.exists());
+    let hour = moli_core::now_ms() / 3_600_000 * 3_600_000;
+    let rows = json!([{"meter":"total","hour":hour,"kwh":1.5,"cost":0.3}]);
+    let (status, body) = request(&addr, "POST", "/api/storage/energy-import", Some(&rows)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["inserted"], 1);
+    let (status, body) = request(&addr, "POST", "/api/storage/energy-import", Some(&rows)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["skipped"], 1);
+    let huge = Json::Array(vec![rows[0].clone(); 501]);
+    let (status, _) = request(&addr, "POST", "/api/storage/energy-import", Some(&huge)).await;
+    assert_eq!(status, 400);
+    let (status, body) = request(&addr, "GET", "/api/energy", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["today"]["total"]["kwh"],
+        1.5
+    );
+    let (status, body) = request(
+        &addr,
+        "POST",
+        "/api/storage/snapshot",
+        Some(&json!({"target":target})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let snapshot =
+        rusqlite::Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    for table in ["energy_hour", "outbox", "export_journal"] {
+        let count: i64 = snapshot
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    let (status, _) = request(
+        &addr,
+        "POST",
+        "/api/storage/snapshot",
+        Some(&json!({"target":target})),
+    )
+    .await;
+    assert_eq!(status, 500);
+    let (status, body) = request(&addr, "GET", "/api/health", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["recent"]["available"],
+        true
+    );
+    cancel.cancel();
+    metering.await.unwrap();
+    drop(snapshot);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -32,6 +32,19 @@ impl Endpoint {
         if authority.as_str().contains('@') || uri.query().is_some() {
             return Err(ArchiveError::Configuration);
         }
+        let suffix = authority
+            .as_str()
+            .strip_prefix(authority.host())
+            .ok_or(ArchiveError::Configuration)?;
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            suffix
+                .strip_prefix(':')
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|port| *port > 0)
+                .ok_or(ArchiveError::Configuration)?
+        };
         let host = authority
             .host()
             .trim_start_matches('[')
@@ -43,7 +56,7 @@ impl Endpoint {
         Ok(Self {
             url: WebUrl {
                 host,
-                port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+                port,
                 tls,
                 path: uri.path().to_owned(),
             },

@@ -142,3 +142,24 @@ fn row_limits_are_explicit_and_oversized_text_is_never_silently_replaced() {
         assert!(store.query(&query).is_err());
     });
 }
+
+#[test]
+fn non_finite_legacy_values_are_refused_instead_of_becoming_json_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("history.db")).unwrap();
+    store
+        .insert(
+            &[(
+                "fixture:meter/reading".into(),
+                Value::Float(f64::INFINITY),
+                1000,
+            )],
+            false,
+        )
+        .unwrap();
+    let rows = store
+        .series("fixture:meter/reading", 1000, 1000, 1)
+        .unwrap();
+    assert_eq!(rows.raw[0].1, Value::Float(f64::INFINITY));
+    assert!(store.query(&request(Operation::Values)).is_err());
+}

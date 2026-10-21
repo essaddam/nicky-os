@@ -248,3 +248,7 @@ pub(crate) fn backup(config: &Config, dir: &Path) -> anyhow::Result<()> {
         crate::backup::backup(&config.server.data_dir, dir)
     }
 }
+
+#[cfg(test)]
+#[path = "recent_tests.rs"]
+mod tests;
