@@ -8,6 +8,8 @@
 #[cfg(feature = "contract-test")]
 pub mod contract_test;
 
+mod deadline;
+pub use deadline::{ConnectTimeout, WebLimits, web_bounded};
 pub mod lan;
 mod legacy;
 mod once;
@@ -782,7 +784,7 @@ pub async fn web_if(
     guard: WebGuard<'_>,
 ) -> anyhow::Result<(StatusCode, Bytes)> {
     let exchange = async {
-        let response = web_response_if(host, port, tls, request, limit, Some(&guard)).await?;
+        let response = web_response_if(host, port, tls, request, limit, Some(&guard), None).await?;
         let status = response.status();
         let body = Limited::new(response.into_body(), max_body)
             .collect()
@@ -856,7 +858,7 @@ async fn web_response(
     request: Request<Full<Bytes>>,
     limit: Duration,
 ) -> anyhow::Result<http::Response<Incoming>> {
-    web_response_if(host, port, tls, request, limit, None).await
+    web_response_if(host, port, tls, request, limit, None, None).await
 }
 
 async fn web_response_if(
@@ -866,6 +868,7 @@ async fn web_response_if(
     mut request: Request<Full<Bytes>>,
     limit: Duration,
     guard: Option<&WebGuard<'_>>,
+    connect_limit: Option<Duration>,
 ) -> anyhow::Result<http::Response<Incoming>> {
     if !request.headers().contains_key(http::header::HOST) {
         let value = if (tls && port == 443) || (!tls && port == 80) {
@@ -880,16 +883,27 @@ async fn web_response_if(
     #[cfg(feature = "contract-test")]
     let trace = contract_test::Trace::capture(host, port, tls, &request)?;
     authorized(guard, false)?;
+    let connect_by = connect_limit.map(|limit| tokio::time::Instant::now() + limit);
     let exchange = async {
         #[cfg(feature = "contract-test")]
         trace.stage(contract_test::Stage::BeforeTcp).await;
         authorized(guard, false)?;
-        #[cfg(feature = "contract-test")]
-        let tcp = trace.connect(host, port).await?;
-        #[cfg(not(feature = "contract-test"))]
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .with_context(|| format!("cannot reach {host}:{port}"))?;
+        let connecting = async {
+            #[cfg(feature = "contract-test")]
+            let tcp = trace.connect(host, port).await?;
+            #[cfg(not(feature = "contract-test"))]
+            let tcp = TcpStream::connect((host, port))
+                .await
+                .with_context(|| format!("cannot reach {host}:{port}"))?;
+            anyhow::Ok(tcp)
+        };
+        let tcp = if let Some(deadline) = connect_by {
+            tokio::time::timeout_at(deadline, connecting)
+                .await
+                .map_err(|_| ConnectTimeout)??
+        } else {
+            connecting.await?
+        };
         #[cfg(feature = "contract-test")]
         trace.stage(contract_test::Stage::AfterTcp).await;
         authorized(guard, false)?;
@@ -899,10 +913,16 @@ async fn web_response_if(
             let tls_config = trace.tls_config();
             #[cfg(not(feature = "contract-test"))]
             let tls_config = public_tls();
-            let stream = TlsConnector::from(tls_config)
-                .connect(name, tcp)
-                .await
-                .with_context(|| format!("{host}: TLS"))?;
+            let connector = TlsConnector::from(tls_config);
+            let handshake = connector.connect(name, tcp);
+            let stream = if let Some(deadline) = connect_by {
+                tokio::time::timeout_at(deadline, handshake)
+                    .await
+                    .map_err(|_| ConnectTimeout)?
+            } else {
+                handshake.await
+            }
+            .with_context(|| format!("{host}: TLS"))?;
             #[cfg(feature = "contract-test")]
             trace.stage(contract_test::Stage::AfterTls).await;
             authorized(guard, false)?;
