@@ -31,13 +31,16 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use policy::{
-    Family, Filter, HistoryRules, Keep, PointKeep, Retention, StorageConfig, family, glob,
+    Family, Filter, HistoryRules, HotBackend, Keep, PointKeep, Retention, StorageConfig, family,
+    glob,
 };
 pub use retention::{Policies, PolicyError, Reduced, Reduction};
 pub use store::{Bucket, Cut, Doomed, Floors, HistoryError, Series, SqlResult, Store, Validation};
 
 const BATCH_EVERY: Duration = Duration::from_secs(2);
 const BATCH_MAX: usize = 1_000;
+const HOT_BATCH_MAX: usize = 500;
+const HOT_BATCH_EVERY: Duration = Duration::from_millis(100);
 const WRITER_QUEUE: usize = 64;
 const RETENTION_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Rows the recorder holds at most while the writer is saturated.
@@ -132,6 +135,26 @@ impl History {
         cancel: CancellationToken,
     ) -> Result<(Self, Recorder), HistoryError> {
         let store = Arc::new(Store::open(&options.path)?);
+        Self::start_with_store(hub, options, store, cancel)
+    }
+
+    /// Records into the same recent database as the energy recorder.
+    pub fn start_hot(
+        hub: &Hub,
+        options: &Options,
+        hot: Arc<moli_storage::HotStore>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, Recorder), HistoryError> {
+        let store = Arc::new(Store::open_hot(hot)?);
+        Self::start_with_store(hub, options, store, cancel)
+    }
+
+    fn start_with_store(
+        hub: &Hub,
+        options: &Options,
+        store: Arc<Store>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, Recorder), HistoryError> {
         store.open_run()?;
         let hub_families = hub.clone();
         let policy = retention::Policy::open(
@@ -318,7 +341,12 @@ async fn record(
         .send((present(&source.hub, filter, &history.policy), true))
         .await;
     let mut batch = Vec::new();
-    let mut flush = tokio::time::interval(BATCH_EVERY);
+    let (batch_max, batch_every) = if history.store.is_hot() {
+        (HOT_BATCH_MAX, HOT_BATCH_EVERY)
+    } else {
+        (BATCH_MAX, BATCH_EVERY)
+    };
+    let mut flush = tokio::time::interval(batch_every);
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -334,7 +362,7 @@ async fn record(
                         continue;
                     }
                     batch.push((point, value, ts));
-                    if batch.len() >= BATCH_MAX {
+                    if batch.len() >= batch_max {
                         hand_over(&batches, &mut batch, counters);
                     }
                 }
@@ -427,7 +455,15 @@ async fn write_loop(
         let (db, rules) = (Arc::clone(&store), Arc::clone(&policy));
         let written = blocking(move || {
             let floors = |point: &str| rules.floors(point);
-            db.record(&rows, restate, Some(&floors))
+            if db.is_hot() {
+                let metadata = |point: &str| rules.metadata(point);
+                for chunk in rows.chunks(HOT_BATCH_MAX) {
+                    db.record_described(chunk, restate, Some(&floors), &metadata)?;
+                }
+                Ok(())
+            } else {
+                db.record(&rows, restate, Some(&floors))
+            }
         });
         match written.await {
             Ok(()) => {

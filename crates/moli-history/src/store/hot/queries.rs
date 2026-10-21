@@ -1,0 +1,153 @@
+use moli_core::Value;
+use moli_storage::sql::Row;
+
+use super::{Store, TS_MAX, key, optional};
+use crate::store::{Bucket, Doomed, HistoryError, Series, SqlResult, lock, sqlite};
+
+fn value(row: &Row) -> Result<(u64, Value), moli_storage::StorageError> {
+    Ok((
+        sqlite::ms(row.get(0)?),
+        sqlite::decode(&row.get::<_, String>(1)?, row.get(2)?, row.get(3)?),
+    ))
+}
+
+impl Store {
+    pub(crate) fn points(&self) -> Result<Vec<(i64, String)>, HistoryError> {
+        Ok(lock(&self.reader).query_many(
+            "SELECT id,point FROM catalog ORDER BY id",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    pub(crate) fn anchor(&self, id: i64, cutoff: u64) -> Result<Option<u64>, HistoryError> {
+        if cutoff == 0 {
+            return Ok(None);
+        }
+        Ok(optional(lock(&self.reader).query_row(
+            "SELECT ts FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1",
+            (key(id, 0)?, key(id, (cutoff - 1).min(TS_MAX))?),
+            |row| row.get::<_, i64>(0),
+        ))?
+        .map(sqlite::ms))
+    }
+
+    pub(crate) fn doomed(&self, id: i64, cutoff: u64) -> Result<Option<Doomed>, HistoryError> {
+        let Some(anchor) = self.anchor(id, cutoff)? else {
+            return Ok(None);
+        };
+        let (rows, oldest): (i64, Option<i64>) = if anchor == 0 {
+            (0, None)
+        } else {
+            lock(&self.reader).query_row(
+                "SELECT COUNT(*),MIN(ts) FROM samples WHERE id BETWEEN ?1 AND ?2",
+                (key(id, 0)?, key(id, anchor - 1)?),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        };
+        Ok(Some(Doomed {
+            anchor,
+            rows: u64::try_from(rows).unwrap_or(0),
+            oldest: oldest.map(sqlite::ms),
+        }))
+    }
+
+    pub(crate) fn series(
+        &self,
+        point: &str,
+        from: u64,
+        to: u64,
+        max_points: usize,
+    ) -> Result<Series, HistoryError> {
+        let conn = lock(&self.reader);
+        let mut series = Series {
+            point: point.to_owned(),
+            from,
+            to,
+            ..Series::default()
+        };
+        let Some(id) = optional(conn.query_row(
+            "SELECT id FROM catalog WHERE point = ?1",
+            (point,),
+            |row| row.get::<_, i64>(0),
+        ))?
+        else {
+            return Ok(series);
+        };
+        if from > 0 {
+            series.before = optional(conn.query_row(
+                "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1",
+                (key(id, 0)?, key(id, (from - 1).min(TS_MAX))?), value,
+            ))?;
+        }
+        if from > to || from > TS_MAX {
+            return Ok(series);
+        }
+        let low = key(id, from)?;
+        let high = key(id, to.min(TS_MAX))?;
+        let (total, numeric): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*),COUNT(num) FROM samples WHERE id BETWEEN ?1 AND ?2",
+            (low, high),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        series.total = u64::try_from(total).unwrap_or(0);
+        series.first = optional(conn.query_row(
+            "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id LIMIT 1",
+            (low, high),
+            value,
+        ))?;
+        series.last = optional(conn.query_row(
+            "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1",
+            (low, high), value,
+        ))?;
+        let max = i64::try_from(max_points.max(1)).unwrap_or(i64::MAX);
+        if total <= max {
+            series.raw = conn.query_many(
+                "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+                (low, high),
+                value,
+            )?;
+        } else if numeric > 0 {
+            let width = ((sqlite::ts(to) - sqlite::ts(from)) / max).max(1);
+            series.buckets = conn.query_many(
+                "SELECT MIN(ts),AVG(num),MIN(num),MAX(num),COUNT(*) FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL GROUP BY (ts-?3)/?4 ORDER BY 1",
+                (low, high, sqlite::ts(from), width), |row| Ok(Bucket {
+                    ts: sqlite::ms(row.get(0)?), avg: row.get(1)?, min: row.get(2)?, max: row.get(3)?,
+                    count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                }),
+            )?;
+        } else {
+            series.raw = conn.query_many(
+                "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT ?3",
+                (low, high, max), value,
+            )?;
+            series.raw.reverse();
+            series.truncated = true;
+        }
+        Ok(series)
+    }
+
+    pub(crate) fn volume(
+        &self,
+        since_ms: u64,
+        top: usize,
+    ) -> Result<(u64, Vec<(String, u64)>), HistoryError> {
+        if since_ms > TS_MAX {
+            return Ok((0, Vec::new()));
+        }
+        let mut counts: Vec<(String, u64)> = lock(&self.reader).query_many(
+            "SELECT c.point,(SELECT COUNT(*) FROM samples s WHERE s.id BETWEEN (c.id << 44)+?1 AND (c.id << 44)+17592186044415) FROM catalog c",
+            (sqlite::ts(since_ms),), |row| Ok((row.get(0)?, u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0))),
+        )?;
+        let total = counts.iter().map(|(_, count)| count).sum();
+        counts.retain(|(_, count)| *count > 0);
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        counts.truncate(top);
+        Ok((total, counts))
+    }
+
+    pub(crate) fn query_sql(_sql: &str, _max_rows: usize) -> Result<SqlResult, HistoryError> {
+        // No arbitrary agent SQL is executed against the Turso connection.
+        Err(HistoryError::NotReadOnly)
+    }
+}

@@ -81,7 +81,7 @@ faux et le code **1** ; ce même défaut était masqué par le code 0 avant corr
 Turso à la place de SQLite : **+11,37 Mo**.
 Projection additive depuis Moli actuel : **34,43 Mo**,
 **35,69 Mo** avec les deux moteurs pendant le retour arrière.
-C1 doit mesurer son image réelle ; le budget propriétaire reste **40 Mo**,
+C2 doit mesurer son image réelle ; le budget propriétaire reste **40 Mo**,
 symboles conservés. `docker image inspect` rapporte 6 557 108 octets pour
 l'image `scratch` du **banc**, qui est distincte de l'image future du cœur.
 
@@ -155,11 +155,11 @@ relevés / heures. Les lots sont lus dans le journal immuable, dans l'ordre des
 séquences, sans jointure aux tables métier.
 
 Pic RSS du processus de comparaison : **53,21 / 53,33 / 54,32 Mio**, options écartées
-comprises. Le budget du cœur porte sur **32 Mio anonymes du cgroup** : C1 doit
+comprises. Le budget du cœur porte sur **32 Mio anonymes du cgroup** : C2 doit
 le mesurer sur les seuls chemins retenus et le cœur intégré avant bascule.
 
 **Réserve de performance : énergie 7 jours**, à **30,37–31,83 ms** au p95,
-avant HTTP. Le repère de 25 ms reste à prouver en C1/C2. Le résumé retenu lit
+avant HTTP. Le repère de 25 ms reste à prouver en C2. Le résumé retenu lit
 456 lignes à 0,48–0,52 ms, contre 127 452 heures pour l'option écartée.
 
 Référence **redb de l'étude existante**, sans nouveau passage : fiche active
@@ -226,11 +226,11 @@ réveil, et ne cède la main qu'après 64 attentes de suite.
   mesure sur Pi est un critère d'invalidation de l'ADR, pas une formalité.
 - Le budget complet du cœur (32 Mio anonymes, API à 25 ms) et son image après
   intégration : le banc mesure le stockage et son RSS. Les réserves chiffrées
-  ci-dessus doivent être levées en C1/C2 avant la bascule.
+  ci-dessus doivent être levées en C2 avant la bascule.
 - Sécurité sur 30 jours pleins : la requête porte bien sur 720 h, mais le jeu
   de forme ne contient que sept jours de relevés ; sa rétention est fixée à
   31 jours dans l'ADR, son coût sur 30 jours reste à mesurer.
 - La coupure de courant : `kill -9` tue le processus, pas la machine ; la durabilité tient aux
   fsync comptés plus haut.
-- Le service d'archive (C3) : ni HTTP, ni Parquet ici ; seul le coût côté cœur d'un lot
+- Le service d'archive (C1) : ni HTTP, ni Parquet ici ; seul le coût côté cœur d'un lot
   d'export est mesuré.

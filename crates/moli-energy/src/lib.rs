@@ -159,6 +159,30 @@ impl Energy {
         let tz =
             TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
         let store = Arc::new(Store::open(path)?);
+        Self::start_with_store(hub, config, tz, store, cancel)
+    }
+
+    /// Uses the same recent writer as history; never opens the legacy files.
+    pub fn start_hot(
+        hub: &Hub,
+        hot: Arc<moli_storage::HotStore>,
+        config: Config,
+        cancel: CancellationToken,
+    ) -> Result<(Self, JoinHandle<()>), EnergyError> {
+        config.check().map_err(EnergyError::Invalid)?;
+        let tz =
+            TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
+        let store = Arc::new(Store::open_hot(hot, &config.timezone)?);
+        Self::start_with_store(hub, config, tz, store, cancel)
+    }
+
+    fn start_with_store(
+        hub: &Hub,
+        config: Config,
+        tz: TimeZone,
+        store: Arc<Store>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, JoinHandle<()>), EnergyError> {
         // Subscribe before reading anything: no reading falls in between.
         let events = hub.subscribe();
         let last = store.last_readings()?;
@@ -256,10 +280,35 @@ impl Energy {
         let tomorrow = report::next(today, Step::Day, tz)?;
         let from = last_month.min(yesterday);
         let store = Arc::clone(&self.inner.store);
-        let (rows, since) =
-            blocking(move || Ok((store.hours(from, tomorrow)?, store.first_hour()?))).await?;
         let config = &self.inner.config;
-        let month_period = Period::of(config, &rows, month, month_end);
+        let settings = config.clone();
+        let (today_period, yesterday_period, month_period, last_month_period, since) =
+            blocking(move || {
+                let rows = if store.is_hot() {
+                    None
+                } else {
+                    Some(store.hours(from, tomorrow)?)
+                };
+                let period = |from, to, step| -> Result<Period, EnergyError> {
+                    match &rows {
+                        Some(rows) => Ok(Period::of(&settings, rows, from, to)),
+                        None => Ok(Period::of(
+                            &settings,
+                            &store.rows_for(from, to, step)?,
+                            from,
+                            to,
+                        )),
+                    }
+                };
+                Ok((
+                    period(today, tomorrow, Step::Day)?,
+                    period(yesterday, today, Step::Day)?,
+                    period(month, month_end, Step::Month)?,
+                    period(last_month, month, Step::Month)?,
+                    store.first_hour()?,
+                ))
+            })
+            .await?;
         let period = self.period_now();
         Ok(Summary {
             currency: config.currency.clone(),
@@ -270,11 +319,11 @@ impl Energy {
             period,
             meters: self.meters(),
             live: self.live(),
-            today: Period::of(config, &rows, today, tomorrow),
-            yesterday: Period::of(config, &rows, yesterday, today),
+            today: today_period,
+            yesterday: yesterday_period,
             month_projection: report::projection(&month_period, now, month_end),
             month: month_period,
-            last_month: Period::of(config, &rows, last_month, month),
+            last_month: last_month_period,
             monthly_fee: config.monthly_fee,
             budget_point: config.budget.clone(),
         })
@@ -325,7 +374,7 @@ impl Energy {
             return Err(EnergyError::Invalid("`to` must be after `from`".into()));
         }
         let store = Arc::clone(&self.inner.store);
-        let rows = blocking(move || store.hours(from, to)).await?;
+        let rows = blocking(move || store.rows_for(from, to, step)).await?;
         let config = &self.inner.config;
         Ok(Report {
             step,

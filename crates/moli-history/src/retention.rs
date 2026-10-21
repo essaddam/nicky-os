@@ -28,7 +28,8 @@ use serde::Serialize;
 
 use crate::policy::{Family, Filter, Retention};
 use crate::store::{
-    self, Cut, Doomed, Floors, Guard, HistoryError, Observations, Observed, Store, Validation,
+    self, Cut, Doomed, Floors, Guard, HistoryError, Observations, Observed, PointMetadata, Store,
+    Validation,
 };
 use crate::{DAY_MS, History, Prune, blocking};
 
@@ -327,6 +328,18 @@ impl Policy {
         }
     }
 
+    /// Describe only the point's specification, without copying device state.
+    pub(crate) fn metadata(&self, point: &str) -> Option<PointMetadata> {
+        let point = PointId::from(point);
+        let (device, key) = point.split()?;
+        let (device, _) = self.hub.as_ref()?.describe(&device)?;
+        let spec = device.point(key)?;
+        Some(PointMetadata {
+            family: Family::of(spec),
+            unit: spec.unit.as_ref().map(|unit| unit.symbol().to_owned()),
+        })
+    }
+
     /// Keep pending (including in-flight) observations visible to counts
     /// and passes until their transaction commits. No deletion can race
     /// ahead of a certain increase already received from the bus.
@@ -335,7 +348,7 @@ impl Policy {
             .clone()
             .into_iter()
             .collect::<Vec<_>>();
-        store.raise_named_floors(&pending, &|p| self.floors(p).certain)
+        store.raise_described_floors(&pending, &|p| self.floors(p).certain, &|p| self.metadata(p))
     }
 
     /// A pass as of `now`: floors raised to what the configuration surely
@@ -568,7 +581,11 @@ pub(crate) async fn raise_loop(store: Arc<Store>, policy: Arc<Policy>) -> Result
         let failed = loop {
             let (store, policy, points) = (Arc::clone(&store), Arc::clone(&policy), batch.clone());
             let written = blocking(move || {
-                store.raise_named_floors(&points, &|point| policy.floors(point).certain)
+                store.raise_described_floors(
+                    &points,
+                    &|point| policy.floors(point).certain,
+                    &|point| policy.metadata(point),
+                )
             })
             .await;
             match written {
