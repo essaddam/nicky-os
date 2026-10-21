@@ -54,6 +54,7 @@ pub struct HotStore {
     writer: Arc<Mutex<sql::Connection>>,
     lease: Arc<std::fs::File>,
     archive_updates: Mutex<()>,
+    diagnostic_reader: Mutex<Option<sql::Connection>>,
     archive_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
 }
 
@@ -100,6 +101,7 @@ impl HotStore {
             writer: Arc::new(Mutex::new(writer)),
             lease,
             archive_updates: Mutex::new(()),
+            diagnostic_reader: Mutex::new(None),
             archive_wake: std::sync::OnceLock::new(),
         }))
     }
@@ -164,7 +166,9 @@ fn connect(
     lease: &Arc<std::fs::File>,
 ) -> Result<sql::Connection, StorageError> {
     let raw = database.connect()?;
-    run(raw.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = FULL;"))?;
+    run(raw.execute_batch(
+        "PRAGMA temp_store = MEMORY; PRAGMA synchronous = FULL; PRAGMA cache_size = -2048;",
+    ))?;
     if read_only {
         // Defense for internal readers, not an authorizer for arbitrary agent SQL.
         run(raw.execute_batch("PRAGMA query_only = 1"))?;

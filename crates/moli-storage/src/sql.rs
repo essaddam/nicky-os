@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use rusqlite::types::{FromSql, Value, ValueRef};
+use rusqlite::types::{FromSql, ValueRef};
 
 use crate::{StorageError, executor::run};
 
@@ -18,9 +18,13 @@ impl fmt::Debug for Connection {
     }
 }
 
-#[derive(Debug)]
 pub struct Row {
-    values: Vec<Value>,
+    inner: turso::Row,
+}
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Row").finish_non_exhaustive()
+    }
 }
 
 impl Connection {
@@ -91,7 +95,7 @@ impl Connection {
         let mut rows = run(statement.query(params))?;
         let result = (|| {
             while let Some(row) = run(rows.next())? {
-                if !read(&Row::from_turso(&row)?)? {
+                if !read(&Row { inner: row })? {
                     break;
                 }
             }
@@ -132,7 +136,7 @@ impl Connection {
         let result = run(rows.next())
             .map_err(StorageError::from)
             .and_then(|row| row.ok_or(StorageError::NoRows))
-            .and_then(|row| Row::from_turso(&row))
+            .map(|row| Row { inner: row })
             .and_then(|row| read(&row));
         drop(rows);
         // A cached statement must not keep a read cursor across a later write.
@@ -176,21 +180,6 @@ impl Drop for Transaction<'_> {
 }
 
 impl Row {
-    fn from_turso(row: &turso::Row) -> Result<Self, StorageError> {
-        let values = (0..row.column_count())
-            .map(|i| {
-                Ok(match row.get_value(i)? {
-                    turso::Value::Null => Value::Null,
-                    turso::Value::Integer(n) => Value::Integer(n),
-                    turso::Value::Real(n) => Value::Real(n),
-                    turso::Value::Text(s) => Value::Text(s),
-                    turso::Value::Blob(b) => Value::Blob(b),
-                })
-            })
-            .collect::<Result<_, StorageError>>()?;
-        Ok(Self { values })
-    }
-
     pub fn get<I, T>(&self, index: I) -> Result<T, StorageError>
     where
         I: TryInto<usize>,
@@ -199,16 +188,16 @@ impl Row {
         let index = index
             .try_into()
             .map_err(|_| StorageError::Invalid("invalid column index".into()))?;
-        let value = self
-            .values
-            .get(index)
-            .ok_or_else(|| StorageError::Invalid("column outside result".into()))?;
-        let value = match value {
-            Value::Null => ValueRef::Null,
-            Value::Integer(n) => ValueRef::Integer(*n),
-            Value::Real(n) => ValueRef::Real(*n),
-            Value::Text(s) => ValueRef::Text(s.as_bytes()),
-            Value::Blob(b) => ValueRef::Blob(b),
+        if index >= self.inner.column_count() {
+            return Err(StorageError::Invalid("column outside result".into()));
+        }
+        let owned = self.inner.get_value(index)?;
+        let value = match &owned {
+            turso::Value::Null => ValueRef::Null,
+            turso::Value::Integer(n) => ValueRef::Integer(*n),
+            turso::Value::Real(n) => ValueRef::Real(*n),
+            turso::Value::Text(s) => ValueRef::Text(s.as_bytes()),
+            turso::Value::Blob(b) => ValueRef::Blob(b),
         };
         T::column_result(value).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), Box::new(error))

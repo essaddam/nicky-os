@@ -64,7 +64,15 @@ pub struct ExportStats {
 }
 impl Journal {
     pub fn stats(&self) -> Result<ExportStats, crate::StorageError> {
-        self.hot.reader()?.query_row("SELECT a.durable_upto,a.published_upto,a.generation,a.replay_floor,b.pending_bytes,b.max_bytes,m.next_seq-1-a.durable_upto,EXISTS(SELECT 1 FROM archive_pending),(SELECT COUNT(*) FROM redactions WHERE alerted=1),(SELECT COUNT(*) FROM redactions WHERE alerted=1 AND uncertain=1),(SELECT queued_at FROM export_journal WHERE seq>a.durable_upto ORDER BY seq LIMIT 1) FROM archive_ack a,export_budget b,meta m WHERE a.id=1 AND b.id=1 AND m.id=1",(),|r|{
+        let mut slot = self
+            .hot
+            .diagnostic_reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(self.hot.reader()?);
+        }
+        slot.as_ref().expect("initialized diagnostic reader").query_row("SELECT a.durable_upto,a.published_upto,a.generation,a.replay_floor,b.pending_bytes,b.max_bytes,m.next_seq-1-a.durable_upto,EXISTS(SELECT 1 FROM archive_pending),(SELECT COUNT(*) FROM redactions WHERE alerted=1),(SELECT COUNT(*) FROM redactions WHERE alerted=1 AND uncertain=1),(SELECT queued_at FROM export_journal WHERE seq>a.durable_upto ORDER BY seq LIMIT 1) FROM archive_ack a,export_budget b,meta m WHERE a.id=1 AND b.id=1 AND m.id=1",(),|r|{
             let pending:i64=r.get(4)?;let maximum:i64=r.get(5)?;let ops:i64=r.get(6)?;let redactions:i64=r.get(8)?;let uncertain:i64=r.get(9)?;
             let unsigned=|value:i64|u64::try_from(value).map_err(|_|crate::StorageError::Invalid("invalid_export_counters".into()));
             Ok(ExportStats{status:ArchiveStatus{durable_upto:r.get(0)?,published_upto:r.get(1)?,generation:r.get(2)?},replay_floor:r.get(3)?,pending_bytes:unsigned(pending)?,max_bytes:unsigned(maximum)?,pending_operations:unsigned(ops)?,warning:pending.saturating_mul(10)>=maximum.saturating_mul(8),updating:r.get(7)?,redactions:unsigned(redactions)?,uncertain_redactions:unsigned(uncertain)?,oldest_enqueue_ms:r.get::<_,Option<i64>>(10)?.map(unsigned).transpose()?})

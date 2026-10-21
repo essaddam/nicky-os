@@ -85,10 +85,10 @@ impl Store {
         }
         let low = key(id, from)?;
         let high = key(id, to.min(TS_MAX))?;
-        let (total, numeric): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*),COUNT(num) FROM samples WHERE id BETWEEN ?1 AND ?2",
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM samples WHERE id BETWEEN ?1 AND ?2",
             (low, high),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
         series.total = u64::try_from(total).unwrap_or(0);
         series.first = optional(conn.query_row(
@@ -107,7 +107,10 @@ impl Store {
                 (low, high),
                 value,
             )?;
-        } else if numeric > 0 {
+        } else if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL LIMIT 1)",
+            (low,high),|row|row.get::<_,bool>(0),
+        )? {
             let width = ((sqlite::ts(to) - sqlite::ts(from)) / max).max(1);
             series.buckets = conn.query_many(
                 "SELECT MIN(ts),AVG(num),MIN(num),MAX(num),COUNT(*) FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL GROUP BY (ts-?3)/?4 ORDER BY 1",

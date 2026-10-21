@@ -11,22 +11,37 @@ type Amount = (f64, Option<f64>);
 type Totals = BTreeMap<(bool, u64, i64), Amount>;
 
 fn sums(conn: &Connection, span: Option<&str>) -> Result<BTreeMap<i64, Amount>, StorageError> {
-    let read = |r: &moli_storage::sql::Row| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)));
-    let rows = if let Some(span) = span {
-        conn.query_many(
-            "SELECT meter_id,SUM(kwh),SUM(cost) FROM energy_total WHERE span=?1 GROUP BY meter_id",
-            (span,),
-            read,
-        )?
-    } else {
-        conn.query_many(
-            "SELECT meter_id,SUM(kwh),SUM(cost) FROM energy_hour GROUP BY meter_id",
-            (),
-            read,
-        )?
+    let mut sums = BTreeMap::<i64, Amount>::new();
+    let mut add = |row: &moli_storage::sql::Row| {
+        let id: i64 = row.get(0)?;
+        let kwh: f64 = row.get(1)?;
+        let cost: Option<f64> = row.get(2)?;
+        if sums.len() >= 1024 && !sums.contains_key(&id) {
+            return Err(StorageError::Invalid("energy_meter_limit".into()));
+        }
+        let total = sums.entry(id).or_insert((0.0, None));
+        total.0 += kwh;
+        if let Some(cost) = cost {
+            total.1 = Some(total.1.unwrap_or(0.0) + cost);
+        }
+        Ok(())
     };
-    Ok(rows.into_iter().collect())
+    if let Some(span) = span {
+        conn.query_each(
+            "SELECT meter_id,kwh,cost FROM energy_total WHERE span=?1 ORDER BY id",
+            (span,),
+            &mut add,
+        )?;
+    } else {
+        conn.query_each(
+            "SELECT meter_id,kwh,cost FROM energy_hour ORDER BY id",
+            (),
+            &mut add,
+        )?;
+    }
+    Ok(sums)
 }
+
 fn same(a: &BTreeMap<i64, Amount>, b: &BTreeMap<i64, Amount>) -> bool {
     let equal = |a: f64, b: f64| {
         a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1.0)
