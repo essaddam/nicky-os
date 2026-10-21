@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 pub use config::{Config, MeterConfig, Reset, Role, Tariff};
 use meter::{Integral, Outcome, Reading, Tracker};
 pub use report::{Amount, Bucket, Period, Step};
-pub use store::EnergyError;
+pub use store::{EnergyError, HourRow as PricedHour};
 use store::{HourRow, Store};
 
 /// Cheap handle for the surfaces.
@@ -394,7 +394,7 @@ fn device_of(point: &str) -> Option<moli_core::DeviceId> {
 }
 
 /// One hour of history recorded elsewhere (Home Assistant statistics…).
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRow {
     pub meter: String,
@@ -403,7 +403,7 @@ pub struct ImportRow {
     pub kwh: f64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct ImportReport {
     pub inserted: usize,
     /// Already imported without a cost, now priced.
@@ -428,6 +428,24 @@ pub fn import(
     config: &Config,
     rows: &[ImportRow],
 ) -> Result<ImportReport, EnergyError> {
+    let (report, priced) = prepare_import(config, rows)?;
+    apply_import(&Store::open(path)?, &priced, report)
+}
+
+pub fn import_hot(
+    hot: Arc<moli_storage::HotStore>,
+    config: &Config,
+    rows: &[ImportRow],
+) -> Result<ImportReport, EnergyError> {
+    let (report, priced) = prepare_import(config, rows)?;
+    apply_import(&Store::open_hot(hot, &config.timezone)?, &priced, report)
+}
+
+/// Compute prices over the whole import before dividing it into transactional chunks.
+pub fn prepare_import(
+    config: &Config,
+    rows: &[ImportRow],
+) -> Result<(ImportReport, Vec<PricedHour>), EnergyError> {
     config.check().map_err(EnergyError::Invalid)?;
     let tz = TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
     let meters: HashMap<&str, &MeterConfig> =
@@ -486,11 +504,45 @@ pub fn import(
             }
         })
         .collect();
-    let (inserted, repriced, skipped) = Store::open(path)?.import(&priced)?;
+    Ok((report, priced))
+}
+
+fn apply_import(
+    store: &Store,
+    priced: &[PricedHour],
+    mut report: ImportReport,
+) -> Result<ImportReport, EnergyError> {
+    let (inserted, repriced, skipped) = store.import(priced)?;
     report.inserted = inserted;
     report.repriced = repriced;
     report.skipped = skipped;
     Ok(report)
+}
+
+impl Energy {
+    /// Local maintenance submits prices computed with the same whole-import profile as the CLI.
+    pub async fn import_priced(&self, rows: Vec<PricedHour>) -> Result<ImportReport, EnergyError> {
+        if rows.len() > 500
+            || rows.iter().any(|row| {
+                !self
+                    .inner
+                    .config
+                    .meters
+                    .iter()
+                    .any(|meter| meter.id == row.meter)
+                    || !row.hour.is_multiple_of(meter::HOUR_MS)
+                    || !row.kwh.is_finite()
+                    || !(0.0..=MAX_KWH_PER_HOUR).contains(&row.kwh)
+                    || row.cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+            })
+        {
+            return Err(EnergyError::Invalid(moli_i18n::tr!(
+                "serveur.archive.configuration"
+            )));
+        }
+        let store = self.inner.store.clone();
+        blocking(move || apply_import(&store, &rows, ImportReport::default())).await
+    }
 }
 
 async fn blocking<T: Send + 'static>(

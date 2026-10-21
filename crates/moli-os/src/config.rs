@@ -58,6 +58,26 @@ pub struct Config {
     /// everything, `[server] history_days` days).
     #[serde(default)]
     pub storage: moli_history::StorageConfig,
+    /// Optional archive client. Its credential is read only from the vault.
+    #[serde(default)]
+    pub archive: Option<ArchiveConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArchiveConfig {
+    pub url: String,
+    pub token_secret: String,
+    pub max_pending_bytes: u64,
+}
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:8791".into(),
+            token_secret: "token".into(),
+            max_pending_bytes: 512 * 1024 * 1024,
+        }
+    }
 }
 
 /// Where and when agents need a human's approval. Edited by humans only:
@@ -306,6 +326,7 @@ impl Config {
             if [
                 moli_runtime::CORE_NAMESPACE,
                 "assistant",
+                "archive",
                 "automations",
                 moli_energy::points::INSTANCE,
                 moli_lights::INSTANCE,
@@ -329,6 +350,20 @@ impl Config {
                 .check()
                 .map_err(|e| anyhow::anyhow!("[energy] {e}"))?;
         }
+        if let Some(archive) = &self.archive {
+            if self.storage.hot_backend != moli_history::HotBackend::Turso
+                || archive.token_secret.is_empty()
+                || archive.token_secret.len() > 64
+                || !archive
+                    .token_secret
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                || !(1..=1_u64 << 40).contains(&archive.max_pending_bytes)
+            {
+                bail!("{}", moli_i18n::tr!("serveur.archive.configuration"));
+            }
+            moli_storage::archive::validate_url(&archive.url)?;
+        }
         moli_lights::check(&self.fixtures).map_err(|e| anyhow::anyhow!("[[fixture]] {e}"))?;
         self.storage
             .compile(self.server.history_days)
@@ -339,6 +374,16 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_storage_archive_is_optional_and_sqlite_remains_the_default() {
+        let config: super::Config = toml::from_str("").unwrap();
+        assert_eq!(config.storage.hot_backend, moli_history::HotBackend::Sqlite);
+        assert!(config.check().is_ok());
+        let config = toml::from_str::<super::Config>("[storage]\nhot_backend='turso'\n[archive]\n");
+        assert!(config.is_ok(), "{config:?}");
+        assert!(config.unwrap().check().is_ok());
+    }
+
     use super::*;
 
     #[test]

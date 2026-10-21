@@ -507,9 +507,31 @@ async fn only_a_person_validates_a_history_reduction() {
 
 #[tokio::test]
 async fn history_over_rest_and_mcp() {
-    let dir = std::env::temp_dir().join(format!("moli-api-history-{}", std::process::id()));
+    history_backend(false).await;
+}
+
+#[tokio::test]
+async fn turso_history_keeps_rest_and_uses_the_closed_mcp_query() {
+    history_backend(true).await;
+}
+
+async fn history_backend(hot: bool) {
+    let dir = std::env::temp_dir().join(format!("moli-api-history-{hot}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let store = Arc::new(moli_history::Store::open(&dir.join("history.db")).unwrap());
+    let mut recent = moli_api::Recent::default();
+    let store = Arc::new(if hot {
+        let shared = moli_storage::HotStore::open(
+            &dir.join("moli.db"),
+            "UTC",
+            moli_storage::Limits::default(),
+        )
+        .unwrap();
+        recent.selected = true;
+        recent.store = Some(shared.clone());
+        moli_history::Store::open_hot(shared).unwrap()
+    } else {
+        moli_history::Store::open(&dir.join("history.db")).unwrap()
+    });
     let now = moli_core::now_ms();
     store
         .insert(
@@ -522,6 +544,7 @@ async fn history_over_rest_and_mcp() {
         .unwrap();
     let hub = Hub::new(HubOptions::default()).unwrap();
     let options = moli_api::Options {
+        recent,
         history: Some(moli_history::History::from_store(store).unwrap()),
         bench_path: Some(dir.join("bench.json")),
         ..moli_api::Options::default()
@@ -551,7 +574,25 @@ async fn history_over_rest_and_mcp() {
     );
     let (status, body) = request(&addr, "POST", "/mcp", Some(&call)).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(r#"\"rows\":[[1]]"#), "{body}");
+    if hot {
+        assert!(body.contains("read-only"), "{body}");
+    } else {
+        assert!(body.contains(r#"\"rows\":[[1]]"#), "{body}");
+    }
+    let closed = rpc(
+        3,
+        "tools/call",
+        &json!({"name":"history_query","arguments":{"query":{
+            "selector":{"point":"fake:lamp/state"},"from":now-60000,"to":now,
+            "operation":{"type":"counts"},"max_rows":200
+        }}}),
+    );
+    let (status, body) = request(&addr, "POST", "/mcp", Some(&closed)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#"\"rows\":[[\"fake:lamp/state\",false,1],[\"fake:lamp/state\",true,1]]"#),
+        "{body}"
+    );
 
     let write = rpc(
         2,

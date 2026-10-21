@@ -3,6 +3,7 @@
 mod backup;
 mod catalogue;
 mod config;
+mod recent;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -252,6 +253,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         Config::load(&cli.config)?
     };
+    recent::prepare_environment(&config)?;
     run_command(cli.command.unwrap_or(Command::Serve), config, boot)
 }
 
@@ -262,7 +264,7 @@ fn run_command(command: Command, config: Config, boot: Instant) -> anyhow::Resul
         }
         Command::Dependency(command) => dependency_command(&config, command),
         Command::Scene(command) => scene_command(&config, command),
-        Command::Backup { dir } => backup::backup(&config.server.data_dir, &dir),
+        Command::Backup { dir } => recent::backup(&config, &dir),
         Command::Temporal { device, value } => temporal_command(&config, &device, value),
         Command::Press { point, request_id } => press(&config, &point, request_id.as_deref()),
         Command::Timer {
@@ -420,24 +422,26 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
     let hub = open_hub(&config)?;
     let cancel = CancellationToken::new();
 
+    let mut recent = recent::open(&config).await;
     // History first: it must be listening before drivers publish anything.
-    let (history, recorder) = start_history(&config, &hub, &cancel)?.unzip();
-    // Energy too: a reading missed is energy filed in the wrong hour.
-    let (energy, metering) = match &config.energy {
-        Some(energy) => {
-            let (energy, task) = moli_energy::Energy::start(
-                &hub,
-                &config.server.data_dir.join("energy.db"),
-                energy.clone(),
-                cancel.clone(),
-            )
-            .context("cannot open the energy database")?;
-            (Some(energy), Some(task))
+    let history = start_history(&config, &hub, recent.store.as_ref(), &cancel);
+    let (history, recorder) = match history {
+        Ok(started) => started.unzip(),
+        Err(error) if recent.selected => {
+            tracing::error!(%error,"recent history unavailable");
+            recent.error = Some(moli_i18n::tr!("serveur.archive.unavailable"));
+            (None, None)
         }
-        None => (None, None),
+        Err(error) => return Err(error),
     };
+    // Energy too: a reading missed is energy filed in the wrong hour.
+    let (energy, metering) = recent::start_energy(&config, &hub, &mut recent, &cancel)?;
 
+    let exporting = recent::export(&config, &hub, &mut recent, &cancel);
     let (mut tasks, gates) = spawn_drivers(&config, &hub, &cancel)?;
+    if let Some(exporting) = exporting {
+        tasks.push(exporting);
+    }
     if let Some(timer_task) = start_timer_scheduler(&config, &hub, &cancel) {
         tasks.push(timer_task);
     }
@@ -467,6 +471,7 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
     let surfaces = moli_api::Options {
         allowed_hosts: config.server.allowed_hosts.clone(),
         ui_pin,
+        recent,
         history,
         bench_path: Some(config.server.data_dir.join("bench.json")),
         energy,
@@ -676,7 +681,11 @@ fn energy_import(config: &Config) -> anyhow::Result<()> {
                 .with_context(|| format!("line {}", n + 1))?,
         );
     }
-    let report = moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?;
+    let report = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        recent::import(config, &rows)?
+    } else {
+        moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?
+    };
     println!(
         "{} hours imported, {} priced, {} skipped (known or recorded live), {} invalid",
         report.inserted, report.repriced, report.skipped, report.invalid
@@ -699,7 +708,11 @@ fn energy_demo(config: &Config, days: u32) -> anyhow::Result<()> {
             .into_iter()
             .map(|(meter, hour, kwh)| moli_energy::ImportRow { meter, hour, kwh })
             .collect();
-    let report = moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?;
+    let report = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        recent::import(config, &rows)?
+    } else {
+        moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?
+    };
     println!(
         "{} hours imported, {} skipped (known or recorded live)",
         report.inserted, report.skipped
@@ -969,6 +982,7 @@ async fn stop_history(recorder: moli_history::Recorder) {
 fn start_history(
     config: &Config,
     hub: &Hub,
+    hot: Option<&Arc<moli_storage::HotStore>>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<(moli_history::History, moli_history::Recorder)>> {
     if config.server.history_days == 0 {
@@ -983,8 +997,15 @@ fn start_history(
         filter,
         retention,
     };
-    let started = moli_history::History::start(hub, &options, cancel.clone())
-        .context("cannot open the history database")?;
+    let started = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        let Some(hot) = hot else {
+            return Ok(None);
+        };
+        moli_history::History::start_hot(hub, &options, hot.clone(), cancel.clone())
+    } else {
+        moli_history::History::start(hub, &options, cancel.clone())
+    }
+    .context("cannot open the history database")?;
     Ok(Some(started))
 }
 

@@ -1,6 +1,7 @@
 //! History storage selection; the public history and retention contracts are shared.
 mod hot;
 mod sqlite;
+mod structured;
 
 use moli_core::{PointId, Value};
 use std::collections::HashMap;

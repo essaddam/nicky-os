@@ -13,6 +13,7 @@
 
 mod policy;
 mod privacy;
+pub mod query;
 mod retention;
 pub use moli_rollup as rollup;
 mod store;
@@ -275,6 +276,11 @@ impl History {
     pub async fn sql(&self, sql: &str, max_rows: usize) -> Result<SqlResult, HistoryError> {
         let (store, sql) = (Arc::clone(&self.store), sql.to_owned());
         blocking(move || store.query_sql(&sql, max_rows)).await
+    }
+
+    pub async fn query(&self, request: query::Query) -> Result<SqlResult, HistoryError> {
+        let store = Arc::clone(&self.store);
+        blocking(move || store.query(&request)).await
     }
 }
 

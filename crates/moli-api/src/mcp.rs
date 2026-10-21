@@ -142,6 +142,17 @@ struct SqlArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HistoryQueryArgs {
+    /// Closed history question: selector {point: "instance:device/key"} or {pattern: "instance:*/key"};
+    /// from/to are inclusive Unix milliseconds; operation is {type:"values"|"counts"|"first_last"}
+    /// or {type:"numeric_buckets",width_ms:positive integer}. max_rows=1..200 (default 200).
+    /// Bounds: 128 points, 100000 inspected samples, 2 s, 64 KiB per text, 1 MiB answer.
+    /// Counts and buckets fail rather than return partial aggregates when a bound is exceeded.
+    #[schemars(with = "serde_json::Value")]
+    query: moli_history::query::Query,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ListDevicesArgs {
     /// Only devices in this room (case-insensitive).
     #[serde(default)]
@@ -629,6 +640,22 @@ impl MoliMcp {
         match autos.run_now(&args.id, true, None, by).await {
             Ok(run) => ok(&serde_json::to_value(run).unwrap_or_default()),
             Err(e) => Ok(fail(&e.to_string())),
+        }
+    }
+
+    #[tool(
+        description = "Ask a closed, bounded question about history on SQLite or Turso: values, numeric buckets (mean/min/max/count), counts per value, or first/last. Select one point or a '*' pattern, an inclusive time window and at most 200 output rows. No SQL is evaluated. Raw value results explicitly mark truncation; aggregates exceeding a bound fail."
+    )]
+    async fn history_query(
+        &self,
+        Parameters(args): Parameters<HistoryQueryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(history) = &self.history else {
+            return Ok(fail("history is disabled on this instance"));
+        };
+        match history.query(args.query).await {
+            Ok(result) => ok(&serde_json::to_value(result).unwrap_or_default()),
+            Err(error) => Ok(fail(&error.to_string())),
         }
     }
 

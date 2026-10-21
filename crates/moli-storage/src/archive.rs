@@ -79,6 +79,10 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| ArchiveError::Task)?
         .map_err(ArchiveError::from)
 }
+pub fn validate_url(url: &str) -> Result<(), ArchiveError> {
+    transport::Endpoint::new(url).map(|_| ())
+}
+
 impl ArchiveClient {
     pub fn new(hot: Arc<HotStore>, url: &str, token: &str) -> Result<Self, ArchiveError> {
         if token.is_empty() || token.len() > 4096 {

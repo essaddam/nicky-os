@@ -17,7 +17,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 
 /// SQLite databases: copied through SQLite itself.
-const DATABASES: [&str; 2] = ["history.db", "energy.db"];
+const DATABASES: [&str; 3] = ["energy.db", "history.db", "moli.db"];
 /// Everything else worth keeping (missing ones are skipped).
 const FILES: [&str; 23] = [
     "moli.toml",
@@ -46,6 +46,23 @@ const FILES: [&str; 23] = [
 ];
 
 pub fn backup(data_dir: &Path, dir: &Path) -> anyhow::Result<()> {
+    backup_files(data_dir, dir, None)
+}
+
+pub fn with_recent(
+    data_dir: &Path,
+    dir: &Path,
+    mut snapshot: impl FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    backup_files(data_dir, dir, Some(&mut snapshot))
+}
+
+type RecentSnapshot<'a> = dyn FnMut(&Path) -> anyhow::Result<()> + 'a;
+fn backup_files(
+    data_dir: &Path,
+    dir: &Path,
+    mut recent: Option<&mut RecentSnapshot<'_>>,
+) -> anyhow::Result<()> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!(
             "{} is not empty: a backup goes into a new folder",
@@ -60,6 +77,14 @@ pub fn backup(data_dir: &Path, dir: &Path) -> anyhow::Result<()> {
             continue;
         }
         let target = dir.join(name);
+        if name == "moli.db" {
+            let snapshot = recent
+                .as_mut()
+                .context(moli_i18n::tr!("serveur.archive.unavailable"))?;
+            snapshot(&std::fs::canonicalize(dir)?.join(name))?;
+            files.insert(name.into(), std::fs::metadata(&target)?.len().into());
+            continue;
+        }
         let db = rusqlite::Connection::open_with_flags(
             &source,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

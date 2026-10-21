@@ -19,7 +19,7 @@ const SAME_MS: u64 = 16;
 #[derive(Debug)]
 pub(crate) struct Store {
     hot: Arc<HotStore>,
-    reader: Mutex<Connection>,
+    pub(super) reader: Mutex<Connection>,
     ids: Mutex<HashMap<String, i64>>,
     suspension_failed: AtomicBool,
     observations: Observations,

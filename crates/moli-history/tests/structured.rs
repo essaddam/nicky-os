@@ -1,0 +1,144 @@
+use moli_core::Value;
+use moli_history::{
+    Store,
+    query::{Operation, Query, Selector},
+};
+use moli_storage::{HotStore, Limits};
+use serde_json::json;
+
+fn with_stores(mut run: impl FnMut(&Store)) {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = Store::open(&dir.path().join("history.db")).unwrap();
+    run(&sqlite);
+    let hot = HotStore::open(&dir.path().join("moli.db"), "UTC", Limits::default()).unwrap();
+    let turso = Store::open_hot(hot).unwrap();
+    run(&turso);
+}
+
+fn request(operation: Operation) -> Query {
+    Query {
+        selector: Selector::Pattern("fixture:*/reading".into()),
+        from: 1000,
+        to: 3000,
+        operation,
+        max_rows: 200,
+    }
+}
+
+#[test]
+fn closed_operations_have_the_same_exact_results_on_both_backends() {
+    with_stores(|store| {
+        store
+            .insert(
+                &[
+                    ("fixture:meter/reading".into(), Value::Int(10), 999),
+                    ("fixture:meter/reading".into(), Value::Int(2), 1000),
+                    ("fixture:meter/reading".into(), Value::Int(4), 1500),
+                    ("fixture:meter/reading".into(), Value::Int(2), 2000),
+                    ("fixture:meter/state".into(), Value::Bool(true), 1000),
+                ],
+                false,
+            )
+            .unwrap();
+        let values = store.query(&request(Operation::Values)).unwrap();
+        assert_eq!(
+            values.rows,
+            vec![
+                vec![json!("fixture:meter/reading"), json!(1000), json!(2)],
+                vec![json!("fixture:meter/reading"), json!(1500), json!(4)],
+                vec![json!("fixture:meter/reading"), json!(2000), json!(2)]
+            ]
+        );
+        assert!(!values.truncated);
+        let counts = store.query(&request(Operation::Counts)).unwrap();
+        assert_eq!(
+            counts.rows,
+            vec![
+                vec![json!("fixture:meter/reading"), json!(2), json!(2)],
+                vec![json!("fixture:meter/reading"), json!(4), json!(1)]
+            ]
+        );
+        let edges = store.query(&request(Operation::FirstLast)).unwrap();
+        assert_eq!(
+            edges.rows,
+            vec![vec![
+                json!("fixture:meter/reading"),
+                json!(1000),
+                json!(2),
+                json!(2000),
+                json!(2)
+            ]]
+        );
+        let buckets = store
+            .query(&request(Operation::NumericBuckets { width_ms: 1000 }))
+            .unwrap();
+        assert_eq!(
+            buckets.rows,
+            vec![
+                vec![
+                    json!("fixture:meter/reading"),
+                    json!(1000),
+                    json!(3.0),
+                    json!(2.0),
+                    json!(4.0),
+                    json!(2)
+                ],
+                vec![
+                    json!("fixture:meter/reading"),
+                    json!(2000),
+                    json!(2.0),
+                    json!(2.0),
+                    json!(2.0),
+                    json!(1)
+                ]
+            ]
+        );
+    });
+}
+
+#[test]
+fn row_limits_are_explicit_and_oversized_text_is_never_silently_replaced() {
+    with_stores(|store| {
+        store
+            .insert(
+                &[
+                    ("fixture:meter/reading".into(), Value::from("first"), 1000),
+                    ("fixture:meter/reading".into(), Value::from("second"), 2000),
+                ],
+                false,
+            )
+            .unwrap();
+        let mut query = request(Operation::Values);
+        query.max_rows = 1;
+        let answer = store.query(&query).unwrap();
+        assert_eq!(answer.rows.len(), 1);
+        assert!(answer.truncated);
+        store
+            .insert(
+                &[(
+                    "fixture:meter/reading".into(),
+                    Value::from("x".repeat(65537).as_str()),
+                    3000,
+                )],
+                false,
+            )
+            .unwrap();
+        assert!(store.query(&request(Operation::Counts)).is_err());
+        assert_eq!(
+            store
+                .series("fixture:meter/reading", 3000, 3000, 1)
+                .unwrap()
+                .total,
+            1
+        );
+        query.max_rows = 201;
+        assert!(store.query(&query).is_err());
+        query.max_rows = 0;
+        assert!(store.query(&query).is_err());
+        query = request(Operation::NumericBuckets { width_ms: 0 });
+        assert!(store.query(&query).is_err());
+        query = request(Operation::Values);
+        query.from = 4000;
+        assert!(store.query(&query).is_err());
+    });
+}

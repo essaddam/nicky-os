@@ -7,6 +7,7 @@ pub mod journal;
 mod lease;
 mod privacy;
 mod schema;
+mod snapshot;
 pub mod sql;
 
 use std::fmt::Write as _;
@@ -58,6 +59,9 @@ pub struct HotStore {
 
 impl HotStore {
     pub fn open(path: &Path, timezone: &str, limits: Limits) -> Result<Arc<Self>, StorageError> {
+        if !(1..=1_u64 << 40).contains(&limits.max_pending_bytes) {
+            return Err(StorageError::Invalid("invalid_archive_buffer_limit".into()));
+        }
         TimeZone::get(timezone).map_err(|e| StorageError::Invalid(e.to_string()))?;
         let dir = path
             .parent()

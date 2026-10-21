@@ -31,6 +31,52 @@
   couvert, une valeur n'est crue que pendant une fraîcheur réglable, une heure vide n'a pas
   d'agrégat (≠ zéro). Fuseaux dont minuit ne tombe pas sur une heure UTC pleine : refusés.
 
+## Récent partagé Turso (C2)
+
+`[storage] hot_backend = "sqlite"` reste le défaut. Le choix explicite `"turso"`
+ouvre `data/moli.db` pour l’historique et l’énergie, avec un seul rédacteur.
+Il ne copie ni ne remplace les anciennes bases : migration et retour arrière
+restent C3. Les durées B1 et leur validation humaine sont identiques ; aucune
+rétention courte n’est activée par le choix du moteur.
+
+Avant Tokio et l’ouverture du moteur, le binaire prépare `data/tmp` puis se
+réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions utilisent
+`temp_store=MEMORY` et `synchronous=FULL`. Une panne d’ouverture ou de réparation
+reste visible dans `/api/health` et `/api/system` ; les services de stockage
+concernés restent arrêtés et le reste du hub peut démarrer.
+
+Une transaction contient ensemble le relevé ou l’heure d’énergie, ses totaux,
+sa séquence, son opération d’outbox et les octets immuables du journal d’export.
+Les lots ordinaires sont bornés à 500 opérations ou 100 ms. Un relevé d’énergie
+couvrant au plus 745 heures reste une intention indivisible. Les imports se
+reprennent par tranches de 500, leur progression étant validée avec les données.
+Les accumulateurs de jours/mois sont vérifiés et leur réparation est reprenable.
+
+Le client est optionnel : sans `[archive]`, aucune tâche réseau d’export n’est
+créée. Présent, le bloc contient `url` (défaut `http://127.0.0.1:8791`),
+`token_secret` (défaut `token`, dans l’instance de coffre `archive`) et
+`max_pending_bytes` (défaut 512 Mio, 1 octet à 1 Tio). Aucune valeur de jeton ne
+figure dans le TOML ni les diagnostics. HTTP est limité aux adresses privées ou
+bouclage, TLS utilise les autorités habituelles ; les redirections sont refusées.
+
+Un lot part à 5 000 opérations ou cinq minutes d’attente de la plus ancienne,
+avec bornes de taille D13, un seul lot en vol et reprise exponentielle de 1 s à
+5 min. Le statut reçu et le statut publié sont distincts : seule la publication
+vide l’outbox. Une génération restaurée rejoue le journal, même après purge métier ;
+une position sous `replay_floor` est refusée. Les diagnostics exposent les octets
+en attente, le plafond, l’alerte à 80 %, les positions et les expurgations à vérifier,
+sans valeur métier. Une saturation refuse la transaction ; elle n’efface pas les
+opérations non publiées.
+
+Les courbes REST et les commandes CLI conservent leurs formats. Sur Turso, les
+agents utilisent `history_query`, fermé et borné ; aucun SQL arbitraire n’est
+exécuté. `history_sql` reste disponible sur SQLite. Voir [API](api.md#43-règles-de-history_sql).
+`energy import` calcule les prix sur l’import entier avant ses tranches et adresse
+le processus vivant quand il possède déjà le fichier. `backup` demande de même au
+rédacteur un `VACUUM INTO` neuf, vérifie son intégrité et refuse d’écraser un fichier
+existant. Cette copie de `moli.db` ne constitue pas une sauvegarde coordonnée du
+service d’archive : ses pins et vérifications appartiennent à D2.
+
 ## Politiques de conservation (`[storage]`, `crates/moli-history/src/policy.rs`)
 
 Sans section `[storage]`, tout est écrit et gardé `history_days` jours

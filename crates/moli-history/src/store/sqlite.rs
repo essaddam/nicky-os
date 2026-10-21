@@ -87,6 +87,10 @@ pub enum HistoryError {
     Hot(#[from] moli_storage::StorageError),
     #[error("only a single read-only statement is accepted")]
     NotReadOnly,
+    #[error("{}", moli_i18n::tr!("serveur.history_query.invalid"))]
+    QueryInvalid,
+    #[error("{}", moli_i18n::tr!("serveur.history_query.limit"))]
+    QueryLimit,
     #[error("query took longer than {}s", SQL_BUDGET.as_secs())]
     TooSlow,
     #[error("{0}")]
@@ -190,7 +194,7 @@ pub struct Validation {
 pub struct Store {
     path: PathBuf,
     writer: Mutex<Connection>,
-    reader: Mutex<Connection>,
+    pub(super) reader: Mutex<Connection>,
     agents: Mutex<Connection>,
     ids: Mutex<HashMap<String, i64>>,
     /// If even the suspension transaction fails, no deletion or validation

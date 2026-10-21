@@ -21,7 +21,8 @@ pub enum EnergyError {
 }
 
 /// One slice of consumption: a meter, an hour (ms, UTC), kWh and cost.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HourRow {
     pub meter: String,
     pub hour: u64,

@@ -39,11 +39,13 @@ mod whereabouts;
 pub use whereabouts::INSTANCE as PEOPLE_INSTANCE;
 mod phones;
 mod plan;
+mod recent;
 mod rest;
 mod session;
 pub mod settings;
 mod sse;
 mod system;
+pub use recent::Recent;
 mod weather;
 
 use std::sync::Arc;
@@ -113,6 +115,8 @@ pub struct Options {
     pub ui_pin: Option<UiPin>,
     /// Recorded history, when enabled.
     pub history: Option<History>,
+    /// Process-owned optional recent database and archive diagnostics.
+    pub recent: Recent,
     /// Comparison with Home Assistant, written by a host script
     /// (`bench.json` in the data directory), served as-is when present.
     pub bench_path: Option<std::path::PathBuf>,
@@ -326,6 +330,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .route("/api/home", get(rest::home))
         .merge(house_routes(&humans, options))
         .route("/api/system", get(system::system))
+        .merge(recent::routes())
         .route("/api/energy", get(rest::energy))
         .route("/api/energy/series", get(rest::energy_series))
         .merge(assistant_routes())
@@ -367,6 +372,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .fallback(assets::serve)
         .layer(Extension(shutdown))
         .layer(Extension(sse::Streams::default()))
+        .layer(Extension(options.recent.clone()))
         .layer(Extension(rest::Recorded(options.history.clone())))
         .layer(Extension(rest::BenchFile(options.bench_path.clone())))
         .layer(Extension(rest::HomeFile(options.home_path.clone())))
