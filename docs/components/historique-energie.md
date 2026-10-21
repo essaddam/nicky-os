@@ -45,6 +45,10 @@ réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions uti
 Les seaux numériques sont accumulés dans l’ordre des rowid, sans table de tri
 temporaire ; leur moyenne, minimum, maximum et nombre gardent le contrat SQLite.
 Le contrôle des totaux d’énergie parcourt les heures sans tri intermédiaire.
+Chaque courbe Turso utilise une transaction de lecture commune au catalogue,
+au compte SQL unique, aux ancres et aux valeurs. Un commit concurrent ne peut
+pas mélanger deux états dans la même réponse ; la lecture suivante voit le
+nouvel état. Succès, retours anticipés et erreurs ferment cette transaction.
 Le parcours d’un curseur réutilise son waker sur le même thread, sans allocation
 de ce waker à chaque ligne. Arrêt anticipé et erreur libèrent le curseur et
 réinitialisent l’instruction avant réutilisation de la connexion.

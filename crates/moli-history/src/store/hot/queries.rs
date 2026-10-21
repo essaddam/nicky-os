@@ -59,7 +59,21 @@ impl Store {
         to: u64,
         max_points: usize,
     ) -> Result<Series, HistoryError> {
-        let conn = lock(&self.reader);
+        self.series_after_count(point, from, to, max_points, || Ok(()))
+    }
+
+    fn series_after_count(
+        &self,
+        point: &str,
+        from: u64,
+        to: u64,
+        max_points: usize,
+        after_count: impl FnOnce() -> Result<(), HistoryError>,
+    ) -> Result<Series, HistoryError> {
+        let mut reader = lock(&self.reader);
+        // All component queries must see the same committed state, including
+        // after a cursor reset. The writer remains free to commit meanwhile.
+        let conn = reader.read_transaction()?;
         let mut series = Series {
             point: point.to_owned(),
             from,
@@ -90,6 +104,7 @@ impl Store {
             (low, high),
             |row| row.get(0),
         )?;
+        after_count()?;
         series.total = u64::try_from(total).unwrap_or(0);
         series.first = optional(conn.query_row(
             "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id LIMIT 1",
@@ -121,6 +136,7 @@ impl Store {
             series.raw.reverse();
             series.truncated = true;
         }
+        conn.commit()?;
         Ok(series)
     }
 
@@ -192,3 +208,6 @@ fn numeric_buckets(
     }
     Ok(buckets)
 }
+
+#[cfg(test)]
+mod tests;

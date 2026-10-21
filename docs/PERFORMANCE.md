@@ -232,7 +232,7 @@ sorties `vmmap`, `footprint`, journaux et JSON des trois tours.
 - Binaire SHA-256 : `5dfc810bce810dbf17b19224385b22dd2425d8bc2bc3c36080b584e4c8fe8b39`.
 - Résultat SHA-256 : `80517cf46f6cb19b28365d601fb93cad7b569f26760bc305eb6154a9c4eb3da5`.
 
-### Variante du lecteur en attente de mesure
+### Diagnostic du lecteur et nouvelle variante de courbe
 
 Le lecteur réutilise désormais un waker local au thread pour les futures d’un
 même curseur. La variante retire l’allocation de ce waker à chaque ligne ; elle
@@ -242,6 +242,69 @@ les 163 tests ciblés stockage/historique/énergie passent après modification,
 ainsi que Clippy du workspace et les contrôles de format et de fuites.
 
 Les chiffres des trois tours ci-dessus concernent toujours le binaire
-`5dfc810b`, antérieur à cette variante. Aucun gain de latence ni budget n’est
-admis pour elle avant une comparaison isolée à données et bornes fixes, suivie
-d’une qualification du vrai chemin HTTP.
+`5dfc810b`, antérieur à cette variante. Un diagnostic isolé compare ensuite
+`dcc23a4` et `ade1185` sur trois fenêtres fixes : 14 817 lignes sur 24 h,
+21 657 sur 168 h et 185 649 sur 720 h. Les comptes, digests et résultats des
+quinze lots concordent. Sur 720 h, le p95 des seuls seaux Rust passe de 29,835
+à 27,430 ms ; leur CPU de lot passe de 2,86 à 2,68 s pour 101 appels. Le SQL
+groupé passe aussi de 57,641 à 62,651 ms : ce passage ne prouve pas un gain
+universel. Le CPU de lot comprend les vérifications ; le parcours séparé
+comprend son SHA-256. Ce diagnostic instrumenté ne mesure ni la série complète
+ni HTTP. Résultat conservé : `measurement-1792590230633197000/result.json`,
+SHA-256 `2b59b2ee27b1b2f39df7d3de20b4af2558bf132a5e073b67ad72d4b51dcb73f0`.
+
+La variante suivante de `Store::series` borne le comptage initial au plafond
+de sortie plus un. Une grande série numérique est ensuite comptée pendant son
+parcours, sans refaire un comptage complet. À la première valeur sans nombre,
+le curseur est fermé ; le suffixe est compté en SQL puis seules ses valeurs
+numériques alimentent les mêmes seaux. Les séries textuelles ne passent donc
+pas entièrement par la boucle Rust. Le total inclut toujours les valeurs sans
+nombre ; les bornes, valeurs brutes et règles de troncature sont conservées.
+
+Trois tests de caractérisation contenant 180 comparaisons avec SQLite passent
+avant et après cette modification, dont les types mixtes, chaque position de
+valeur nulle et la dernière date de clé. Les 166 tests ciblés de stockage,
+historique et énergie, Clippy du workspace et le format passent pour ce premier
+candidat expérimental (`22853fbc`).
+
+La comparaison suivante appelle le vrai `Store::series` sur treize cas, avec
+trois chauffes puis 101 appels, dans l’ordre avant/candidat/SQLite. Les sorties
+avant/candidat sont exactement identiques ; SQLite est équivalent, avec une
+tolérance limitée aux moyennes. Sur 720 h, la médiane passe de 76,405 à
+59,328 ms, le p95 de 142,603 à 128,634 ms et le CPU du lot de 6,19 à 4,94 s.
+Les p95 puissance 24 h / 168 h et texte augmentent cependant. Le CPU inclut
+sérialisation et vérifications, hors temps mural ; l’origine des écarts de queue
+reste à établir. Aucun gain uniforme ni budget n’est admis par ce passage unique.
+Résultat : `measurement-1792595109988124000/result.json`, SHA-256
+`43b0439bf198486795f59c4771f8251283da78084b6400a537fa0bb33ff952d0`.
+
+La relecture `C2-SERIES-001` a ensuite révélé un défaut concurrent de ce candidat :
+après fermeture du curseur, le suffixe pouvait être compté dans un autre état
+validé que le préfixe. Un test natif déterministe le reproduit : deux états de
+quatre lignes produisent un total erroné de six, avec témoin inchangé à quatre.
+Le correctif ouvre désormais une transaction de lecture commune au catalogue,
+aux comptes, aux ancres et aux valeurs. Le même entrelacement garde quatre et
+confirme que le rédacteur termine son commit avant la reprise du lecteur ; la
+lecture suivante voit le nouvel état. Succès, retours anticipés et erreurs
+libèrent aussi la transaction de lecture.
+
+Les 170 tests ciblés, dont les caractérisations initiales et quatre tests de
+concurrence/cycle de vie, passent après ce correctif (`fca3da5b`), relu
+favorablement sur le seul point fonctionnel. Une comparaison contrebalancée
+avant/corrigé/corrigé/avant suit, sur six cas fixes et 101 appels après trois
+chauffes. Les six sorties restent exactes aux quatre étapes. Sur 720 h, les
+p95 sont respectivement 57,915 / 33,119 / 26,257 / 25,342 ms et les CPU de lot
+3,54 / 2,80 / 2,58 / 2,46 s. La dérive du premier au dernier témoin ne démontre
+pas un bénéfice stable ; aucune cause n’est attribuée à cette dérive. Résultat :
+`measurement-1792598487996271000/result.json`, SHA-256
+`5a716edfdebd1d02fe8165576065e18cae2eb880ffea45db668f41a4b6f6e81c`.
+
+Le comptage fusionné est donc retiré du candidat courant. La base simple
+reprend un compte SQL unique, puis les bornes et les valeurs dans la même
+transaction de lecture cohérente. Les caractérisations sont conservées ; le
+rendez-vous concurrent est déplacé après le compte et avant les bornes et les
+valeurs, avec le commit du rédacteur toujours terminé avant la reprise du
+lecteur. Les variantes expérimentales, les anciens rouges et leurs mesures
+restent archivés distinctement. Ce nouveau candidat n’hérite d’aucun chiffre
+de performance précédent ; les budgets HTTP/Linux et le cas énergie 168 h
+restent ouverts.
