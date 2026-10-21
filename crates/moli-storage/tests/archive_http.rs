@@ -171,3 +171,21 @@ fn invalid_archive_addresses_and_header_values_are_rejected_before_any_connectio
     }
     assert!(ArchiveClient::new(hot, "http://127.0.0.1:8791", "invalid\r\nvalue").is_err());
 }
+
+#[tokio::test]
+async fn a_fresh_status_drains_only_journal_entries_published_at_least_seven_days_ago() {
+    let (_directory, hot) = fixture();
+    let server = server::Server::start().await;
+    let status = moli_storage::journal::ArchiveStatus {
+        generation: 1,
+        durable_upto: 2,
+        published_upto: 2,
+    };
+    Journal::new(hot.clone()).acknowledge(status, 1).unwrap();
+    server.state.lock().unwrap().status = status;
+    let mut client = ArchiveClient::new(hot.clone(), &server.url, &"x".repeat(32)).unwrap();
+    let result = client.sync_once().await.unwrap();
+    assert_eq!(result.sent, 0);
+    let statistics = Journal::new(hot).stats().unwrap();
+    assert_eq!(statistics.replay_floor, 2);
+}

@@ -101,7 +101,13 @@ impl ArchiveClient {
     }
     async fn accept(&self, status: ArchiveStatus) -> Result<(), ArchiveError> {
         let hot = self.hot.clone();
-        blocking(move || Journal::new(hot).acknowledge(status, moli_core::now_ms())).await
+        blocking(move || {
+            let journal = Journal::new(hot);
+            let at = moli_core::now_ms();
+            journal.acknowledge(status, at)?;
+            journal.prune_published(at, 10_000).map(|_| ())
+        })
+        .await
     }
     async fn status(&self) -> Result<ArchiveStatus, ArchiveError> {
         let path = format!("/v1/installations/{}/status", self.installation);
