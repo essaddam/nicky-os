@@ -45,6 +45,9 @@ réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions uti
 Les seaux numériques sont accumulés dans l’ordre des rowid, sans table de tri
 temporaire ; leur moyenne, minimum, maximum et nombre gardent le contrat SQLite.
 Le contrôle des totaux d’énergie parcourt les heures sans tri intermédiaire.
+Le parcours d’un curseur réutilise son waker sur le même thread, sans allocation
+de ce waker à chaque ligne. Arrêt anticipé et erreur libèrent le curseur et
+réinitialisent l’instruction avant réutilisation de la connexion.
 Une panne d’ouverture ou de réparation
 reste visible dans `/api/health` et `/api/system` ; les services de stockage
 concernés restent arrêtés et le reste du hub peut démarrer.

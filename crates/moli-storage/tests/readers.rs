@@ -26,6 +26,52 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn stopped_and_failed_cursors_reset_before_the_connection_is_reused() {
+    use moli_storage::StorageError;
+    let fixture = Fixture::new();
+    let store = HotStore::open(&fixture.0.join("moli.db"), "UTC", Limits::default()).unwrap();
+    let writer = store.writer();
+    writer.lock().unwrap().execute_batch(
+        "INSERT INTO catalog(id,point,family) VALUES (1,'fixture:a/value','climate'),(2,'fixture:b/value','climate'),(3,'fixture:c/value','climate')"
+    ).unwrap();
+    let reader = store.reader().unwrap();
+    let sql = "SELECT id FROM catalog ORDER BY id";
+    let mut visited = Vec::<i64>::new();
+    reader
+        .query_while(sql, (), |row| {
+            visited.push(row.get(0)?);
+            Ok(false)
+        })
+        .unwrap();
+    assert_eq!(visited, [1]);
+    let all = || {
+        reader
+            .query_many(sql, (), |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(all(), [1, 2, 3]);
+    let result = reader.query_each(sql, (), |_| {
+        Err(StorageError::Invalid("synthetic reader failure".into()))
+    });
+    assert!(
+        matches!(result, Err(StorageError::Invalid(message)) if message == "synthetic reader failure")
+    );
+    assert_eq!(all(), [1, 2, 3]);
+    writer
+        .lock()
+        .unwrap()
+        .execute("UPDATE catalog SET family='lighting' WHERE id=3", ())
+        .unwrap();
+    assert_eq!(
+        reader
+            .query_row("SELECT family FROM catalog WHERE id=3", (), |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "lighting"
+    );
+}
+
+#[test]
 fn an_internal_reader_refuses_a_valid_write_without_changing_stored_data() {
     let fixture = Fixture::new();
     let store = HotStore::open(&fixture.0.join("moli.db"), "UTC", Limits::default()).unwrap();

@@ -4,7 +4,10 @@ use std::fmt;
 
 use rusqlite::types::{FromSql, ValueRef};
 
-use crate::{StorageError, executor::run};
+use crate::{
+    StorageError,
+    executor::{Executor, run},
+};
 
 pub struct Connection {
     pub(crate) inner: turso::Connection,
@@ -91,10 +94,11 @@ impl Connection {
         params: impl turso::IntoParams,
         mut read: impl FnMut(&Row) -> Result<bool, StorageError>,
     ) -> Result<(), StorageError> {
-        let mut statement = run(self.inner.prepare_cached(sql))?;
-        let mut rows = run(statement.query(params))?;
+        let executor = Executor::default();
+        let mut statement = executor.run(self.inner.prepare_cached(sql))?;
+        let mut rows = executor.run(statement.query(params))?;
         let result = (|| {
-            while let Some(row) = run(rows.next())? {
+            while let Some(row) = executor.run(rows.next())? {
                 if !read(&Row { inner: row })? {
                     break;
                 }

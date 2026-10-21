@@ -231,3 +231,17 @@ sorties `vmmap`, `footprint`, journaux et JSON des trois tours.
 - Forme d’entrée SHA-256 : `ad7d65a0171c9ed5a1851ec31f7c594d0ad7b5a5f579de678cb62ff10a8abb85`.
 - Binaire SHA-256 : `5dfc810bce810dbf17b19224385b22dd2425d8bc2bc3c36080b584e4c8fe8b39`.
 - Résultat SHA-256 : `80517cf46f6cb19b28365d601fb93cad7b569f26760bc305eb6154a9c4eb3da5`.
+
+### Variante du lecteur en attente de mesure
+
+Le lecteur réutilise désormais un waker local au thread pour les futures d’un
+même curseur. La variante retire l’allocation de ce waker à chaque ligne ; elle
+ne modifie ni les requêtes, ni les seaux, ni les bornes des transactions. Les
+33 tests de stockage avec les nouveaux contrats passent avant modification ;
+les 163 tests ciblés stockage/historique/énergie passent après modification,
+ainsi que Clippy du workspace et les contrôles de format et de fuites.
+
+Les chiffres des trois tours ci-dessus concernent toujours le binaire
+`5dfc810b`, antérieur à cette variante. Aucun gain de latence ni budget n’est
+admis pour elle avant une comparaison isolée à données et bornes fixes, suivie
+d’une qualification du vrai chemin HTTP.
