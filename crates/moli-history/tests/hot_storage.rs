@@ -231,3 +231,52 @@ fn private_keypad_values_never_enter_turso_or_its_export_journal() {
         vec![(1_000, Value::Int(81))]
     );
 }
+
+#[test]
+fn streamed_buckets_keep_mixed_values_and_non_numeric_truncation_equal_to_sqlite() {
+    let directory = Fixture::new();
+    let sqlite = Store::open(&directory.0.join("history.db")).unwrap();
+    let hot = directory.hot();
+    let turso = Store::open_hot(hot).unwrap();
+    for text_only in [false, true] {
+        let point = if text_only {
+            "fixture:mixed/text"
+        } else {
+            "fixture:mixed/value"
+        };
+        let rows = (0..600)
+            .map(|index| {
+                let value = if text_only {
+                    Value::from("state")
+                } else {
+                    match index % 4 {
+                        0 => Value::Null,
+                        1 => Value::Bool(true),
+                        2 => Value::Float(f64::from(index) / 10.0),
+                        _ => Value::from("state"),
+                    }
+                };
+                (
+                    PointId::from(point),
+                    value,
+                    u64::try_from(index).unwrap() + 1,
+                )
+            })
+            .collect::<Vec<_>>();
+        for chunk in rows.chunks(500) {
+            sqlite.insert(chunk, false).unwrap();
+            turso.insert(chunk, false).unwrap();
+        }
+        let a = sqlite.series(point, 123, 487, 37).unwrap();
+        let b = turso.series(point, 123, 487, 37).unwrap();
+        assert_eq!(
+            (a.total, a.before, a.first, a.last, a.raw, a.truncated),
+            (b.total, b.before, b.first, b.last, b.raw, b.truncated)
+        );
+        assert_eq!(a.buckets.len(), b.buckets.len());
+        for (a, b) in a.buckets.iter().zip(&b.buckets) {
+            assert_eq!((a.ts, a.min, a.max, a.count), (b.ts, b.min, b.max, b.count));
+            assert!((a.avg - b.avg).abs() < 1e-10);
+        }
+    }
+}

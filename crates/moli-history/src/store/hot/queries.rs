@@ -112,13 +112,7 @@ impl Store {
             (low,high),|row|row.get::<_,bool>(0),
         )? {
             let width = ((sqlite::ts(to) - sqlite::ts(from)) / max).max(1);
-            series.buckets = conn.query_many(
-                "SELECT MIN(ts),AVG(num),MIN(num),MAX(num),COUNT(*) FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL GROUP BY (ts-?3)/?4 ORDER BY 1",
-                (low, high, sqlite::ts(from), width), |row| Ok(Bucket {
-                    ts: sqlite::ms(row.get(0)?), avg: row.get(1)?, min: row.get(2)?, max: row.get(3)?,
-                    count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                }),
-            )?;
+            series.buckets = numeric_buckets(&conn,low,high,from,u64::try_from(width).expect("positive bucket width"))?;
         } else {
             series.raw = conn.query_many(
                 "SELECT ts,kind,num,txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT ?3",
@@ -153,4 +147,48 @@ impl Store {
         // No arbitrary agent SQL is executed against the Turso connection.
         Err(HistoryError::NotReadOnly)
     }
+}
+
+/// Rowid order is timestamp order for one point: aggregate without a sorting temporary table.
+#[allow(clippy::cast_precision_loss)]
+fn numeric_buckets(
+    conn: &moli_storage::sql::Connection,
+    low: i64,
+    high: i64,
+    from: u64,
+    width: u64,
+) -> Result<Vec<Bucket>, moli_storage::StorageError> {
+    let mut buckets = Vec::<Bucket>::new();
+    let mut current = None;
+    conn.query_each(
+        "SELECT ts,num FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL ORDER BY id",
+        (low, high),
+        |row| {
+            let at = sqlite::ms(row.get(0)?);
+            let number: f64 = row.get(1)?;
+            let index = (at - from) / width;
+            if current == Some(index) {
+                let bucket = buckets.last_mut().expect("current bucket");
+                bucket.avg += number;
+                bucket.count += 1;
+                bucket.min = bucket.min.min(number);
+                bucket.max = bucket.max.max(number);
+            } else {
+                current = Some(index);
+                buckets.push(Bucket {
+                    ts: at,
+                    avg: number,
+                    min: number,
+                    max: number,
+                    count: 1,
+                });
+            }
+            Ok(())
+        },
+    )?;
+    // Until this point avg stores the running sum, in the same timestamp order as the input.
+    for bucket in &mut buckets {
+        bucket.avg /= bucket.count as f64;
+    }
+    Ok(buckets)
 }

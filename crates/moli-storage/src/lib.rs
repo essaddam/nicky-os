@@ -167,7 +167,7 @@ fn connect(
 ) -> Result<sql::Connection, StorageError> {
     let raw = database.connect()?;
     run(raw.execute_batch(
-        "PRAGMA temp_store = MEMORY; PRAGMA synchronous = FULL; PRAGMA cache_size = -2048;",
+        "PRAGMA temp_store = MEMORY; PRAGMA synchronous = FULL; PRAGMA cache_size = -1024;",
     ))?;
     if read_only {
         // Defense for internal readers, not an authorizer for arbitrary agent SQL.

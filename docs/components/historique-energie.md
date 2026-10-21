@@ -41,7 +41,11 @@ rétention courte n’est activée par le choix du moteur.
 
 Avant Tokio et l’ouverture du moteur, le binaire prépare `data/tmp` puis se
 réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions utilisent
-`temp_store=MEMORY` et `synchronous=FULL`. Une panne d’ouverture ou de réparation
+`temp_store=MEMORY`, `synchronous=FULL` et un cache de pages de 1 Mio par connexion.
+Les seaux numériques sont accumulés dans l’ordre des rowid, sans table de tri
+temporaire ; leur moyenne, minimum, maximum et nombre gardent le contrat SQLite.
+Le contrôle des totaux d’énergie parcourt les heures sans tri intermédiaire.
+Une panne d’ouverture ou de réparation
 reste visible dans `/api/health` et `/api/system` ; les services de stockage
 concernés restent arrêtés et le reste du hub peut démarrer.
 
