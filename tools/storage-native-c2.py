@@ -15,6 +15,36 @@ import time
 import urllib.parse
 
 MAX_BODY = 8 * 1024 * 1024
+HOUR_MS = 3_600_000
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def require_fresh_fixtures(metadata, now_ms):
+    """A completed-hour fixture may omit the current partial hour only."""
+    hour = now_ms // HOUR_MS * HOUR_MS
+    for backend, data in metadata.items():
+        if data["energy_to"] != hour or not 0 <= now_ms - data["to"] < HOUR_MS:
+            raise RuntimeError(f"{backend}: stale fixture; prepare a new paired dataset")
+        if data["energy_from"] > hour - 167 * HOUR_MS:
+            raise RuntimeError(f"{backend}: incomplete completed hours for energy168h")
+        if data.get("events_from", now_ms) > now_ms - 720 * HOUR_MS:
+            raise RuntimeError(f"{backend}: incomplete thirty-day event fixture")
+
+
+def trace_response(destination, backend, path, phase, started_ms, received_ms, duration, answer, size, status=200):
+    """Save complete synthetic responses after the HTTP timing has stopped."""
+    record = {"backend": backend, "path": path, "phase": phase,
+              "request_started_ms": started_ms, "body_received_ms": received_ms,
+              "duration_ms": duration, "response_bytes": size, "status": status, "answer": answer}
+    with destination.open("a") as output:
+        output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
 
 
 def quantiles(values):
@@ -62,10 +92,12 @@ def positive_energy(value):
 
 
 class Server:
-    def __init__(self, binary, data, backend, config):
+    def __init__(self, binary, data, backend, config, trace=False):
         self.data, self.backend = data, backend
         self.directory = data.parent / f"run-{backend}-{time.time_ns()}"
         self.directory.mkdir()
+        self.trace_path = self.directory / "http-responses.jsonl" if trace else None
+        self.phase = {"kind": "boot"}
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             self.port = reserved.getsockname()[1]
@@ -100,15 +132,22 @@ class Server:
             results = [self.get(item) for item in path]
             return sum(item[0] for item in results), {"series": [item[1] for item in results]}, sum(item[2] for item in results)
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        started_ms = time.time_ns() // 1_000_000
         before = time.perf_counter()
         try:
             connection.request("GET", path, headers={"Connection": "close"})
             response = connection.getresponse()
             body = response.read(MAX_BODY + 1)
             duration = (time.perf_counter() - before) * 1000
-            if response.status != 200 or len(body) > MAX_BODY:
+            received_ms = time.time_ns() // 1_000_000
+            if len(body) > MAX_BODY:
                 raise RuntimeError(f"{self.backend}: {path}: HTTP{response.status}, {len(body)}bytes")
             answer = json.loads(body)
+            if self.trace_path is not None:
+                trace_response(self.trace_path, self.backend, path, self.phase,
+                               started_ms, received_ms, duration, answer, len(body), response.status)
+            if response.status != 200:
+                raise RuntimeError(f"{self.backend}: {path}: HTTP{response.status}, {len(body)}bytes")
             if path.startswith("/api/energy") and not positive_energy(answer):
                 raise RuntimeError(f"{self.backend}: empty energy fixture for {path}")
             return duration, answer, len(body)
@@ -204,10 +243,13 @@ def measure(args, root, shape, metadata, output):
     measurements = []
     paths = cases_for(metadata["sqlite"])
     for iteration in range(args.repetitions):
+        if args.require_fresh_fixtures:
+            require_fresh_fixtures(metadata, time.time_ns() // 1_000_000)
         servers = []
         try:
             for backend in ("sqlite", "turso"):
-                server = Server(args.binary, root / backend, backend, config_for(root / backend, backend, shape))
+                server = Server(args.binary, root / backend, backend,
+                                config_for(root / backend, backend, shape), args.trace_responses)
                 servers.append(server)
             time.sleep(3)  # Finish first publications and bounded recorder flushes.
             baseline = {server.backend: cpu_time(server.process.pid) for server in servers}
@@ -221,14 +263,20 @@ def measure(args, root, shape, metadata, output):
                     "memory_before_reads": memory(server.process.pid, server.directory / "memory-before"),
                     "requests": {}, "directory": str(server.directory)}
             for name, path in paths.items():
+                if args.require_fresh_fixtures:
+                    require_fresh_fixtures(metadata, time.time_ns() // 1_000_000)
                 samples = {server.backend: [] for server in servers}
                 sizes = {}
                 for _warmup in range(3):
                     for server in servers:
+                        server.phase = {"round": iteration, "case": name,
+                                        "kind": "warmup", "sample": _warmup}
                         server.get(path)
                 for sample in range(args.requests):
                     order = servers if sample % 2 else list(reversed(servers))
                     for server in order:
+                        server.phase = {"round": iteration, "case": name,
+                                        "kind": "measurement", "sample": sample}
                         duration, answer, size = server.get(path)
                         if "error" in answer:
                             raise RuntimeError(f"{name}: application error")
@@ -238,6 +286,12 @@ def measure(args, root, shape, metadata, output):
                     results[backend]["requests"][name] = {**quantiles(values), "response_bytes": sizes[backend]}
             for server in servers:
                 results[server.backend]["memory_after_reads"] = memory(server.process.pid, server.directory / "memory-after")
+                if server.trace_path is not None:
+                    results[server.backend]["responses"] = {
+                        "path": str(server.trace_path),
+                        "sha256": file_sha256(server.trace_path)}
+            if args.require_fresh_fixtures:
+                require_fresh_fixtures(metadata, time.time_ns() // 1_000_000)
             measurements.append(results)
             (output / "measurements.json").write_text(json.dumps(measurements, indent=2))
             print(json.dumps({"phase": "measurement", "iteration": iteration, "results": results}), flush=True)
@@ -262,6 +316,10 @@ def main():
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--requests", type=int, default=101)
     parser.add_argument("--idle-seconds", type=float, default=30)
+    parser.add_argument("--trace-responses", action="store_true",
+                        help="save every complete synthetic HTTP response and its real bounds")
+    parser.add_argument("--require-fresh-fixtures", action="store_true",
+                        help="refuse stale windows; a new paired dataset must be prepared beforehand")
     args = parser.parse_args()
     if args.repetitions < 1 or args.requests < 1 or args.idle_seconds < 1:
         parser.error("positive repetitions/requests and at least one second of idle sampling are required")
@@ -290,6 +348,8 @@ def main():
     result = {"platform": platform.platform(), "shape_sha256": source_hash,
         "binary_sha256": binary_hash, "binary_bytes": args.binary.stat().st_size,
         "metadata": metadata, "measurements": measurements,
+        "response_tracing": args.trace_responses,
+        "fresh_fixtures_required": args.require_fresh_fixtures,
         "load_average_end": os.getloadavg(),
         "definition": "native wall-clock HTTP including connection/body; JSON parsing excluded; idle CPU one-core percent; RSS and native footprint, not Linux cgroup anonymous"}
     (output / "result.json").write_text(json.dumps(result, indent=2))
