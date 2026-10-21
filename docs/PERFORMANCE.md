@@ -155,3 +155,79 @@ poste, sans extrapolation à une machine de déploiement. Le test rejoue la born
 imprime les temps ; il n’impose pas une limite murale instable en CI. L’écriture
 réelle inclut fsync et reste hors du verrou de capture. Le bilan conserve sa date
 pour rendre un checkpoint lent visible ; les échecs rendent la projection indisponible.
+
+## Cœur récent C2 : comparaison native du 21 octobre 2026
+
+**Budgets non admis à ce stade.** Le vrai binaire natif macOS compare SQLite
+et Turso sans activation d’une installation. SQLite reste le défaut. Le jeu
+contient 3 024 points et 2 471 578 relevés fictifs : les 2 322 732 de D13, plus
+148 846 événements pour remplir la fenêtre de trente jours. La série
+événementielle la plus active répète son motif horaire synthétique sur 31 jours ;
+les autres gardent leur distribution D13. L’énergie contient 127 452 heures
+récentes et 1 140 ancrages mensuels pour 114 compteurs. Aucun nom, valeur ou
+appareil réel n’est reproduit. Le [banc natif](../tools/storage-native-c2.md)
+décrit la reproduction.
+
+Trois tours, 101 réponses par cas après trois chauffes, ordre SQLite/Turso
+alterné, un worker par serveur. Les temps incluent connexion et corps HTTP
+complet ; le décodage JSON client est exclu. Le banc refuse une énergie vide,
+des nombres ou bornes différents entre les jeux, une modification de la forme
+ou du binaire et un arrêt non nul. Les six processus se terminent normalement.
+L’hôte est partagé et très chargé : charge moyenne initiale 42,25, finale 8,96.
+Les caches système ne sont pas purgés. Ces conditions ne permettent pas
+d’attribuer tous les écarts au moteur ni de qualifier le matériel cible.
+
+P95 en millisecondes, tours 1 / 2 / 3 :
+
+| Cas | SQLite | Turso |
+|---|---|---|
+| Santé | 7,60 / 2,55 / 1,59 | 8,48 / 3,48 / 1,51 |
+| Système | 636,10 / 211,78 / 102,94 | 22,17 / 6,27 / 3,58 |
+| Courbe active, 24 h | 8,85 / 8,29 / 5,37 | 8,61 / 9,87 / 5,47 |
+| Puissance, 24 h | 12,37 / 3,11 / 2,27 | 11,88 / 3,23 / 2,37 |
+| Puissance, 7 j / 2 000 points | 14,25 / 15,81 / 11,93 | 13,93 / 17,75 / 11,51 |
+| Courbe stable, 24 h | 0,81 / 3,37 / 0,84 | 1,11 / 3,11 / 0,71 |
+| Courbe médiane, 24 h | 0,86 / 4,65 / 0,88 | 0,86 / 4,66 / 0,92 |
+| Événements, 720 h / 2 000 points | 157,48 / 184,72 / 108,91 | 93,50 / 106,27 / 77,24 |
+| 20 mini-courbes successives | 21,67 / 32,19 / 23,80 | 20,81 / 29,76 / 19,87 |
+| Résumé énergie | 840,18 / 174,29 / 130,72 | 7,93 / 4,37 / 3,49 |
+| Énergie, 24 h | 18,87 / 10,40 / 5,21 | 8,54 / 9,94 / 4,36 |
+| Énergie, 168 h | 122,75 / 38,05 / 29,27 | 39,88 / 33,69 / 24,15 |
+| Énergie, 30 j | 380,74 / 98,47 / 79,28 | 10,02 / 8,29 / 6,91 |
+| Énergie, 12 mois | 452,84 / 134,93 / 116,49 | 7,84 / 3,59 / 2,76 |
+
+Les vingt mini-courbes sont vingt requêtes, pas une liste unique à comparer
+au plafond de 25 ms. Sur Turso, le modèle complet est prêt en 328–353 ms ;
+le CPU au repos sur 30 s vaut 0,033–0,067 % d’un cœur. L’empreinte `footprint`
+macOS au repos vaut 25,45 / 23,53 / 23,50 Mio, et après les lectures
+24,59 / 24,53 / 24,74 Mio. Le RSS seul n’est pas utilisé pour conclure sur la
+mémoire : compression et swap de l’hôte sont présents. Ces empreintes ne sont
+pas des mesures de mémoire anonyme de cgroup Linux.
+
+Le cache Turso est borné à 1 Mio par connexion ; les curseurs ne recopient plus
+chaque ligne entière, le lecteur de diagnostic est réutilisé, et les agrégations
+de courbes et de contrôle des totaux évitent une table de tri temporaire.
+Les cas courbe active 24 h et puissance 24 h / 7 j restent dans +20 % sur ces
+trois comparaisons. Les cas courts présentent aussi des écarts relatifs :
+par exemple la courbe stable passe de 0,81 à 1,11 ms au premier tour.
+Aucune admission globale du critère relatif n’est déduite de ces observations.
+
+Le cas événementiel de trente jours dépasse les 25 ms dans les trois tours,
+malgré un coût inférieur à SQLite. L’énergie 168 h dépasse aussi le budget
+dans les deux premiers tours ; la santé dépasse 5 ms dans le premier.
+Il faut encore isoler la part CPU du cas événementiel, corriger son coût et
+rejouer la comparaison sans compilation concurrente. La mémoire anonyme Linux
+et l’image réelle restent à mesurer avant la bascule. Le binaire mesuré est
+un Mach-O de 40 590 896 octets : ce n’est pas une image Linux.
+
+Le premier banc natif du jour rendait des fenêtres d’énergie vides à cause
+d’un décalage commun erroné entre calendriers brut et énergie ; ses latences
+d’énergie sont invalides. Le banc actuel décale chaque famille séparément et
+refuse une fenêtre vide. Les anciens résultats restent conservés.
+
+Preuves hors dépôt : `moli-c2-native-tibt7aa4/results-1792583606058629000/`,
+sorties `vmmap`, `footprint`, journaux et JSON des trois tours.
+
+- Forme d’entrée SHA-256 : `ad7d65a0171c9ed5a1851ec31f7c594d0ad7b5a5f579de678cb62ff10a8abb85`.
+- Binaire SHA-256 : `5dfc810bce810dbf17b19224385b22dd2425d8bc2bc3c36080b584e4c8fe8b39`.
+- Résultat SHA-256 : `80517cf46f6cb19b28365d601fb93cad7b569f26760bc305eb6154a9c4eb3da5`.

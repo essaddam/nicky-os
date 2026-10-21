@@ -3,6 +3,14 @@
 > Exécution prévue : `superpowers:executing-plans`, dans le worktree du
 > ticket, par son propriétaire. Le service d'archive est développé séparément.
 
+**Actualisation du 21 octobre 2026 :** la validation suit désormais le régime
+natif Rust 1.99.1, deux jobs, avec fmt, Clippy du workspace et tests ciblés avant
+soumission à Database. Le contrôle complet unique vient après son approbation,
+au tour de fusion ; il précède la fusion rapide et le push autorisés par le
+propriétaire. Ces décisions remplacent les anciennes contraintes d'exécution
+et de remise décrites ci-dessous. Les mesures macOS sont identifiées comme
+telles ; elles ne qualifient ni la mémoire anonyme d'un cgroup ni l'image Linux.
+
 **Objectif :** proposer Turso pour le stockage récent de l'historique et de
 l'énergie derrière leurs surfaces actuelles, avec un export transactionnel
 reprenable et SQLite toujours sélectionné par défaut.
