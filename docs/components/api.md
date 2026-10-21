@@ -787,12 +787,14 @@ sur une connexion interne `query_only`.
 
 ### Maintenance locale du stockage récent
 
-`POST /api/storage/snapshot` (`{"target":"/chemin/absolu/moli.db"}`) et
-`POST /api/storage/energy-import` (au plus 500 heures pré-tarifées) servent aux
+`POST /api/storage/snapshot` (`{"database":"/source/canonique/moli.db","target":"/chemin/absolu/moli.db"}`) et
+`POST /api/storage/energy-import` (`{"database":"/source/canonique/moli.db","rows":[...]}`,
+au plus 500 heures pré-tarifées) servent aux
 commandes CLI existantes. Seul un appel issu de cette machine, sans relais,
 est accepté ; le LAN, les invités et les proxys ne reçoivent pas ce droit.
 Le snapshot est neuf, vérifié avant publication et sans écrasement. Une panne
 renvoie une erreur, sans prétendre que le fichier est admis comme sauvegarde.
+Une base attendue différente de celle du processus est refusée avant toute écriture (409).
 Ces routes ne sont pas des outils agent et n’ouvrent aucune exécution SQL.
 
 ### 4.4 Exemple `curl`

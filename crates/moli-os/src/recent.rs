@@ -111,7 +111,7 @@ pub(crate) fn snapshot(config: &Config, target: &Path) -> anyhow::Result<()> {
             request(
                 config,
                 "/api/storage/snapshot",
-                &serde_json::json!({"target":target}),
+                &serde_json::json!({"database":std::fs::canonicalize(&path)?,"target":target}),
             )
             .map(|_| ())
         }
@@ -183,11 +183,12 @@ pub(crate) fn import(
                     .context("missing energy configuration")?,
                 rows,
             )?;
+            let database = std::fs::canonicalize(config.server.data_dir.join("moli.db"))?;
             for chunk in priced.chunks(500) {
                 let value = request(
                     config,
                     "/api/storage/energy-import",
-                    &serde_json::json!(chunk),
+                    &serde_json::json!({"database":database,"rows":chunk}),
                 )?;
                 let part: moli_energy::ImportReport = serde_json::from_value(value)?;
                 report.inserted += part.inserted;

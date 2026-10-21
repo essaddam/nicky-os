@@ -39,7 +39,14 @@ impl Recent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotRequest {
+    database: PathBuf,
     target: PathBuf,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportRequest {
+    database: PathBuf,
+    rows: Vec<moli_energy::PricedHour>,
 }
 
 pub(crate) async fn snapshot(
@@ -59,6 +66,12 @@ pub(crate) async fn snapshot(
             &moli_i18n::tr!("serveur.archive.unavailable"),
         );
     };
+    if request.database != hot.path() {
+        return error(
+            StatusCode::CONFLICT,
+            &moli_i18n::tr!("serveur.archive.source_mismatch"),
+        );
+    }
     if !request.target.is_absolute()
         || request.target.as_os_str().len() > 4096
         || request
@@ -83,7 +96,8 @@ pub(crate) async fn snapshot(
 pub(crate) async fn import(
     caller: crate::caller::Caller,
     Extension(crate::rest::Metered(energy)): Extension<crate::rest::Metered>,
-    Json(rows): Json<Vec<moli_energy::PricedHour>>,
+    Extension(recent): Extension<Recent>,
+    Json(request): Json<ImportRequest>,
 ) -> Response {
     if !caller.is_local_machine() {
         return error(
@@ -97,6 +111,17 @@ pub(crate) async fn import(
             &moli_i18n::tr!("serveur.archive.unavailable"),
         );
     };
+    if recent
+        .store
+        .as_ref()
+        .is_none_or(|hot| hot.path() != request.database)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            &moli_i18n::tr!("serveur.archive.source_mismatch"),
+        );
+    }
+    let rows = request.rows;
     if rows.len() > 500 {
         return error(
             StatusCode::BAD_REQUEST,

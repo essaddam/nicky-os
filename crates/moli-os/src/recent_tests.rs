@@ -94,3 +94,52 @@ async fn an_archive_task_requires_the_configured_vault_secret_and_is_joined_on_c
     drop(recent);
     drop(hub);
 }
+
+#[tokio::test]
+async fn maintenance_refuses_a_running_server_that_owns_another_database() {
+    let directory = Directory::new();
+    let first = HotStore::open(
+        &directory.0.join("first").join("moli.db"),
+        "UTC",
+        Limits::default(),
+    )
+    .unwrap();
+    let second = HotStore::open(
+        &directory.0.join("second").join("moli.db"),
+        "UTC",
+        Limits::default(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = directory.config();
+    config.server.data_dir = directory.0.join("first");
+    config.server.listen = listener.local_addr().unwrap();
+    config.storage.hot_backend = HotBackend::Turso;
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let options = moli_api::Options {
+        recent: moli_api::Recent {
+            selected: true,
+            store: Some(second.clone()),
+            ..moli_api::Recent::default()
+        },
+        ..moli_api::Options::default()
+    };
+    let app = moli_api::router(hub, CancellationToken::new(), &options)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let target = directory.0.join("moli.db");
+    let requested = target.clone();
+    let result = tokio::task::spawn_blocking(move || super::snapshot(&config, &requested))
+        .await
+        .unwrap();
+    server.abort();
+    assert!(
+        result.is_err(),
+        "a different local server must not snapshot the wrong installation"
+    );
+    assert!(!target.exists());
+    drop(first);
+    drop(second);
+}

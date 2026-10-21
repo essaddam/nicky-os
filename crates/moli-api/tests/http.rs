@@ -2513,7 +2513,7 @@ async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
     .await;
     let target = dir.join("copy").join("moli.db");
     std::fs::create_dir(target.parent().unwrap()).unwrap();
-    let body = json!({"target":target});
+    let body = json!({"database":shared.path(),"target":target});
     let (status, _) = request_with(
         &addr,
         "POST",
@@ -2526,15 +2526,22 @@ async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
     assert!(!target.exists());
     let hour = moli_core::now_ms() / 3_600_000 * 3_600_000;
     let rows = json!([{"meter":"total","hour":hour,"kwh":1.5,"cost":0.3}]);
-    let (status, body) = request(&addr, "POST", "/api/storage/energy-import", Some(&rows)).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["inserted"], 1);
-    let (status, body) = request(&addr, "POST", "/api/storage/energy-import", Some(&rows)).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["skipped"], 1);
-    let huge = Json::Array(vec![rows[0].clone(); 501]);
-    let (status, _) = request(&addr, "POST", "/api/storage/energy-import", Some(&huge)).await;
-    assert_eq!(status, 400);
+    let other = dir.join("other").join("moli.db");
+    for (route, body) in [
+        (
+            "/api/storage/snapshot",
+            json!({"database":other,"target":target}),
+        ),
+        (
+            "/api/storage/energy-import",
+            json!({"database":other,"rows":rows}),
+        ),
+    ] {
+        let (status, body) = request(&addr, "POST", route, Some(&body)).await;
+        assert_eq!(status, 409, "{route}: {body}");
+    }
+    assert!(!target.exists());
+    assert_recent_import_retries_and_bounds(&addr, shared.path(), &rows).await;
     let (status, body) = request(&addr, "GET", "/api/energy", None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -2545,7 +2552,7 @@ async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
         &addr,
         "POST",
         "/api/storage/snapshot",
-        Some(&json!({"target":target})),
+        Some(&json!({"database":shared.path(),"target":target})),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -2564,7 +2571,7 @@ async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
         &addr,
         "POST",
         "/api/storage/snapshot",
-        Some(&json!({"target":target})),
+        Some(&json!({"database":shared.path(),"target":target})),
     )
     .await;
     assert_eq!(status, 500);
@@ -2578,4 +2585,38 @@ async fn recent_maintenance_uses_the_live_writer_and_refuses_relayed_calls() {
     metering.await.unwrap();
     drop(snapshot);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn assert_recent_import_retries_and_bounds(
+    addr: &str,
+    database: &std::path::Path,
+    rows: &Json,
+) {
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":rows})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["inserted"], 1);
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":rows})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["skipped"], 1);
+    let huge = Json::Array(vec![rows[0].clone(); 501]);
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":huge})),
+    )
+    .await;
+    assert_eq!(status, 400);
 }
