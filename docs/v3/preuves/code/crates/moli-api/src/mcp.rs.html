@@ -1,0 +1,787 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/mcp.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="mcp.rs">Code brut</a></p><h1>crates/moli-api/src/mcp.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>be78f253bccd557da672d3a477db221160b780ff80243c5a9517ca5cecd7908d</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! MCP server: the home, as tools any agent can call.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Outputs are compact JSON meant to be read by a model: labels resolved,</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! current values inlined, units attached, writability explicit.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::Arc;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use moli_core::{DeviceId, Origin, PointId, Value};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use moli_history::History;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use moli_runtime::{CommandError, DeviceView, Hub, LabelPatch};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use rmcp::handler::server::wrapper::Parameters;</span>
+<span id="L12" class="line"><a href="#L12">12</a> use rmcp::model::{CallToolResult, ContentBlock};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};</span>
+<span id="L15" class="line"><a href="#L15">15</a> use rmcp::{ErrorData as McpError, ServerHandler, schemars, tool, tool_handler, tool_router};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use serde::Deserialize;</span>
+<span id="L17" class="line"><a href="#L17">17</a> use serde_json::{Value as Json, json};</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> pub(crate) fn service(</span>
+<span id="L20" class="line"><a href="#L20">20</a>     hub: Hub,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     history: Option&lt;History&gt;,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     bench: Option&lt;std::path::PathBuf&gt;,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     energy: Option&lt;moli_energy::Energy&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     automations: Option&lt;moli_automation::Automations&gt;,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     demo: bool,</span>
+<span id="L26" class="line"><a href="#L26">26</a> ) -&gt; StreamableHttpService&lt;MoliMcp, LocalSessionManager&gt; {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     // Host validation is done once, for every surface, by `guard`.</span>
+<span id="L28" class="line"><a href="#L28">28</a>     let config = StreamableHttpServerConfig::default()</span>
+<span id="L29" class="line"><a href="#L29">29</a>         .disable_allowed_hosts()</span>
+<span id="L30" class="line"><a href="#L30">30</a>         .with_legacy_session_mode(false)</span>
+<span id="L31" class="line"><a href="#L31">31</a>         .with_json_response(true);</span>
+<span id="L32" class="line"><a href="#L32">32</a>     StreamableHttpService::new(</span>
+<span id="L33" class="line"><a href="#L33">33</a>         move || {</span>
+<span id="L34" class="line"><a href="#L34">34</a>             Ok(MoliMcp {</span>
+<span id="L35" class="line"><a href="#L35">35</a>                 hub: hub.clone(),</span>
+<span id="L36" class="line"><a href="#L36">36</a>                 history: history.clone(),</span>
+<span id="L37" class="line"><a href="#L37">37</a>                 bench: bench.clone(),</span>
+<span id="L38" class="line"><a href="#L38">38</a>                 energy: energy.clone(),</span>
+<span id="L39" class="line"><a href="#L39">39</a>                 automations: automations.clone(),</span>
+<span id="L40" class="line"><a href="#L40">40</a>                 demo,</span>
+<span id="L41" class="line"><a href="#L41">41</a>             })</span>
+<span id="L42" class="line"><a href="#L42">42</a>         },</span>
+<span id="L43" class="line"><a href="#L43">43</a>         Arc::new(LocalSessionManager::default()),</span>
+<span id="L44" class="line"><a href="#L44">44</a>         config,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     )</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> #[derive(Clone, Debug)]</span>
+<span id="L49" class="line"><a href="#L49">49</a> pub(crate) struct MoliMcp {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     hub: Hub,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     history: Option&lt;History&gt;,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     bench: Option&lt;std::path::PathBuf&gt;,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     energy: Option&lt;moli_energy::Energy&gt;,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     automations: Option&lt;moli_automation::Automations&gt;,</span>
+<span id="L55" class="line"><a href="#L55">55</a>     /// A demo house: what would stay for the next visitors (names, drafts)</span>
+<span id="L56" class="line"><a href="#L56">56</a>     /// is not for anyone to write.</span>
+<span id="L57" class="line"><a href="#L57">57</a>     demo: bool,</span>
+<span id="L58" class="line"><a href="#L58">58</a> }</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L61" class="line"><a href="#L61">61</a> struct DependencyArgs {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     /// Configured dependency device identity.</span>
+<span id="L63" class="line"><a href="#L63">63</a>     id: String,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     /// schedule (default), computed or scene.</span>
+<span id="L65" class="line"><a href="#L65">65</a>     #[serde(default)]</span>
+<span id="L66" class="line"><a href="#L66">66</a>     #[schemars(with = &quot;Option&lt;String&gt;&quot;)]</span>
+<span id="L67" class="line"><a href="#L67">67</a>     kind: Option&lt;moli_core::DependencyKind&gt;,</span>
+<span id="L68" class="line"><a href="#L68">68</a> }</span>
+<span id="L69" class="line"><a href="#L69">69</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L70" class="line"><a href="#L70">70</a> struct DependencyDraftArgs {</span>
+<span id="L71" class="line"><a href="#L71">71</a>     id: String,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     /// schedule (default), computed or scene.</span>
+<span id="L73" class="line"><a href="#L73">73</a>     #[serde(default)]</span>
+<span id="L74" class="line"><a href="#L74">74</a>     #[schemars(with = &quot;Option&lt;String&gt;&quot;)]</span>
+<span id="L75" class="line"><a href="#L75">75</a>     kind: Option&lt;moli_core::DependencyKind&gt;,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     expected: u64,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     /// Typed definition: {type: &quot;schedule&quot;, value: {timezone, slots: [{day,start,end}]}}.</span>
+<span id="L78" class="line"><a href="#L78">78</a>     /// Day 1=Monday..7; start/end are minutes, maximum 256 normalized slots.</span>
+<span id="L79" class="line"><a href="#L79">79</a>     /// Computed: {type:&quot;aggregate&quot;,value:{operation:&quot;min&quot;|&quot;max&quot;|&quot;mean&quot;,sources:[point ids],unit:&quot;W&quot;|null,max_age_s:1..604800}}; at most 32 sources.</span>
+<span id="L80" class="line"><a href="#L80">80</a>     #[schemars(with = &quot;serde_json::Value&quot;)]</span>
+<span id="L81" class="line"><a href="#L81">81</a>     definition: Json,</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L85" class="line"><a href="#L85">85</a> #[serde(deny_unknown_fields)]</span>
+<span id="L86" class="line"><a href="#L86">86</a> struct SceneRunArgs {</span>
+<span id="L87" class="line"><a href="#L87">87</a>     preview: Json,</span>
+<span id="L88" class="line"><a href="#L88">88</a> }</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L91" class="line"><a href="#L91">91</a> struct AutomationIdArgs {</span>
+<span id="L92" class="line"><a href="#L92">92</a>     /// Automation id (from list_automations).</span>
+<span id="L93" class="line"><a href="#L93">93</a>     id: String,</span>
+<span id="L94" class="line"><a href="#L94">94</a> }</span>
+<span id="L95" class="line"><a href="#L95">95</a> </span>
+<span id="L96" class="line"><a href="#L96">96</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L97" class="line"><a href="#L97">97</a> struct DraftArgs {</span>
+<span id="L98" class="line"><a href="#L98">98</a>     /// The automation, as get_automation returns it: `{ &quot;name&quot;, &quot;mode&quot;</span>
+<span id="L99" class="line"><a href="#L99">99</a>     /// (restart|single|queued), &quot;graph&quot;: { &quot;nodes&quot;: [...], &quot;edges&quot;: [...] } }`.</span>
+<span id="L100" class="line"><a href="#L100">100</a>     /// Give an `id` to rework an existing one. Node `type`s: when_occurrence (point, optional value filter), when_state</span>
+<span id="L101" class="line"><a href="#L101">101</a>     /// (point, to, from, for_s), when_threshold (point, above, below, for_s),</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// at_time (at &quot;HH:MM&quot;, days 1=Monday..7), at_sun (event rise|set,</span>
+<span id="L103" class="line"><a href="#L103">103</a>     /// offset_min, days), every (minutes), on_start, manual, if (rules, all →</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// ports yes/no; rules: {kind: state, point, op eq|ne|gt|ge|lt|le, value}</span>
+<span id="L105" class="line"><a href="#L105">105</a>     /// | {kind: time, after, before, days} | {kind: sun, is day|night}), set</span>
+<span id="L106" class="line"><a href="#L106">106</a>     /// (point, value), toggle (point), wait (seconds), wait_for (rule,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     /// timeout_s → ports ok/timeout), notify (title, message, channels</span>
+<span id="L108" class="line"><a href="#L108">108</a>     /// maison|telegram), write (prompt). Edges: {from, port (out by default),</span>
+<span id="L109" class="line"><a href="#L109">109</a>     /// to}.</span>
+<span id="L110" class="line"><a href="#L110">110</a>     #[schemars(with = &quot;serde_json::Value&quot;)]</span>
+<span id="L111" class="line"><a href="#L111">111</a>     automation: Json,</span>
+<span id="L112" class="line"><a href="#L112">112</a> }</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L115" class="line"><a href="#L115">115</a> struct EnergyArgs {</span>
+<span id="L116" class="line"><a href="#L116">116</a>     /// Omit for the headline figures (live power, today, yesterday, this</span>
+<span id="L117" class="line"><a href="#L117">117</a>     /// month and its projection, last month, per meter, unexplained part).</span>
+<span id="L118" class="line"><a href="#L118">118</a>     /// `hour`, `day` or `month` for a series instead.</span>
+<span id="L119" class="line"><a href="#L119">119</a>     #[serde(default)]</span>
+<span id="L120" class="line"><a href="#L120">120</a>     step: Option&lt;String&gt;,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     /// Series length, current bucket included (default 24 hours, 30 days</span>
+<span id="L122" class="line"><a href="#L122">122</a>     /// or 12 months).</span>
+<span id="L123" class="line"><a href="#L123">123</a>     #[serde(default)]</span>
+<span id="L124" class="line"><a href="#L124">124</a>     count: Option&lt;usize&gt;,</span>
+<span id="L125" class="line"><a href="#L125">125</a> }</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L128" class="line"><a href="#L128">128</a> struct HistoryArgs {</span>
+<span id="L129" class="line"><a href="#L129">129</a>     /// Point id: `&lt;device_id&gt;/&lt;key&gt;`.</span>
+<span id="L130" class="line"><a href="#L130">130</a>     point: String,</span>
+<span id="L131" class="line"><a href="#L131">131</a>     /// How far back, in hours (default 24).</span>
+<span id="L132" class="line"><a href="#L132">132</a>     #[serde(default)]</span>
+<span id="L133" class="line"><a href="#L133">133</a>     hours: Option&lt;f64&gt;,</span>
+<span id="L134" class="line"><a href="#L134">134</a> }</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L137" class="line"><a href="#L137">137</a> struct SqlArgs {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     /// One read-only SQL statement (SQLite) over the view</span>
+<span id="L139" class="line"><a href="#L139">139</a>     /// `history(point TEXT, ts INTEGER /* ms since epoch */, kind TEXT /* b i f t z */, num REAL, txt TEXT)`.</span>
+<span id="L140" class="line"><a href="#L140">140</a>     /// Example: `SELECT COUNT(*) FROM history WHERE point LIKE &#x27;%/contact&#x27; AND num = 0 AND ts &gt; strftime(&#x27;%s&#x27;,&#x27;now&#x27;,&#x27;-7 days&#x27;) * 1000`</span>
+<span id="L141" class="line"><a href="#L141">141</a>     sql: String,</span>
+<span id="L142" class="line"><a href="#L142">142</a> }</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L145" class="line"><a href="#L145">145</a> struct ListDevicesArgs {</span>
+<span id="L146" class="line"><a href="#L146">146</a>     /// Only devices in this room (case-insensitive).</span>
+<span id="L147" class="line"><a href="#L147">147</a>     #[serde(default)]</span>
+<span id="L148" class="line"><a href="#L148">148</a>     room: Option&lt;String&gt;,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     /// Only devices whose name, model or id contains this text (case-insensitive).</span>
+<span id="L150" class="line"><a href="#L150">150</a>     #[serde(default)]</span>
+<span id="L151" class="line"><a href="#L151">151</a>     search: Option&lt;String&gt;,</span>
+<span id="L152" class="line"><a href="#L152">152</a> }</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L155" class="line"><a href="#L155">155</a> struct DeviceArgs {</span>
+<span id="L156" class="line"><a href="#L156">156</a>     /// Device id, e.g. `z2m:0x00124b0000000001`.</span>
+<span id="L157" class="line"><a href="#L157">157</a>     device: String,</span>
+<span id="L158" class="line"><a href="#L158">158</a> }</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L161" class="line"><a href="#L161">161</a> struct CommandArgs {</span>
+<span id="L162" class="line"><a href="#L162">162</a>     /// Point id: `&lt;device_id&gt;/&lt;key&gt;`, e.g. `z2m:0x00124b0000000003/state`.</span>
+<span id="L163" class="line"><a href="#L163">163</a>     point: String,</span>
+<span id="L164" class="line"><a href="#L164">164</a>     /// Optional button/counter idempotency key: 32 hexadecimal client characters, colon, positive sequence.</span>
+<span id="L165" class="line"><a href="#L165">165</a>     /// A new physical intent needs a new key; a transport retry keeps the same key.</span>
+<span id="L166" class="line"><a href="#L166">166</a>     request_id: Option&lt;String&gt;,</span>
+<span id="L167" class="line"><a href="#L167">167</a>     /// New value: boolean for on/off points, number for numeric, string for enums.</span>
+<span id="L168" class="line"><a href="#L168">168</a>     value: Json,</span>
+<span id="L169" class="line"><a href="#L169">169</a>     /// Who is acting (your agent name). Recorded in the journal.</span>
+<span id="L170" class="line"><a href="#L170">170</a>     #[serde(default)]</span>
+<span id="L171" class="line"><a href="#L171">171</a>     actor: Option&lt;String&gt;,</span>
+<span id="L172" class="line"><a href="#L172">172</a> }</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L175" class="line"><a href="#L175">175</a> struct LabelArgs {</span>
+<span id="L176" class="line"><a href="#L176">176</a>     /// Device id.</span>
+<span id="L177" class="line"><a href="#L177">177</a>     device: String,</span>
+<span id="L178" class="line"><a href="#L178">178</a>     /// Human name. Empty string clears it.</span>
+<span id="L179" class="line"><a href="#L179">179</a>     #[serde(default)]</span>
+<span id="L180" class="line"><a href="#L180">180</a>     name: Option&lt;String&gt;,</span>
+<span id="L181" class="line"><a href="#L181">181</a>     /// Room. Empty string clears it.</span>
+<span id="L182" class="line"><a href="#L182">182</a>     #[serde(default)]</span>
+<span id="L183" class="line"><a href="#L183">183</a>     room: Option&lt;String&gt;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>     /// Who is acting (your agent name).</span>
+<span id="L185" class="line"><a href="#L185">185</a>     #[serde(default)]</span>
+<span id="L186" class="line"><a href="#L186">186</a>     actor: Option&lt;String&gt;,</span>
+<span id="L187" class="line"><a href="#L187">187</a> }</span>
+<span id="L188" class="line"><a href="#L188">188</a> </span>
+<span id="L189" class="line"><a href="#L189">189</a> #[derive(Debug, Deserialize, schemars::JsonSchema)]</span>
+<span id="L190" class="line"><a href="#L190">190</a> struct JournalArgs {</span>
+<span id="L191" class="line"><a href="#L191">191</a>     /// Maximum number of entries, most recent first (default 20).</span>
+<span id="L192" class="line"><a href="#L192">192</a>     #[serde(default)]</span>
+<span id="L193" class="line"><a href="#L193">193</a>     limit: Option&lt;usize&gt;,</span>
+<span id="L194" class="line"><a href="#L194">194</a> }</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a> #[tool_router]</span>
+<span id="L197" class="line"><a href="#L197">197</a> impl MoliMcp {</span>
+<span id="L198" class="line"><a href="#L198">198</a>     #[tool(</span>
+<span id="L199" class="line"><a href="#L199">199</a>         description = &quot;List configured executable dependencies with separate draft and validated current heads. Drafts never affect execution.&quot;</span>
+<span id="L200" class="line"><a href="#L200">200</a>     )]</span>
+<span id="L201" class="line"><a href="#L201">201</a>     async fn list_dependencies(&amp;self) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L202" class="line"><a href="#L202">202</a>         match self.hub.dependencies().await {</span>
+<span id="L203" class="line"><a href="#L203">203</a>             Ok(items) =&gt; ok(&amp;json!({&quot;dependencies&quot;: items})),</span>
+<span id="L204" class="line"><a href="#L204">204</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L205" class="line"><a href="#L205">205</a>         }</span>
+<span id="L206" class="line"><a href="#L206">206</a>     }</span>
+<span id="L207" class="line"><a href="#L207">207</a>     #[tool(</span>
+<span id="L208" class="line"><a href="#L208">208</a>         description = &quot;Read a schedule, computed or scene dependency and its affected automation preview. Publishing requires the existing human PIN session in the dashboard; this tool cannot approve.&quot;</span>
+<span id="L209" class="line"><a href="#L209">209</a>     )]</span>
+<span id="L210" class="line"><a href="#L210">210</a>     async fn get_dependency(</span>
+<span id="L211" class="line"><a href="#L211">211</a>         &amp;self,</span>
+<span id="L212" class="line"><a href="#L212">212</a>         Parameters(args): Parameters&lt;DependencyArgs&gt;,</span>
+<span id="L213" class="line"><a href="#L213">213</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         let reference = moli_core::DependencyRef {</span>
+<span id="L215" class="line"><a href="#L215">215</a>             kind: args.kind.unwrap_or(moli_core::DependencyKind::Schedule),</span>
+<span id="L216" class="line"><a href="#L216">216</a>             id: args.id.into(),</span>
+<span id="L217" class="line"><a href="#L217">217</a>         };</span>
+<span id="L218" class="line"><a href="#L218">218</a>         match self.hub.inspect_dependency(&amp;reference).await {</span>
+<span id="L219" class="line"><a href="#L219">219</a>             Ok((view, preview)) =&gt; ok(&amp;json!({&quot;dependency&quot;: view, &quot;preview&quot;: preview})),</span>
+<span id="L220" class="line"><a href="#L220">220</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L221" class="line"><a href="#L221">221</a>         }</span>
+<span id="L222" class="line"><a href="#L222">222</a>     }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a>     #[tool(</span>
+<span id="L225" class="line"><a href="#L225">225</a>         description = &quot;Read the durable measured duration, known and unknown coverage, entry time and checkpoint of a configured computed duration. Never treats cached values or downtime as observation.&quot;</span>
+<span id="L226" class="line"><a href="#L226">226</a>     )]</span>
+<span id="L227" class="line"><a href="#L227">227</a>     async fn get_duration(</span>
+<span id="L228" class="line"><a href="#L228">228</a>         &amp;self,</span>
+<span id="L229" class="line"><a href="#L229">229</a>         Parameters(args): Parameters&lt;DependencyArgs&gt;,</span>
+<span id="L230" class="line"><a href="#L230">230</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L231" class="line"><a href="#L231">231</a>         match self.hub.duration_stats(&amp;args.id.into()) {</span>
+<span id="L232" class="line"><a href="#L232">232</a>             Ok(stats) =&gt; ok(&amp;json!(stats)),</span>
+<span id="L233" class="line"><a href="#L233">233</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L234" class="line"><a href="#L234">234</a>         }</span>
+<span id="L235" class="line"><a href="#L235">235</a>     }</span>
+<span id="L236" class="line"><a href="#L236">236</a> </span>
+<span id="L237" class="line"><a href="#L237">237</a>     #[tool(</span>
+<span id="L238" class="line"><a href="#L238">238</a>         description = &quot;Save an inert typed dependency DRAFT with expected draft version (409/conflict if stale). A human must review affected automations and explicitly approve its exact version. Does not change the validated current definition.&quot;</span>
+<span id="L239" class="line"><a href="#L239">239</a>     )]</span>
+<span id="L240" class="line"><a href="#L240">240</a>     async fn save_dependency_draft(</span>
+<span id="L241" class="line"><a href="#L241">241</a>         &amp;self,</span>
+<span id="L242" class="line"><a href="#L242">242</a>         Parameters(args): Parameters&lt;DependencyDraftArgs&gt;,</span>
+<span id="L243" class="line"><a href="#L243">243</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L244" class="line"><a href="#L244">244</a>         if self.demo {</span>
+<span id="L245" class="line"><a href="#L245">245</a>             return Ok(fail(&amp;moli_i18n::tr!(&quot;serveur.demo.reserve&quot;)));</span>
+<span id="L246" class="line"><a href="#L246">246</a>         }</span>
+<span id="L247" class="line"><a href="#L247">247</a>         let Ok(definition) = serde_json::from_value(args.definition) else {</span>
+<span id="L248" class="line"><a href="#L248">248</a>             return Ok(fail(&amp;moli_runtime::DependencyError::Definition.to_string()));</span>
+<span id="L249" class="line"><a href="#L249">249</a>         };</span>
+<span id="L250" class="line"><a href="#L250">250</a>         let reference = moli_core::DependencyRef {</span>
+<span id="L251" class="line"><a href="#L251">251</a>             kind: args.kind.unwrap_or(moli_core::DependencyKind::Schedule),</span>
+<span id="L252" class="line"><a href="#L252">252</a>             id: args.id.into(),</span>
+<span id="L253" class="line"><a href="#L253">253</a>         };</span>
+<span id="L254" class="line"><a href="#L254">254</a>         match self</span>
+<span id="L255" class="line"><a href="#L255">255</a>             .hub</span>
+<span id="L256" class="line"><a href="#L256">256</a>             .stage_dependency(reference, args.expected, definition, Origin::Mcp, None)</span>
+<span id="L257" class="line"><a href="#L257">257</a>             .await</span>
+<span id="L258" class="line"><a href="#L258">258</a>         {</span>
+<span id="L259" class="line"><a href="#L259">259</a>             Ok(view) =&gt; ok(&amp;json!(view)),</span>
+<span id="L260" class="line"><a href="#L260">260</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L261" class="line"><a href="#L261">261</a>         }</span>
+<span id="L262" class="line"><a href="#L262">262</a>     }</span>
+<span id="L263" class="line"><a href="#L263">263</a> </span>
+<span id="L264" class="line"><a href="#L264">264</a>     #[tool(</span>
+<span id="L265" class="line"><a href="#L265">265</a>         description = &quot;Read the exact validated scene and real target/member scope. Copy this preview into run_scene; it never runs or publishes a draft.&quot;</span>
+<span id="L266" class="line"><a href="#L266">266</a>     )]</span>
+<span id="L267" class="line"><a href="#L267">267</a>     async fn preview_scene(</span>
+<span id="L268" class="line"><a href="#L268">268</a>         &amp;self,</span>
+<span id="L269" class="line"><a href="#L269">269</a>         Parameters(args): Parameters&lt;AutomationIdArgs&gt;,</span>
+<span id="L270" class="line"><a href="#L270">270</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L271" class="line"><a href="#L271">271</a>         match self.hub.preview_scene(&amp;args.id.into()).await {</span>
+<span id="L272" class="line"><a href="#L272">272</a>             Ok(p) =&gt; ok(&amp;json!(p)),</span>
+<span id="L273" class="line"><a href="#L273">273</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L274" class="line"><a href="#L274">274</a>         }</span>
+<span id="L275" class="line"><a href="#L275">275</a>     }</span>
+<span id="L276" class="line"><a href="#L276">276</a>     #[tool(</span>
+<span id="L277" class="line"><a href="#L277">277</a>         description = &quot;Apply the exact validated scene preview with bounded concurrency. Origin stays MCP; each target/member passes the guard. Returns an ephemeral run id; driver acknowledgement is distinct from fresh state confirmation. Never publishes definitions.&quot;</span>
+<span id="L278" class="line"><a href="#L278">278</a>     )]</span>
+<span id="L279" class="line"><a href="#L279">279</a>     async fn run_scene(</span>
+<span id="L280" class="line"><a href="#L280">280</a>         &amp;self,</span>
+<span id="L281" class="line"><a href="#L281">281</a>         Parameters(args): Parameters&lt;SceneRunArgs&gt;,</span>
+<span id="L282" class="line"><a href="#L282">282</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L283" class="line"><a href="#L283">283</a>         if self.demo {</span>
+<span id="L284" class="line"><a href="#L284">284</a>             return Ok(fail(&amp;moli_i18n::tr!(&quot;serveur.demo.reserve&quot;)));</span>
+<span id="L285" class="line"><a href="#L285">285</a>         }</span>
+<span id="L286" class="line"><a href="#L286">286</a>         let Ok(preview) = serde_json::from_value(args.preview) else {</span>
+<span id="L287" class="line"><a href="#L287">287</a>             return Ok(fail(&amp;moli_runtime::SceneError::Definition.to_string()));</span>
+<span id="L288" class="line"><a href="#L288">288</a>         };</span>
+<span id="L289" class="line"><a href="#L289">289</a>         match self.hub.start_scene(preview, Origin::Mcp, None, None).await {</span>
+<span id="L290" class="line"><a href="#L290">290</a>             Ok(r) =&gt; ok(&amp;json!(r)),</span>
+<span id="L291" class="line"><a href="#L291">291</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L292" class="line"><a href="#L292">292</a>         }</span>
+<span id="L293" class="line"><a href="#L293">293</a>     }</span>
+<span id="L294" class="line"><a href="#L294">294</a>     #[tool(</span>
+<span id="L295" class="line"><a href="#L295">295</a>         description = &quot;Read per-target scene status: held, acknowledged, confirmed, failed, confirmation_expired, superseded or cancelled. Runs are not replayed after restart.&quot;</span>
+<span id="L296" class="line"><a href="#L296">296</a>     )]</span>
+<span id="L297" class="line"><a href="#L297">297</a>     async fn get_scene_run(</span>
+<span id="L298" class="line"><a href="#L298">298</a>         &amp;self,</span>
+<span id="L299" class="line"><a href="#L299">299</a>         Parameters(args): Parameters&lt;AutomationIdArgs&gt;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L301" class="line"><a href="#L301">301</a>         match self.hub.scene_run(&amp;args.id) {</span>
+<span id="L302" class="line"><a href="#L302">302</a>             Some(r) =&gt; ok(&amp;json!(r)),</span>
+<span id="L303" class="line"><a href="#L303">303</a>             None =&gt; Ok(fail(&amp;moli_runtime::SceneError::Unknown.to_string())),</span>
+<span id="L304" class="line"><a href="#L304">304</a>         }</span>
+<span id="L305" class="line"><a href="#L305">305</a>     }</span>
+<span id="L306" class="line"><a href="#L306">306</a>     #[tool(</span>
+<span id="L307" class="line"><a href="#L307">307</a>         description = &quot;Cancel a scene run and revoke unsent orders and held approvals. Already emitted effects are not rolled back.&quot;</span>
+<span id="L308" class="line"><a href="#L308">308</a>     )]</span>
+<span id="L309" class="line"><a href="#L309">309</a>     async fn cancel_scene_run(</span>
+<span id="L310" class="line"><a href="#L310">310</a>         &amp;self,</span>
+<span id="L311" class="line"><a href="#L311">311</a>         Parameters(args): Parameters&lt;AutomationIdArgs&gt;,</span>
+<span id="L312" class="line"><a href="#L312">312</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L313" class="line"><a href="#L313">313</a>         if self.demo {</span>
+<span id="L314" class="line"><a href="#L314">314</a>             return Ok(fail(&amp;moli_i18n::tr!(&quot;serveur.demo.reserve&quot;)));</span>
+<span id="L315" class="line"><a href="#L315">315</a>         }</span>
+<span id="L316" class="line"><a href="#L316">316</a>         match self.hub.cancel_scene(&amp;args.id, Origin::Mcp, None) {</span>
+<span id="L317" class="line"><a href="#L317">317</a>             Ok(()) =&gt; ok(&amp;json!({&quot;cancelled&quot;:true})),</span>
+<span id="L318" class="line"><a href="#L318">318</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L319" class="line"><a href="#L319">319</a>         }</span>
+<span id="L320" class="line"><a href="#L320">320</a>     }</span>
+<span id="L321" class="line"><a href="#L321">321</a> </span>
+<span id="L322" class="line"><a href="#L322">322</a>     #[tool(</span>
+<span id="L323" class="line"><a href="#L323">323</a>         description = &quot;Health of the system: uptime, memory, devices, points and driver statuses.&quot;</span>
+<span id="L324" class="line"><a href="#L324">324</a>     )]</span>
+<span id="L325" class="line"><a href="#L325">325</a>     async fn system_status(&amp;self) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L326" class="line"><a href="#L326">326</a>         let snapshot = self.hub.snapshot();</span>
+<span id="L327" class="line"><a href="#L327">327</a>         let bench = crate::rest::read_bench(self.bench.as_deref()).await;</span>
+<span id="L328" class="line"><a href="#L328">328</a>         ok(&amp;json!({</span>
+<span id="L329" class="line"><a href="#L329">329</a>             &quot;stats&quot;: self.hub.stats(),</span>
+<span id="L330" class="line"><a href="#L330">330</a>             &quot;drivers&quot;: snapshot.drivers,</span>
+<span id="L331" class="line"><a href="#L331">331</a>             // So an agent knows beforehand where and when it needs a human.</span>
+<span id="L332" class="line"><a href="#L332">332</a>             &quot;guard&quot;: snapshot.guard,</span>
+<span id="L333" class="line"><a href="#L333">333</a>             &quot;pending_approvals&quot;: snapshot.approvals,</span>
+<span id="L334" class="line"><a href="#L334">334</a>             // How far Moli OS covers the Home Assistant it runs beside.</span>
+<span id="L335" class="line"><a href="#L335">335</a>             &quot;comparison_with_home_assistant&quot;: bench.map(|b| json!({</span>
+<span id="L336" class="line"><a href="#L336">336</a>                 &quot;coverage&quot;: b[&quot;coverage&quot;],</span>
+<span id="L337" class="line"><a href="#L337">337</a>                 &quot;ha_memory_bytes&quot;: b[&quot;ha&quot;][&quot;memory_bytes&quot;],</span>
+<span id="L338" class="line"><a href="#L338">338</a>                 &quot;moli_memory_bytes&quot;: b[&quot;moli&quot;][&quot;memory_bytes&quot;],</span>
+<span id="L339" class="line"><a href="#L339">339</a>                 &quot;measured_at&quot;: b[&quot;generated&quot;],</span>
+<span id="L340" class="line"><a href="#L340">340</a>             })),</span>
+<span id="L341" class="line"><a href="#L341">341</a>         }))</span>
+<span id="L342" class="line"><a href="#L342">342</a>     }</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a>     #[tool(</span>
+<span id="L345" class="line"><a href="#L345">345</a>         description = &quot;List devices with their label, room, availability and every point&#x27;s current value, unit and writability.&quot;</span>
+<span id="L346" class="line"><a href="#L346">346</a>     )]</span>
+<span id="L347" class="line"><a href="#L347">347</a>     async fn list_devices(</span>
+<span id="L348" class="line"><a href="#L348">348</a>         &amp;self,</span>
+<span id="L349" class="line"><a href="#L349">349</a>         Parameters(args): Parameters&lt;ListDevicesArgs&gt;,</span>
+<span id="L350" class="line"><a href="#L350">350</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L351" class="line"><a href="#L351">351</a>         let room = args.room.map(|r| r.to_lowercase());</span>
+<span id="L352" class="line"><a href="#L352">352</a>         let search = args.search.map(|s| s.to_lowercase());</span>
+<span id="L353" class="line"><a href="#L353">353</a>         let devices: Vec&lt;Json&gt; = self</span>
+<span id="L354" class="line"><a href="#L354">354</a>             .hub</span>
+<span id="L355" class="line"><a href="#L355">355</a>             .snapshot()</span>
+<span id="L356" class="line"><a href="#L356">356</a>             .devices</span>
+<span id="L357" class="line"><a href="#L357">357</a>             .iter()</span>
+<span id="L358" class="line"><a href="#L358">358</a>             .filter(|d| {</span>
+<span id="L359" class="line"><a href="#L359">359</a>                 room.as_ref()</span>
+<span id="L360" class="line"><a href="#L360">360</a>                     .is_none_or(|r| room_of(d).is_some_and(|dr| dr.to_lowercase() == *r))</span>
+<span id="L361" class="line"><a href="#L361">361</a>             })</span>
+<span id="L362" class="line"><a href="#L362">362</a>             .filter(|d| {</span>
+<span id="L363" class="line"><a href="#L363">363</a>                 search.as_ref().is_none_or(|s| {</span>
+<span id="L364" class="line"><a href="#L364">364</a>                     [</span>
+<span id="L365" class="line"><a href="#L365">365</a>                         Some(d.device.id.as_str()),</span>
+<span id="L366" class="line"><a href="#L366">366</a>                         Some(&amp;*d.device.native_name),</span>
+<span id="L367" class="line"><a href="#L367">367</a>                         d.label.name.as_deref(),</span>
+<span id="L368" class="line"><a href="#L368">368</a>                         d.device.model.as_deref(),</span>
+<span id="L369" class="line"><a href="#L369">369</a>                     ]</span>
+<span id="L370" class="line"><a href="#L370">370</a>                     .into_iter()</span>
+<span id="L371" class="line"><a href="#L371">371</a>                     .flatten()</span>
+<span id="L372" class="line"><a href="#L372">372</a>                     .any(|field| field.to_lowercase().contains(s))</span>
+<span id="L373" class="line"><a href="#L373">373</a>                 })</span>
+<span id="L374" class="line"><a href="#L374">374</a>             })</span>
+<span id="L375" class="line"><a href="#L375">375</a>             .map(compact)</span>
+<span id="L376" class="line"><a href="#L376">376</a>             .collect();</span>
+<span id="L377" class="line"><a href="#L377">377</a>         ok(&amp;json!({ &quot;count&quot;: devices.len(), &quot;devices&quot;: devices }))</span>
+<span id="L378" class="line"><a href="#L378">378</a>     }</span>
+<span id="L379" class="line"><a href="#L379">379</a> </span>
+<span id="L380" class="line"><a href="#L380">380</a>     #[tool(</span>
+<span id="L381" class="line"><a href="#L381">381</a>         description = &quot;Full detail of one device: its points with kind, allowed values or range, unit, access, and current value.&quot;</span>
+<span id="L382" class="line"><a href="#L382">382</a>     )]</span>
+<span id="L383" class="line"><a href="#L383">383</a>     async fn get_device(</span>
+<span id="L384" class="line"><a href="#L384">384</a>         &amp;self,</span>
+<span id="L385" class="line"><a href="#L385">385</a>         Parameters(args): Parameters&lt;DeviceArgs&gt;,</span>
+<span id="L386" class="line"><a href="#L386">386</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L387" class="line"><a href="#L387">387</a>         match self.hub.device(&amp;DeviceId::from(args.device)) {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             Some(view) =&gt; ok(&amp;serde_json::to_value(view).unwrap_or_default()),</span>
+<span id="L389" class="line"><a href="#L389">389</a>             None =&gt; Ok(fail(&quot;unknown device&quot;)),</span>
+<span id="L390" class="line"><a href="#L390">390</a>         }</span>
+<span id="L391" class="line"><a href="#L391">391</a>     }</span>
+<span id="L392" class="line"><a href="#L392">392</a> </span>
+<span id="L393" class="line"><a href="#L393">393</a>     #[tool(</span>
+<span id="L394" class="line"><a href="#L394">394</a>         description = &quot;A fresh image from a camera (devices listed with `camera: true`). Cameras in protected rooms are refused: only a human in the dashboard may look into those rooms.&quot;</span>
+<span id="L395" class="line"><a href="#L395">395</a>     )]</span>
+<span id="L396" class="line"><a href="#L396">396</a>     async fn camera_snapshot(</span>
+<span id="L397" class="line"><a href="#L397">397</a>         &amp;self,</span>
+<span id="L398" class="line"><a href="#L398">398</a>         Parameters(args): Parameters&lt;DeviceArgs&gt;,</span>
+<span id="L399" class="line"><a href="#L399">399</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L400" class="line"><a href="#L400">400</a>         let id = DeviceId::from(args.device);</span>
+<span id="L401" class="line"><a href="#L401">401</a>         if let Some(room) = self.hub.protected_room(&amp;id) {</span>
+<span id="L402" class="line"><a href="#L402">402</a>             return Ok(fail(&amp;format!(</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 &quot;protected room « {room} »: images are for humans in the dashboard only&quot;</span>
+<span id="L404" class="line"><a href="#L404">404</a>             )));</span>
+<span id="L405" class="line"><a href="#L405">405</a>         }</span>
+<span id="L406" class="line"><a href="#L406">406</a>         match self.hub.camera_image(&amp;id).await {</span>
+<span id="L407" class="line"><a href="#L407">407</a>             Ok(image) =&gt; Ok(CallToolResult::success(vec![ContentBlock::image(</span>
+<span id="L408" class="line"><a href="#L408">408</a>                 base64(&amp;image.bytes),</span>
+<span id="L409" class="line"><a href="#L409">409</a>                 image.content_type,</span>
+<span id="L410" class="line"><a href="#L410">410</a>             )])),</span>
+<span id="L411" class="line"><a href="#L411">411</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L412" class="line"><a href="#L412">412</a>         }</span>
+<span id="L413" class="line"><a href="#L413">413</a>     }</span>
+<span id="L414" class="line"><a href="#L414">414</a> </span>
+<span id="L415" class="line"><a href="#L415">415</a>     #[tool(</span>
+<span id="L416" class="line"><a href="#L416">416</a>         description = &quot;Write a value to a writable point. The order is validated against the point&#x27;s spec, sent to the device and journaled. The device confirms by reporting its new state. Event buttons accept null and publish a distinct occurrence. Counters expose read-only value plus increment/reset operations at null, serialized and durably committed on the server; request_id deduplicates retries of the same operation, including refused increments. Read value for current state. Timers accept start with an integer duration in seconds (1..604800) and cancel with null; read state/remaining/generation/deadline, and use when_occurrence on finished. A start binds currently validated activation lineages, so a later approval does not inherit this generation. Temporal helpers accept civil dates YYYY-MM-DD, civil times HH:MM:SS, and datetimes with whole seconds; datetime metadata includes its explicit time zone and values return as UTC Z. Local gaps are refused; folds require an explicit UTC offset. Assignment is durable before success and never schedules an implicit action.&quot;</span>
+<span id="L417" class="line"><a href="#L417">417</a>     )]</span>
+<span id="L418" class="line"><a href="#L418">418</a>     async fn send_command(</span>
+<span id="L419" class="line"><a href="#L419">419</a>         &amp;self,</span>
+<span id="L420" class="line"><a href="#L420">420</a>         Parameters(args): Parameters&lt;CommandArgs&gt;,</span>
+<span id="L421" class="line"><a href="#L421">421</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L422" class="line"><a href="#L422">422</a>         let point = PointId::from(args.point);</span>
+<span id="L423" class="line"><a href="#L423">423</a>         let value = Value::from_json(&amp;args.value);</span>
+<span id="L424" class="line"><a href="#L424">424</a>         match self</span>
+<span id="L425" class="line"><a href="#L425">425</a>             .hub</span>
+<span id="L426" class="line"><a href="#L426">426</a>             .command_with_request_id(&amp;point, value, Origin::Mcp, args.actor, args.request_id)</span>
+<span id="L427" class="line"><a href="#L427">427</a>             .await</span>
+<span id="L428" class="line"><a href="#L428">428</a>         {</span>
+<span id="L429" class="line"><a href="#L429">429</a>             Ok(()) =&gt; ok(&amp;json!({ &quot;ok&quot;: true, &quot;point&quot;: point })),</span>
+<span id="L430" class="line"><a href="#L430">430</a>             // Not an error: the order exists, a human decides. Say it plainly</span>
+<span id="L431" class="line"><a href="#L431">431</a>             // so the agent relays it instead of retrying.</span>
+<span id="L432" class="line"><a href="#L432">432</a>             Err(CommandError::NeedsApproval { id, reason }) =&gt; ok(&amp;json!({</span>
+<span id="L433" class="line"><a href="#L433">433</a>                 &quot;ok&quot;: false,</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 &quot;status&quot;: &quot;awaiting_human_approval&quot;,</span>
+<span id="L435" class="line"><a href="#L435">435</a>                 &quot;request&quot;: id,</span>
+<span id="L436" class="line"><a href="#L436">436</a>                 &quot;reason&quot;: reason,</span>
+<span id="L437" class="line"><a href="#L437">437</a>                 &quot;message&quot;: &quot;Not executed. A human must approve this request from the Moli OS dashboard (it expires in 10 minutes). Do not retry; tell the user.&quot;,</span>
+<span id="L438" class="line"><a href="#L438">438</a>             })),</span>
+<span id="L439" class="line"><a href="#L439">439</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L440" class="line"><a href="#L440">440</a>         }</span>
+<span id="L441" class="line"><a href="#L441">441</a>     }</span>
+<span id="L442" class="line"><a href="#L442">442</a> </span>
+<span id="L443" class="line"><a href="#L443">443</a>     #[tool(</span>
+<span id="L444" class="line"><a href="#L444">444</a>         description = &quot;Set the human name and/or room of a device. Labels never change identities.&quot;</span>
+<span id="L445" class="line"><a href="#L445">445</a>     )]</span>
+<span id="L446" class="line"><a href="#L446">446</a>     async fn set_label(</span>
+<span id="L447" class="line"><a href="#L447">447</a>         &amp;self,</span>
+<span id="L448" class="line"><a href="#L448">448</a>         Parameters(args): Parameters&lt;LabelArgs&gt;,</span>
+<span id="L449" class="line"><a href="#L449">449</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L450" class="line"><a href="#L450">450</a>         if self.demo {</span>
+<span id="L451" class="line"><a href="#L451">451</a>             return Ok(fail(&amp;moli_i18n::tr!(&quot;serveur.demo.reserve&quot;)));</span>
+<span id="L452" class="line"><a href="#L452">452</a>         }</span>
+<span id="L453" class="line"><a href="#L453">453</a>         let device = DeviceId::from(args.device);</span>
+<span id="L454" class="line"><a href="#L454">454</a>         let patch = LabelPatch {</span>
+<span id="L455" class="line"><a href="#L455">455</a>             name: args.name,</span>
+<span id="L456" class="line"><a href="#L456">456</a>             room: args.room,</span>
+<span id="L457" class="line"><a href="#L457">457</a>         };</span>
+<span id="L458" class="line"><a href="#L458">458</a>         match self</span>
+<span id="L459" class="line"><a href="#L459">459</a>             .hub</span>
+<span id="L460" class="line"><a href="#L460">460</a>             .set_label(&amp;device, patch, Origin::Mcp, args.actor)</span>
+<span id="L461" class="line"><a href="#L461">461</a>             .await</span>
+<span id="L462" class="line"><a href="#L462">462</a>         {</span>
+<span id="L463" class="line"><a href="#L463">463</a>             Ok(label) =&gt; ok(&amp;json!({ &quot;ok&quot;: true, &quot;device&quot;: device, &quot;label&quot;: label })),</span>
+<span id="L464" class="line"><a href="#L464">464</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L465" class="line"><a href="#L465">465</a>         }</span>
+<span id="L466" class="line"><a href="#L466">466</a>     }</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a>     #[tool(</span>
+<span id="L469" class="line"><a href="#L469">469</a>         description = &quot;Recent writes (commands and label changes): who, through which surface, what, and the outcome.&quot;</span>
+<span id="L470" class="line"><a href="#L470">470</a>     )]</span>
+<span id="L471" class="line"><a href="#L471">471</a>     async fn get_journal(</span>
+<span id="L472" class="line"><a href="#L472">472</a>         &amp;self,</span>
+<span id="L473" class="line"><a href="#L473">473</a>         Parameters(args): Parameters&lt;JournalArgs&gt;,</span>
+<span id="L474" class="line"><a href="#L474">474</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L475" class="line"><a href="#L475">475</a>         ok(&amp;serde_json::to_value(self.hub.journal(args.limit.unwrap_or(20))).unwrap_or_default())</span>
+<span id="L476" class="line"><a href="#L476">476</a>     }</span>
+<span id="L477" class="line"><a href="#L477">477</a> </span>
+<span id="L478" class="line"><a href="#L478">478</a>     #[tool(</span>
+<span id="L479" class="line"><a href="#L479">479</a>         description = &quot;History of one point: number of changes, min/max/average, first and last values, and a compact series (≤ 60 points) over the last N hours.&quot;</span>
+<span id="L480" class="line"><a href="#L480">480</a>     )]</span>
+<span id="L481" class="line"><a href="#L481">481</a>     async fn history(</span>
+<span id="L482" class="line"><a href="#L482">482</a>         &amp;self,</span>
+<span id="L483" class="line"><a href="#L483">483</a>         Parameters(args): Parameters&lt;HistoryArgs&gt;,</span>
+<span id="L484" class="line"><a href="#L484">484</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L485" class="line"><a href="#L485">485</a>         let Some(history) = &amp;self.history else {</span>
+<span id="L486" class="line"><a href="#L486">486</a>             return Ok(fail(&quot;history is disabled on this instance&quot;));</span>
+<span id="L487" class="line"><a href="#L487">487</a>         };</span>
+<span id="L488" class="line"><a href="#L488">488</a>         let to = moli_core::now_ms();</span>
+<span id="L489" class="line"><a href="#L489">489</a>         let from = to.saturating_sub(crate::rest::window_ms(args.hours.unwrap_or(24.0)));</span>
+<span id="L490" class="line"><a href="#L490">490</a>         match history.series(&amp;args.point, from, to, 60).await {</span>
+<span id="L491" class="line"><a href="#L491">491</a>             Ok(series) =&gt; ok(&amp;summarize(&amp;series)),</span>
+<span id="L492" class="line"><a href="#L492">492</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L493" class="line"><a href="#L493">493</a>         }</span>
+<span id="L494" class="line"><a href="#L494">494</a>     }</span>
+<span id="L495" class="line"><a href="#L495">495</a> </span>
+<span id="L496" class="line"><a href="#L496">496</a>     #[tool(</span>
+<span id="L497" class="line"><a href="#L497">497</a>         description = &quot;Electricity consumption and cost. Without arguments: live power, today, yesterday, this month (with projection) and last month, in kWh and money, per meter (Linky tariffs, circuits) and what no circuit explains. With `step` (hour/day/month): a series of kWh and cost per meter. Days and months are local time.&quot;</span>
+<span id="L498" class="line"><a href="#L498">498</a>     )]</span>
+<span id="L499" class="line"><a href="#L499">499</a>     async fn energy(</span>
+<span id="L500" class="line"><a href="#L500">500</a>         &amp;self,</span>
+<span id="L501" class="line"><a href="#L501">501</a>         Parameters(args): Parameters&lt;EnergyArgs&gt;,</span>
+<span id="L502" class="line"><a href="#L502">502</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L503" class="line"><a href="#L503">503</a>         let Some(energy) = &amp;self.energy else {</span>
+<span id="L504" class="line"><a href="#L504">504</a>             return Ok(fail(&quot;no energy meters are configured on this instance&quot;));</span>
+<span id="L505" class="line"><a href="#L505">505</a>         };</span>
+<span id="L506" class="line"><a href="#L506">506</a>         let result = match args.step.as_deref() {</span>
+<span id="L507" class="line"><a href="#L507">507</a>             None =&gt; energy</span>
+<span id="L508" class="line"><a href="#L508">508</a>                 .summary()</span>
+<span id="L509" class="line"><a href="#L509">509</a>                 .await</span>
+<span id="L510" class="line"><a href="#L510">510</a>                 .map(|s| serde_json::to_value(s).unwrap_or_default()),</span>
+<span id="L511" class="line"><a href="#L511">511</a>             Some(step) =&gt; {</span>
+<span id="L512" class="line"><a href="#L512">512</a>                 let step = match step {</span>
+<span id="L513" class="line"><a href="#L513">513</a>                     &quot;hour&quot; =&gt; moli_energy::Step::Hour,</span>
+<span id="L514" class="line"><a href="#L514">514</a>                     &quot;day&quot; =&gt; moli_energy::Step::Day,</span>
+<span id="L515" class="line"><a href="#L515">515</a>                     &quot;month&quot; =&gt; moli_energy::Step::Month,</span>
+<span id="L516" class="line"><a href="#L516">516</a>                     other =&gt; return Ok(fail(&amp;format!(&quot;step {other:?}: use hour, day or month&quot;))),</span>
+<span id="L517" class="line"><a href="#L517">517</a>                 };</span>
+<span id="L518" class="line"><a href="#L518">518</a>                 let count = args</span>
+<span id="L519" class="line"><a href="#L519">519</a>                     .count</span>
+<span id="L520" class="line"><a href="#L520">520</a>                     .unwrap_or_else(|| crate::rest::default_count(step));</span>
+<span id="L521" class="line"><a href="#L521">521</a>                 energy</span>
+<span id="L522" class="line"><a href="#L522">522</a>                     .recent(step, count)</span>
+<span id="L523" class="line"><a href="#L523">523</a>                     .await</span>
+<span id="L524" class="line"><a href="#L524">524</a>                     .map(|r| serde_json::to_value(r).unwrap_or_default())</span>
+<span id="L525" class="line"><a href="#L525">525</a>             }</span>
+<span id="L526" class="line"><a href="#L526">526</a>         };</span>
+<span id="L527" class="line"><a href="#L527">527</a>         match result {</span>
+<span id="L528" class="line"><a href="#L528">528</a>             Ok(value) =&gt; ok(&amp;value),</span>
+<span id="L529" class="line"><a href="#L529">529</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L530" class="line"><a href="#L530">530</a>         }</span>
+<span id="L531" class="line"><a href="#L531">531</a>     }</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a>     #[tool(</span>
+<span id="L534" class="line"><a href="#L534">534</a>         description = &quot;Automations of the house (graphs of triggers, conditions, actions): id, name, what it does in French, whether it is live (switched on AND approved by a person).&quot;</span>
+<span id="L535" class="line"><a href="#L535">535</a>     )]</span>
+<span id="L536" class="line"><a href="#L536">536</a>     async fn list_automations(&amp;self) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L537" class="line"><a href="#L537">537</a>         let Some(autos) = &amp;self.automations else {</span>
+<span id="L538" class="line"><a href="#L538">538</a>             return Ok(fail(&quot;automations are not running&quot;));</span>
+<span id="L539" class="line"><a href="#L539">539</a>         };</span>
+<span id="L540" class="line"><a href="#L540">540</a>         let list: Vec&lt;Json&gt; = autos</span>
+<span id="L541" class="line"><a href="#L541">541</a>             .list()</span>
+<span id="L542" class="line"><a href="#L542">542</a>             .iter()</span>
+<span id="L543" class="line"><a href="#L543">543</a>             .map(|a| {</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 json!({</span>
+<span id="L545" class="line"><a href="#L545">545</a>                     &quot;id&quot;: a.id,</span>
+<span id="L546" class="line"><a href="#L546">546</a>                     &quot;name&quot;: a.name,</span>
+<span id="L547" class="line"><a href="#L547">547</a>                     &quot;summary&quot;: autos.check(&amp;a.graph).summary,</span>
+<span id="L548" class="line"><a href="#L548">548</a>                     &quot;enabled&quot;: a.enabled,</span>
+<span id="L549" class="line"><a href="#L549">549</a>                     &quot;approved&quot;: a.is_approved(),</span>
+<span id="L550" class="line"><a href="#L550">550</a>                     &quot;live&quot;: a.is_live(),</span>
+<span id="L551" class="line"><a href="#L551">551</a>                     &quot;author&quot;: a.author,</span>
+<span id="L552" class="line"><a href="#L552">552</a>                 })</span>
+<span id="L553" class="line"><a href="#L553">553</a>             })</span>
+<span id="L554" class="line"><a href="#L554">554</a>             .collect();</span>
+<span id="L555" class="line"><a href="#L555">555</a>         ok(&amp;json!({ &quot;automations&quot;: list }))</span>
+<span id="L556" class="line"><a href="#L556">556</a>     }</span>
+<span id="L557" class="line"><a href="#L557">557</a> </span>
+<span id="L558" class="line"><a href="#L558">558</a>     #[tool(</span>
+<span id="L559" class="line"><a href="#L559">559</a>         description = &quot;One automation: its graph, the checker&#x27;s problems, protected rooms it reaches, and its last runs (step by step).&quot;</span>
+<span id="L560" class="line"><a href="#L560">560</a>     )]</span>
+<span id="L561" class="line"><a href="#L561">561</a>     async fn get_automation(</span>
+<span id="L562" class="line"><a href="#L562">562</a>         &amp;self,</span>
+<span id="L563" class="line"><a href="#L563">563</a>         Parameters(args): Parameters&lt;AutomationIdArgs&gt;,</span>
+<span id="L564" class="line"><a href="#L564">564</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L565" class="line"><a href="#L565">565</a>         let Some(autos) = &amp;self.automations else {</span>
+<span id="L566" class="line"><a href="#L566">566</a>             return Ok(fail(&quot;automations are not running&quot;));</span>
+<span id="L567" class="line"><a href="#L567">567</a>         };</span>
+<span id="L568" class="line"><a href="#L568">568</a>         match autos.get(&amp;args.id) {</span>
+<span id="L569" class="line"><a href="#L569">569</a>             Some(a) =&gt; ok(&amp;json!({</span>
+<span id="L570" class="line"><a href="#L570">570</a>                 &quot;automation&quot;: a,</span>
+<span id="L571" class="line"><a href="#L571">571</a>                 &quot;check&quot;: autos.check(&amp;a.graph),</span>
+<span id="L572" class="line"><a href="#L572">572</a>                 &quot;runs&quot;: autos.runs(Some(&amp;a.id), 5),</span>
+<span id="L573" class="line"><a href="#L573">573</a>             })),</span>
+<span id="L574" class="line"><a href="#L574">574</a>             None =&gt; Ok(fail(&quot;unknown automation&quot;)),</span>
+<span id="L575" class="line"><a href="#L575">575</a>         }</span>
+<span id="L576" class="line"><a href="#L576">576</a>     }</span>
+<span id="L577" class="line"><a href="#L577">577</a> </span>
+<span id="L578" class="line"><a href="#L578">578</a>     #[tool(</span>
+<span id="L579" class="line"><a href="#L579">579</a>         description = &quot;Save an automation as a DRAFT. Nothing runs until a person approves it in the Moli OS dashboard (any change you make to an approved one needs their approval again). Returns the checker&#x27;s verdict and the French summary: fix the errors it lists.&quot;</span>
+<span id="L580" class="line"><a href="#L580">580</a>     )]</span>
+<span id="L581" class="line"><a href="#L581">581</a>     async fn save_automation_draft(</span>
+<span id="L582" class="line"><a href="#L582">582</a>         &amp;self,</span>
+<span id="L583" class="line"><a href="#L583">583</a>         Parameters(args): Parameters&lt;DraftArgs&gt;,</span>
+<span id="L584" class="line"><a href="#L584">584</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L585" class="line"><a href="#L585">585</a>         if self.demo {</span>
+<span id="L586" class="line"><a href="#L586">586</a>             return Ok(fail(&amp;moli_i18n::tr!(&quot;serveur.demo.reserve&quot;)));</span>
+<span id="L587" class="line"><a href="#L587">587</a>         }</span>
+<span id="L588" class="line"><a href="#L588">588</a>         let Some(autos) = &amp;self.automations else {</span>
+<span id="L589" class="line"><a href="#L589">589</a>             return Ok(fail(&quot;automations are not running&quot;));</span>
+<span id="L590" class="line"><a href="#L590">590</a>         };</span>
+<span id="L591" class="line"><a href="#L591">591</a>         let mut value = args.automation;</span>
+<span id="L592" class="line"><a href="#L592">592</a>         let Some(fields) = value.as_object_mut() else {</span>
+<span id="L593" class="line"><a href="#L593">593</a>             return Ok(fail(&quot;automation must be a JSON object&quot;));</span>
+<span id="L594" class="line"><a href="#L594">594</a>         };</span>
+<span id="L595" class="line"><a href="#L595">595</a>         fields.entry(&quot;id&quot;).or_insert(json!(&quot;&quot;));</span>
+<span id="L596" class="line"><a href="#L596">596</a>         fields.entry(&quot;enabled&quot;).or_insert(json!(false));</span>
+<span id="L597" class="line"><a href="#L597">597</a>         let a: moli_automation::Automation = match serde_json::from_value(value) {</span>
+<span id="L598" class="line"><a href="#L598">598</a>             Ok(a) =&gt; a,</span>
+<span id="L599" class="line"><a href="#L599">599</a>             Err(e) =&gt; return Ok(fail(&amp;format!(&quot;not an automation: {e}&quot;))),</span>
+<span id="L600" class="line"><a href="#L600">600</a>         };</span>
+<span id="L601" class="line"><a href="#L601">601</a>         let by = moli_automation::Actor {</span>
+<span id="L602" class="line"><a href="#L602">602</a>             human: false,</span>
+<span id="L603" class="line"><a href="#L603">603</a>             author: moli_automation::Author::Agent,</span>
+<span id="L604" class="line"><a href="#L604">604</a>         };</span>
+<span id="L605" class="line"><a href="#L605">605</a>         match autos.save(a, by).await {</span>
+<span id="L606" class="line"><a href="#L606">606</a>             Ok(saved) =&gt; ok(&amp;json!({</span>
+<span id="L607" class="line"><a href="#L607">607</a>                 &quot;id&quot;: saved.id,</span>
+<span id="L608" class="line"><a href="#L608">608</a>                 &quot;status&quot;: &quot;draft: a person must approve it in the dashboard&quot;,</span>
+<span id="L609" class="line"><a href="#L609">609</a>                 &quot;check&quot;: autos.check(&amp;saved.graph),</span>
+<span id="L610" class="line"><a href="#L610">610</a>             })),</span>
+<span id="L611" class="line"><a href="#L611">611</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L612" class="line"><a href="#L612">612</a>         }</span>
+<span id="L613" class="line"><a href="#L613">613</a>     }</span>
+<span id="L614" class="line"><a href="#L614">614</a> </span>
+<span id="L615" class="line"><a href="#L615">615</a>     #[tool(</span>
+<span id="L616" class="line"><a href="#L616">616</a>         description = &quot;Dry run of an automation: conditions are read for real, nothing acts, nothing waits. Shows the path it would take, step by step.&quot;</span>
+<span id="L617" class="line"><a href="#L617">617</a>     )]</span>
+<span id="L618" class="line"><a href="#L618">618</a>     async fn test_automation(</span>
+<span id="L619" class="line"><a href="#L619">619</a>         &amp;self,</span>
+<span id="L620" class="line"><a href="#L620">620</a>         Parameters(args): Parameters&lt;AutomationIdArgs&gt;,</span>
+<span id="L621" class="line"><a href="#L621">621</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L622" class="line"><a href="#L622">622</a>         let Some(autos) = &amp;self.automations else {</span>
+<span id="L623" class="line"><a href="#L623">623</a>             return Ok(fail(&quot;automations are not running&quot;));</span>
+<span id="L624" class="line"><a href="#L624">624</a>         };</span>
+<span id="L625" class="line"><a href="#L625">625</a>         let by = moli_automation::Actor {</span>
+<span id="L626" class="line"><a href="#L626">626</a>             human: false,</span>
+<span id="L627" class="line"><a href="#L627">627</a>             author: moli_automation::Author::Agent,</span>
+<span id="L628" class="line"><a href="#L628">628</a>         };</span>
+<span id="L629" class="line"><a href="#L629">629</a>         match autos.run_now(&amp;args.id, true, None, by).await {</span>
+<span id="L630" class="line"><a href="#L630">630</a>             Ok(run) =&gt; ok(&amp;serde_json::to_value(run).unwrap_or_default()),</span>
+<span id="L631" class="line"><a href="#L631">631</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L632" class="line"><a href="#L632">632</a>         }</span>
+<span id="L633" class="line"><a href="#L633">633</a>     }</span>
+<span id="L634" class="line"><a href="#L634">634</a> </span>
+<span id="L635" class="line"><a href="#L635">635</a>     #[tool(</span>
+<span id="L636" class="line"><a href="#L636">636</a>         description = &quot;Run ONE read-only SQL query (SQLite) over the recorded history. View: history(point, ts ms, kind b/i/f/t/z, num, txt). Writes, ATTACH and PRAGMA are refused; 2 s and 200 rows max. Use it for questions the other tools cannot answer (counts, durations, comparisons).&quot;</span>
+<span id="L637" class="line"><a href="#L637">637</a>     )]</span>
+<span id="L638" class="line"><a href="#L638">638</a>     async fn history_sql(</span>
+<span id="L639" class="line"><a href="#L639">639</a>         &amp;self,</span>
+<span id="L640" class="line"><a href="#L640">640</a>         Parameters(args): Parameters&lt;SqlArgs&gt;,</span>
+<span id="L641" class="line"><a href="#L641">641</a>     ) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L642" class="line"><a href="#L642">642</a>         let Some(history) = &amp;self.history else {</span>
+<span id="L643" class="line"><a href="#L643">643</a>             return Ok(fail(&quot;history is disabled on this instance&quot;));</span>
+<span id="L644" class="line"><a href="#L644">644</a>         };</span>
+<span id="L645" class="line"><a href="#L645">645</a>         match history.sql(&amp;args.sql, 200).await {</span>
+<span id="L646" class="line"><a href="#L646">646</a>             Ok(result) =&gt; ok(&amp;serde_json::to_value(result).unwrap_or_default()),</span>
+<span id="L647" class="line"><a href="#L647">647</a>             Err(e) =&gt; Ok(fail(&amp;e.to_string())),</span>
+<span id="L648" class="line"><a href="#L648">648</a>         }</span>
+<span id="L649" class="line"><a href="#L649">649</a>     }</span>
+<span id="L650" class="line"><a href="#L650">650</a> }</span>
+<span id="L651" class="line"><a href="#L651">651</a> </span>
+<span id="L652" class="line"><a href="#L652">652</a> /// Statistics a model can read at a glance, plus the series itself.</span>
+<span id="L653" class="line"><a href="#L653">653</a> fn summarize(series: &amp;moli_history::Series) -&gt; Json {</span>
+<span id="L654" class="line"><a href="#L654">654</a>     // (value, weight): raw changes weigh 1, buckets weigh their sample count.</span>
+<span id="L655" class="line"><a href="#L655">655</a>     // A value held since before the window counts too: a stable point still</span>
+<span id="L656" class="line"><a href="#L656">656</a>     // has statistics.</span>
+<span id="L657" class="line"><a href="#L657">657</a>     let before = series.before.as_ref().and_then(|(_, v)| v.as_f64());</span>
+<span id="L658" class="line"><a href="#L658">658</a>     #[allow(clippy::cast_precision_loss)]</span>
+<span id="L659" class="line"><a href="#L659">659</a>     let weighted: Vec&lt;(f64, f64, f64, f64)&gt; = if series.buckets.is_empty() {</span>
+<span id="L660" class="line"><a href="#L660">660</a>         series</span>
+<span id="L661" class="line"><a href="#L661">661</a>             .raw</span>
+<span id="L662" class="line"><a href="#L662">662</a>             .iter()</span>
+<span id="L663" class="line"><a href="#L663">663</a>             .filter_map(|(_, v)| v.as_f64())</span>
+<span id="L664" class="line"><a href="#L664">664</a>             .chain(before)</span>
+<span id="L665" class="line"><a href="#L665">665</a>             .map(|n| (n, n, n, 1.0))</span>
+<span id="L666" class="line"><a href="#L666">666</a>             .collect()</span>
+<span id="L667" class="line"><a href="#L667">667</a>     } else {</span>
+<span id="L668" class="line"><a href="#L668">668</a>         series</span>
+<span id="L669" class="line"><a href="#L669">669</a>             .buckets</span>
+<span id="L670" class="line"><a href="#L670">670</a>             .iter()</span>
+<span id="L671" class="line"><a href="#L671">671</a>             .map(|b| (b.avg, b.min, b.max, b.count as f64))</span>
+<span id="L672" class="line"><a href="#L672">672</a>             .chain(before.map(|n| (n, n, n, 1.0)))</span>
+<span id="L673" class="line"><a href="#L673">673</a>             .collect()</span>
+<span id="L674" class="line"><a href="#L674">674</a>     };</span>
+<span id="L675" class="line"><a href="#L675">675</a>     let stats = (!weighted.is_empty()).then(|| {</span>
+<span id="L676" class="line"><a href="#L676">676</a>         let min = weighted.iter().map(|w| w.1).fold(f64::INFINITY, f64::min);</span>
+<span id="L677" class="line"><a href="#L677">677</a>         let max = weighted</span>
+<span id="L678" class="line"><a href="#L678">678</a>             .iter()</span>
+<span id="L679" class="line"><a href="#L679">679</a>             .map(|w| w.2)</span>
+<span id="L680" class="line"><a href="#L680">680</a>             .fold(f64::NEG_INFINITY, f64::max);</span>
+<span id="L681" class="line"><a href="#L681">681</a>         let total: f64 = weighted.iter().map(|w| w.3).sum();</span>
+<span id="L682" class="line"><a href="#L682">682</a>         let avg = weighted.iter().map(|w| w.0 * w.3).sum::&lt;f64&gt;() / total;</span>
+<span id="L683" class="line"><a href="#L683">683</a>         json!({ &quot;min&quot;: min, &quot;max&quot;: max, &quot;avg&quot;: avg })</span>
+<span id="L684" class="line"><a href="#L684">684</a>     });</span>
+<span id="L685" class="line"><a href="#L685">685</a>     json!({</span>
+<span id="L686" class="line"><a href="#L686">686</a>         &quot;point&quot;: series.point,</span>
+<span id="L687" class="line"><a href="#L687">687</a>         &quot;from&quot;: series.from,</span>
+<span id="L688" class="line"><a href="#L688">688</a>         &quot;to&quot;: series.to,</span>
+<span id="L689" class="line"><a href="#L689">689</a>         &quot;changes&quot;: series.total,</span>
+<span id="L690" class="line"><a href="#L690">690</a>         &quot;value_before_window&quot;: series.before.as_ref().map(|(_, v)| v),</span>
+<span id="L691" class="line"><a href="#L691">691</a>         &quot;stats&quot;: stats,</span>
+<span id="L692" class="line"><a href="#L692">692</a>         &quot;first&quot;: series.first,</span>
+<span id="L693" class="line"><a href="#L693">693</a>         &quot;last&quot;: series.last,</span>
+<span id="L694" class="line"><a href="#L694">694</a>         &quot;series&quot;: if series.buckets.is_empty() { json!(series.raw) } else { json!(series.buckets) },</span>
+<span id="L695" class="line"><a href="#L695">695</a>         &quot;truncated&quot;: series.truncated,</span>
+<span id="L696" class="line"><a href="#L696">696</a>     })</span>
+<span id="L697" class="line"><a href="#L697">697</a> }</span>
+<span id="L698" class="line"><a href="#L698">698</a> </span>
+<span id="L699" class="line"><a href="#L699">699</a> // Macro arguments must be literals; the version comes from this crate.</span>
+<span id="L700" class="line"><a href="#L700">700</a> #[allow(clippy::unused_async_trait_impl)] // generated by the macro</span>
+<span id="L701" class="line"><a href="#L701">701</a> #[tool_handler(</span>
+<span id="L702" class="line"><a href="#L702">702</a>     name = &quot;moli-os&quot;,</span>
+<span id="L703" class="line"><a href="#L703">703</a>     instructions = &quot;Moli OS controls a real home. Point ids look like `&lt;device_id&gt;/&lt;key&gt;`. Call list_devices first; only points marked writable accept send_command. Every write is journaled with your actor name. Prefer harmless points when testing and restore the previous value.&quot;</span>
+<span id="L704" class="line"><a href="#L704">704</a> )]</span>
+<span id="L705" class="line"><a href="#L705">705</a> impl ServerHandler for MoliMcp {}</span>
+<span id="L706" class="line"><a href="#L706">706</a> </span>
+<span id="L707" class="line"><a href="#L707">707</a> /// The user&#x27;s room, else the one the underlying system knows.</span>
+<span id="L708" class="line"><a href="#L708">708</a> fn room_of(view: &amp;DeviceView) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L709" class="line"><a href="#L709">709</a>     view.label</span>
+<span id="L710" class="line"><a href="#L710">710</a>         .room</span>
+<span id="L711" class="line"><a href="#L711">711</a>         .as_deref()</span>
+<span id="L712" class="line"><a href="#L712">712</a>         .or(view.device.native_room.as_deref())</span>
+<span id="L713" class="line"><a href="#L713">713</a> }</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a> /// One device, condensed for a model&#x27;s context window.</span>
+<span id="L716" class="line"><a href="#L716">716</a> fn compact(view: &amp;DeviceView) -&gt; Json {</span>
+<span id="L717" class="line"><a href="#L717">717</a>     let points: Vec&lt;Json&gt; = view</span>
+<span id="L718" class="line"><a href="#L718">718</a>         .device</span>
+<span id="L719" class="line"><a href="#L719">719</a>         .points</span>
+<span id="L720" class="line"><a href="#L720">720</a>         .iter()</span>
+<span id="L721" class="line"><a href="#L721">721</a>         .map(|p| {</span>
+<span id="L722" class="line"><a href="#L722">722</a>             let mut point = json!({</span>
+<span id="L723" class="line"><a href="#L723">723</a>                 &quot;key&quot;: p.key,</span>
+<span id="L724" class="line"><a href="#L724">724</a>                 &quot;value&quot;: view.state.get(&amp;p.key).map(|s| &amp;s.value),</span>
+<span id="L725" class="line"><a href="#L725">725</a>             });</span>
+<span id="L726" class="line"><a href="#L726">726</a>             if let Some(unit) = &amp;p.unit {</span>
+<span id="L727" class="line"><a href="#L727">727</a>                 point[&quot;unit&quot;] = json!(unit);</span>
+<span id="L728" class="line"><a href="#L728">728</a>             }</span>
+<span id="L729" class="line"><a href="#L729">729</a>             if p.access.write {</span>
+<span id="L730" class="line"><a href="#L730">730</a>                 point[&quot;writable&quot;] = json!(true);</span>
+<span id="L731" class="line"><a href="#L731">731</a>             }</span>
+<span id="L732" class="line"><a href="#L732">732</a>             point</span>
+<span id="L733" class="line"><a href="#L733">733</a>         })</span>
+<span id="L734" class="line"><a href="#L734">734</a>         .collect();</span>
+<span id="L735" class="line"><a href="#L735">735</a>     json!({</span>
+<span id="L736" class="line"><a href="#L736">736</a>         &quot;id&quot;: view.device.id,</span>
+<span id="L737" class="line"><a href="#L737">737</a>         &quot;name&quot;: view.label.name.as_deref().unwrap_or(&amp;view.device.native_name),</span>
+<span id="L738" class="line"><a href="#L738">738</a>         &quot;room&quot;: room_of(view),</span>
+<span id="L739" class="line"><a href="#L739">739</a>         &quot;model&quot;: view.device.model,</span>
+<span id="L740" class="line"><a href="#L740">740</a>         &quot;description&quot;: view.device.description,</span>
+<span id="L741" class="line"><a href="#L741">741</a>         &quot;online&quot;: view.online,</span>
+<span id="L742" class="line"><a href="#L742">742</a>         &quot;points&quot;: points,</span>
+<span id="L743" class="line"><a href="#L743">743</a>     })</span>
+<span id="L744" class="line"><a href="#L744">744</a> }</span>
+<span id="L745" class="line"><a href="#L745">745</a> </span>
+<span id="L746" class="line"><a href="#L746">746</a> #[allow(clippy::unnecessary_wraps)]</span>
+<span id="L747" class="line"><a href="#L747">747</a> fn ok(value: &amp;Json) -&gt; Result&lt;CallToolResult, McpError&gt; {</span>
+<span id="L748" class="line"><a href="#L748">748</a>     Ok(CallToolResult::success(vec![ContentBlock::text(</span>
+<span id="L749" class="line"><a href="#L749">749</a>         value.to_string(),</span>
+<span id="L750" class="line"><a href="#L750">750</a>     )]))</span>
+<span id="L751" class="line"><a href="#L751">751</a> }</span>
+<span id="L752" class="line"><a href="#L752">752</a> </span>
+<span id="L753" class="line"><a href="#L753">753</a> fn fail(message: &amp;str) -&gt; CallToolResult {</span>
+<span id="L754" class="line"><a href="#L754">754</a>     CallToolResult::error(vec![ContentBlock::text(message.to_owned())])</span>
+<span id="L755" class="line"><a href="#L755">755</a> }</span>
+<span id="L756" class="line"><a href="#L756">756</a> </span>
+<span id="L757" class="line"><a href="#L757">757</a> /// Standard base64 (MCP images travel as text).</span>
+<span id="L758" class="line"><a href="#L758">758</a> fn base64(bytes: &amp;[u8]) -&gt; String {</span>
+<span id="L759" class="line"><a href="#L759">759</a>     const TABLE: &amp;[u8; 64] = b&quot;ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/&quot;;</span>
+<span id="L760" class="line"><a href="#L760">760</a>     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);</span>
+<span id="L761" class="line"><a href="#L761">761</a>     for chunk in bytes.chunks(3) {</span>
+<span id="L762" class="line"><a href="#L762">762</a>         let n = chunk</span>
+<span id="L763" class="line"><a href="#L763">763</a>             .iter()</span>
+<span id="L764" class="line"><a href="#L764">764</a>             .enumerate()</span>
+<span id="L765" class="line"><a href="#L765">765</a>             .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) &lt;&lt; (16 - 8 * i)));</span>
+<span id="L766" class="line"><a href="#L766">766</a>         for i in 0..4 {</span>
+<span id="L767" class="line"><a href="#L767">767</a>             if i &lt;= chunk.len() {</span>
+<span id="L768" class="line"><a href="#L768">768</a>                 out.push(char::from(TABLE[((n &gt;&gt; (18 - 6 * i)) &amp; 63) as usize]));</span>
+<span id="L769" class="line"><a href="#L769">769</a>             } else {</span>
+<span id="L770" class="line"><a href="#L770">770</a>                 out.push(&#x27;=&#x27;);</span>
+<span id="L771" class="line"><a href="#L771">771</a>             }</span>
+<span id="L772" class="line"><a href="#L772">772</a>         }</span>
+<span id="L773" class="line"><a href="#L773">773</a>     }</span>
+<span id="L774" class="line"><a href="#L774">774</a>     out</span>
+<span id="L775" class="line"><a href="#L775">775</a> }</span>
+<span id="L776" class="line"><a href="#L776">776</a> </span>
+<span id="L777" class="line"><a href="#L777">777</a> #[cfg(test)]</span>
+<span id="L778" class="line"><a href="#L778">778</a> mod tests {</span>
+<span id="L779" class="line"><a href="#L779">779</a>     #[test]</span>
+<span id="L780" class="line"><a href="#L780">780</a>     fn base64_matches_the_standard() {</span>
+<span id="L781" class="line"><a href="#L781">781</a>         assert_eq!(super::base64(b&quot;&quot;), &quot;&quot;);</span>
+<span id="L782" class="line"><a href="#L782">782</a>         assert_eq!(super::base64(b&quot;f&quot;), &quot;Zg==&quot;);</span>
+<span id="L783" class="line"><a href="#L783">783</a>         assert_eq!(super::base64(b&quot;fo&quot;), &quot;Zm8=&quot;);</span>
+<span id="L784" class="line"><a href="#L784">784</a>         assert_eq!(super::base64(b&quot;foobar&quot;), &quot;Zm9vYmFy&quot;);</span>
+<span id="L785" class="line"><a href="#L785">785</a>         assert_eq!(super::base64(&amp;[0xFF, 0xD8, 0xFF]), &quot;/9j/&quot;);</span>
+<span id="L786" class="line"><a href="#L786">786</a>     }</span>
+<span id="L787" class="line"><a href="#L787">787</a> }</span></pre></body></html>

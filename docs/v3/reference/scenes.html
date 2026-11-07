@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Scènes : état voulu et confirmations (AUTO-S1) · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="scenes.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#configuration-et-validation">Configuration et validation</a><a class="h2" href="#exécution-bornée">Exécution bornée</a><a class="h2" href="#résultats-et-confirmation">Résultats et confirmation</a><a class="h2" href="#reprise-journal-et-surfaces">Reprise, journal et surfaces</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="scènes--état-voulu-et-confirmations-auto-s1">Scènes : état voulu et confirmations (AUTO-S1)</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Une scène est une liste ordonnée d’affectations de points lisibles et inscriptibles.
+Elle applique des valeurs scalaires typées, jamais un toggle, un bouton, un incrément
+ou une commande de minuteur. Le moteur est déterministe et n’appelle aucun LLM.
+Les aides de date et d’heure utilisent leur normalisation habituelle, notamment
+l’instant canonique avec fuseau pour une date-heure.</p>
+<h2 id="configuration-et-validation">Configuration et validation</h2>
+<pre><code class="language-toml">[[automations.scene]]
+id = "scenes:desired"
+[automations.scene.definition]
+parallel = 2
+timeout_s = 60
+confirmation_s = 5
+targets = [{ point = "helpers:lamp/on", value = true }]
+</code></pre>
+<p>Les points sont des exemples fictifs. Ils doivent être déclarés par un pilote.
+La configuration initialise un <strong>brouillon</strong>, sans jamais approuver ni remplacer un
+courant déjà enregistré. La portée réelle doit exister et être compatible avant
+publication et lancement. Un point absent ou devenu incompatible refuse cette
+prévalidation, avant tout ordre ; une cible explicitement hors ligne échoue dans
+son résultat d’exécution, sans empêcher les autres cibles indépendantes.</p>
+<p>Les scènes étendent le propriétaire de dépendances d’AUTO-H5 : mêmes deux têtes
+brouillon/courant, CAS, fichier <code>dependencies.json</code>, rédacteur unique, sauvegarde et
+verrou commun avec les graphes. L’aperçu de publication lie aussi les cibles, leurs
+membres déclarés, leurs pièces et les empreintes des descriptions/étiquettes.
+La portée du courant est enregistrée atomiquement avec ses versions. Un changement
+de cette portée ou des graphes concernés invalide l’aperçu (<strong>409</strong>). Si les membres,
+pièces ou descriptions diffèrent ensuite de cette portée validée, aucune nouvelle
+exécution ne peut l’élargir silencieusement, y compris depuis un graphe. Enregistrer
+un nouveau brouillon puis le publier avec PIN autorise explicitement la nouvelle
+portée ; réapprouver l’ancienne révision ne la modifie pas. Après reprise, une portée
+identique à celle enregistrée reste utilisable sans rejouer un ancien lancement.
+Seule une session PIN existante peut publier cet aperçu exact ; un en-tête <code>ui</code>
+ne prouve pas une validation humaine. Enregistrer un brouillon, humain compris,
+ne modifie jamais le courant ni les graphes déjà validés.</p>
+<p>La publication n’envoie aucun ordre. Un nœud
+<code>{"id":"apply","type":"scene","scene":"scenes:desired"}</code> référence l’identité stable,
+couverte par l’empreinte du graphe. Il résout le courant validé à chaque étape.
+Sans courant, sa validation est refusée. Publier un nouveau courant avec les
+consommateurs montrés ne change pas l’empreinte du graphe. Une exécution déjà admise
+conserve son instantané ; les étapes suivantes résolvent le nouveau courant.</p>
+<h2 id="exécution-bornée">Exécution bornée</h2>
+<p>Lire l’aperçu du courant puis le transmettre au lancement : identité, version,
+portée et empreinte sont revérifiées avant admission. L’origine et l’acteur restent
+ceux de l’appelant ; un lancement depuis graphe validé est une action d’automatisme.
+Chaque ordre passe par le hub, sa garde et son permis vivant. Les commandes dérivées
+aux membres conservent cette autorité ; une annulation, un changement de portée ou
+une intention extérieure concurrente peut encore empêcher un envoi non engagé.</p>
+<p>Les portées qui partagent un appareil sont regroupées dans une même voie séquentielle,
+en conservant l’ordre déclaré. Les voies indépendantes peuvent avancer en parallèle.
+Au début d’une cible suivante de même portée, les continuations non émises de la
+cible précédente sont révoquées : elles ne peuvent pas la dépasser. Un nouveau
+lancement chevauchant une scène encore active est refusé, sans file cachée.</p>
+<table>
+<thead>
+<tr>
+<th>Borne</th>
+<th>Valeur</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Définitions communes aux scènes et plannings</td>
+<td>128, fichier d’état de 4 Mio</td>
+</tr>
+<tr>
+<td>Cibles déclarées par scène</td>
+<td>1–32, doublons égaux normalisés, contradictions refusées</td>
+</tr>
+<tr>
+<td>JSON d’une définition / d’une portée</td>
+<td>64 Kio chacun</td>
+</tr>
+<tr>
+<td>Taille d’un point / d’une valeur texte</td>
+<td>256 / 2 000 octets</td>
+</tr>
+<tr>
+<td>Appareils dans une portée, racines et membres compris</td>
+<td>128 au total, membres directs seulement</td>
+</tr>
+<tr>
+<td>Pièce dans l’aperçu</td>
+<td>240 octets au plus</td>
+</tr>
+<tr>
+<td>Scènes actives</td>
+<td>4, sans file supplémentaire</td>
+</tr>
+<tr>
+<td>Voies simultanées</td>
+<td>1–4 par scène, 4 au total dans le moteur de scènes</td>
+</tr>
+<tr>
+<td>Durée totale, attentes comprises</td>
+<td>1–120 s</td>
+</tr>
+<tr>
+<td>Attente de confirmation après acquittement</td>
+<td>1–30 s, au plus la durée totale</td>
+</tr>
+<tr>
+<td>Résultats terminés gardés en mémoire</td>
+<td>64, détails d’erreur de 512 caractères au plus</td>
+</tr>
+<tr>
+<td>Portées de continuations encore vivantes</td>
+<td>512 appareils au plus ; références faibles, échéance d’origine</td>
+</tr>
+</tbody>
+</table>
+<p>La concurrence borne les commandes de cibles de scène ; un pilote composé conserve
+son propre contrat de distribution interne. Une confirmation porte sur le <strong>point
+cible</strong>, selon la sémantique publiée par ce pilote. Pour un groupe, elle ne prouve
+pas individuellement l’état de chacun de ses membres. Les membres et les pièces
+restent visibles dans l’aperçu et soumis à la garde.</p>
+<p>Les durées et permis utilisent une horloge monotone. Un effet déjà remis au
+transport n’est pas réversible. Une continuation composée confirmée peut survivre
+à la réponse du parent jusqu’à l’échéance d’origine ; elle reste révocable par une
+nouvelle intention sur un membre, une annulation explicite ou une suspension des
+dépendances. Les références faibles expirées sont retirées à la prochaine admission
+ou commande sur leur portée. Aucun ordonnanceur de scène ne tourne au repos.</p>
+<h2 id="résultats-et-confirmation">Résultats et confirmation</h2>
+<p>Les deux comparaisons d’état appliquent la même validation typée que la consigne.
+Sur un point numérique, un entier <code>42</code> et un flottant <code>42.0</code> représentent la même
+valeur ; un texte <code>"42"</code>, un booléen, un nombre non fini ou hors des bornes du point
+ne peuvent pas confirmer cette consigne.</p>
+<p>Chaque cible a un état propre :</p>
+<ul>
+<li><code>already_conform</code> : son échantillon courant correspond déjà à la valeur voulue,
+n’est pas futur et a au plus <code>confirmation_s</code> secondes ; aucun ordre n’est envoyé,
+aucun acquittement n’est fabriqué ;</li>
+<li><code>held</code> : la garde attend un humain ; l’identité de la demande est fournie ;</li>
+<li><code>acknowledged</code> : le pilote a acquitté l’ordre ; ce n’est pas une confirmation d’état ;</li>
+<li><code>confirmed</code> : après admission de l’ordre et dans le délai de confirmation, une
+observation correspond à la cible ;</li>
+<li><code>failed</code>, <code>confirmation_expired</code>, <code>superseded</code> ou <code>cancelled</code> : résultat terminal
+explicite, avec l’acquittement éventuel conservé séparément.</li>
+</ul>
+<p>Le suivi reçoit aussi les observations de valeur égale, que le bus déduplique.
+L’instant de capture précède l’attente du verrou du modèle : une ancienne observation
+retardée ne devient pas une confirmation nouvelle. Une observation capturée après
+le délai ne valide pas non plus un consommateur réveillé tardivement. Les demandes
+retenues n’autorisent aucun envoi après annulation ou expiration ; elles sont retirées
+et journalisées comme expirées. Après approbation, le délai de confirmation part de
+l’acquittement, dans la borne totale initiale.</p>
+<p>Le lancement est <code>done</code> seulement si chaque cible est confirmée ou déjà conforme.
+Sinon il est <code>partial</code>, ou <code>cancelled</code> après annulation explicite. Aucun rollback
+physique ni transaction multi-appareils n’est promis. Les résultats décrivent les
+observations de chaque cible, pas un état simultané garanti de toute la scène.</p>
+<h2 id="reprise-journal-et-surfaces">Reprise, journal et surfaces</h2>
+<p>Les définitions ont la durabilité d’AUTO-H5 : temporaire, fsync, rename et fsync du
+répertoire avant acquittement ; pas de réinitialisation silencieuse d’un fichier
+corrompu. Une issue incertaine ferme les dépendances et révoque les intentions de
+scène encore non émises. La reprise choisit le courant enregistré et expose le
+brouillon séparément.</p>
+<p>Les lancements sont éphémères. <strong>Aucun lancement ni ordre n’est rejoué au redémarrage</strong>.
+Un ancien identifiant d’exécution devient inconnu ; consulter le journal pour son
+historique et une éventuelle interruption entre effet et confirmation.</p>
+<p>Début, états intermédiaires, résultats par cible, fin et annulation entrent au
+journal (<code>Action::Scene</code>). Les commandes et approbations gardent leurs traces
+habituelles. L’identifiant d’exécution corrèle toute la scène ; <code>parent_correlation</code>
+relie un lancement de graphe à son occurrence d’origine lorsqu’elle existe.</p>
+<p>REST et erreurs : <a href="../preuves/documents/api/scenes.openapi.yaml">OpenAPI des scènes</a> et
+<a href="../preuves/documents/api/dependencies.openapi.yaml">des dépendances</a>. Les invités n’y accèdent pas ;
+les mutations de démonstration sont refusées. MCP expose <code>preview_scene</code>, <code>run_scene</code>,
+<code>get_scene_run</code>, <code>cancel_scene_run</code>, et les outils communs de dépendances avec
+<code>kind: "scene"</code>. Ils ne peuvent pas publier une définition.</p>
+<pre><code class="language-text">moli-os dependency get scenes:desired --kind scene
+moli-os dependency draft scenes:desired 1 definition.json --kind scene
+moli-os scene preview scenes:desired
+moli-os scene run scenes:desired preview.json
+moli-os scene status &lt;identifiant&gt;
+moli-os scene cancel &lt;identifiant&gt;
+</code></pre>
+<p>Les fichiers CLI sont bornés à 256 Kio. Le JSON de définition est
+<code>{"type":"scene","value":{"targets":[{"point":"helpers:lamp/on","value":true}],"parallel":2,"timeout_s":60,"confirmation_s":5}}</code>.
+Le fichier de lancement est l’aperçu exact lu sur le serveur, pas une liste d’ordres
+libres. La publication se fait depuis l’éditeur de l’onglet Automatismes ou REST,
+avec la session humaine existante ; aucun PIN n’est passé sur la ligne de commande.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="scenes.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

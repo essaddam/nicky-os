@@ -5,7 +5,7 @@ description: Install Moli OS in someone's home and bring their devices in, step 
 
 # Installing Moli at home
 
-You guide a person who installs Moli OS on a Linux machine of their own. They decide, they type their own codes and secrets; you prepare, explain and check. Speak their language. Read `docs/components/installation.md` first: it is the reference, this skill is how to walk someone through it.
+You guide a person who installs Moli OS on a Linux machine of their own. They decide, they type their own codes and secrets; you prepare, explain and check. Speak their language. Read `docs/v3/exploitation/installation.md` first: it is the reference, this skill is how to walk someone through it.
 
 ## Rules that never bend
 
@@ -35,19 +35,19 @@ Then, right away: **they keep a copy of `data/master.key` somewhere safe** (a pa
 
 ## 3. Bring the devices in, one integration at a time
 
-1. Ask what they have (brands, models, bridges: Zigbee dongle with Zigbee2MQTT, Hue bridge, Sonos, Tuya plugs, cameras…). The catalogue is `integrations/`: one folder per integration, each with `integration.toml` (what it covers, how it is found on the network) and `onboarding.md` (exactly what to ask and do).
-2. For one integration: follow its `onboarding.md`, add its `[[driver]]` block to `data/moli.toml` (model: `moli.example.toml`), secrets through the pipe above, then `docker compose restart moli-os`.
+1. Ask what they have (brands, models, bridges: Zigbee dongle with Zigbee2MQTT, Hue bridge, Sonos, Tuya plugs, cameras…). The catalogue is `plugins/`: one folder per integration, each with `integration.toml` (what it covers, how it is found on the network) and `onboarding.md` (exactly what to ask and do).
+2. For one integration: follow its `onboarding.md`, add its `[[driver]]` block to `data/moli.toml` (model: `examples/moli.example.toml`), secrets through the pipe above, then `docker compose restart moli-os`.
 3. Check: `docker compose logs moli-os` (the driver starts or says what it waits for), the dashboard (devices appear in their rooms), `curl -s http://127.0.0.1:8790/api/health` (each driver's state).
 4. Only then the next one.
 
 ## Coming from Home Assistant
 
-Home Assistant keeps running: the move is progressive. `tools/home-assistant/` reads an existing installation (rooms, automations as drafts to approve, energy history, Tuya local keys): each script says how to run it. Automations imported are **drafts**: nothing runs before a person approves it in the dashboard.
+Home Assistant keeps running: the move is progressive. `plugins/home-assistant/tools/` reads an existing installation (rooms, automations as drafts to approve, energy history, Tuya local keys): each script says how to run it. Automations imported are **drafts**: nothing runs before a person approves it in the dashboard.
 
 ## A device Moli does not know yet
 
 1. Look for its local API (documentation, community projects): what it answers, on which port.
-2. Write a declarative profile (`docs/components/profils.md`): a TOML file, no code. Check it: `docker compose exec moli-os /moli-os profile check /data/<file>.toml`; the person approves it: `… profile trust /data/<file>.toml` (only approved profiles run).
+2. Write a declarative profile (`docs/v3/reference/profils.md`): a TOML file, no code. Check it: `docker compose exec moli-os /moli-os profile check /data/<file>.toml`; the person approves it: `… profile trust /data/<file>.toml` (only approved profiles run).
 3. Test against the real device, read-only first. Then writes, on a neutral target, with the person watching.
 4. It works? Suggest they share it: a pull request with the profile, a capture of real answers made anonymous (no serial, no MAC, no address: `scripts/leak-check.sh` checks), and its `onboarding.md`.
 

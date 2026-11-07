@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>N0 : diagnostic explicite et unités de trafic — plan d&#x27;implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-18-reseau-diagnostic.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes-globales">Contraintes globales</a><a class="h2" href="#audit-des-consommateurs-et-points-de-revue">Audit des consommateurs et points de revue</a><a class="h2" href="#lot-unique--vocabulaire-et-contrat-de-conservation">Lot unique : vocabulaire et contrat de conservation</a><a class="h2" href="#relecture-du-plan">Relecture du plan</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="n0--diagnostic-explicite-et-unités-de-trafic--plan-dimplémentation">N0 : diagnostic explicite et unités de trafic — plan d'implémentation</h1>
+<blockquote>
+<p>Exécution dans la session existante, sans sous-agent ni nouveau worker.
+Skill d'exécution : <code>superpowers:executing-plans</code>, étape par étape après relecture du
+présent plan par le relecteur architecte désigné. Le contrat est déjà approuvé côté
+architecture ; ce document n'ajoute aucun arbitrage du propriétaire.</p>
+</blockquote>
+<p><strong>But :</strong> permettre aux futurs clients réseau de déclarer leur diagnostic technique,
+avec des unités de trafic explicites, sans reclasser les points existants.</p>
+<p><strong>Architecture :</strong> ajouter <code>Semantic::Diagnostic</code> (serde <code>diagnostic</code>) dans le domaine,
+le reconnaître explicitement avant l'unité dans B1, puis autoriser <code>B</code>, <code>B/s</code>, <code>Mbit/s</code>
+dans les profils en gardant <code>Unit::Other</code>. Aucun pilote n'utilise encore cette extension.</p>
+<p><strong>Pile :</strong> Rust, serde JSON/TOML, tests du domaine/profils et stockage SQLite existant.
+Aucune dépendance ajoutée. Base publiée : <code>34b03b2338bb64a8f84261b778a2ec3a2e3f62e3</code>.
+Branche : <code>integ-reseau-diagnostic</code>, dans un worktree natif distinct du parent Réseau.</p>
+<p><strong>Contrat :</strong> <a href="../../../../reference/reseau.html#n0--diagnostic-et-unit%C3%A9s-avant-les-clients">réseau, N0</a>,
+<a href="../../../../reference/reseau-qualification.html">matrice de qualification</a>, ticket N0
+<code>10e20827-53e2-4737-890f-a5992045b55e</code> et sa précision architecte.</p>
+<h2 id="contraintes-globales">Contraintes globales</h2>
+<ul>
+<li><code>diagnostic</code> décrit la santé technique de l'équipement lui-même ; une mesure ambiante
+garde sa sémantique physique, même produite par un équipement réseau.</li>
+<li>Aucun changement à <code>Semantic::infer</code>, aux pilotes existants, à <code>battery_voltage</code>, aux
+durées, filtres, planchers, consentements, purges ou schémas persistants.</li>
+<li>Aucun endpoint, accès matériel, scan, migration, commande, secret ou changement de présence.</li>
+<li>Les unités sont des identifiants, pas des textes à traduire ; pas de nouveau texte visible.</li>
+<li>Sources et tests ne contiennent que des données synthétiques neutres.</li>
+<li>Pas de compilation, test lourd ou build sans créneau explicite de l'orchestrateur.
+Linux, image <code>moli-os-dev</code>, 1 CPU, 1 job, tests séquentiels et cache sans concurrence.</li>
+<li>Commit public français sur la branche du lot, aucune fusion, publication ni déploiement
+par l'auteur. Soumission indépendante au relecteur ; le parent et les autres lots restent ouverts.</li>
+</ul>
+<h2 id="audit-des-consommateurs-et-points-de-revue">Audit des consommateurs et points de revue</h2>
+<ol>
+<li>Sérialisation : <code>Semantic</code> utilise serde <code>snake_case</code>, les <code>PointSpec</code> circulent dans
+<code>Device</code>/<code>DeviceView</code> sans conversion spécifique. Prouver le nouveau mot et tous les
+anciens mots avec des fixtures JSON en mémoire ; ne changer aucun ancien identifiant.</li>
+<li>Classement : le seul match exhaustif de <code>Semantic</code> est <code>policy::family</code> ; les matches
+de <code>moli-demo/src/sim.rs</code> ont des replis et ne nécessitent aucun ajout. Prouver que
+<code>diagnostic</code> avec <code>°C</code> reste diagnostic et qu'une vraie température reste climat.</li>
+<li>Conservation : une reclassification vers une famille plus courte ne doit abaisser
+aucun plancher existant, y compris après réouverture. Tester avec la vraie <code>Policy</code>.</li>
+<li>Profils : autoriser seulement les trois nouveaux symboles exacts, vérifier valeur et
+unité au décodage ; les fautes et sémantiques inconnues restent refusées.</li>
+<li>API/web : REST expose la sérialisation du domaine ; le MCP compact conserve ses
+champs actuels sans ajouter de sémantique. Le web utilise un repli générique pour une
+sémantique inconnue et affiche l'unité telle quelle. Aucun changement API/web prévu.
+Les tests serde du point couvrent le contrat transporté ; la suite complète couvre
+les routes existantes. Aucun libellé fr/en à créer en l'absence de texte nouveau.</li>
+</ol>
+<h2 id="lot-unique--vocabulaire-et-contrat-de-conservation">Lot unique : vocabulaire et contrat de conservation</h2>
+<p><strong>Fichiers de production à modifier :</strong></p>
+<ul>
+<li><code>crates/moli-core/src/spec.rs</code> : enum <code>Semantic</code>, commentaire du nouveau cas.</li>
+<li><code>crates/moli-history/src/policy.rs</code> : <code>family(semantic, unit, kind, key) -&gt; Family</code>.</li>
+<li><code>crates/moli-profile/src/profile.rs</code> : liste <code>EXTRA_UNITS</code> seulement.</li>
+</ul>
+<p><strong>Tests, dans les modules existants :</strong> les trois fichiers précédents et
+<code>crates/moli-history/src/retention.rs</code> (test seulement, aucun code de garde modifié).</p>
+<p><strong>Docs :</strong> <code>docs/components/coeur.md</code>, <code>profils.md</code>, <code>historique-energie.md</code> et
+<code>reseau.md</code> pour décrire l'extension effective et sa règle d'usage ; pas de nouvelle
+entrée de catalogue ni de paquet d'intégration factice.</p>
+<p><strong>Interfaces préservées :</strong> signatures de <code>family</code>, <code>Family::of</code>, <code>Semantic::infer</code>,
+<code>Unit::parse</code>, <code>StorageConfig::compile</code>, <code>Profile::parse</code>/<code>compile</code> et <code>CompiledPoint::read</code>.
+La seule extension du contrat sérialisé est la valeur explicite <code>diagnostic</code>.</p>
+<ul>
+<li>
+<p>[ ] <strong>1. Écrire les tests avant le code de production.</strong></p>
+<p>Tous les nouveaux tests portent le préfixe <code>n0_</code> pour un contrôle ciblé de même graphe
+Cargo que le workspace. Ils utilisent <code>serde_json::from_str::&lt;Semantic&gt;("\"diagnostic\"")</code>
+dans les assertions, ce qui permet de compiler la phase rouge contre l'enum actuelle.</p>
+<ul>
+<li>Cœur, <code>n0_diagnostic_round_trips_in_a_point_spec</code> : désérialiser un <code>PointSpec</code>
+numérique diagnostic en <code>B/s</code>, accès lecture seule ; JSON restitué identique, unité
+<code>Unit::Other("B/s")</code>. Refaire avec <code>B</code> et <code>Mbit/s</code> ; <code>diagnostics</code> reste refusé.</li>
+<li>Cœur, <code>n0_existing_semantics_units_and_inference_are_unchanged</code> : table de toutes
+les anciennes variantes et leur mot serde, aller-retour JSON ; <code>temperature</code>/<code>°C</code>
+garde <code>Temperature</code>, <code>ram_usage</code>/<code>%</code> et <code>rx_bytes</code>/<code>B</code> gardent <code>Other</code> par inférence.
+Les unités nouvelles restent <code>Other</code>, jamais <code>Energy</code>, <code>WattHour</code> ni <code>KiloWattHour</code>.</li>
+<li>B1, <code>n0_diagnostics_win_over_units_without_changing_policy_precedence</code> : catégorie
+diagnostic explicite avec <code>B</code>, <code>B/s</code>, <code>Mbit/s</code>, <code>%</code>, <code>s</code>, <code>°C</code>, sans unité, et type
+texte/binaire/enum ; <code>Family::of</code> reste diagnostic. Configuration diagnostic 7 jours,
+climat 90, défaut 30 et exception du point 60 : durées attendues 7/90/30/60 ;
+<code>include</code> continue de gagner sur <code>exclude</code>. Batterie/tension de pile et température
+ambiante gardent leur classement existant.</li>
+<li>Profils, <code>n0_network_units_remain_other_without_an_explicit_semantic</code> : profil JSON
+synthétique de lecture seule pour chaque symbole <code>B</code>, <code>B/s</code>, <code>Mbit/s</code> ; compilation
+et lecture de <code>123.5</code> exactes, unité conservée et sémantique inférée <code>Other</code>.</li>
+<li>Profils, <code>n0_diagnostic_profiles_decode_without_writes</code> : même profil avec catégorie
+explicite diagnostic, pas d'écriture, accès <code>write = false</code>, valeur <code>123.5</code> et <code>null</code>
+correctement décodées. <code>Mb/s</code>, <code>B/sec</code>, <code>byte</code>, <code>diagnostics</code> restent refusés.</li>
+<li>Conservation, <code>n0_reclassification_keeps_its_persisted_floor_after_reopen</code> : avec le
+<code>Bench</code> existant, enregistrer un point technique d'abord sans catégorie (plancher
+30 jours), publier son <code>Device</code> diagnostic en <code>B/s</code> et conserver sa famille via
+<code>Family::of</code>. Configuration diagnostic 7 jours ; une passe ne supprime rien avant
+validation, plan proposé 30 → 7, refus des origines non humaines. Réouvrir la base,
+vérifier le plancher de 30 et la garde, puis validation UI du plan concret et coupe
+exacte annoncée. Aucune méthode de production ni hook d'ordonnancement ajouté.</li>
+</ul>
+</li>
+<li>
+<p>[ ] <strong>2. Observer la phase rouge dans le créneau alloué.</strong></p>
+<p>Commande Linux : <code>cargo test --workspace --locked --no-fail-fast n0_ -- --test-threads=1</code>.
+Attendu : tests de compatibilité ancienne verts ; tests nouveaux en échec sur le mot
+<code>diagnostic</code> et/ou les unités inconnues. Pas d'erreur de compilation ni panne d'outil.
+Conserver journal/code, base, diff et empreintes ; aucune modification pendant ce passage.</p>
+</li>
+<li>
+<p>[ ] <strong>3. Implémenter le minimum.</strong></p>
+<p>Ajouter <code>Semantic::Diagnostic</code> avec sa règle d'usage ; ajouter cette variante à la
+branche diagnostic de <code>family</code>, avant toute inférence par unité. Ajouter les trois
+symboles exacts à <code>EXTRA_UNITS</code>. Aucun autre classement, inférence ou pilote modifié.</p>
+</li>
+<li>
+<p>[ ] <strong>4. Mettre à jour les quatre docs du composant.</strong></p>
+<p>Documenter catégorie explicite, unités acceptées et préservation des mesures ambiantes,
+des politiques et de la garde. Le tableau des familles décrit désormais le diagnostic
+technique explicite. Les clients réseau restent « à implémenter ».</p>
+</li>
+<li>
+<p>[ ] <strong>5. Vérifier la phase verte et le garde-fou final, dans le créneau alloué.</strong></p>
+<p>Rejouer exactement la commande ciblée de l'étape 2 : tous les <code>n0_</code> passent.
+Puis <code>sh scripts/check.sh</code> : format, Clippy strict, workspace entier, catalogue et fuites
+verts sur les sources définitives. Aucun changement web prévu ; si l'audit ou la revue
+impose finalement un changement web, demander l'ajustement du périmètre de validation
+et exécuter <code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>, puis <code>node scripts/i18n-check.mjs</code>.
+Pas de changement de code après le début du garde-fou. Preuves dans un dossier neuf
+hors dépôt : commande/image/base/diff, empreintes avant/après, journaux et codes.</p>
+</li>
+<li>
+<p>[ ] <strong>6. Commiter les octets vérifiés et soumettre N0 au relecteur.</strong></p>
+<p>Comparer les blobs du commit aux empreintes contrôlées, vérifier le worktree propre,
+puis <code>backlog_submit_for_review</code> sur N0. Parent et N1–N4 restent ouverts ; aucun
+<code>backlog_review</code>, push, merge, déploiement ou changement d'appareil par l'auteur.</p>
+</li>
+</ul>
+<h2 id="relecture-du-plan">Relecture du plan</h2>
+<p>Couverture vérifiée contre le contrat N0 : classification, unités, compatibilité des
+anciens mots/configurations, filtres/priorités, garde persistante, affichage et transport.
+Le plan ne demande aucune modification de schéma ou des règles de garde. Exécution
+native dans cette session après approbation du relecteur, sans délégation d'implémentation.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-18-reseau-diagnostic.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

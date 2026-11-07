@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Médias : domaine pur de découverte R1 · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="medias.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#état">État</a><a class="h2" href="#contrat">Contrat</a><a class="h2" href="#interfaces-et-validation">Interfaces et validation</a><a class="h2" href="#frontières">Frontières</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="médias--domaine-pur-de-découverte-r1">Médias : domaine pur de découverte R1</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<h2 id="état">État</h2>
+<p>La tranche A fournit la crate pure <code>moli-media-catalog</code> : schémas, validation de
+requêtes/pages et contrôles de sélection sur métadonnées. Aucun service de
+recherche, route REST/MCP, outil de Moli ou interface de lancement n'est raccordé.
+Les dix contrats utilisent exclusivement des fixtures synthétiques. Compilation,
+ROUGE initial et passages correctifs sont distingués dans les preuves du lot.</p>
+<p>R1 cible la France et des métadonnées françaises. La découverte réelle attend
+les droits d'usage, les attributions et une clé fournie humainement. Aucun
+compte, achat, abonnement partenaire, guide ou replay intégré n'est livré ici.</p>
+<h2 id="contrat">Contrat</h2>
+<p><code>ContentKey { source, id }</code> identifie un objet dans sa source. Un ID TMDB,
+un numéro de chaîne affiché, une collection ou un portail ne deviennent jamais
+un ID fournisseur lançable par simple changement de type.</p>
+<p><code>ContentRef</code> conserve titre, type, année et langue réellement connus, parents
+série/saison/chaîne et numéros d'affichage facultatifs. Ses références fournisseur
+gardent leur namespace et leur provenance. Saison, épisode spécial, chaîne,
+diffusion, portail, collection et programme replay restent distincts.</p>
+<p><code>Offer</code> est séparée de l'identité : fournisseur, pays, mode de monétisation,
+formule éventuelle, dates et entitlement. <code>Unknown</code> reste inconnu.
+Une offre d'abonnement ne devient pas une location ; une fin inconnue n'est
+pas une preuve d'absence d'expiration.</p>
+<p><code>Provenance</code> conserve source et identifiant du relevé ; <code>Freshness</code> distingue
+récupération, date amont éventuelle et limite de fraîcheur. Les horodatages sont
+des millisecondes UTC. Une URL d'image ou de preuve est une donnée non fiable,
+sans accès réseau ni rendu dans cette crate.</p>
+<p><code>SearchPage</code> associe objets, offres et états par source/fournisseur.
+Indisponibilité, quota, délai, absence de configuration et recherche réussie sans
+résultat sont des états distincts. Un cursor éventuel reste opaque ; aucun
+snapshot ou cache avec état n'est implémenté dans A.</p>
+<p><code>Intent</code> n'a que <code>OpenDetails</code> et <code>PlayExact</code>, sans repli automatique en
+application. Les <code>ReaderCapabilities</code> sont déclaratives, sans autorité.
+<code>SelectionCheck::RequiresAdapterEvidence</code> est le seul résultat positif prévu ;
+il n'autorise ni envoi ni lecture. Une qualification fournie par le client ne
+peut créer une preuve officielle ou matérielle.</p>
+<h2 id="interfaces-et-validation">Interfaces et validation</h2>
+<ul>
+<li><code>SearchQuery::parse(&amp;[u8]) -&gt; Result&lt;SearchQuery, CatalogError&gt;</code> :
+refuse les champs inconnus/dupliqués, borne l'entrée avant décodage, normalise
+les espaces de bord et l'alias <code>fr</code>, puis contrôle les filtres France/français.</li>
+<li><code>SearchPage::validate(&amp;self, &amp;SearchQuery, now_ms) -&gt; Result&lt;(), CatalogError&gt;</code> :
+contrôle les bornes, identités distinctes, parents déclarés, provenance,
+fraîcheur, offres et états de sources. <code>NoMatch</code> reste distinct de l'absence
+de source utilisable. Une information absente n'est pas inventée.</li>
+<li><code>check_selection(&amp;ContentRef, &amp;Offer, Intent, &amp;ReaderCapabilities, now_ms)</code> :
+contrôle l'offre, le fournisseur, le type et l'intention demandés par le lecteur,
+la référence fournisseur explicite, les dates et la fraîcheur. <code>OpenDetails</code>
+peut seulement retourner <code>RequiresAdapterEvidence</code> ; <code>PlayExact</code> reste refusé
+même si les capacités déclarées le proposent.</li>
+</ul>
+<p>Les contrôles appliquent les bornes suivantes : requête 4 Kio, texte 2 à 200
+caractères et 800 octets, sept fournisseurs, page 20 par défaut/50 maximum ;
+clé 256 octets, titre 512, résumé 4 000, référence externe 2 048, réponse
+256 Kio. Le budget de réponse est compté par un écrivain de sérialisation borné,
+sans construire une seconde réponse complète. Les offres restent limitées à
+50 × 7 et les états de sources à sept. Les comparaisons d'identité et de parent
+portent toujours sur la paire source/ID, jamais sur le titre ou le numéro affiché.</p>
+<p>Les références sont restreintes à une syntaxe HTTPS avec nom DNS explicite,
+sans identifiants, port, adresse IP littérale ou suffixe local/réservé. Cette
+restriction ne prouve ni l'origine officielle, ni la résolution vers une adresse
+publique, ni la sécurité d'un futur accès réseau. Aucun accès n'est effectué ici ;
+l'adaptateur de découverte devra définir ses propres origines autorisées.
+Les dix contrats et la procédure de contrôle sont détaillés dans
+<a href="../../../modules/media/moli-media-catalog/README.md">le paquet</a>.</p>
+<p>Le membre du workspace a été ajouté à <code>Cargo.lock</code> par la préparation conteneur
+coordonnée, sans mise à niveau d'autre paquet. Un problème de lock, de fixture
+ou de compilation reste un défaut de SETUP, distinct d'un échec fonctionnel.</p>
+<h2 id="frontières">Frontières</h2>
+<p>Aucune dépendance Hub/runtime, réseau, Android, résolveur média, lecteur ou
+Music Assistant. Aucun <code>ContentRequest</code> ni <code>LaunchTarget</code> construit.
+Les fixtures sont incluses dans les tests exclusivement, jamais servies comme
+un catalogue réel. Aucun LLM n'entre dans un chemin de résolution ou d'envoi.</p>
+<p>La suite B concernera la découverte de lecture/API avec provenance et
+indisponibilité explicites. La suite C, séparée, devra conserver le contexte
+serveur d'intention, d'offre et d'accès jusqu'à l'émission après une garde 202.
+Elle devra préserver Claim/Delivery/Observer et les filtres de confidentialité
+de la base courante. A ne modifie ni cette garde ni les ordres existants.</p>
+<p>Le cache de 1 Mio et l'enveloppe active cible de 3 968 Kio de l'étude ne sont
+ni implémentés ni mesurés par A ; le budget global de
+<a href="../tests/budget-performance.html">performance</a> reste celui du dépôt.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="medias.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

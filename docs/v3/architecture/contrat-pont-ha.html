@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Pont Home Assistant ↔ Moli : premier lot de migration · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="contrat-pont-ha.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#architecture-retenue">Architecture retenue</a><a class="h2" href="#périmètre-du-premier-lot">Périmètre du premier lot</a><a class="h2" href="#contrat-mqtt-v1">Contrat MQTT v1</a><a class="h2" href="#qualification">Qualification</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="pont-home-assistant--moli--premier-lot-de-migration">Pont Home Assistant ↔ Moli : premier lot de migration</h1>
+<blockquote>
+<p>Spécification de cible ; l’existence de ce contrat ne prouve pas son intégration.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Demande déléguée le28octobre2026 : créer les briques permettant de migrer
+progressivement les appareils puis les automatismes, tout en conservant
+l’accès depuis HA. Ce premier jalon conserve les automatismes dans HA et
+réalise leur chemin de commande vers un volet natif Moli.</p>
+<h2 id="architecture-retenue">Architecture retenue</h2>
+<p>MQTT relie le compagnon HA à une brique Rust <code>moli-home-assistant</code>.
+Le compagnon importe les descriptions et états HA vers Moli, et expose dans
+HA les volets natifs sélectionnés dans Moli. Les ordres entrants sont des
+requêtes de service externes : <code>Origin::Api</code>, jamais <code>Ui</code>, <code>System</code> ou
+<code>Automation</code> sur la seule foi d’un champ du message.</p>
+<p>Le pilote Overkiz existant reste l’unique effecteur TaHoma côté Moli. Le pont
+ne réimplémente pas son API et ne l’appelle pas hors du Hub. La garde, le
+journal, l’échéance et le permis vivant du Hub s’appliquent jusqu’à la remise
+HTTP de l’ordre, après les attentes de connexion et d’authentification.</p>
+<p>Un registre <code>moli-migration</code> conserve les correspondances, révisions,
+générations, empreintes de plan et preuves de bascule. La politique d’écriture
+est appliquée dans le Hub à tous les chemins natifs, pas seulement au MQTT.
+Une ancienne génération ne retrouve jamais son autorité après un aller-retour
+HA→Moli→HA→Moli. Les écritures se ferment au redémarrage ou en cas de stockage
+incertain, jusqu’à réconciliation explicite.</p>
+<h2 id="périmètre-du-premier-lot">Périmètre du premier lot</h2>
+<ul>
+<li>Inventaire versionné : installation, identifiants de registre stables,
+appareil, canaux, unités, types et capacités. Température et humidité
+restent deux valeurs indépendantes, même dans un seul appareil.</li>
+<li>Commandes de volets : ouvrir, fermer, arrêter ; favori séparé si déclaré.
+Le RTS sans retour ne fabrique ni position ni état ouvert/fermé.</li>
+<li>Bascule durable à phases : préparer, constater la neutralisation de
+l’ancien écrivain, accorder le nouveau propriétaire, vérifier ; retour
+inverse selon les mêmes règles. L’absence de connexion n’est pas une
+preuve de neutralisation.</li>
+<li>Les champs de provenance des automatismes sont préparés dans le registre,
+mais aucun graphe n’est activé par cette brique. Les automatismes demeurent
+dans HA pour la première qualification.</li>
+</ul>
+<p>Le changement réel de propriétaire exige une preuve du compagnon concernant
+le périmètre complet de l’ancien écrivain. Désactiver un seul miroir Moli
+ne coupe pas l’intégration HA qui connaît encore la box. Une preuve absente
+ou incomplète bloque la bascule ; aucun booléen fourni par l’interface ne la
+remplace. L’adaptateur de neutralisation physique doit être qualifié avant
+d’être utilisé sur une installation réelle.</p>
+<h2 id="contrat-mqtt-v1">Contrat MQTT v1</h2>
+<p>Un préfixe configuré par instance et une installation HA explicite séparent
+les maisons. Les topics utilisent des identifiants stables, les noms restent
+dans les descriptions. Exemples de suffixes :</p>
+<table>
+<thead>
+<tr>
+<th>Suffixe</th>
+<th>Producteur</th>
+<th>Contenu</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ha/inventory</code></td>
+<td>HA</td>
+<td>Catalogue retained versionné et borné</td>
+</tr>
+<tr>
+<td><code>ha/state/&lt;appareil&gt;/&lt;canal&gt;</code></td>
+<td>HA</td>
+<td>Valeur différentielle et disponibilité</td>
+</tr>
+<tr>
+<td><code>ha/availability</code></td>
+<td>HA</td>
+<td>Session courante et disponibilité</td>
+</tr>
+<tr>
+<td><code>ha/command</code></td>
+<td>Moli</td>
+<td>Action typée sur un volet encore détenu par HA</td>
+</tr>
+<tr>
+<td><code>ha/result/&lt;requête&gt;</code></td>
+<td>HA</td>
+<td>Résultat de cette action, sans texte sensible</td>
+</tr>
+<tr>
+<td><code>moli/exports</code></td>
+<td>Moli</td>
+<td>Volets natifs exportés et capacités</td>
+</tr>
+<tr>
+<td><code>moli/state/&lt;correspondance&gt;</code></td>
+<td>Moli</td>
+<td>État connu, qualité et disponibilité</td>
+</tr>
+<tr>
+<td><code>moli/availability</code></td>
+<td>Moli</td>
+<td>Session courante et disponibilité</td>
+</tr>
+<tr>
+<td><code>moli/command</code></td>
+<td>HA</td>
+<td>Action sur un volet désormais détenu par Moli</td>
+</tr>
+<tr>
+<td><code>moli/result/&lt;requête&gt;</code></td>
+<td>Moli</td>
+<td>Accepté, validation requise, refusé ou incertain</td>
+</tr>
+<tr>
+<td><code>moli/migration/request</code></td>
+<td>Moli</td>
+<td>Phase et défi exact du plan approuvé</td>
+</tr>
+<tr>
+<td><code>ha/migration/proof</code></td>
+<td>HA</td>
+<td>Preuve observée et liée au défi</td>
+</tr>
+</tbody>
+</table>
+<p>Commandes QoS0 non retained, session du destinataire, requête unique,
+révision et génération attendues, échéance absolue de5s maximum. Rejeter
+commandes retained, sessions anciennes, doublons, révisions périmées et
+actions absentes du catalogue. Aucune file d’actions hors ligne ni rejeu
+après reconnexion. Une réponse réseau ne prouve pas une position physique.</p>
+<p>Descriptions ≤1Mio,1024appareils et4096canaux au total ; commandes ≤1Kio ;
+textes d’état ≤4096octets UTF-8 ;16commandes en attente et256reçus par session,
+sans éviction qui permettrait une réexécution. Les tables enum et leurs
+libellés appartiennent aux descriptions ; les états transportent leur code.</p>
+<p>Les deux comptes MQTT doivent avoir des ACL distinctes pour les topics de
+leur producteur. Les origines de payload ne sont jamais une autorité. Les
+secrets de Moli restent dans son coffre, ceux de HA dans son intégration MQTT.</p>
+<h2 id="qualification">Qualification</h2>
+<p>Tests synthétiques des générations, de la garde, des échéances après attente
+réseau, du stockage avant/après renommage, de la réconciliation, des deux
+directions MQTT et des volets RTS. La migration des automatismes et les
+adaptateurs de bascule réels constituent des jalons suivants, avec preuve
+distincte d’absence de double exécution.</p>
+<p>Une qualification physique ultérieure utilisera une cible neutre, un humain
+présent et un état initial rétabli, conformément à <code>AGENTS.md</code>. Aucun appareil
+ni HA réel n’est modifié pour développer ce premier lot.</p>
+<p>Sources de contrat consultées le28octobre2026 :
+<a href="https://contributors.home-assistant.io/core/internals/websocket-api/">API WebSocket HA</a>,
+<a href="https://contributors.home-assistant.io/core/entities/cover/">entités cover</a>,
+<a href="https://github.com/home-assistant/core/blob/dev/homeassistant/components/mqtt/client.py">client MQTT HA</a>.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="contrat-pont-ha.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

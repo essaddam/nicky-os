@@ -1,0 +1,326 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/automatismes-primitives.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="automatismes-primitives.md">Code brut</a></p><h1>docs/components/automatismes-primitives.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>e39a9966704adfaf7daff6f06c0f9db089b1b09f71445c1fd513b0967181fc82</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Automatismes : cadrage des primitives et des calculs</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Statut : proposition à relire avant implémentation. Le présent lot livre l&#x27;audit et le</span>
+<span id="L4" class="line"><a href="#L4">4</a> découpage ; aucune primitive ci-dessous n&#x27;est ajoutée par ce document. Les sous-tickets</span>
+<span id="L5" class="line"><a href="#L5">5</a> du backlog portent chacun une tranche complète, vérifiable sans appareil physique.</span>
+<span id="L6" class="line"><a href="#L6">6</a> Sa publication ne modifie implicitement aucune règle de validation ou d&#x27;exécution.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> ## Objectif et périmètre</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> Représenter les usages utiles de HA en aides, scènes, graphes ou points calculés</span>
+<span id="L11" class="line"><a href="#L11">11</a> déterministes. Chaque résultat d&#x27;agent ou d&#x27;import reste un brouillon désactivé jusqu&#x27;à</span>
+<span id="L12" class="line"><a href="#L12">12</a> validation humaine de sa version exacte. HA garde la commande de chaque usage tant que</span>
+<span id="L13" class="line"><a href="#L13">13</a> sa relève n&#x27;est pas qualifiée et validée ; deux moteurs ne possèdent jamais simultanément</span>
+<span id="L14" class="line"><a href="#L14">14</a> le même usage.</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> Cette extension ne dépend pas du remplacement du stockage d&#x27;historique. Elle ne porte</span>
+<span id="L17" class="line"><a href="#L17">17</a> ni migration Recorder, ni services tiers, alarme, shell arbitraire ou orchestration</span>
+<span id="L18" class="line"><a href="#L18">18</a> externe. La capture privée reste en lecture seule ; sources, noms, identifiants et</span>
+<span id="L19" class="line"><a href="#L19">19</a> correspondances de reprise ne vont jamais dans le dépôt public.</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> ## État vérifié dans le code</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> | Composant | Existant | Limite pour cette extension |</span>
+<span id="L24" class="line"><a href="#L24">24</a> |---|---|---|</span>
+<span id="L25" class="line"><a href="#L25">25</a> | `moli-helpers` | `HelperKind::{Select, Switch, Number, Text}`, un point inscriptible par aide | Pas de minuteur, incrément atomique, date/heure, bouton ou planning |</span>
+<span id="L26" class="line"><a href="#L26">26</a> | Cache du hub | Derniers échantillons avec leur horodatage ; sauvegarde périodique et à l&#x27;arrêt | Ce cache ne garantit pas la durabilité de chaque commande acquittée ; un JSON invalide est remplacé par `{}` si la réparation réussit ; une erreur d’accès ou de réparation empêche le démarrage |</span>
+<span id="L27" class="line"><a href="#L27">27</a> | Bus | `DriverCtx::pulse_state` diffuse aussi deux valeurs égales | `engine::on_state` ignore les valeurs identiques ; un bouton ne peut pas se limiter à cette méthode |</span>
+<span id="L28" class="line"><a href="#L28">28</a> | Graphes | États, seuils, horaires, attentes, notifications ; modes `restart`, `single`, `queued` | Pas de scène ni de déclencheur d&#x27;occurrence ; attentes et files en mémoire |</span>
+<span id="L29" class="line"><a href="#L29">29</a> | Horloge du moteur | Minute courante marquée au démarrage pour éviter un second déclenchement | Ce mécanisme n&#x27;est pas une reprise persistante des minuteurs et ne rattrape pas les horaires manqués |</span>
+<span id="L30" class="line"><a href="#L30">30</a> | `moli-energy` | Suivi de compteur avec reset, intégration de puissance, prix par période et profils lumineux | Pas un moteur générique de points calculés ou de compteurs à cycles ; la couverture des modèles doit être vérifiée |</span>
+<span id="L31" class="line"><a href="#L31">31</a> | Import HA | Traduction en brouillons, empreinte humaine, provenance dans une note | Pas de correspondance privée structurée durable ni de preuve automatique d&#x27;équivalence |</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> Points de lecture : `crates/moli-helpers/src/lib.rs`, `moli-runtime/src/{driver,hub,state_cache}.rs`,</span>
+<span id="L34" class="line"><a href="#L34">34</a> `moli-automation/src/{engine,model,run,store}.rs` et `moli-energy/src/{config,meter,estimate}.rs`</span>
+<span id="L35" class="line"><a href="#L35">35</a> (tous sous `crates/`).</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> ## Contrats communs proposés</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> ### Définition, validation et commande</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> - Garder les configurations des quatre aides existantes compatibles. Ajouter des types</span>
+<span id="L42" class="line"><a href="#L42">42</a>   explicites plutôt que déguiser un événement en texte ou un incrément en affectation.</span>
+<span id="L43" class="line"><a href="#L43">43</a> - Séparer définition, version validée et état d&#x27;exécution. Le contrat proposé pour les</span>
+<span id="L44" class="line"><a href="#L44">44</a>   dépendances exécutables est décrit ci-dessous ; il ne découle pas du modèle actuel.</span>
+<span id="L45" class="line"><a href="#L45">45</a> - Aucun LLM dans le chemin d&#x27;exécution des aides, scènes, calculs et usages repris.</span>
+<span id="L46" class="line"><a href="#L46">46</a>   La création, la traduction et l&#x27;explication par l&#x27;IA restent hors de cette exécution.</span>
+<span id="L47" class="line"><a href="#L47">47</a> - Toute commande passe par le hub, sa garde, ses échéances et son journal ; aucune</span>
+<span id="L48" class="line"><a href="#L48">48</a>   nouvelle route ne permet à un appelant de choisir `Origin::Automation` ou `System`.</span>
+<span id="L49" class="line"><a href="#L49">49</a>   L&#x27;origine et l&#x27;acteur suivent les commandes dérivées. Une cible retenue par la garde</span>
+<span id="L50" class="line"><a href="#L50">50</a>   reste en attente, jamais présentée comme appliquée.</span>
+<span id="L51" class="line"><a href="#L51">51</a> - Distinguer commande acceptée, état confirmé et résultat partiel. Les scènes et</span>
+<span id="L52" class="line"><a href="#L52">52</a>   occurrences portent un identifiant de corrélation ; les mutations et leurs échecs</span>
+<span id="L53" class="line"><a href="#L53">53</a>   ont une trace exploitable au journal. Les changements de définition sont aussi tracés.</span>
+<span id="L54" class="line"><a href="#L54">54</a> - Exposer les opérations par REST, MCP et CLI avec les mêmes règles. Documenter leurs</span>
+<span id="L55" class="line"><a href="#L55">55</a>   schémas, erreurs et limites dans la documentation d&#x27;API. Toute interface ajoutée</span>
+<span id="L56" class="line"><a href="#L56">56</a>   affiche brouillon, validation et erreurs ; chaque texte visible existe en français</span>
+<span id="L57" class="line"><a href="#L57">57</a>   et en anglais dès son écriture.</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> ### Versions des dépendances : proposition à arbitrer</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> Aujourd&#x27;hui, `Automation::fingerprint` couvre le mode, les nœuds et les liens du graphe,</span>
+<span id="L62" class="line"><a href="#L62">62</a> et `Version` ne conserve que mode et graphe. Les étapes nomment leurs références par</span>
+<span id="L63" class="line"><a href="#L63">63</a> identifiant : l&#x27;empreinte couvre donc déjà ces identités. Il n&#x27;existe pas de registre</span>
+<span id="L64" class="line"><a href="#L64">64</a> de versions validées de dépendances exécutables. Le contrat ci-dessous étend les validations</span>
+<span id="L65" class="line"><a href="#L65">65</a> actuelles : il est validé à la revue du premier lot qui l&#x27;implémente (relecteur du lot et</span>
+<span id="L66" class="line"><a href="#L66">66</a> architecte) ; seul un conflit avec la garde actuelle remonte au propriétaire. La publication</span>
+<span id="L67" class="line"><a href="#L67">67</a> de ce document n&#x27;assouplit aucune vérification existante. Cet arbitrage concerne ce contrat</span>
+<span id="L68" class="line"><a href="#L68">68</a> seulement et ne réduit aucun autre arbitrage réservé au propriétaire.</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> - Chaque planning, scène ou calcul possède un brouillon et une version validée courante.</span>
+<span id="L71" class="line"><a href="#L71">71</a>   Un graphe validé utilise cette version validée courante, jamais le brouillon.</span>
+<span id="L72" class="line"><a href="#L72">72</a> - Les nouvelles dépendances sont aussi référencées par identifiant stable dans les</span>
+<span id="L73" class="line"><a href="#L73">73</a>   étapes. L&#x27;empreinte couvre ainsi structure, mode et identités, sans figer les versions</span>
+<span id="L74" class="line"><a href="#L74">74</a>   de ces dépendances. Leur résolution à la version validée courante et la propagation</span>
+<span id="L75" class="line"><a href="#L75">75</a>   de leurs mises à jour validées doivent être définies et testées.</span>
+<span id="L76" class="line"><a href="#L76">76</a> - Une modification par agent reste un brouillon sans effet sur la version courante et</span>
+<span id="L77" class="line"><a href="#L77">77</a>   sur les graphes qui l&#x27;utilisent. Elle ne remplace ni ne valide cette version.</span>
+<span id="L78" class="line"><a href="#L78">78</a> - Une édition humaine destinée à remplacer la version courante est explicitement</span>
+<span id="L79" class="line"><a href="#L79">79</a>   autorisée et validée, avec les graphes concernés montrés avant confirmation et la</span>
+<span id="L80" class="line"><a href="#L80">80</a>   version attendue vérifiée pour éviter une validation périmée. Son effet est journalisé.</span>
+<span id="L81" class="line"><a href="#L81">81</a> - « Humaine » signifie autorisée par les mécanismes existants de garde, de session et</span>
+<span id="L82" class="line"><a href="#L82">82</a>   de validation. Un appel UI quelconque ne prouve pas cette autorisation ; le PIN reste</span>
+<span id="L83" class="line"><a href="#L83">83</a>   exigé partout où les règles actuelles le demandent. Aucun nouveau chemin de confiance.</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> Le premier lot qui introduit une dépendance exécutable référencée par un graphe</span>
+<span id="L86" class="line"><a href="#L86">86</a> (`AUTO-H5`, `AUTO-S1` ou `AUTO-K1`, selon l&#x27;ordre de passage) réalise ce mécanisme commun ;</span>
+<span id="L87" class="line"><a href="#L87">87</a> les suivants le réutilisent. Les valeurs des aides actuelles restent de l&#x27;état, sans</span>
+<span id="L88" class="line"><a href="#L88">88</a> version : ce contrat n&#x27;impose pas une validation de définition à chaque changement de valeur.</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> ### Persistance et temps</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> - Une mutation annoncée durable n&#x27;est acquittée qu&#x27;après écriture de son état métier.</span>
+<span id="L93" class="line"><a href="#L93">93</a>   Le cache périodique du hub ne constitue pas cet acquittement. Une erreur de stockage</span>
+<span id="L94" class="line"><a href="#L94">94</a>   doit être visible et ne doit pas créer un succès ni une réinitialisation silencieuse.</span>
+<span id="L95" class="line"><a href="#L95">95</a> - Contrat commun : un fichier d&#x27;état métier par brique, versionné et borné, avec un seul</span>
+<span id="L96" class="line"><a href="#L96">96</a>   rédacteur. Écrire l&#x27;état entier dans un fichier temporaire, le synchroniser (`fsync`),</span>
+<span id="L97" class="line"><a href="#L97">97</a>   puis le renommer atomiquement et synchroniser le répertoire avant acquittement. Fournir</span>
+<span id="L98" class="line"><a href="#L98">98</a>   une restauration validée et des tests de coupure avant/après écriture et renommage.</span>
+<span id="L99" class="line"><a href="#L99">99</a>   Aucun lot ne choisit une nouvelle base SQLite ; aucune dépendance à `moli.db` ni à la</span>
+<span id="L100" class="line"><a href="#L100">100</a>   migration historique. Ce contrat ne redéfinit pas la cible de stockage de D13.</span>
+<span id="L101" class="line"><a href="#L101">101</a> - En exécution, les durées utilisent une horloge monotone ; une échéance persistée est</span>
+<span id="L102" class="line"><a href="#L102">102</a>   un instant absolu. Tester le calcul du restant après redémarrage, les sauts d&#x27;horloge</span>
+<span id="L103" class="line"><a href="#L103">103</a>   et les dépassements arithmétiques. Les calendriers utilisent le fuseau configuré.</span>
+<span id="L104" class="line"><a href="#L104">104</a> - Chaque occurrence durable a une identité stable et une politique de consommation</span>
+<span id="L105" class="line"><a href="#L105">105</a>   persistée. Rejouer un événement du bus ou restaurer l&#x27;état ne doit pas déclencher</span>
+<span id="L106" class="line"><a href="#L106">106</a>   deux fois un usage. Une interruption entre effet physique et confirmation reste</span>
+<span id="L107" class="line"><a href="#L107">107</a>   ambiguë : la signaler, sans promettre une transaction entre appareils ni rejouer</span>
+<span id="L108" class="line"><a href="#L108">108</a>   aveuglément une commande.</span>
+<span id="L109" class="line"><a href="#L109">109</a> - Une perte du bus peut se réparer par relecture pour un **état** ; elle ne reconstitue</span>
+<span id="L110" class="line"><a href="#L110">110</a>   pas des **occurrences**. Boutons et expirations doivent définir la livraison, le</span>
+<span id="L111" class="line"><a href="#L111">111</a>   rattrapage et la déduplication côté moteur, avec tests de retard du consommateur.</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a> ### Bornes et coût</span>
+<span id="L114" class="line"><a href="#L114">114</a> </span>
+<span id="L115" class="line"><a href="#L115">115</a> Chaque lot fixe et teste ses plafonds avant livraison : nombre de définitions, sources,</span>
+<span id="L116" class="line"><a href="#L116">116</a> créneaux ou cibles, taille d&#x27;état, plage de durée, concurrence et file. Aucune allocation</span>
+<span id="L117" class="line"><a href="#L117">117</a> ou tâche par entrée non bornée. Réutiliser les limites des graphes lorsqu&#x27;elles</span>
+<span id="L118" class="line"><a href="#L118">118</a> s&#x27;appliquent ; les nouvelles limites doivent être documentées dans l&#x27;API.</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> Les calculs ont un index de dépendances, un ordre stable, une détection de cycles et</span>
+<span id="L121" class="line"><a href="#L121">121</a> un budget de propagation. Aucun balayage global à chaque événement ; aucun travail</span>
+<span id="L122" class="line"><a href="#L122">122</a> si la brique n&#x27;est pas configurée. Mesurer les chemins actifs contre</span>
+<span id="L123" class="line"><a href="#L123">123</a> [PERFORMANCE.md](../PERFORMANCE.md), sur sources simulées.</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> ## Lots verticaux</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> Tous les codes de ce chantier portent le préfixe `AUTO-`, y compris dans les</span>
+<span id="L128" class="line"><a href="#L128">128</a> références entre tickets. `AUTO-H1` désigne le minuteur ; il est distinct du jalon</span>
+<span id="L129" class="line"><a href="#L129">129</a> humain `H1` d’installation et de qualification. Les calculs utilisent `AUTO-K1` à</span>
+<span id="L130" class="line"><a href="#L130">130</a> `AUTO-K4` et la reprise `AUTO-M1` à `AUTO-M2`, sans réutiliser les codes du stockage.</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> Chaque lot inclut modèle, validation, exécution, persistance nécessaire, surfaces de</span>
+<span id="L133" class="line"><a href="#L133">133</a> configuration/lecture/commande, documentation, traductions et tests. Les estimations</span>
+<span id="L134" class="line"><a href="#L134">134</a> ci-dessous sont des jours de développement, hors qualification physique et revue.</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> | Lot | Livrable | Effort | Prérequis |</span>
+<span id="L137" class="line"><a href="#L137">137</a> |---|---|---|---|</span>
+<span id="L138" class="line"><a href="#L138">138</a> | AUTO-H1 | Minuteur durable : démarrer, annuler, restant, expiration et reprise | 3–5 j | Aucun |</span>
+<span id="L139" class="line"><a href="#L139">139</a> | AUTO-H2 | Compteur : incrément atomique et remise à zéro durables | 1–3 j | Aucun |</span>
+<span id="L140" class="line"><a href="#L140">140</a> | AUTO-H3 | Aides date, heure et date-heure validées | 1–2 j | Aucun |</span>
+<span id="L141" class="line"><a href="#L141">141</a> | AUTO-H4 | Bouton : occurrence distincte par appui et déclencheur de graphe | 2–3 j | Aucun |</span>
+<span id="L142" class="line"><a href="#L142">142</a> | AUTO-H5 | Planning hebdomadaire éditable, versionné et validé | 2–4 j | Aucun |</span>
+<span id="L143" class="line"><a href="#L143">143</a> | AUTO-S1 | Scène d&#x27;état voulu, confirmation et concurrence bornée | 3–5 j | Aucun |</span>
+<span id="L144" class="line"><a href="#L144">144</a> | AUTO-K1 | Points calculés : min, max, moyenne avec fraîcheur | 2–4 j | Aucun |</span>
+<span id="L145" class="line"><a href="#L145">145</a> | AUTO-K2 | Compteur périodique : cycle, reset, correction et tarif | 3–5 j | AUTO-K1 |</span>
+<span id="L146" class="line"><a href="#L146">146</a> | AUTO-K3 | Temps passé dans un état avec couverture connue | 2–4 j | AUTO-K1 |</span>
+<span id="L147" class="line"><a href="#L147">147</a> | AUTO-K4 | Estimation par profils des seuls modèles requis | 2–5 j | Aucun |</span>
+<span id="L148" class="line"><a href="#L148">148</a> | AUTO-M1 | Gabarits utiles traduits en calculs ou graphes, brouillons | 2–5 j | AUTO-H1–AUTO-H5, AUTO-K1–AUTO-K4 |</span>
+<span id="L149" class="line"><a href="#L149">149</a> | AUTO-M2 | Scripts utiles traduits en graphes, brouillons | 2–3 j | AUTO-H1–AUTO-H5, AUTO-S1, AUTO-M1 |</span>
+<span id="L150" class="line"><a href="#L150">150</a> </span>
+<span id="L151" class="line"><a href="#L151">151</a> Les prérequis de reprise sont conservateurs : ils évitent de lancer une conversion</span>
+<span id="L152" class="line"><a href="#L152">152</a> avant que ses primitives existent. Ils pourront être réduits, preuves à l&#x27;appui, lors</span>
+<span id="L153" class="line"><a href="#L153">153</a> du tri privé des usages. Aucun lot n&#x27;attend le chantier de stockage historique.</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> ### AUTO-H1 — Minuteur</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> Définir les états inactif, actif, annulé et terminé, les commandes de démarrage et</span>
+<span id="L158" class="line"><a href="#L158">158</a> d&#x27;annulation, et le restant en secondes, borné à zéro. Redémarrer un minuteur remplace</span>
+<span id="L159" class="line"><a href="#L159">159</a> sa génération ; annuler invalide l&#x27;ancienne expiration. Restaurer une échéance passée</span>
+<span id="L160" class="line"><a href="#L160">160</a> termine une fois la génération, avec une occurrence identifiable, sans rafale de</span>
+<span id="L161" class="line"><a href="#L161">161</a> rattrapage. Le protocole de livraison durable au moteur doit être établi dans ce lot.</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a> Preuves : limites de durée, annulation à l&#x27;échéance, démarrages concurrents, coupure</span>
+<span id="L164" class="line"><a href="#L164">164</a> avant/après expiration et consommation, plusieurs redémarrages après échéance, échec</span>
+<span id="L165" class="line"><a href="#L165">165</a> d&#x27;écriture et retard du bus. Aucun graphe en brouillon ne reçoit un droit d&#x27;exécution.</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> ### AUTO-H2 — Compteur</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> Un incrément est une opération sérialisée par compteur, jamais une lecture puis une</span>
+<span id="L170" class="line"><a href="#L170">170</a> affectation côté client. Définir la valeur initiale, le pas entier, les bornes et le</span>
+<span id="L171" class="line"><a href="#L171">171</a> refus de dépassement ; la remise à zéro revient à la valeur initiale définie. Distinguer</span>
+<span id="L172" class="line"><a href="#L172">172</a> la répétition volontaire d&#x27;un incrément du rejeu d&#x27;une même requête identifiée.</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> Preuves : incréments simultanés sans perte, ordre incrément/reset, overflow, bornes,</span>
+<span id="L175" class="line"><a href="#L175">175</a> rejet sans mutation, état restauré, échec d&#x27;écriture et requête répétée après reconnexion.</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a> ### AUTO-H3 — Date et heure</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> Types explicites pour date seule, heure seule et date-heure. Valider calendrier et</span>
+<span id="L180" class="line"><a href="#L180">180</a> format ; refuser les dates impossibles. Définir comment une date-heure locale ambiguë</span>
+<span id="L181" class="line"><a href="#L181">181</a> ou inexistante est rejetée ou désambiguïsée, et restituer le fuseau. Une simple aide</span>
+<span id="L182" class="line"><a href="#L182">182</a> de saisie ne déclenche pas à elle seule un automatisme.</span>
+<span id="L183" class="line"><a href="#L183">183</a> </span>
+<span id="L184" class="line"><a href="#L184">184</a> Preuves : année bissextile, changement de jour, heure d&#x27;été/hiver, sérialisation et</span>
+<span id="L185" class="line"><a href="#L185">185</a> restauration, configuration antérieure toujours lisible, erreurs localisées.</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a> Le [contrat détaillé proposé](dates-heures.md) précise les formats, la distinction</span>
+<span id="L188" class="line"><a href="#L188">188</a> civil/instant, le refus des ambiguïtés et la durabilité. L&#x27;implémentation candidate</span>
+<span id="L189" class="line"><a href="#L189">189</a> reste soumise à la revue AUTO-H3 ; sa présence sur une branche ne vaut pas activation.</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> ### AUTO-H4 — Bouton</span>
+<span id="L192" class="line"><a href="#L192">192</a> </span>
+<span id="L193" class="line"><a href="#L193">193</a> Chaque commande d&#x27;appui produit une occurrence distincte, y compris deux appuis de</span>
+<span id="L194" class="line"><a href="#L194">194</a> même contenu dans la même milliseconde. Fournir un déclencheur d&#x27;occurrence qui ne</span>
+<span id="L195" class="line"><a href="#L195">195</a> repasse pas par la déduplication des états ; l&#x27;initialisation d&#x27;un pilote ou la</span>
+<span id="L196" class="line"><a href="#L196">196</a> restauration de son dernier état n&#x27;est jamais un appui. Définir explicitement la</span>
+<span id="L197" class="line"><a href="#L197">197</a> politique de coupure, de livraison et de déduplication d&#x27;une requête rejouée.</span>
+<span id="L198" class="line"><a href="#L198">198</a> </span>
+<span id="L199" class="line"><a href="#L199">199</a> Preuves : deux appuis identiques déclenchent deux fois un graphe validé, aucun au</span>
+<span id="L200" class="line"><a href="#L200">200</a> redémarrage, aucun en brouillon, garde respectée, perte du bus traitée sans inventer</span>
+<span id="L201" class="line"><a href="#L201">201</a> une occurrence et compteur de séquence sans collision.</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a> ### AUTO-H5 — Planning</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a> Créneaux hebdomadaires dans le fuseau de configuration ; jours 1 à 7 et intervalles</span>
+<span id="L206" class="line"><a href="#L206">206</a> semi-ouverts `[début, fin)`. Découper explicitement un créneau traversant minuit ;</span>
+<span id="L207" class="line"><a href="#L207">207</a> refuser les chevauchements. Édition avec contrôle de version : une écriture périmée</span>
+<span id="L208" class="line"><a href="#L208">208</a> renvoie un conflit. Une modification par agent reste un brouillon et n&#x27;affecte pas</span>
+<span id="L209" class="line"><a href="#L209">209</a> la version validée courante utilisée par les graphes. Une édition humaine de cette</span>
+<span id="L210" class="line"><a href="#L210">210</a> version suit le contrat proposé des dépendances, avec autorisation, validation et</span>
+<span id="L211" class="line"><a href="#L211">211</a> présentation des graphes concernés.</span>
+<span id="L212" class="line"><a href="#L212">212</a> </span>
+<span id="L213" class="line"><a href="#L213">213</a> Preuves : dimanche/lundi, minuit, limites et chevauchements, heure sautée/doublée,</span>
+<span id="L214" class="line"><a href="#L214">214</a> édition concurrente, restauration de la bonne version et transition sans doublon.</span>
+<span id="L215" class="line"><a href="#L215">215</a> Prouver aussi qu&#x27;un brouillon d&#x27;agent n&#x27;affecte aucun graphe actif et qu&#x27;un simple appel</span>
+<span id="L216" class="line"><a href="#L216">216</a> UI ne peut remplacer une validation humaine requise.</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> ### AUTO-S1 — Scène</span>
+<span id="L219" class="line"><a href="#L219">219</a> </span>
+<span id="L220" class="line"><a href="#L220">220</a> La scène décrit des valeurs cibles typées, pas des bascules. Prévalider toutes les</span>
+<span id="L221" class="line"><a href="#L221">221</a> cibles, refuser les doublons contradictoires et montrer la portée réelle à l&#x27;humain.</span>
+<span id="L222" class="line"><a href="#L222">222</a> Exécuter avec une concurrence plafonnée et des échéances, en conservant l&#x27;ordre pour</span>
+<span id="L223" class="line"><a href="#L223">223</a> des commandes visant le même appareil. Rendre par cible : retenue, confirmée, échouée</span>
+<span id="L224" class="line"><a href="#L224">224</a> ou confirmation expirée. Un acquittement de pilote ne prouve pas toujours l&#x27;état voulu.</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a> Preuves : cible déjà conforme, cible absente ou hors ligne, garde sur un membre,</span>
+<span id="L227" class="line"><a href="#L227">227</a> confirmation ancienne, commande concurrente extérieure, annulation, panne partielle</span>
+<span id="L228" class="line"><a href="#L228">228</a> et reprise sans rejouer une commande physique. Pas de rollback physique automatique.</span>
+<span id="L229" class="line"><a href="#L229">229</a> </span>
+<span id="L230" class="line"><a href="#L230">230</a> ### AUTO-K1 — Min, max et moyenne</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> Créer une définition déclarative bornée avec sources numériques compatibles, unité,</span>
+<span id="L233" class="line"><a href="#L233">233</a> durée de fraîcheur et publication en lecture seule. Exclure absences, valeurs nulles,</span>
+<span id="L234" class="line"><a href="#L234">234</a> non finies, périmées et sources hors ligne ; une liste vide produit indisponible,</span>
+<span id="L235" class="line"><a href="#L235">235</a> jamais zéro. Une expiration de fraîcheur recalcule même sans nouvel événement.</span>
+<span id="L236" class="line"><a href="#L236">236</a> Garder l&#x27;horodatage des données sources lors d&#x27;une restauration.</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a> Preuves : moyenne sur les seules sources valides, unité incompatible, échéance exacte</span>
+<span id="L239" class="line"><a href="#L239">239</a> de fraîcheur, disparition/retour d&#x27;une source, cycle de dépendances, propagation</span>
+<span id="L240" class="line"><a href="#L240">240</a> déterministe et limites de coût. Ce lot fournit le socle de publication utilisé par AUTO-K2/AUTO-K3.</span>
+<span id="L241" class="line"><a href="#L241">241</a> </span>
+<span id="L242" class="line"><a href="#L242">242</a> ### AUTO-K2 — Compteurs périodiques</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a> Définir les cycles calendaires, leur fuseau et les frontières, la source cumulative</span>
+<span id="L245" class="line"><a href="#L245">245</a> ou delta, les resets de source, les corrections signées explicites et la ventilation</span>
+<span id="L246" class="line"><a href="#L246">246</a> par tarif. Réutiliser le suivi de compteur énergétique là où son contrat convient ;</span>
+<span id="L247" class="line"><a href="#L247">247</a> ne pas confondre une correction avec une consommation nouvelle ou un reset.</span>
+<span id="L248" class="line"><a href="#L248">248</a> Conserver la dernière lecture consommée, le cycle, le tarif et les corrections durables.</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> Preuves : changement de cycle et tarif, baisse de source, lecture dupliquée ou en</span>
+<span id="L251" class="line"><a href="#L251">251</a> retard, correction, trou de disponibilité, jours de 23/25 heures, redémarrages autour</span>
+<span id="L252" class="line"><a href="#L252">252</a> de la frontière et absence de double comptage. Pas d&#x27;import de l&#x27;historique dans ce lot.</span>
+<span id="L253" class="line"><a href="#L253">253</a> </span>
+<span id="L254" class="line"><a href="#L254">254</a> ### AUTO-K3 — Temps dans un état</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> Accumuler sur des intervalles connus et bornés, avec instant d&#x27;entrée, durée acquise</span>
+<span id="L257" class="line"><a href="#L257">257</a> et couverture. Un état absent, périmé ou hors ligne termine la couverture connue ;</span>
+<span id="L258" class="line"><a href="#L258">258</a> une période d&#x27;arrêt ne doit pas devenir du temps observé. Reconstituer la durée sans</span>
+<span id="L259" class="line"><a href="#L259">259</a> compter deux fois l&#x27;intervalle ouvert lors d&#x27;un redémarrage.</span>
+<span id="L260" class="line"><a href="#L260">260</a> </span>
+<span id="L261" class="line"><a href="#L261">261</a> Preuves : événements égaux ou désordonnés, changement à la frontière, panne et reprise,</span>
+<span id="L262" class="line"><a href="#L262">262</a> trou de télémétrie, horloge reculée et écriture échouée. La durée et les périodes</span>
+<span id="L263" class="line"><a href="#L263">263</a> inconnues restent distinguables pour l&#x27;utilisateur.</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> ### AUTO-K4 — Profils d&#x27;estimation</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a> Établir hors dépôt la correspondance des entités utiles et de leurs modèles ; seules</span>
+<span id="L268" class="line"><a href="#L268">268</a> les courbes ou règles publiques de modèles effectivement requis entrent au catalogue.</span>
+<span id="L269" class="line"><a href="#L269">269</a> Vérifier les profils déjà présents avant tout ajout. Conserver source publique,</span>
+<span id="L270" class="line"><a href="#L270">270</a> version et licence des données ; aucune récupération dynamique ni estimation LLM.</span>
+<span id="L271" class="line"><a href="#L271">271</a> Un modèle inconnu reste non couvert, sans profil voisin choisi implicitement.</span>
+<span id="L272" class="line"><a href="#L272">272</a> </span>
+<span id="L273" class="line"><a href="#L273">273</a> Preuves : veille, extinction, luminosité, mode blanc/couleur et entrée manquante ;</span>
+<span id="L274" class="line"><a href="#L274">274</a> une absence de télémétrie n&#x27;est pas à elle seule une mesure de zéro watt. Marquage</span>
+<span id="L275" class="line"><a href="#L275">275</a> explicite « estimation », unités correctes et absence d&#x27;addition aux totaux mesurés.</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> ### AUTO-M1 et AUTO-M2 — Reprise utile en brouillons</span>
+<span id="L278" class="line"><a href="#L278">278</a> </span>
+<span id="L279" class="line"><a href="#L279">279</a> Trier chaque source privée : utile et représentable, dépendance manquante, service</span>
+<span id="L280" class="line"><a href="#L280">280</a> externe à conserver ou décision humaine nécessaire. Le relevé exhaustif et la</span>
+<span id="L281" class="line"><a href="#L281">281</a> correspondance source/version/empreinte/cible restent dans un espace privé inscriptible</span>
+<span id="L282" class="line"><a href="#L282">282</a> distinct de la capture en lecture seule ; rien n&#x27;est écrit dans cette capture.</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a> Traduire les gabarits vers des expressions déclaratives bornées ou des graphes : pas</span>
+<span id="L285" class="line"><a href="#L285">285</a> d&#x27;interpréteur Jinja général, `eval`, shell ou appel distant arbitraire à l&#x27;exécution.</span>
+<span id="L286" class="line"><a href="#L286">286</a> Traduire les scripts en conservant ordre, attentes, annulations, conditions, modes</span>
+<span id="L287" class="line"><a href="#L287">287</a> et effets indirects. Une logique non représentable est signalée et reste chez HA.</span>
+<span id="L288" class="line"><a href="#L288">288</a> </span>
+<span id="L289" class="line"><a href="#L289">289</a> Preuves : fixtures synthétiques publiques, comparaison privée sur entrées identiques,</span>
+<span id="L290" class="line"><a href="#L290">290</a> import répété sans doublon, graphe modifié redevenu brouillon, dépendance manquante</span>
+<span id="L291" class="line"><a href="#L291">291</a> visible. Aucun original privé ne devient fixture publique, même simplement renommé.</span>
+<span id="L292" class="line"><a href="#L292">292</a> La qualification réelle et la bascule ont lieu seulement après validation humaine :</span>
+<span id="L293" class="line"><a href="#L293">293</a> désactiver l&#x27;usage HA, vérifier son arrêt, puis autoriser sa version Moli. Le retour</span>
+<span id="L294" class="line"><a href="#L294">294</a> arrière éteint et annule Moli avant de réactiver HA. Conserver la preuve du propriétaire</span>
+<span id="L295" class="line"><a href="#L295">295</a> unique et du résultat, sans inclure de données privées dans le dépôt.</span>
+<span id="L296" class="line"><a href="#L296">296</a> Toute qualification physique se fait sur une cible neutre, avec un humain présent,</span>
+<span id="L297" class="line"><a href="#L297">297</a> jamais dans une pièce protégée, et remet la cible dans son état initial.</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a> ## Validation d&#x27;une livraison</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> Chaque sous-ticket doit établir ses tests de contrat avant son implémentation, puis</span>
+<span id="L302" class="line"><a href="#L302">302</a> livrer un commit relisible sur sa branche. Le garde-fou reste `sh scripts/check.sh`</span>
+<span id="L303" class="line"><a href="#L303">303</a> dans l&#x27;image de développement, sans modifier les sources pendant son exécution.</span>
+<span id="L304" class="line"><a href="#L304">304</a> Si l&#x27;interface change : `cd web &amp;&amp; npm ci &amp;&amp; npm run build`, puis</span>
+<span id="L305" class="line"><a href="#L305">305</a> `node scripts/i18n-check.mjs` à la racine. Un contrôle ciblé ne remplace pas le garde-fou.</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> La revue vérifie aussi les délais et les plafonds, la reprise après coupure, le retard</span>
+<span id="L308" class="line"><a href="#L308">308</a> du bus, l&#x27;usage exclusif des versions validées, la confidentialité et le budget de</span>
+<span id="L309" class="line"><a href="#L309">309</a> performance. Elle distingue livraison des primitives, conversion privée et autorisation</span>
+<span id="L310" class="line"><a href="#L310">310</a> d&#x27;exécuter : aucune de ces étapes ne vaut automatiquement pour les suivantes.</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> ## Livraison AUTO-H2</span>
+<span id="L313" class="line"><a href="#L313">313</a> </span>
+<span id="L314" class="line"><a href="#L314">314</a> Le contrat du [compteur durable](compteurs.md) décrit l&#x27;implémentation ajoutée :</span>
+<span id="L315" class="line"><a href="#L315">315</a> valeur entière en lecture seule, opérations `increment` et `reset` à null, propriétaire</span>
+<span id="L316" class="line"><a href="#L316">316</a> unique au hub, valeurs et reçus atomiques, garde/journal et interfaces communes.</span>
+<span id="L317" class="line"><a href="#L317">317</a> Les autres lots de ce cadrage restent des propositions tant que leur propre livraison</span>
+<span id="L318" class="line"><a href="#L318">318</a> n&#x27;est pas décrite. Ce lot n&#x27;introduit pas de registre de dépendances exécutables.</span>
+<span id="L319" class="line"><a href="#L319">319</a> </span>
+<span id="L320" class="line"><a href="#L320">320</a> ## Livraison AUTO-H1</span>
+<span id="L321" class="line"><a href="#L321">321</a> </span>
+<span id="L322" class="line"><a href="#L322">322</a> Le contrat des [minuteurs](minuteurs.md) décrit commandes entières, restant monotone,</span>
+<span id="L323" class="line"><a href="#L323">323</a> échéance UTC, générations, reçus atomiques et expiration récupérable. Les lignées</span>
+<span id="L324" class="line"><a href="#L324">324</a> figées au démarrage protègent contre une nouvelle validation après crash. Le moteur</span>
+<span id="L325" class="line"><a href="#L325">325</a> persiste les consommations sans cible avant acquittement. Aucun LLM, nouveau chemin</span>
+<span id="L326" class="line"><a href="#L326">326</a> de confiance ou changement de la sémantique live-only AUTO-H4.</span></pre></body></html>

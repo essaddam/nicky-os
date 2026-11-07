@@ -1,0 +1,176 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/dates-heures.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="dates-heures.md">Code brut</a></p><h1>docs/components/dates-heures.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>ee6b7ab0bfe38b00572dffcb69f01959c7f32addf9b64f0757906c36d2a735c1</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Aides date et heure (AUTO-H3) — contrat proposé</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Statut : contrat de l&#x27;implémentation proposée à la revue AUTO-H3.</span>
+<span id="L4" class="line"><a href="#L4">4</a> Socle proposé : AUTO-H2 approuvé (`18cff345`). Le minuteur AUTO-H1 n&#x27;est pas un</span>
+<span id="L5" class="line"><a href="#L5">5</a> prérequis. La branche reste soumise à sa revue ; aucune activation ou installation réelle n&#x27;est effectuée.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> ## Intention et périmètre</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> Ajouter trois aides saisissables : date civile, heure civile et date-heure dans</span>
+<span id="L10" class="line"><a href="#L10">10</a> un fuseau explicite. Les valeurs sont validées, durables avant confirmation et</span>
+<span id="L11" class="line"><a href="#L11">11</a> lisibles par les surfaces existantes. Une aide n&#x27;est pas une horloge : elle ne</span>
+<span id="L12" class="line"><a href="#L12">12</a> change pas avec le temps et ne crée aucun déclencheur à l&#x27;heure saisie.</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> Les quatre aides historiques, le bouton et le compteur gardent leur contrat.</span>
+<span id="L15" class="line"><a href="#L15">15</a> Les définitions restent déclaratives ; ce lot n&#x27;ajoute pas d&#x27;éditeur de</span>
+<span id="L16" class="line"><a href="#L16">16</a> définitions exécutables ni de mécanisme de versions de dépendances. Les valeurs</span>
+<span id="L17" class="line"><a href="#L17">17</a> restent de l&#x27;état ordinaire non versionné, soumis à la garde et au journal.</span>
+<span id="L18" class="line"><a href="#L18">18</a> Un graphe créé ou modifié par un agent reste un brouillon jusqu&#x27;à validation</span>
+<span id="L19" class="line"><a href="#L19">19</a> humaine. Aucun LLM dans le chemin de commande ou de validation temporelle.</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> ## Types et représentation</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> `HelperKind` date, time et datetime, avec un point `value` lisible</span>
+<span id="L24" class="line"><a href="#L24">24</a> et inscriptible. Le type de point `temporal` avec sa `spec` porte le format ; le format</span>
+<span id="L25" class="line"><a href="#L25">25</a> datetime porte aussi le nom du fuseau. Les valeurs du protocole restent des</span>
+<span id="L26" class="line"><a href="#L26">26</a> chaînes, sans imposer de nouvel objet à tous les transports.</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> | Aide | Valeur canonique | Signification |</span>
+<span id="L29" class="line"><a href="#L29">29</a> |---|---|---|</span>
+<span id="L30" class="line"><a href="#L30">30</a> | date | `YYYY-MM-DD` | Date civile, indépendante d&#x27;un fuseau |</span>
+<span id="L31" class="line"><a href="#L31">31</a> | time | `HH:MM:SS` | Heure civile, sans date ni instant implicite |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | datetime | `YYYY-MM-DDTHH:MM:SSZ` | Instant UTC, avec fuseau d&#x27;affichage et de saisie dans le type du point |</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> Années de 0001 à 9999, calendrier grégorien, heures 00 à 23, minutes et secondes</span>
+<span id="L35" class="line"><a href="#L35">35</a> 00 à 59. Refuser dates impossibles, espaces, dépassements, secondes intercalaires,</span>
+<span id="L36" class="line"><a href="#L36">36</a> fractions et valeur numérique/null. Ne pas corriger silencieusement une date ni</span>
+<span id="L37" class="line"><a href="#L37">37</a> transformer une heure seule en instant du jour courant.</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> Pour datetime, la configuration fournit obligatoirement `timezone` : nom IANA</span>
+<span id="L40" class="line"><a href="#L40">40</a> reconnu ou `UTC`. Date et time refusent ce champ, qui n&#x27;aurait pas de sens sans</span>
+<span id="L41" class="line"><a href="#L41">41</a> date complète pour résoudre un décalage saisonnier. La valeur `initial` est</span>
+<span id="L42" class="line"><a href="#L42">42</a> obligatoire pour ces trois nouvelles aides ; aucune lecture de l&#x27;heure courante</span>
+<span id="L43" class="line"><a href="#L43">43</a> ou valeur d&#x27;époque implicite à l&#x27;initialisation.</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> ## Saisie d&#x27;une date-heure</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> La représentation canonique de l&#x27;instant et le fuseau sont restitués ensemble</span>
+<span id="L48" class="line"><a href="#L48">48</a> par la valeur et sa description de point. Le fuseau de la machine cliente ou du</span>
+<span id="L49" class="line"><a href="#L49">49</a> serveur ne choisit jamais l&#x27;interprétation.</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> - Saisie locale sans décalage : `YYYY-MM-DDTHH:MM:SS`, interprétée dans le fuseau</span>
+<span id="L52" class="line"><a href="#L52">52</a>   configuré seulement si elle correspond à un instant unique.</span>
+<span id="L53" class="line"><a href="#L53">53</a> - Heure locale inexistante au passage à l&#x27;heure d&#x27;été : refus explicite, sans</span>
+<span id="L54" class="line"><a href="#L54">54</a>   décalage vers l&#x27;heure suivante.</span>
+<span id="L55" class="line"><a href="#L55">55</a> - Heure locale répétée au passage à l&#x27;heure d&#x27;hiver : refus sans décalage explicite.</span>
+<span id="L56" class="line"><a href="#L56">56</a>   La personne fournit `+HH:MM` ou `-HH:MM` pour choisir l&#x27;occurrence ; vérifier que</span>
+<span id="L57" class="line"><a href="#L57">57</a>   ce décalage appartient effectivement à cette date locale dans le fuseau.</span>
+<span id="L58" class="line"><a href="#L58">58</a> - Saisie terminée par `Z` : instant explicitement UTC, accepté indépendamment du</span>
+<span id="L59" class="line"><a href="#L59">59</a>   fuseau d&#x27;affichage. Cette forme sert aussi au retour de la valeur canonique.</span>
+<span id="L60" class="line"><a href="#L60">60</a> - Toute saisie acceptée revient en UTC avec secondes entières. Refuser une</span>
+<span id="L61" class="line"><a href="#L61">61</a>   conversion qui sortirait des bornes du calendrier canonique.</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> Exemple synthétique dans `Europe/Paris` : `2026-03-29T02:30:00` est inexistant ;</span>
+<span id="L64" class="line"><a href="#L64">64</a> `2026-10-25T02:30:00` est ambigu. Ses formes `+02:00` et `+01:00` désignent deux</span>
+<span id="L65" class="line"><a href="#L65">65</a> instants distincts, respectivement `00:30:00Z` et `01:30:00Z`. Le nom du fuseau</span>
+<span id="L66" class="line"><a href="#L66">66</a> reste celui de la définition, quelle que soit la représentation UTC de la valeur.</span>
+<span id="L67" class="line"><a href="#L67">67</a> Si le navigateur ne connaît pas ce fuseau, il l&#x27;indique et propose explicitement</span>
+<span id="L68" class="line"><a href="#L68">68</a> la saisie UTC ; il ne choisit jamais son propre fuseau en remplacement.</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> Les règles de calendrier et de forme restent pures dans le cœur. La résolution</span>
+<span id="L71" class="line"><a href="#L71">71</a> du fuseau utilise Jiff dans la couche qui possède déjà cette dépendance ; aucun</span>
+<span id="L72" class="line"><a href="#L72">72</a> accès à la base des fuseaux depuis le domaine pur. Hub, initialisation et contrôle</span>
+<span id="L73" class="line"><a href="#L73">73</a> des graphes partagent la même validation complète. Une validation de graphe ne</span>
+<span id="L74" class="line"><a href="#L74">74</a> doit pas annoncer une saisie valide que le hub refuserait pour ambiguïté.</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> ## Durabilité et reprise</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> Fichier `helper-datetimes.json`, versionné et borné à 1 Mio, au plus 128</span>
+<span id="L79" class="line"><a href="#L79">79</a> aides temporelles au niveau du hub. Un propriétaire sérialise toutes les instances.</span>
+<span id="L80" class="line"><a href="#L80">80</a> Il conserve définition du format/fuseau et valeur canonique dans le même état.</span>
+<span id="L81" class="line"><a href="#L81">81</a> Pas de nouvelle base SQL, pas de dépendance à l&#x27;historique, pas d&#x27;ordonnanceur.</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> Écriture complète en temporaire, fsync, renommage atomique puis synchronisation</span>
+<span id="L84" class="line"><a href="#L84">84</a> du répertoire, via `StateFile`. Confirmer et publier seulement après succès.</span>
+<span id="L85" class="line"><a href="#L85">85</a> Avant engagement, revérifier abandon, échéance et arrêt après attente du rédacteur.</span>
+<span id="L86" class="line"><a href="#L86">86</a> Une tâche engagée suit sa mutation et son journal même si le demandeur disparaît.</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> Échec avant renommage : ancienne valeur conservée, erreur visible. Issue incertaine</span>
+<span id="L89" class="line"><a href="#L89">89</a> après renommage : fermer les mutations et ne plus présenter une projection comme</span>
+<span id="L90" class="line"><a href="#L90">90</a> confirmée jusqu&#x27;à reprise depuis le fichier validé. Ne jamais réinitialiser un</span>
+<span id="L91" class="line"><a href="#L91">91</a> fichier abîmé ou incompatible. Restaurer une valeur qui ne correspond plus au</span>
+<span id="L92" class="line"><a href="#L92">92</a> format/fuseau déclaré doit être refusé, sans réinterprétation silencieuse.</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> Le cache périodique `state.json` n&#x27;est pas l&#x27;autorité de ces trois aides et ne</span>
+<span id="L95" class="line"><a href="#L95">95</a> doit ni les rétablir avant validation métier ni recevoir leurs projections.</span>
+<span id="L96" class="line"><a href="#L96">96</a> Changer `initial` n&#x27;écrase pas une valeur durable existante de même définition.</span>
+<span id="L97" class="line"><a href="#L97">97</a> Une restauration conserve l&#x27;instant UTC ; un saut d&#x27;horloge ou un changement de</span>
+<span id="L98" class="line"><a href="#L98">98</a> date courante ne déplace pas cet instant et ne crée aucune occurrence.</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> Ces écritures sont des affectations absolues, pas des opérations comme increment</span>
+<span id="L101" class="line"><a href="#L101">101</a> ou start. Le lot n&#x27;ajoute pas de registre de reçus : réémettre une ancienne valeur</span>
+<span id="L102" class="line"><a href="#L102">102</a> peut remplacer une écriture plus récente. Après issue incertaine, relire l&#x27;état</span>
+<span id="L103" class="line"><a href="#L103">103</a> confirmé après reprise avant de décider d&#x27;une nouvelle affectation. Deux commandes</span>
+<span id="L104" class="line"><a href="#L104">104</a> simultanées sont sérialisées ; la dernière engagée détermine la valeur finale.</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> Sauvegarde et restauration incluent le fichier métier entier. Une sauvegarde</span>
+<span id="L107" class="line"><a href="#L107">107</a> ancienne rétablit les valeurs de sa date, sans garantie sur les écritures futures.</span>
+<span id="L108" class="line"><a href="#L108">108</a> Les restaurations sont effectuées service arrêté selon le contrat existant.</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> ## Surfaces et graphes</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> REST et MCP utilisent la commande existante sur `value` ; la CLI utilise le même</span>
+<span id="L113" class="line"><a href="#L113">113</a> serveur, sans ouvrir un second rédacteur. Documenter valeurs, fuseau et erreurs</span>
+<span id="L114" class="line"><a href="#L114">114</a> dans un schéma OpenAPI et les descriptions d&#x27;outils. Valeur temporelle invalide ou</span>
+<span id="L115" class="line"><a href="#L115">115</a> ambiguë : 422 ; stockage impossible : 500 ; capacité : 503 ; issue incertaine :</span>
+<span id="L116" class="line"><a href="#L116">116</a> 409 avec indication de reprise ; garde : demande 202 comme pour les autres aides.</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> Le dashboard et l&#x27;éditeur de graphe proposent les contrôles adaptés. Date et heure</span>
+<span id="L119" class="line"><a href="#L119">119</a> gardent leur sens civil ; une date-heure affiche le fuseau configuré et un moyen</span>
+<span id="L120" class="line"><a href="#L120">120</a> explicite de préciser le décalage d&#x27;une heure répétée. Ne pas dépendre de la</span>
+<span id="L121" class="line"><a href="#L121">121</a> conversion automatique de `Date` JavaScript dans le fuseau du navigateur.</span>
+<span id="L122" class="line"><a href="#L122">122</a> Erreurs de saisie et libellés sont traduits en français et en anglais.</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a> Les graphes peuvent affecter une valeur et réagir explicitement à son changement</span>
+<span id="L125" class="line"><a href="#L125">125</a> avec les déclencheurs existants. Ce lot n&#x27;introduit ni réveil à l&#x27;instant saisi ni</span>
+<span id="L126" class="line"><a href="#L126">126</a> comparaisons calendaires implicites. L&#x27;initialisation/restauration ne vaut pas une</span>
+<span id="L127" class="line"><a href="#L127">127</a> nouvelle saisie ; les règles de brouillon et de validation humaine restent intactes.</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> ## Vérifications</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a> - Calendrier : années bissextiles et siècles, fins de mois, minuit et changement de</span>
+<span id="L132" class="line"><a href="#L132">132</a>   jour ; formats stricts, limites, valeurs numériques/null et secondes invalides.</span>
+<span id="L133" class="line"><a href="#L133">133</a> - Fuseau : heure sautée, heure répétée refusée sans choix, deux décalages corrects</span>
+<span id="L134" class="line"><a href="#L134">134</a>   produisant deux instants distincts ; décalage incompatible refusé, UTC stable.</span>
+<span id="L135" class="line"><a href="#L135">135</a> - Reprise : sérialisation canonique, instant inchangé après redémarrage, saut</span>
+<span id="L136" class="line"><a href="#L136">136</a>   d&#x27;horloge sans mutation, ancien cache ignoré et configuration historique lisible.</span>
+<span id="L137" class="line"><a href="#L137">137</a> - Persistance : coupures avant/après renommage, demandeur perdu pendant commit,</span>
+<span id="L138" class="line"><a href="#L138">138</a>   absence de succès ou publication précoce, erreur/incertitude et état incompatible.</span>
+<span id="L139" class="line"><a href="#L139">139</a> - Concurrence de deux instances, garde et journal, affectation sans déclencheur</span>
+<span id="L140" class="line"><a href="#L140">140</a>   horaire ajouté, aucun graphe en brouillon exécuté.</span>
+<span id="L141" class="line"><a href="#L141">141</a> - REST/MCP/CLI/UI, tests des formats côté client, fr/en, sauvegarde/restauration.</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> Validation native Rust 1.99.1, deux tâches, fmt/Clippy workspace et suites ciblées.</span>
+<span id="L144" class="line"><a href="#L144">144</a> Interface : npm ci, tests et build, contrôle i18n ; catalogue et fuites. Soumission</span>
+<span id="L145" class="line"><a href="#L145">145</a> au relecteur affecté sur ces preuves ; contrôle complet au tour d&#x27;intégration après</span>
+<span id="L146" class="line"><a href="#L146">146</a> approbation. Aucun déploiement, effet physique, import privé, merge ou push ici.</span>
+<span id="L147" class="line"><a href="#L147">147</a> </span>
+<span id="L148" class="line"><a href="#L148">148</a> ## Configuration et commandes</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> ```toml</span>
+<span id="L151" class="line"><a href="#L151">151</a> [[driver.options.helper]]</span>
+<span id="L152" class="line"><a href="#L152">152</a> id = &quot;repere&quot;</span>
+<span id="L153" class="line"><a href="#L153">153</a> name = &quot;Repère&quot;</span>
+<span id="L154" class="line"><a href="#L154">154</a> kind = &quot;datetime&quot;</span>
+<span id="L155" class="line"><a href="#L155">155</a> timezone = &quot;Europe/Paris&quot;</span>
+<span id="L156" class="line"><a href="#L156">156</a> initial = &quot;2000-01-01T00:00:00Z&quot;</span>
+<span id="L157" class="line"><a href="#L157">157</a> ```</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a> Pour date seule : `kind = &quot;date&quot;`, `initial = &quot;2024-02-29&quot;`, sans timezone.</span>
+<span id="L160" class="line"><a href="#L160">160</a> Pour heure seule : `kind = &quot;time&quot;`, `initial = &quot;23:59:59&quot;`, sans timezone.</span>
+<span id="L161" class="line"><a href="#L161">161</a> Les littéraux temporels TOML sont également acceptés s&#x27;ils respectent ces formes.</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a> - REST : `POST /api/command` avec `{&quot;point&quot;:&quot;aides:repere/value&quot;,&quot;value&quot;:&quot;2026-10-25T02:30:00+01:00&quot;}`.</span>
+<span id="L164" class="line"><a href="#L164">164</a> - MCP : outil `command`, mêmes point et valeur.</span>
+<span id="L165" class="line"><a href="#L165">165</a> - CLI : `moli-os temporal aides:repere 2026-10-25T02:30:00+01:00`.</span>
+<span id="L166" class="line"><a href="#L166">166</a> - Lecture : `GET /api/devices`, valeur UTC et `kind.spec.timezone` ; événements SSE.</span>
+<span id="L167" class="line"><a href="#L167">167</a> - UI : saisie civile dans le fuseau du point, décalage explicite ou mode UTC. La</span>
+<span id="L168" class="line"><a href="#L168">168</a>   garde conserve la valeur canonique dans la demande à valider.</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> Les comparaisons explicites `when_state`, `if` et `wait_for` normalisent les</span>
+<span id="L171" class="line"><a href="#L171">171</a> littéraux comme la commande ; deux décalages désignant le même instant comparent</span>
+<span id="L172" class="line"><a href="#L172">172</a> égaux. Les comparaisons numériques ne deviennent pas des comparaisons calendaires.</span>
+<span id="L173" class="line"><a href="#L173">173</a> La validation du graphe rejette les heures locales invalides ou ambiguës avant</span>
+<span id="L174" class="line"><a href="#L174">174</a> approbation. Aucun graphe existant ni empreinte n&#x27;est réécrit par cette normalisation.</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> Le [schéma OpenAPI](../api/temporal-command.openapi.yaml) décrit les valeurs et erreurs.</span></pre></body></html>

@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Historique et énergie · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="historique-energie.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#historique-moduleshistorymoli-history">Historique (modules/history/moli-history)</a><a class="h2" href="#politiques-de-conservation-storage-moduleshistorymoli-historysrcpolicyrs">Politiques de conservation ([storage], modules/history/moli-history/src/policy.rs)</a><a class="h2" href="#croissance-visible-apisystem-page-système">Croissance visible (/api/system, page Système)</a><a class="h2" href="#énergie-modulesenergymoli-energy">Énergie (modules/energy/moli-energy)</a><a class="h2" href="#service-darchive-indépendant-c1">Service d’archive indépendant (C1)</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="historique-et-énergie">Historique et énergie</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<h2 id="historique-moduleshistorymoli-history">Historique (<code>modules/history/moli-history</code>)</h2>
+<ul>
+<li>SQLite <code>data/history.db</code>, enregistrement <strong>au changement</strong> (le hub n'émet que les
+changements), <code>[server] history_days</code> jours (30 par défaut), affinés par famille et par
+point (ci-dessous), purgé toutes les 6 h. La purge garde, pour
+chaque point, le <strong>dernier échantillon antérieur au seuil</strong> : une courbe qui commence au
+seuil connaît sa valeur de départ, et une valeur stable depuis des mois reste connue.</li>
+<li>Le recorder lit le bus sans jamais l'attendre et passe des lots (2 s ou 1 000 changements)
+à un rédacteur, par une file de 64 lots. <strong>File pleine</strong> : le lot en attente est gardé, dans
+la limite de 4 000 lignes ; au-delà, chaque point n'y garde que son dernier changement
+(<code>rows_merged</code>), et s'il reste plus de 2 000 points distincts, les plus anciens sont
+abandonnés (<code>rows_dropped</code>). La mémoire reste bornée quoi qu'il arrive. L'énergie a son
+propre abonné au bus : une saturation de l'historique ne la ralentit pas.</li>
+<li>Lecture : <code>series(point, from, to, max_points)</code> → valeurs brutes, ou seaux (moyenne, min,
+max, nombre) quand il y en a trop.</li>
+<li>Surfaces : <code>/api/history</code> (courbes du dashboard), outil MCP <code>history</code> (statistiques +
+série compacte) et <strong><code>history_sql</code></strong> pour les agents : une seule requête <code>SELECT</code>, <code>ATTACH</code>,
+<code>PRAGMA</code>, <code>BEGIN</code> interdits, 2 s et 200 lignes maximum, 64 Ko par valeur, sur la vue
+<code>history(point, ts, kind, num, txt)</code>.</li>
+<li>Utilisé par : les courbes, les passages du jour (caméras), « dernier passage » à la porte,
+Moli (questions sur le passé), le nœud d'automatisme… (les automatismes lisent l'état
+courant, pas l'historique).</li>
+<li>Ordre de grandeur : ~2,5 Mo pour environ 70 appareils sur 30 jours.</li>
+<li>Résumés horaires (<code>rollup.rs</code>, calcul pur, pas encore branché) : une heure UTC par
+statistique, selon l'opération choisie pour le point (moyenne pondérée par la durée avec
+min et max, somme de consommations, comptage, durée par état), avec <code>covered_ms</code>, le
+nombre de changements, la dernière valeur (ancrage de l'heure suivante), la qualité et
+l'origine ; regroupement en jours et mois locaux (journées de 23 ou 25 h). <code>Null</code> = non
+couvert, une valeur n'est crue que pendant une fraîcheur réglable, une heure vide n'a pas
+d'agrégat (≠ zéro). Fuseaux dont minuit ne tombe pas sur une heure UTC pleine : refusés.</li>
+</ul>
+<p><a id="politiques-de-conservation-storage-cratesmoli-historysrcpolicyrs"></a></p>
+<h2 id="politiques-de-conservation-storage-moduleshistorymoli-historysrcpolicyrs">Politiques de conservation (<code>[storage]</code>, <code>modules/history/moli-history/src/policy.rs</code>)</h2>
+<p>Sans section <code>[storage]</code>, tout est écrit et gardé <code>history_days</code> jours
+(test <code>without_a_new_configuration_the_purge_is_the_one_before</code>, qui compare à l'ancienne
+requête).</p>
+<p><strong>Familles.</strong> Chaque point appartient à une famille, déduite de sa sémantique puis de son
+unité (<code>policy::family</code>), jamais du seul type : le type ne départage que les points sans
+sémantique ni unité (un bouton, un texte → états ; un nombre → autre).</p>
+<table>
+<thead>
+<tr>
+<th>Famille</th>
+<th>Contient</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>power</code></td>
+<td>puissance, puissance apparente, courant, tension secteur (V)</td>
+</tr>
+<tr>
+<td><code>climate</code></td>
+<td>température, humidité, pression, luminosité, ppm</td>
+</tr>
+<tr>
+<td><code>energy</code></td>
+<td>compteurs (kWh, Wh) ; leurs heures vivent aussi dans <code>energy.db</code></td>
+</tr>
+<tr>
+<td><code>states</code></td>
+<td>marche/arrêt, contacts, serrures et ouvre-portes, présence, fuites, fumée, luminosité et couleur d'une lampe, boutons, textes</td>
+</tr>
+<tr>
+<td><code>diagnostic</code></td>
+<td>santé technique explicitement déclarée <code>diagnostic</code> (charge, mémoire, durée, trafic, température de puce), signal, link quality, batterie, tension de pile (<code>voltage</code> en mV d'un appareil sur pile, ou un nom de batterie)</td>
+</tr>
+<tr>
+<td><code>other</code></td>
+<td>le reste : un pourcentage sans sémantique, une mesure en mV qui n'est pas une pile (ORP d'une piscine)</td>
+</tr>
+</tbody>
+</table>
+<p>La sémantique explicite <code>diagnostic</code> prime sur l'unité : la température d'une puce peut
+être du diagnostic, tandis qu'une température ambiante reste du climat. Les unités <code>B</code>,
+<code>B/s</code>, <code>Mbit/s</code> seules ne reclassent aucun point. Les points existants et la règle de
+tension de pile conservent leur classement. Une reclassification ne réduit jamais un
+plancher de conservation sans la validation humaine décrite plus bas.</p>
+<p>L'association famille → agrégation (moyenne pondérée, somme, durées, comptage) n'est pas
+faite ici : le module de résumés n'est pas encore fusionné, elle revient à son ticket.</p>
+<p><strong>Priorité</strong> : la règle du point (<code>[[storage.point]]</code>, la première qui correspond), puis sa
+famille (<code>[storage.policy.&lt;famille&gt;]</code>), puis <code>history_days</code>. Un motif est un identifiant de
+point où <code>*</code> remplace n'importe quelle suite de caractères (<code>z2m:*/linkquality</code>).</p>
+<pre><code class="language-toml">[storage.history]
+exclude = ["z2m:*/linkquality", "tapo:*/rssi"]   # plus jamais écrits
+include = ["z2m:bureau_routeur/linkquality"]     # écrit même s'il est exclu
+
+[storage.policy.climate]
+days = 90
+
+[storage.policy.diagnostic]
+days = 7
+
+[[storage.point]]
+match = "z2m:cave_thermometre/temperature"
+days = 365
+</code></pre>
+<p>Validation au démarrage, messages dans la langue de la maison : famille inconnue, durée hors
+de 1 à 36 500 jours, motif vide, clé inconnue.</p>
+<p><strong>Exclure n'est pas purger.</strong> Un point exclu n'est plus écrit ; ce qui est déjà enregistré reste
+et suit sa durée. L'énergie a son propre abonné au bus : un compteur exclu de l'historique
+reste compté exactement (test <code>an_excluded_point_is_not_written_and_its_energy_stays_exact</code>).</p>
+<p><strong>Purge par lots.</strong> Point par point, au plus 5 000 lignes par requête, le rédacteur relâché
+entre deux lots (2 ms). Chaque lot vérifie, dans sa propre requête, que le plancher du point
+n'a pas été relevé au-dessus de celui qui a décidé la coupe, que les purges ne sont pas
+suspendues et que la génération de garde est inchangée. Il consulte aussi les maxima
+<strong>déjà admis mais pas encore persistés</strong>, sous le même verrou que leur admission : une
+hausse reçue entre deux lots protège dès le lot suivant, sans attendre son worker.
+Sinon, plus rien ne part : les lots
+du recorder passent entre deux (test
+<code>pruning_goes_by_lots_and_writes_pass_in_between</code>). SQL portable (pas de <code>DELETE … LIMIT</code>),
+toujours par la clé primaire, ancrage conservé.</p>
+<p><strong>Garde des réductions</strong> (<code>modules/history/moli-history/src/retention.rs</code>). Chaque point a un
+<strong>plancher</strong> dans <code>history.db</code> (table <code>retention</code>) : la durée pendant laquelle il est gardé
+jusqu'ici. Au premier démarrage, tous les points déjà enregistrés reçoivent <code>history_days</code>
+(Moli avant toute politique) ; un point apparu ensuite reçoit sa durée configurée <strong>avec sa
+première ligne, dans la même transaction</strong> (la plus longue possible si son appareil est encore
+inconnu) : un arrêt avant la passe suivante ne le laisse jamais sans plancher. Une passe garde
+chaque point la plus longue de son plancher et de sa durée configurée :</p>
+<ul>
+<li>une durée <strong>plus longue</strong> s'applique tout de suite et <strong>relève le plancher</strong> aussitôt, même si
+une autre réduction attend : la ramener ensuite est une réduction comme une autre. Le
+plancher est relevé <strong>dès la publication de son appareil</strong> (<code>DeviceUpserted</code> sur le bus,
+et relecture de toutes les descriptions du hub au démarrage et après une perte d'événements,
+points exclus compris), <strong>à chaque écriture du point</strong>, dans la transaction de ses lignes, et
+par chaque passe. Les publications mettent en file les points concernés (une entrée par
+point), écrite par une seule tâche et vidée avant l'arrêt. Elles conservent le maximum
+des durées certaines observées, associé à une <strong>génération de consentement par point</strong>
+(<code>retention_consent</code>). Dans la transaction d'écriture, ce maximum s'applique seulement si
+aucun consentement plus récent ne l'a remplacé ; la durée certaine actuelle s'applique
+toujours. Une ancienne publication ne défait donc pas une réduction validée depuis, même
+si son lot était déjà sorti de la file. La validation capture aussi la <strong>position d’émission
+du bus</strong> : les anciennes descriptions encore dans le récepteur ne reçoivent pas la
+génération nouvelle au seul motif qu’elles sont consommées plus tard. Une publication
+émise après cette borne reste nouvelle. Les positions tiennent compte des événements
+perdus (<code>Lagged</code>), et la capture d’un instantané et son admission prennent ensemble le
+verrou de consentement. Une reprise remplace aussi les observations antérieures quand
+sa durée validée est identique au plancher (30 → 30).
+Toute hausse de plancher échouée <strong>bloque les suppressions avant de rendre le verrou
+SQL</strong>, puis <strong>suspend les purges, durablement</strong>
+(<code>retention_guard</code> et <code>retention_log</code>) : plus rien n'est supprimé tant qu'une personne
+n'a pas vu ce que la reprise supprimerait, point par point (<code>reduction.resume</code>), et
+validé avec son code. Le worker retente ses hausses au plus trois fois et garde son
+erreur terminale. Le plancher n'est jamais abaissé que par une validation. Appareil inconnu : seule la hausse certaine relève le
+plancher (la plus courte durée que pourrait lui donner une famille, donc toute règle propre
+au point), jamais une simple ambiguïté ;</li>
+<li>une durée <strong>plus courte</strong> n'efface rien. <code>GET /api/history/retention</code> compte, point par point,
+ce qu'elle supprimerait (<code>reduction.rows</code>, <code>points</code>, période <code>from</code>–<code>to</code>, points les plus
+touchés) et <strong>garde ce plan</strong> : points, familles, planchers, ancre et nombre de lignes de
+chacun. La page Système l'affiche dans « Stockage ». Une personne le valide avec son code :
+<code>POST /api/history/retention/validate</code> <code>{ "at", "fingerprint" }</code> (session PIN exigée, 403 sinon,
+même depuis un tableau de bord de confiance). La validation applique <strong>ce plan seul</strong> : elle
+revérifie chaque point (plancher, famille, durée configurée), abaisse leurs planchers <strong>seulement
+s'ils valent encore ce qui a été compté</strong> (tout ou rien, dans une transaction) et
+supprime leurs lignes <strong>dans la période annoncée</strong> (de la plus ancienne comptée jusqu'à
+l'ancre), <strong>jamais plus que le nombre annoncé</strong> : une écriture arrivée entre-temps n'élargit
+rien. Les autres points attendent leur passe ordinaire. Un décompte plus récent remplace
+celui affiché ; un point dont le plancher, la famille ou la durée a changé refuse la
+validation (409), un décompte de plus de 15 min aussi (410) : la page montre alors la
+nouvelle proposition et demande un nouveau clic ;</li>
+<li>validation et passes prennent le même verrou, tenu du contrôle du plan jusqu'à la dernière
+ligne supprimée : aucune passe ne s'intercale ;</li>
+<li>un agent (<code>api</code>, <code>mcp</code>, <code>cli</code>, <code>assistant</code>) ne valide jamais : <code>History::validate</code> refuse
+toute origine autre qu'une personne avec code, et aucun outil MCP ne l'expose ;</li>
+<li>un point dont l'appareil n'est pas (encore) publié, juste après un démarrage par exemple,
+est gardé la plus longue durée de toutes les familles et n'entre dans aucun plan de
+réduction ; une reprise le garde au moins aussi longtemps ;</li>
+<li>chaque validation est journalisée (<code>retention_log</code> : quand, qui, points, lignes) ; la
+dernière est rendue par <code>GET /api/history/retention</code> (<code>last_validation</code>).</li>
+</ul>
+<p><strong>Suspension et redémarrage.</strong> Le démarrage du recorder inscrit un run non finalisé dans
+<code>retention_guard</code> avant tout travail. Seul son arrêt ordonné, après vidage réussi des files
+et fin de la purge en cours, le finalise. Les erreurs du rédacteur, du worker de hausses
+<strong>et de la boucle de purge</strong> remontent au handle du recorder : aucun de ces échecs ne
+peut déclarer le run propre. Un échec d’écriture de lot suspend aussi les purges, car le
+plancher écrit avec les mesures a pu échouer lui aussi. Après un <strong>arrêt brutal</strong>, le démarrage suivant
+suspend donc les purges jusqu'à validation humaine de reprise, même sans changement de
+configuration. Cela protège aussi d'une panne qui empêcherait d'écrire le journal de
+suspension après l'échec d'une hausse. Si ce marqueur échoue, les suppressions du processus
+sont bloquées et la reprise nécessite un redémarrage après réparation du stockage.
+Une ouverture de lecture (<code>History::from_store</code>) ne démarre ni ne finalise de run.</p>
+<p>L'état de suspension et sa génération font foi en base. Chaque lot SQL les revérifie ; une
+nouvelle suspension invalide les plans précédents, y compris une ancienne reprise. La
+transaction de reprise vérifie cette génération et persiste <strong>toutes les hausses certaines</strong>
+du plan avant de lever la suspension. Si l'une échoue, rien n'est validé et la suspension
+reste active. La simple ambiguïté d'une famille inconnue ne relève pas son plancher.</p>
+<p><strong>Échantillonnage des courbes bavardes : non fait.</strong> Il n'est prévu que si le relevé de la
+maison montre des points à plus d'un changement par seconde. Ce relevé (mesure réelle après
+déploiement) n'existe pas encore ; <code>top_24h</code> sur la page Système le donnera.</p>
+<h2 id="croissance-visible-apisystem-page-système">Croissance visible (<code>/api/system</code>, page Système)</h2>
+<p>Les briques <code>history</code> et <code>energy</code> de <code>/api/system</code> donnent, dans <code>facts</code> :</p>
+<ul>
+<li><code>db_bytes</code>, <code>wal_bytes</code> (journal), <code>free_bytes</code> (espace libre du dossier de données) ;</li>
+<li><code>rows_24h</code> : lignes écrites sur 24 h (énergie : heures de compteur touchées) et <code>query_ms</code>,
+le coût de ce comptage ;</li>
+<li>historique : <code>top_24h</code> (les 10 points les plus bavards sur 24 h, <code>[point, lignes]</code>),
+<code>last_prune</code> (<code>at</code>, <code>ms</code>, <code>rows</code>), <code>batches_written</code> / <code>batches_failed</code>, <code>rows_merged</code> /
+<code>rows_dropped</code> (saturation, ci-dessus), <code>last_error</code> (<code>[ms, message]</code>) ;</li>
+<li>énergie : <code>writes_ok</code> / <code>writes_failed</code>, <code>last_error</code>.</li>
+</ul>
+<p>Tout est calculé à la demande, sans minuterie. Les compteurs sont en mémoire depuis le
+démarrage et toujours renvoyés. Si le comptage sur 24 h échoue, <code>rows_24h</code> (et ce qui
+l'accompagne) est <strong>absent</strong> et <code>volume_error</code> dit pourquoi : la page affiche « indisponible »,
+jamais zéro.</p>
+<ul>
+<li>Historique : le volume sur 24 h est recompté au plus une fois par minute, <strong>un comptage à
+la fois</strong> (les appels qui arrivent pendant un comptage l'attendent et le reprennent ; un
+échec n'est pas gardé). Une plage de clé primaire par point, jamais un parcours de toute la
+table : ~2 ms pour 100 000 lignes sur 24 h dans une base de 3 millions (mesure locale, à
+confirmer sur la maison avec <code>query_ms</code>). <code>counted_at</code> dit quand il a été compté.</li>
+<li>Énergie : pas de cache, le comptage passe par l'index <code>hour</code> sur quelques centaines de
+lignes (compteurs × 24 h) ; son coût est mesuré à chaque appel (<code>query_ms</code>).</li>
+</ul>
+<p>La page Système les montre dans « Stockage ».</p>
+<h2 id="énergie-modulesenergymoli-energy">Énergie (<code>modules/energy/moli-energy</code>)</h2>
+<p>Les compteurs cumulés deviennent des <strong>kWh et des euros heure par heure</strong>, gardés à vie dans
+<code>data/energy.db</code>.</p>
+<ul>
+<li>Configuration <code>[energy]</code> de <code>moli.toml</code> : tarif (période courante lue sur un point, prix
+par période : par exemple HC 0,14 €, HP 0,17 €), et <code>[[energy.meter]]</code> avec un rôle :
+<ul>
+<li><code>grid</code> : ce que le fournisseur facture (index Linky HC / HP, au kWh près) ;</li>
+<li><code>total</code> : toute la maison mesurée finement (par exemple un compteur EM06 sur l'arrivée
+générale, au Wh) ;</li>
+<li><code>circuit</code> : un circuit du tableau (par exemple « Chauffe-eau »).</li>
+<li><code>appliance</code> : un <strong>appareil</strong> mesuré à sa prise (par exemple la télé) : affiché
+<strong>dans</strong> son circuit (<code>within = "&lt;id du circuit&gt;"</code>) ou dans « le reste de la maison »
+(sans <code>within</code>), jamais ajouté au total ni retranché du reste (pas de double compte).</li>
+<li><code>integrate = true</code> : <code>point</code> est une <strong>puissance</strong> (W) ; Moli en fait l'énergie
+(puissance tenue × temps, au plus 15 min d'un coup, un tic toutes les 5 min, rien de
+compté hors ligne ni pendant un arrêt de Moli). Pour les prises Tuya, dont <code>add_ele</code>
+repart de zéro à chaque envoi et n'est pas un compteur fiable.</li>
+<li><code>estimate = true</code> (appareil seulement, sans <code>integrate</code> ni <code>power</code>) : une <strong>lumière connectée</strong> qui ne mesure rien ; <code>point</code> = un point de la lampe ou d'un luminaire <code>lumieres:…</code>. Moli estime sa puissance d'après le profil mesuré de son modèle (powercalc, licence MIT, condensé par <code>scripts/light-profiles.py</code> dans <code>modules/energy/moli-energy/src/estimate.rs</code> : LCA006, LTW001, LWA017, L530) : luminosité, blanc ou couleur, veille éteinte, <strong>0 quand elle est coupée au mur</strong> ; un luminaire = la somme de ses ampoules. Comptée dans le temps comme <code>integrate</code>, jamais ajoutée aux totaux, <code>estimated: true</code> dans l'API, « ≈ estimé » à l'écran. Modèle inconnu : pas d'estimation (jamais de chiffre inventé).</li>
+<li>Pas repris de HA : ses capteurs « powercalc » (estimations, pas des mesures).</li>
+<li><code>feeds = ["&lt;device id&gt;"]</code> : les appareils qu'un compteur alimente (par exemple le
+circuit d'une clim → cette clim) : leur carte montre sa puissance (« circuit partagé »
+s'il alimente autre chose). Les adaptateurs Daikin BRP069 vérifiés ne mesurent <strong>pas</strong>
+leur conso (<code>get_day_power_ex</code> / <code>get_year_power_ex</code> à 0 même clim en marche,
+<code>cmpfreq=999</code>) : seul le tableau la donne.</li>
+<li><code>[energy.live]</code> (optionnel) : <code>power</code> = le point de puissance instantanée du compteur du
+fournisseur (Linky PAPP, en VA), <code>max</code> = l'abonnement dans la même unité (par
+exemple 9 000 pour un abonnement de 9 kVA), <code>warn</code> = à partir d'où la conso est
+« soutenue » (par exemple 2 000 ; défaut un quart de <code>max</code>) : la jauge vire à l'orange,
+puis au rouge au double. Sert la jauge « en direct » et la ligne du prompt de Moli.</li>
+<li><code>monthly_fee</code> (optionnel) : l'abonnement par mois TTC (par exemple 20 €) : la facture
+estimée = kWh du mois au rythme actuel + abonnement, comme le « Projection facture fin de
+mois » de HA. <code>budget</code> (optionnel) : le point qui tient le budget mensuel (par exemple
+une aide <code>maison:budget_elec_mensuel/value</code>).</li>
+</ul>
+</li>
+<li><strong>Appareil « Énergie »</strong> (<code>energie:maison</code>, <code>points.rs</code>) : Moli le fait tourner tout seul
+dès que <code>[energy]</code> existe (l'id de pilote <code>energie</code> est réservé). Points en lecture seule,
+recalculés toutes les 5 min : <code>today_kwh/_cost</code>, <code>yesterday_kwh/_cost</code>, <code>month_kwh/_cost</code>
+(kWh seulement), <code>projection_kwh</code>, <code>bill_projection</code> (abonnement compris, absent le premier
+jour du mois), <code>over_budget</code> (si <code>budget</code> : facture estimée &gt; budget, jamais avant 5 jours
+écoulés, comme HA qui attendait le 6). Sémantique <code>other</code>, jamais <code>energy</code> : ce sont des
+résumés, pas des compteurs à additionner. Sert les automatismes (par exemple une alerte de
+budget mensuel) et les agents.</li>
+<li>Robustesse : saut impossible (&gt; 36 kW) ou baisse = suspect ; remise à zéro comptée une fois
+confirmée ; nouveau socle après 3 relevés cohérents ; chaque heure au prix de sa période
+(l'index HC n'est étalé que sur du temps HC).</li>
+<li>Chiffre principal = la plus complète des deux mesures (<code>grid</code> et <code>total</code>, par exemple Linky
+et EM06).</li>
+<li><strong>Historique repris de HA</strong> (statistiques long terme, lecture seule) :
+<code>plugins/home-assistant/tools/ha-energy-export.py … | docker exec -i moli-os /moli-os energy import</code>, relançable sans doublon.</li>
+<li>Surfaces : <code>/api/energy</code> (en direct, aujourd'hui, hier, mois + projection, mois dernier,
+part non mesurée), <code>/api/energy/series?step=hour|day|month</code>, outil MCP <code>energy</code>, page
+Énergie, carte Accueil ; la ligne « Électricité en direct » du prompt de Moli.</li>
+<li><strong>Brique future : production</strong> (panneaux solaires, injection, batterie).</li>
+</ul>
+<h2 id="service-darchive-indépendant-c1">Service d’archive indépendant (C1)</h2>
+<p><code>moli-archive</code> reçoit le journal immuable par HTTP, même sur la même machine. Il ne
+monte jamais le volume du cœur. Son volume contient les lots encore non publiés,
+un index de reçus borné et les données Parquet ; il n’embarque ni SQLite, ni Turso,
+ni la runtime des commandes. Le récent et le client restent C2 ; la fusion des
+lectures et le branchement réel restent D1.</p>
+<p>Le journal fait foi pour <code>durable_upto</code>. Le manifeste courant, publié seulement
+après synchronisation et relecture des fichiers, fait foi pour <code>published_upto</code>.
+Les reçus d’un lot publié restent vérifiables au plus sept jours, ou moins si son
+quota doit faire de la place ; un reçu non publié n’est jamais évincé. Un doublon
+rend le statut courant. Un trou, une plage différente ou un reçu expiré rend un
+conflit explicite avec le statut. Une erreur de stockage arrête les mutations
+jusqu’à réouverture ; les opérations reçues restent rejouables côté cœur.</p>
+<p>Les relevés bruts sont des ajouts identifiés par séquence ; deux événements au
+même instant restent distincts. Les heures d’énergie sont des états absolus :
+la séquence la plus récente remplace les kWh <strong>et</strong> le coût de la même heure.
+Le calcul résout ces versions avant toute somme. Un coût inconnu reste inconnu.
+Une heure d’énergie ne prouve pas, à elle seule, la durée de couverture : ses
+résumés indiquent explicitement une couverture inconnue, avec heures observées,
+heures au coût connu et somme des coûts connus.</p>
+<p>Le calcul A3 est extrait sans couplage au stockage dans <code>moli-rollup</code>, réexporté
+par <code>moli_history::rollup</code>. Les résumés horaires reconstruisent les fenêtres
+modifiées et leurs ancres, puis les jours sont calculés depuis les heures et les
+mois depuis les jours, au fuseau du catalogue. Le calcul se fait en flux, avec
+une borne de cardinalité des états. Les moyennes utilisent les durées couvertes ;
+un trou ne devient jamais un zéro. Le catalogue tardif ou une règle changée
+produisent une nouvelle version cohérente des résumés, sans changer le journal
+reçu. Sans règle connue, le brut reste publiable dans la famille <code>other</code> et le
+résumé est inconnu. La durée B1 par défaut reste 30 jours ; son application par
+purge relève d’E1.</p>
+<p>Les lectures épinglent un manifeste. Le compactage fusionne par famille/mois avec
+quatre lecteurs au plus ; les fichiers d’un lecteur ou d’un pin de sauvegarde
+persistent jusqu’à sa libération. La collecte supprime uniquement les générations
+et fichiers sans référence, jamais le détail au nom d’une politique de durée.
+Le catalogue accepte 4 096 points dans 2 Mio. Les écritures par mois passent par de petits tampons disque puis un seul encodeur Parquet à la fois ; les fragments sont limités à 32 Mio logiques ou 65 536 lignes. L’index de reçus est borné à 8 Mio, le journal non publié à 64 Mio, un corps à
+1 Mio gzip / 8 Mio décompressés ; une réponse contient au plus 5 000 valeurs et
+1 Mio JSON. Le cache de vérification des fichiers immuables est fini et invalidé
+sur changement de taille ou de date de modification.</p>
+<p>Le <a href="archive-protocol.html">contrat réseau</a> décrit les trois champs D13, le catalogue
+et les lectures. L’<a href="../exploitation/operations.html#archive-parquet--service-s%C3%A9par%C3%A9">exploitation</a>
+décrit le lancement, le déplacement et la distinction entre redémarrage,
+déplacement et restauration. Les mesures mémoire/image et la validation finale
+sont consignées dans le compte rendu du ticket C1 ; aucune instance habitée n’est
+modifiée par les tests.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="historique-energie.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

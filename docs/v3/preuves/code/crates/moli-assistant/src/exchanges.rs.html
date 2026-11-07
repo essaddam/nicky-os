@@ -1,0 +1,277 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-assistant/src/exchanges.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="exchanges.rs">Code brut</a></p><h1>crates/moli-assistant/src/exchanges.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>f76aaabdcd4516c0163a74d60b6dcd6f458427b56d9d5cdce132e7cb10cab635</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! What the house asked Moli and what it answered, kept 30 days in a</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! JSON-lines file of the data directory: the dashboard&#x27;s history and the</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! evening recap. Text only: never the audio, never a key.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::collections::VecDeque;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::io::Write as _;</span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::path::{Path, PathBuf};</span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::sync::{Mutex, PoisonError};</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> use serde::{Deserialize, Serialize};</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> /// How long an exchange is kept.</span>
+<span id="L13" class="line"><a href="#L13">13</a> const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;</span>
+<span id="L14" class="line"><a href="#L14">14</a> /// At most this many kept (memory and file).</span>
+<span id="L15" class="line"><a href="#L15">15</a> const MAX: usize = 5_000;</span>
+<span id="L16" class="line"><a href="#L16">16</a> /// While Moli runs, the file is pruned again after this many lines, and a</span>
+<span id="L17" class="line"><a href="#L17">17</a> /// day after it last was: it never grows much past what is kept.</span>
+<span id="L18" class="line"><a href="#L18">18</a> const PRUNE_EVERY: usize = 500;</span>
+<span id="L19" class="line"><a href="#L19">19</a> const PRUNE_AFTER_MS: i64 = 24 * 3600 * 1000;</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L22" class="line"><a href="#L22">22</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L23" class="line"><a href="#L23">23</a> pub enum Kind {</span>
+<span id="L24" class="line"><a href="#L24">24</a>     /// A question and Moli&#x27;s answer.</span>
+<span id="L25" class="line"><a href="#L25">25</a>     Turn,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     /// A question Moli could not answer (the provider failed…).</span>
+<span id="L27" class="line"><a href="#L27">27</a>     Failed,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     /// A satellite woke and heard nothing it could understand: a wake word</span>
+<span id="L29" class="line"><a href="#L29">29</a>     /// said for nothing, or a false activation.</span>
+<span id="L30" class="line"><a href="#L30">30</a>     Silence,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// A message left at a door, passed on to the household.</span>
+<span id="L32" class="line"><a href="#L32">32</a>     Door,</span>
+<span id="L33" class="line"><a href="#L33">33</a> }</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> /// An order given during a turn, as the history shows it.</span>
+<span id="L36" class="line"><a href="#L36">36</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub struct Order {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub device: String,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     pub status: String,</span>
+<span id="L40" class="line"><a href="#L40">40</a> }</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub struct Exchange {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     /// Milliseconds since the epoch.</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub at: i64,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     pub kind: Kind,</span>
+<span id="L47" class="line"><a href="#L47">47</a>     /// Where it was asked: `satellite`, `bubble`, `page`…</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub surface: String,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub spoken: bool,</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub question: String,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub reply: String,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     #[serde(default)]</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub tools: Vec&lt;String&gt;,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     #[serde(default)]</span>
+<span id="L55" class="line"><a href="#L55">55</a>     pub orders: Vec&lt;Order&gt;,</span>
+<span id="L56" class="line"><a href="#L56">56</a>     /// How long Moli took, from the question to the answer.</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub ms: u64,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     /// What the satellite heard, while recording is on (`recordings/`).</span>
+<span id="L59" class="line"><a href="#L59">59</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L60" class="line"><a href="#L60">60</a>     pub audio: Option&lt;String&gt;,</span>
+<span id="L61" class="line"><a href="#L61">61</a>     /// What it cost, estimated (dollars of the provider&#x27;s credit).</span>
+<span id="L62" class="line"><a href="#L62">62</a>     #[serde(default)]</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub cost: Cost,</span>
+<span id="L64" class="line"><a href="#L64">64</a> }</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> /// An exchange&#x27;s estimated cost, in dollars, by what was paid for.</span>
+<span id="L67" class="line"><a href="#L67">67</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]</span>
+<span id="L68" class="line"><a href="#L68">68</a> pub struct Cost {</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// The model&#x27;s thinking (tokens).</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub think: f64,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     /// Speech to text.</span>
+<span id="L72" class="line"><a href="#L72">72</a>     pub hear: f64,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     /// The answer&#x27;s voice.</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub speak: f64,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     /// Web searches.</span>
+<span id="L76" class="line"><a href="#L76">76</a>     pub search: f64,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     pub total: f64,</span>
+<span id="L78" class="line"><a href="#L78">78</a> }</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> impl Cost {</span>
+<span id="L81" class="line"><a href="#L81">81</a>     pub(crate) fn new(think: f64, hear: f64, speak: f64, search: f64) -&gt; Self {</span>
+<span id="L82" class="line"><a href="#L82">82</a>         Self {</span>
+<span id="L83" class="line"><a href="#L83">83</a>             think,</span>
+<span id="L84" class="line"><a href="#L84">84</a>             hear,</span>
+<span id="L85" class="line"><a href="#L85">85</a>             speak,</span>
+<span id="L86" class="line"><a href="#L86">86</a>             search,</span>
+<span id="L87" class="line"><a href="#L87">87</a>             total: think + hear + speak + search,</span>
+<span id="L88" class="line"><a href="#L88">88</a>         }</span>
+<span id="L89" class="line"><a href="#L89">89</a>     }</span>
+<span id="L90" class="line"><a href="#L90">90</a> }</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> #[derive(Debug, Default)]</span>
+<span id="L93" class="line"><a href="#L93">93</a> pub(crate) struct Exchanges {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     disk: Mutex&lt;OnDisk&gt;,</span>
+<span id="L95" class="line"><a href="#L95">95</a>     kept: Mutex&lt;VecDeque&lt;Exchange&gt;&gt;,</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> /// The file, and how much it grew since it was last pruned.</span>
+<span id="L99" class="line"><a href="#L99">99</a> #[derive(Debug, Default)]</span>
+<span id="L100" class="line"><a href="#L100">100</a> struct OnDisk {</span>
+<span id="L101" class="line"><a href="#L101">101</a>     path: Option&lt;PathBuf&gt;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// Lines added since then, and when that was.</span>
+<span id="L103" class="line"><a href="#L103">103</a>     added: usize,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     pruned_ms: i64,</span>
+<span id="L105" class="line"><a href="#L105">105</a> }</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> impl Exchanges {</span>
+<span id="L108" class="line"><a href="#L108">108</a>     /// Reads what the file holds, keeps the last 30 days and rewrites it.</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub(crate) fn open(&amp;self, path: PathBuf, now_ms: i64) {</span>
+<span id="L110" class="line"><a href="#L110">110</a>         let old: VecDeque&lt;Exchange&gt; = std::fs::read_to_string(&amp;path)</span>
+<span id="L111" class="line"><a href="#L111">111</a>             .unwrap_or_default()</span>
+<span id="L112" class="line"><a href="#L112">112</a>             .lines()</span>
+<span id="L113" class="line"><a href="#L113">113</a>             .filter_map(|line| serde_json::from_str(line).ok())</span>
+<span id="L114" class="line"><a href="#L114">114</a>             .collect();</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let kept = keep(old, now_ms);</span>
+<span id="L116" class="line"><a href="#L116">116</a>         rewrite(&amp;path, &amp;kept);</span>
+<span id="L117" class="line"><a href="#L117">117</a>         *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = kept;</span>
+<span id="L118" class="line"><a href="#L118">118</a>         *self.disk.lock().unwrap_or_else(PoisonError::into_inner) = OnDisk {</span>
+<span id="L119" class="line"><a href="#L119">119</a>             path: Some(path),</span>
+<span id="L120" class="line"><a href="#L120">120</a>             added: 0,</span>
+<span id="L121" class="line"><a href="#L121">121</a>             pruned_ms: now_ms,</span>
+<span id="L122" class="line"><a href="#L122">122</a>         };</span>
+<span id="L123" class="line"><a href="#L123">123</a>     }</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a>     pub(crate) fn add(&amp;self, exchange: Exchange) {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let now_ms = exchange.at;</span>
+<span id="L127" class="line"><a href="#L127">127</a>         let line = serde_json::to_string(&amp;exchange);</span>
+<span id="L128" class="line"><a href="#L128">128</a>         // Held to the end: a pruning never loses a line added meanwhile.</span>
+<span id="L129" class="line"><a href="#L129">129</a>         let mut disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L130" class="line"><a href="#L130">130</a>         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L131" class="line"><a href="#L131">131</a>         kept.push_back(exchange);</span>
+<span id="L132" class="line"><a href="#L132">132</a>         while kept.len() &gt; MAX {</span>
+<span id="L133" class="line"><a href="#L133">133</a>             kept.pop_front();</span>
+<span id="L134" class="line"><a href="#L134">134</a>         }</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let Some(path) = disk.path.clone() else {</span>
+<span id="L136" class="line"><a href="#L136">136</a>             return;</span>
+<span id="L137" class="line"><a href="#L137">137</a>         };</span>
+<span id="L138" class="line"><a href="#L138">138</a>         // Pruned while Moli runs too, not only at start (this exchange kept).</span>
+<span id="L139" class="line"><a href="#L139">139</a>         if disk.added + 1 &gt;= PRUNE_EVERY || now_ms - disk.pruned_ms &gt;= PRUNE_AFTER_MS {</span>
+<span id="L140" class="line"><a href="#L140">140</a>             rewrite(&amp;path, &amp;keep(kept.clone(), now_ms));</span>
+<span id="L141" class="line"><a href="#L141">141</a>             disk.added = 0;</span>
+<span id="L142" class="line"><a href="#L142">142</a>             disk.pruned_ms = now_ms;</span>
+<span id="L143" class="line"><a href="#L143">143</a>         } else if let Ok(line) = line {</span>
+<span id="L144" class="line"><a href="#L144">144</a>             let written = std::fs::OpenOptions::new()</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 .create(true)</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 .append(true)</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 .open(&amp;path)</span>
+<span id="L148" class="line"><a href="#L148">148</a>                 .and_then(|mut f| writeln!(f, &quot;{line}&quot;));</span>
+<span id="L149" class="line"><a href="#L149">149</a>             if let Err(e) = written {</span>
+<span id="L150" class="line"><a href="#L150">150</a>                 tracing::warn!(path = %path.display(), error = %e, &quot;assistant exchange not saved&quot;);</span>
+<span id="L151" class="line"><a href="#L151">151</a>             }</span>
+<span id="L152" class="line"><a href="#L152">152</a>             disk.added += 1;</span>
+<span id="L153" class="line"><a href="#L153">153</a>         }</span>
+<span id="L154" class="line"><a href="#L154">154</a>     }</span>
+<span id="L155" class="line"><a href="#L155">155</a> </span>
+<span id="L156" class="line"><a href="#L156">156</a>     /// Those since `from_ms`, oldest first.</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub(crate) fn since(&amp;self, from_ms: i64) -&gt; Vec&lt;Exchange&gt; {</span>
+<span id="L158" class="line"><a href="#L158">158</a>         self.kept</span>
+<span id="L159" class="line"><a href="#L159">159</a>             .lock()</span>
+<span id="L160" class="line"><a href="#L160">160</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L161" class="line"><a href="#L161">161</a>             .iter()</span>
+<span id="L162" class="line"><a href="#L162">162</a>             .filter(|e| e.at &gt;= from_ms)</span>
+<span id="L163" class="line"><a href="#L163">163</a>             .cloned()</span>
+<span id="L164" class="line"><a href="#L164">164</a>             .collect()</span>
+<span id="L165" class="line"><a href="#L165">165</a>     }</span>
+<span id="L166" class="line"><a href="#L166">166</a> }</span>
+<span id="L167" class="line"><a href="#L167">167</a> </span>
+<span id="L168" class="line"><a href="#L168">168</a> fn keep(mut all: VecDeque&lt;Exchange&gt;, now_ms: i64) -&gt; VecDeque&lt;Exchange&gt; {</span>
+<span id="L169" class="line"><a href="#L169">169</a>     all.retain(|e| e.at &gt;= now_ms - KEEP_MS);</span>
+<span id="L170" class="line"><a href="#L170">170</a>     while all.len() &gt; MAX {</span>
+<span id="L171" class="line"><a href="#L171">171</a>         all.pop_front();</span>
+<span id="L172" class="line"><a href="#L172">172</a>     }</span>
+<span id="L173" class="line"><a href="#L173">173</a>     all</span>
+<span id="L174" class="line"><a href="#L174">174</a> }</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> /// The file, whole: written aside, flushed, then renamed over the old one</span>
+<span id="L177" class="line"><a href="#L177">177</a> /// (never half written).</span>
+<span id="L178" class="line"><a href="#L178">178</a> fn rewrite(path: &amp;Path, kept: &amp;VecDeque&lt;Exchange&gt;) {</span>
+<span id="L179" class="line"><a href="#L179">179</a>     let text: String = kept</span>
+<span id="L180" class="line"><a href="#L180">180</a>         .iter()</span>
+<span id="L181" class="line"><a href="#L181">181</a>         .filter_map(|e| serde_json::to_string(e).ok())</span>
+<span id="L182" class="line"><a href="#L182">182</a>         .map(|line| line + &quot;\n&quot;)</span>
+<span id="L183" class="line"><a href="#L183">183</a>         .collect();</span>
+<span id="L184" class="line"><a href="#L184">184</a>     let aside = path.with_extension(&quot;jsonl.tmp&quot;);</span>
+<span id="L185" class="line"><a href="#L185">185</a>     let written = std::fs::File::create(&amp;aside)</span>
+<span id="L186" class="line"><a href="#L186">186</a>         .and_then(|mut f| {</span>
+<span id="L187" class="line"><a href="#L187">187</a>             f.write_all(text.as_bytes())?;</span>
+<span id="L188" class="line"><a href="#L188">188</a>             f.sync_all()</span>
+<span id="L189" class="line"><a href="#L189">189</a>         })</span>
+<span id="L190" class="line"><a href="#L190">190</a>         .and_then(|()| std::fs::rename(&amp;aside, path));</span>
+<span id="L191" class="line"><a href="#L191">191</a>     if let Err(e) = written {</span>
+<span id="L192" class="line"><a href="#L192">192</a>         tracing::warn!(path = %path.display(), error = %e, &quot;assistant exchanges not saved&quot;);</span>
+<span id="L193" class="line"><a href="#L193">193</a>     }</span>
+<span id="L194" class="line"><a href="#L194">194</a> }</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a> #[cfg(test)]</span>
+<span id="L197" class="line"><a href="#L197">197</a> mod tests {</span>
+<span id="L198" class="line"><a href="#L198">198</a>     use super::*;</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a>     fn said(at: i64, question: &amp;str) -&gt; Exchange {</span>
+<span id="L201" class="line"><a href="#L201">201</a>         Exchange {</span>
+<span id="L202" class="line"><a href="#L202">202</a>             at,</span>
+<span id="L203" class="line"><a href="#L203">203</a>             kind: Kind::Turn,</span>
+<span id="L204" class="line"><a href="#L204">204</a>             surface: &quot;satellite&quot;.into(),</span>
+<span id="L205" class="line"><a href="#L205">205</a>             spoken: true,</span>
+<span id="L206" class="line"><a href="#L206">206</a>             question: question.into(),</span>
+<span id="L207" class="line"><a href="#L207">207</a>             reply: &quot;C&#x27;est fait.&quot;.into(),</span>
+<span id="L208" class="line"><a href="#L208">208</a>             tools: vec![&quot;set&quot;.into()],</span>
+<span id="L209" class="line"><a href="#L209">209</a>             orders: vec![Order {</span>
+<span id="L210" class="line"><a href="#L210">210</a>                 device: &quot;Plafonnier&quot;.into(),</span>
+<span id="L211" class="line"><a href="#L211">211</a>                 status: &quot;done&quot;.into(),</span>
+<span id="L212" class="line"><a href="#L212">212</a>             }],</span>
+<span id="L213" class="line"><a href="#L213">213</a>             ms: 1_200,</span>
+<span id="L214" class="line"><a href="#L214">214</a>             audio: None,</span>
+<span id="L215" class="line"><a href="#L215">215</a>             cost: Cost::default(),</span>
+<span id="L216" class="line"><a href="#L216">216</a>         }</span>
+<span id="L217" class="line"><a href="#L217">217</a>     }</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a>     #[test]</span>
+<span id="L220" class="line"><a href="#L220">220</a>     fn exchanges_are_kept_thirty_days_across_a_restart() {</span>
+<span id="L221" class="line"><a href="#L221">221</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-exchanges-{}&quot;, std::process::id()));</span>
+<span id="L222" class="line"><a href="#L222">222</a>         std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L223" class="line"><a href="#L223">223</a>         let path = dir.join(&quot;exchanges.jsonl&quot;);</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let _ = std::fs::remove_file(&amp;path);</span>
+<span id="L225" class="line"><a href="#L225">225</a>         let day = 24 * 3600 * 1000;</span>
+<span id="L226" class="line"><a href="#L226">226</a>         let now = 100 * day;</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a>         let log = Exchanges::default();</span>
+<span id="L229" class="line"><a href="#L229">229</a>         log.open(path.clone(), now);</span>
+<span id="L230" class="line"><a href="#L230">230</a>         log.add(said(now - 40 * day, &quot;trop vieux&quot;));</span>
+<span id="L231" class="line"><a href="#L231">231</a>         log.add(said(now - day, &quot;hier&quot;));</span>
+<span id="L232" class="line"><a href="#L232">232</a>         log.add(said(now, &quot;maintenant&quot;));</span>
+<span id="L233" class="line"><a href="#L233">233</a>         assert_eq!(log.since(now - 2 * day).len(), 2);</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a>         // A restart: the file is read back, the old one dropped for good.</span>
+<span id="L236" class="line"><a href="#L236">236</a>         let again = Exchanges::default();</span>
+<span id="L237" class="line"><a href="#L237">237</a>         again.open(path.clone(), now);</span>
+<span id="L238" class="line"><a href="#L238">238</a>         let back = again.since(0);</span>
+<span id="L239" class="line"><a href="#L239">239</a>         assert_eq!(back.len(), 2);</span>
+<span id="L240" class="line"><a href="#L240">240</a>         assert_eq!(back[0].question, &quot;hier&quot;);</span>
+<span id="L241" class="line"><a href="#L241">241</a>         assert_eq!(back[1].orders[0].device, &quot;Plafonnier&quot;);</span>
+<span id="L242" class="line"><a href="#L242">242</a>         assert_eq!(std::fs::read_to_string(&amp;path).unwrap().lines().count(), 2);</span>
+<span id="L243" class="line"><a href="#L243">243</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L244" class="line"><a href="#L244">244</a>     }</span>
+<span id="L245" class="line"><a href="#L245">245</a> </span>
+<span id="L246" class="line"><a href="#L246">246</a>     /// Moli may run for months without a restart: the file is pruned as it</span>
+<span id="L247" class="line"><a href="#L247">247</a>     /// goes, a day after it last was and every few hundred lines.</span>
+<span id="L248" class="line"><a href="#L248">248</a>     #[test]</span>
+<span id="L249" class="line"><a href="#L249">249</a>     fn the_file_is_pruned_while_moli_runs() {</span>
+<span id="L250" class="line"><a href="#L250">250</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-exchanges-run-{}&quot;, std::process::id()));</span>
+<span id="L251" class="line"><a href="#L251">251</a>         std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L252" class="line"><a href="#L252">252</a>         let path = dir.join(&quot;exchanges.jsonl&quot;);</span>
+<span id="L253" class="line"><a href="#L253">253</a>         let _ = std::fs::remove_file(&amp;path);</span>
+<span id="L254" class="line"><a href="#L254">254</a>         let lines = || std::fs::read_to_string(&amp;path).unwrap().lines().count();</span>
+<span id="L255" class="line"><a href="#L255">255</a>         let day = 24 * 3600 * 1000;</span>
+<span id="L256" class="line"><a href="#L256">256</a>         let start = 100 * day;</span>
+<span id="L257" class="line"><a href="#L257">257</a> </span>
+<span id="L258" class="line"><a href="#L258">258</a>         let log = Exchanges::default();</span>
+<span id="L259" class="line"><a href="#L259">259</a>         log.open(path.clone(), start);</span>
+<span id="L260" class="line"><a href="#L260">260</a>         log.add(said(start, &quot;il y a un mois&quot;));</span>
+<span id="L261" class="line"><a href="#L261">261</a>         log.add(said(start + 60_000, &quot;une minute après&quot;));</span>
+<span id="L262" class="line"><a href="#L262">262</a>         assert_eq!(lines(), 2);</span>
+<span id="L263" class="line"><a href="#L263">263</a>         // A month later, Moli still running: the old ones leave the file.</span>
+<span id="L264" class="line"><a href="#L264">264</a>         log.add(said(start + 31 * day, &quot;aujourd&#x27;hui&quot;));</span>
+<span id="L265" class="line"><a href="#L265">265</a>         assert_eq!(lines(), 1);</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>         // A busy day: the file never holds much more than is kept.</span>
+<span id="L268" class="line"><a href="#L268">268</a>         let busy = start + 32 * day;</span>
+<span id="L269" class="line"><a href="#L269">269</a>         for i in 0..MAX + 3 * PRUNE_EVERY {</span>
+<span id="L270" class="line"><a href="#L270">270</a>             log.add(said(busy + i64::try_from(i).unwrap(), &quot;encore&quot;));</span>
+<span id="L271" class="line"><a href="#L271">271</a>         }</span>
+<span id="L272" class="line"><a href="#L272">272</a>         assert!(lines() &lt; MAX + PRUNE_EVERY, &quot;{} lines&quot;, lines());</span>
+<span id="L273" class="line"><a href="#L273">273</a>         assert_eq!(log.since(0).len(), MAX);</span>
+<span id="L274" class="line"><a href="#L274">274</a>         assert!(!path.with_extension(&quot;jsonl.tmp&quot;).exists());</span>
+<span id="L275" class="line"><a href="#L275">275</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L276" class="line"><a href="#L276">276</a>     }</span>
+<span id="L277" class="line"><a href="#L277">277</a> }</span></pre></body></html>

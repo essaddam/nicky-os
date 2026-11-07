@@ -1,0 +1,120 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/state_cache.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="state_cache.rs">Code brut</a></p><h1>crates/moli-runtime/src/state_cache.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>b822af456c666afaf0d2bbb9ac320e2df1045d38819bfc5451a691f56f3fbe51</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Last known values, persisted across restarts.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Many devices (sleepy Zigbee sensors above all) only report on change or</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! every few hours. Without a cache, a restart would show &quot;unknown&quot; until</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! they speak again. Samples keep their original timestamp: the UI shows</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! how old a restored value is, nothing is passed off as fresh.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::collections::{BTreeMap, HashMap};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::io;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::path::Path;</span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::sync::Arc;</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> use moli_core::{DeviceId, Sample};</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> pub(crate) type States = HashMap&lt;DeviceId, BTreeMap&lt;Arc&lt;str&gt;, Sample&gt;&gt;;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> pub(crate) fn load(path: &amp;Path) -&gt; io::Result&lt;States&gt; {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     crate::private_files::discard_pending(path)?;</span>
+<span id="L19" class="line"><a href="#L19">19</a>     match std::fs::read(path) {</span>
+<span id="L20" class="line"><a href="#L20">20</a>         Ok(bytes) =&gt; {</span>
+<span id="L21" class="line"><a href="#L21">21</a>             let mut states: States = if let Ok(states) = serde_json::from_slice(&amp;bytes) {</span>
+<span id="L22" class="line"><a href="#L22">22</a>                 states</span>
+<span id="L23" class="line"><a href="#L23">23</a>             } else {</span>
+<span id="L24" class="line"><a href="#L24">24</a>                 crate::private_files::replace(path, b&quot;{}&quot;)?;</span>
+<span id="L25" class="line"><a href="#L25">25</a>                 tracing::warn!(&quot;invalid state cache discarded&quot;);</span>
+<span id="L26" class="line"><a href="#L26">26</a>                 return Ok(States::new());</span>
+<span id="L27" class="line"><a href="#L27">27</a>             };</span>
+<span id="L28" class="line"><a href="#L28">28</a>             let mut removed = 0;</span>
+<span id="L29" class="line"><a href="#L29">29</a>             for values in states.values_mut() {</span>
+<span id="L30" class="line"><a href="#L30">30</a>                 values.retain(|key, sample| {</span>
+<span id="L31" class="line"><a href="#L31">31</a>                     let keep = !moli_core::privacy::code_property(key)</span>
+<span id="L32" class="line"><a href="#L32">32</a>                         &amp;&amp; !moli_core::privacy::private_value(&amp;sample.value);</span>
+<span id="L33" class="line"><a href="#L33">33</a>                     removed += usize::from(!keep);</span>
+<span id="L34" class="line"><a href="#L34">34</a>                     keep</span>
+<span id="L35" class="line"><a href="#L35">35</a>                 });</span>
+<span id="L36" class="line"><a href="#L36">36</a>             }</span>
+<span id="L37" class="line"><a href="#L37">37</a>             if removed != 0 {</span>
+<span id="L38" class="line"><a href="#L38">38</a>                 let clean = serde_json::to_vec(&amp;states).map_err(io::Error::other)?;</span>
+<span id="L39" class="line"><a href="#L39">39</a>                 crate::private_files::replace(path, &amp;clean)?;</span>
+<span id="L40" class="line"><a href="#L40">40</a>                 tracing::warn!(removed, &quot;private keypad values removed from state cache&quot;);</span>
+<span id="L41" class="line"><a href="#L41">41</a>             }</span>
+<span id="L42" class="line"><a href="#L42">42</a>             Ok(states)</span>
+<span id="L43" class="line"><a href="#L43">43</a>         }</span>
+<span id="L44" class="line"><a href="#L44">44</a>         Err(e) if e.kind() == io::ErrorKind::NotFound =&gt; Ok(States::new()),</span>
+<span id="L45" class="line"><a href="#L45">45</a>         Err(e) =&gt; Err(e),</span>
+<span id="L46" class="line"><a href="#L46">46</a>     }</span>
+<span id="L47" class="line"><a href="#L47">47</a> }</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> pub(crate) async fn save(path: &amp;Path, states: &amp;States) -&gt; io::Result&lt;()&gt; {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     let bytes = serde_json::to_vec(states).map_err(io::Error::other)?;</span>
+<span id="L51" class="line"><a href="#L51">51</a>     crate::labels::write_atomic(path, &amp;bytes).await</span>
+<span id="L52" class="line"><a href="#L52">52</a> }</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> #[cfg(test)]</span>
+<span id="L55" class="line"><a href="#L55">55</a> mod tests {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     use super::*;</span>
+<span id="L57" class="line"><a href="#L57">57</a>     use serde_json::json;</span>
+<span id="L58" class="line"><a href="#L58">58</a>     fn fixture() -&gt; (std::path::PathBuf, String) {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         let stamp = std::time::SystemTime::now()</span>
+<span id="L60" class="line"><a href="#L60">60</a>             .duration_since(std::time::UNIX_EPOCH)</span>
+<span id="L61" class="line"><a href="#L61">61</a>             .unwrap()</span>
+<span id="L62" class="line"><a href="#L62">62</a>             .as_nanos();</span>
+<span id="L63" class="line"><a href="#L63">63</a>         let dir =</span>
+<span id="L64" class="line"><a href="#L64">64</a>             std::env::temp_dir().join(format!(&quot;moli-cache-private-{}-{stamp}&quot;, std::process::id()));</span>
+<span id="L65" class="line"><a href="#L65">65</a>         std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L66" class="line"><a href="#L66">66</a>         (dir, format!(&quot;0{stamp}&quot;))</span>
+<span id="L67" class="line"><a href="#L67">67</a>     }</span>
+<span id="L68" class="line"><a href="#L68">68</a>     #[test]</span>
+<span id="L69" class="line"><a href="#L69">69</a>     fn startup_removes_codes_and_pending_copies_but_keeps_ordinary_states() {</span>
+<span id="L70" class="line"><a href="#L70">70</a>         let (dir, code) = fixture();</span>
+<span id="L71" class="line"><a href="#L71">71</a>         let path = dir.join(&quot;state.json&quot;);</span>
+<span id="L72" class="line"><a href="#L72">72</a>         let bytes = serde_json::to_vec(&amp;json!({&quot;fixture:panel&quot;:{</span>
+<span id="L73" class="line"><a href="#L73">73</a>             &quot;action_code&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1},&quot;pin_code.user&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1},</span>
+<span id="L74" class="line"><a href="#L74">74</a>             &quot;settings.pin&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1},</span>
+<span id="L75" class="line"><a href="#L75">75</a>             &quot;settings.code&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1},</span>
+<span id="L76" class="line"><a href="#L76">76</a>             &quot;settings.key_code&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1},</span>
+<span id="L77" class="line"><a href="#L77">77</a>             &quot;action&quot;:{&quot;value&quot;:json!({&quot;pin_code&quot;:code}).to_string(),&quot;ts&quot;:1},</span>
+<span id="L78" class="line"><a href="#L78">78</a>             &quot;action_after&quot;:{&quot;value&quot;:format!(r#&quot;{{&quot;pin&quot;:&quot;{code}&quot;,&quot;tail&quot;:}}&quot;#),&quot;ts&quot;:1},</span>
+<span id="L79" class="line"><a href="#L79">79</a>             &quot;action_before&quot;:{&quot;value&quot;:format!(r#&quot;{{&quot;tail&quot;:,&quot;pin&quot;:&quot;{code}&quot;}}&quot;#),&quot;ts&quot;:1},</span>
+<span id="L80" class="line"><a href="#L80">80</a>             &quot;action_range&quot;:{&quot;value&quot;:format!(r#&quot;{{&quot;pin&quot;:&quot;{code}&quot;,&quot;n&quot;:1e400}}&quot;#),&quot;ts&quot;:1},</span>
+<span id="L81" class="line"><a href="#L81">81</a>             &quot;battery&quot;:{&quot;value&quot;:81,&quot;ts&quot;:1}}}))</span>
+<span id="L82" class="line"><a href="#L82">82</a>         .unwrap();</span>
+<span id="L83" class="line"><a href="#L83">83</a>         std::fs::write(&amp;path, &amp;bytes).unwrap();</span>
+<span id="L84" class="line"><a href="#L84">84</a>         std::fs::write(dir.join(&quot;state.json.tmp&quot;), &amp;bytes).unwrap();</span>
+<span id="L85" class="line"><a href="#L85">85</a>         let states = load(&amp;path).unwrap();</span>
+<span id="L86" class="line"><a href="#L86">86</a>         assert_eq!(states[&amp;DeviceId::from(&quot;fixture:panel&quot;)].len(), 1);</span>
+<span id="L87" class="line"><a href="#L87">87</a>         let disk = std::fs::read(&amp;path).unwrap();</span>
+<span id="L88" class="line"><a href="#L88">88</a>         assert!(</span>
+<span id="L89" class="line"><a href="#L89">89</a>             !disk.windows(code.len()).any(|part| part == code.as_bytes()),</span>
+<span id="L90" class="line"><a href="#L90">90</a>             &quot;credential left in current cache&quot;</span>
+<span id="L91" class="line"><a href="#L91">91</a>         );</span>
+<span id="L92" class="line"><a href="#L92">92</a>         assert!(!dir.join(&quot;state.json.tmp&quot;).exists());</span>
+<span id="L93" class="line"><a href="#L93">93</a>         assert_eq!(load(&amp;path).unwrap(), states);</span>
+<span id="L94" class="line"><a href="#L94">94</a>         std::fs::remove_dir_all(dir).unwrap();</span>
+<span id="L95" class="line"><a href="#L95">95</a>     }</span>
+<span id="L96" class="line"><a href="#L96">96</a>     #[test]</span>
+<span id="L97" class="line"><a href="#L97">97</a>     fn failed_repair_is_not_an_empty_success_and_can_resume() {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         let (dir, code) = fixture();</span>
+<span id="L99" class="line"><a href="#L99">99</a>         let path = dir.join(&quot;state.json&quot;);</span>
+<span id="L100" class="line"><a href="#L100">100</a>         std::fs::write(</span>
+<span id="L101" class="line"><a href="#L101">101</a>             &amp;path,</span>
+<span id="L102" class="line"><a href="#L102">102</a>             serde_json::to_vec(&amp;json!({&quot;fixture:panel&quot;:{&quot;action_code&quot;:{&quot;value&quot;:code,&quot;ts&quot;:1}}}))</span>
+<span id="L103" class="line"><a href="#L103">103</a>                 .unwrap(),</span>
+<span id="L104" class="line"><a href="#L104">104</a>         )</span>
+<span id="L105" class="line"><a href="#L105">105</a>         .unwrap();</span>
+<span id="L106" class="line"><a href="#L106">106</a>         std::fs::create_dir(dir.join(&quot;state.json.privacy.tmp&quot;)).unwrap();</span>
+<span id="L107" class="line"><a href="#L107">107</a>         assert!(load(&amp;path).is_err(), &quot;repair failure must stop startup&quot;);</span>
+<span id="L108" class="line"><a href="#L108">108</a>         std::fs::remove_dir(dir.join(&quot;state.json.privacy.tmp&quot;)).unwrap();</span>
+<span id="L109" class="line"><a href="#L109">109</a>         assert!(</span>
+<span id="L110" class="line"><a href="#L110">110</a>             load(&amp;path)</span>
+<span id="L111" class="line"><a href="#L111">111</a>                 .unwrap()</span>
+<span id="L112" class="line"><a href="#L112">112</a>                 .values()</span>
+<span id="L113" class="line"><a href="#L113">113</a>                 .all(std::collections::BTreeMap::is_empty)</span>
+<span id="L114" class="line"><a href="#L114">114</a>         );</span>
+<span id="L115" class="line"><a href="#L115">115</a>         std::fs::write(&amp;path, format!(&quot;{{invalid:{code}&quot;)).unwrap();</span>
+<span id="L116" class="line"><a href="#L116">116</a>         assert!(load(&amp;path).unwrap().is_empty());</span>
+<span id="L117" class="line"><a href="#L117">117</a>         assert_eq!(std::fs::read(&amp;path).unwrap(), b&quot;{}&quot;);</span>
+<span id="L118" class="line"><a href="#L118">118</a>         std::fs::remove_dir_all(dir).unwrap();</span>
+<span id="L119" class="line"><a href="#L119">119</a>     }</span>
+<span id="L120" class="line"><a href="#L120">120</a> }</span></pre></body></html>

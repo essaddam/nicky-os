@@ -1,0 +1,1270 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>La centrale d&#x27;alarme (modules/alarm/moli-alarm) · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="alarme.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#1-principes">1. Principes</a><a class="h2" href="#2-vocabulaire">2. Vocabulaire</a><a class="h2" href="#3-états-et-points-publiés">3. États et points publiés</a><a class="h2" href="#4-la-machine-détats">4. La machine d&#x27;états</a><a class="h3" href="#41-forme">4.1 Forme</a><a class="h3" href="#42-événements">4.2 Événements</a><a class="h3" href="#43-transitions">4.3 Transitions</a><a class="h3" href="#44-règles-transverses">4.4 Règles transverses</a><a class="h2" href="#5-couverture-des-capteurs">5. Couverture des capteurs</a><a class="h3" href="#51-politique-par-capteur">5.1 Politique par capteur</a><a class="h3" href="#52-interprétation-des-valeurs">5.2 Interprétation des valeurs</a><a class="h3" href="#53-valeurs-fraîches-et-premier-état-connu">5.3 Valeurs fraîches et premier état connu</a><a class="h3" href="#54-prêt-à-armer-et-exclusions">5.4 Prêt à armer et exclusions</a><a class="h2" href="#6-codes-profils-et-rôles">6. Codes, profils et rôles</a><a class="h2" href="#7-sources-et-propriétaire-de-chaque-commande">7. Sources et propriétaire de chaque commande</a><a class="h2" href="#8-clavier-zigbee2mqtt">8. Clavier Zigbee2MQTT</a><a class="h3" href="#81-le-code-nest-jamais-une-valeur">8.1 Le code n&#x27;est jamais une valeur</a><a class="h3" href="#82-entrée">8.2 Entrée</a><a class="h3" href="#83-retours">8.3 Retours</a><a class="h3" href="#84-hors-ligne">8.4 Hors ligne</a><a class="h2" href="#9-sirènes">9. Sirènes</a><a class="h2" href="#10-sabotage-et-pannes">10. Sabotage et pannes</a><a class="h2" href="#11-notifications">11. Notifications</a><a class="h2" href="#12-persistance-et-reprise-après-redémarrage">12. Persistance et reprise après redémarrage</a><a class="h2" href="#13-journal">13. Journal</a><a class="h2" href="#14-articulation-avec-le-reste-de-la-maison">14. Articulation avec le reste de la maison</a><a class="h2" href="#15-coexistence-avec-alarmo-et-bascule">15. Coexistence avec Alarmo et bascule</a><a class="h2" href="#16-configuration">16. Configuration</a><a class="h2" href="#17-surfaces">17. Surfaces</a><a class="h2" href="#18-écarts-assumés-avec-alarmo">18. Écarts assumés avec Alarmo</a><a class="h2" href="#19-tests-exigés">19. Tests exigés</a><a class="h2" href="#20-décisions-du-propriétaire">20. Décisions du propriétaire</a><a class="h2" href="#21-hors-périmètre">21. Hors périmètre</a><a class="h2" href="#découpage">Découpage</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="la-centrale-dalarme-modulesalarmmoli-alarm">La centrale d'alarme (<code>modules/alarm/moli-alarm</code>)</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<blockquote>
+<p><strong>Statut</strong> : spécification validée par le propriétaire le 18 octobre 2026 (§ 20).
+Le moteur pur est livré (lot 2/9) ; la centrale complète reste à raccorder.
+Référence de parité : Alarmo 1.10 et son clavier Zigbee
+piloté par MQTT. Tant que la centrale de Moli n'est pas qualifiée sur place, <strong>Alarmo
+reste le moteur</strong> de la maison (§ 15).</p>
+</blockquote>
+<p>Une aide booléenne « alarme active » (<code>helpers</code>) n'est pas une centrale : ni modes, ni
+délais, ni codes, ni couverture, ni sirène. Cette page décrit la centrale qui la remplace :
+une machine d'états <strong>déterministe</strong> (aucun LLM), sous la garde, au journal, qui survit
+aux redémarrages sans ouvrir de trou.</p>
+<p><strong>État de livraison au 21 octobre 2026</strong> : le prérequis de confidentialité des codes
+clavier (lot 1/9, § 8.1) et le <a href="../../../modules/alarm/moli-alarm/README.md">moteur pur</a> (lot 2/9)
+sont dans <code>main</code>. Le moteur calcule les transitions, la couverture, les exclusions et
+les données de reprise, puis renvoie des effets typés. Il ne lit ni n'écrit de fichier,
+ne commande aucun appareil et ne reçoit aucun code secret. Les codes et profils, le
+pilote, la persistance réelle, les sorties, les surfaces et la qualification restent
+aux lots suivants. Les points, routes et exemples de configuration ci-dessous décrivent
+la <strong>cible validée</strong>, pas des surfaces déjà raccordées. Aucun de ces deux lots ne vaut
+bascule depuis Alarmo ni qualification matérielle.</p>
+<h2 id="1-principes">1. Principes</h2>
+<ol>
+<li><strong>Aucun LLM</strong> dans le chemin d'une décision. Moli explique et aide à configurer ; la
+centrale décide seule, par une fonction pure testée (<code>step</code>, § 4).</li>
+<li><strong>Quatre choses distinctes, jamais confondues à l'écran ni dans un retour</strong> : la
+demande acceptée, l'armement en cours, l'état armé confirmé, et la couverture réelle
+(capteurs exclus ou injoignables). Une sirène commandée n'est pas une sirène qui sonne.</li>
+<li><strong>Un code d'alarme ne devient jamais une valeur</strong> : ni point, ni état, ni bus, ni SSE,
+ni historique, ni journal, ni <code>state.json</code>, ni log, ni MCP (§ 8.1).</li>
+<li><strong>Un seul propriétaire par sortie</strong> (sirène, réponse au clavier, notification) : Moli
+ou l'ancienne centrale, jamais les deux (§ 15).</li>
+<li><strong>Une seule file</strong> : tout ce qui change la centrale (demandes, capteurs, minuteries)
+passe par une tâche unique, dans l'ordre d'arrivée. Pas deux transitions à la fois.</li>
+<li><strong>Échéances absolues</strong> : chaque délai est une date, persistée ; un redémarrage ne la
+remet jamais à zéro (§ 12).</li>
+<li><strong>Rien ne sonne sans fin</strong> : toute sirène a une durée bornée et s'arrête à toute
+sortie de l'état déclenché (§ 9).</li>
+</ol>
+<h2 id="2-vocabulaire">2. Vocabulaire</h2>
+<table>
+<thead>
+<tr>
+<th>Terme</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>zone</td>
+<td>ce que la centrale protège ; <strong>une</strong> zone par installation (<code>alarme:&lt;zone&gt;</code>)</td>
+</tr>
+<tr>
+<td>mode</td>
+<td><code>away</code> (absence), <code>home</code> (à la maison), <code>night</code> (nuit), <code>vacation</code> (vacances) ; chacun activé ou non</td>
+</tr>
+<tr>
+<td>capteur couvert</td>
+<td>un point d'appareil (contact, mouvement, serrure, sabotage) que la centrale surveille, avec sa politique par mode (§ 5)</td>
+</tr>
+<tr>
+<td>exclusion</td>
+<td>capteur ignoré pour <strong>cette</strong> période d'armement (automatique ou forcée), listé et visible ; jamais permanent</td>
+</tr>
+<tr>
+<td>profil</td>
+<td>qui peut armer et désarmer : nom, personne de Moli liée (facultatif), droits, validité, un code (§ 6)</td>
+</tr>
+<tr>
+<td>source</td>
+<td>par où arrive une demande : tableau de bord, clavier, automatisme, agent (§ 7)</td>
+</tr>
+<tr>
+<td>sortie</td>
+<td>sirène, réponse au clavier, notification</td>
+</tr>
+<tr>
+<td>épisode</td>
+<td>un passage en <code>triggered</code>, jusqu'à ce qu'on en sorte</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-états-et-points-publiés">3. États et points publiés</h2>
+<table>
+<thead>
+<tr>
+<th>État</th>
+<th>Sens</th>
+<th>Minuterie</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>disarmed</code></td>
+<td>rien n'est surveillé (sauf capteurs « 24 h », § 5)</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>arming</code></td>
+<td>délai de sortie en cours vers un mode</td>
+<td><code>exit_deadline</code></td>
+</tr>
+<tr>
+<td><code>armed_away</code> · <code>armed_home</code> · <code>armed_night</code> · <code>armed_vacation</code></td>
+<td>armée, état <strong>confirmé</strong> après validation des capteurs</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td>délai d'entrée : une ouverture a été vue, on attend un code</td>
+<td><code>entry_deadline</code></td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td>alarme déclenchée (épisode)</td>
+<td><code>trigger_deadline</code> (si le mode en a une), <code>siren_deadline</code></td>
+</tr>
+</tbody>
+</table>
+<p>La centrale publie un appareil <code>alarme:&lt;zone&gt;</code> (pilote interne, comme <code>lumieres</code>) :</p>
+<table>
+<thead>
+<tr>
+<th>Point</th>
+<th>Accès</th>
+<th>Valeur</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>state</code></td>
+<td>lecture</td>
+<td>l'un des états ci-dessus</td>
+</tr>
+<tr>
+<td><code>target</code></td>
+<td>lecture</td>
+<td>mode visé (pendant <code>arming</code>) ou mode armé ; <code>null</code> si désarmée</td>
+</tr>
+<tr>
+<td><code>deadline</code></td>
+<td>lecture</td>
+<td>fin de la minuterie en cours (ms, <code>null</code> sinon) : compte à rebours de l'interface</td>
+</tr>
+<tr>
+<td><code>blocking</code></td>
+<td>lecture</td>
+<td>capteurs qui empêcheraient d'armer, par mode (« prêt à armer »)</td>
+</tr>
+<tr>
+<td><code>bypassed</code></td>
+<td>lecture</td>
+<td>capteurs exclus pour l'armement en cours</td>
+</tr>
+<tr>
+<td><code>degraded</code></td>
+<td>lecture</td>
+<td>capteurs couverts injoignables ou jamais confirmés depuis le démarrage</td>
+</tr>
+<tr>
+<td><code>cause</code></td>
+<td>lecture</td>
+<td>ce qui a déclenché l'épisode (capteur, sabotage, panique, délai écoulé pendant un arrêt)</td>
+</tr>
+<tr>
+<td><code>siren</code></td>
+<td>lecture</td>
+<td><code>off</code>, <code>commanded</code>, <code>confirmed</code>, <code>unconfirmed</code> (§ 9)</td>
+</tr>
+<tr>
+<td><code>arm</code></td>
+<td><strong>écriture</strong></td>
+<td><code>away</code> · <code>home</code> · <code>night</code> · <code>vacation</code> : armer <strong>sans code</strong> depuis <code>disarmed</code> (§ 7)</td>
+</tr>
+</tbody>
+</table>
+<p>Désarmer, changer de mode, exclure un capteur : <strong>jamais par un point</strong> (le journal du hub
+garde la valeur d'une commande, un code n'y a pas sa place). Ces actions passent par
+l'entrée de la centrale, avec un code (§ 7, § 17).</p>
+<h2 id="4-la-machine-détats">4. La machine d'états</h2>
+<h3 id="41-forme">4.1 Forme</h3>
+<p><code>step(état, événement, maintenant, config, profils) → (nouvel état, effets)</code> : pure, sans
+entrée/sortie, sans horloge propre. Les effets (commander une sirène, répondre au clavier,
+notifier, journaliser, écrire l'état) sont exécutés ensuite par la tâche de la centrale.
+Chaque transition incrémente une <strong>génération</strong> ; une minuterie porte la génération qui l'a
+armée, et une minuterie d'une génération passée est ignorée.</p>
+<h3 id="42-événements">4.2 Événements</h3>
+<table>
+<thead>
+<tr>
+<th>Événement</th>
+<th>Origine</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Arm{mode, code?, skip_exit, force, source}</code></td>
+<td>tableau de bord, clavier, automatisme, point <code>arm</code></td>
+</tr>
+<tr>
+<td><code>Disarm{code, source}</code></td>
+<td>tableau de bord, clavier</td>
+</tr>
+<tr>
+<td><code>SkipDelay{source}</code></td>
+<td>tableau de bord avec code (fin de sortie immédiate)</td>
+</tr>
+<tr>
+<td><code>Open(s)</code> · <code>Close(s)</code></td>
+<td>capteur couvert, selon son interprétation (§ 5.2)</td>
+</tr>
+<tr>
+<td><code>Unavailable(s)</code> · <code>Available(s)</code></td>
+<td>capteur couvert (disponibilité, pilote en panne)</td>
+</tr>
+<tr>
+<td><code>Tamper(s)</code></td>
+<td>point de sabotage d'un capteur, d'une sirène ou d'un clavier</td>
+</tr>
+<tr>
+<td><code>Panic{source}</code></td>
+<td>bouton panique d'un clavier</td>
+</tr>
+<tr>
+<td><code>ExitExpired</code> · <code>EntryExpired</code> · <code>TriggerExpired</code> · <code>SirenExpired</code></td>
+<td>minuteries</td>
+</tr>
+<tr>
+<td><code>ArmOnClose(s)</code></td>
+<td>capteur <code>arm_on_close</code> refermé depuis 5 s pendant <code>arming</code></td>
+</tr>
+<tr>
+<td><code>Restore(sauvegarde)</code></td>
+<td>démarrage (§ 12)</td>
+</tr>
+</tbody>
+</table>
+<p>Les champs <code>code</code> de ces demandes décrivent l'entrée privée de la centrale. Dans le
+moteur pur livré, ils sont remplacés par un identifiant interne de demande (<code>RequestId</code>) :
+l'adaptateur <code>Profiles</code> réévalue les droits et la validité au temps fourni à <code>step</code>.
+Ni code ni empreinte de code ne traversent cette interface ; l'identifiant seul ne
+prouve aucune autorisation.</p>
+<h3 id="43-transitions">4.3 Transitions</h3>
+<p>« Bloquants(m) » = capteurs couverts en mode <code>m</code>, ouverts, sans <code>allow_open</code>, non exclus
+automatiquement en <code>m</code> et sans exclusion forcée. Un code « valide » = profil actif, dans sa
+validité, avec le droit demandé et le mode autorisé (§ 6). Toute réponse refusée laisse
+l'état inchangé et est journalisée.</p>
+<table>
+<thead>
+<tr>
+<th>Depuis</th>
+<th>Événement</th>
+<th>Condition</th>
+<th>Vers</th>
+<th>Effets</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Arm(m)</code></td>
+<td><code>m</code> non activé</td>
+<td>=</td>
+<td>refus <code>not_allowed</code></td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Arm(m)</code></td>
+<td>sortie(m) = 0 ou <code>skip_exit</code>, Bloquants(m) ≠ ∅</td>
+<td>=</td>
+<td>refus <code>open_sensors</code> + liste</td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Arm(m)</code></td>
+<td>sortie(m) = 0 ou <code>skip_exit</code>, Bloquants(m) = ∅</td>
+<td><code>armed_m</code></td>
+<td>exclusions automatiques listées ; notification « armée »</td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Arm(m)</code></td>
+<td>sortie(m) &gt; 0</td>
+<td><code>arming(m, maintenant + sortie, retour = disarmed)</code></td>
+<td>réponse <strong>acceptée</strong> (pas « armée »)</td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Disarm</code></td>
+<td>code valide</td>
+<td>=</td>
+<td>réponse <code>already_disarmed</code></td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Open(s)</code></td>
+<td><code>s</code> est « 24 h » (<code>always_on</code>)</td>
+<td><code>triggered</code></td>
+<td>sirènes, notifications</td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>Tamper(s)</code> · <code>Panic</code></td>
+<td>—</td>
+<td>=</td>
+<td>notification (pas de sirène ; réglable, § 10)</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>Arm(m)</code> même mode</td>
+<td>—</td>
+<td>=</td>
+<td>réponse « déjà en cours », délai inchangé</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>Arm(m')</code> autre mode</td>
+<td>—</td>
+<td>=</td>
+<td>refus <code>busy</code> (désarmer d'abord)</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>Disarm</code></td>
+<td>code valide</td>
+<td><code>disarmed</code></td>
+<td>annulation</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>SkipDelay</code> · <code>ArmOnClose(s)</code></td>
+<td>—</td>
+<td>comme <code>ExitExpired</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>ExitExpired</code></td>
+<td>Bloquants(m) = ∅</td>
+<td><code>armed_m</code></td>
+<td>notification « armée » (+ couverture dégradée s'il y en a)</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>ExitExpired</code></td>
+<td>Bloquants(m) ≠ ∅</td>
+<td><code>retour</code></td>
+<td>échec <code>open_sensors</code> + liste, notification</td>
+</tr>
+<tr>
+<td><code>arming(m)</code></td>
+<td><code>Open(s)</code></td>
+<td><code>s</code> sans délai de sortie, couvert en <code>m</code></td>
+<td>comme depuis <code>armed_m</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>arming(m)</code> · <code>armed_m</code> · <code>pending</code></td>
+<td><code>Tamper(s)</code></td>
+<td><code>tamper_armed = "trigger"</code> (défaut)</td>
+<td><code>triggered</code></td>
+<td>cause « sabotage »</td>
+</tr>
+<tr>
+<td><code>arming(m)</code> · <code>armed_m</code> · <code>pending</code></td>
+<td><code>Tamper(s)</code></td>
+<td><code>tamper_armed = "notify"</code></td>
+<td>=</td>
+<td>notification</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Arm(m)</code> même mode</td>
+<td>—</td>
+<td>=</td>
+<td>réponse « déjà armée »</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Arm(m')</code> autre mode</td>
+<td>code valide</td>
+<td>comme depuis <code>disarmed</code>, avec <code>retour = armed_m</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Arm(m')</code> autre mode</td>
+<td>sans code ou code refusé</td>
+<td>=</td>
+<td>refus <code>code_required</code> / <code>invalid_code</code></td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Disarm</code></td>
+<td>code valide</td>
+<td><code>disarmed</code></td>
+<td>notification</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Open(s)</code></td>
+<td><code>s</code> couvert en <code>m</code>, entrée(m) &gt; 0 et <code>s</code> avec délai d'entrée</td>
+<td><code>pending(m, maintenant + délai(s, m))</code></td>
+<td>réponse clavier « délai d'entrée »</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Open(s)</code></td>
+<td>sinon (capteur immédiat, ou entrée(m) = 0)</td>
+<td><code>triggered</code></td>
+<td>sirènes, notifications</td>
+</tr>
+<tr>
+<td><code>armed_m</code> · <code>pending</code></td>
+<td><code>Unavailable(s)</code></td>
+<td><code>s.trigger_unavailable</code>, couvert</td>
+<td>comme <code>Open(s)</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>armed_m</code> · <code>pending</code></td>
+<td><code>Unavailable(s)</code></td>
+<td>sinon</td>
+<td>=</td>
+<td><code>degraded</code> ; une notification par capteur et par période</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>Panic</code></td>
+<td><code>panic = "trigger"</code></td>
+<td><code>triggered</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Disarm</code></td>
+<td>code valide</td>
+<td><code>disarmed</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Disarm</code></td>
+<td>code refusé</td>
+<td>=</td>
+<td><strong>le délai ne s'allonge jamais</strong></td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Arm(*)</code></td>
+<td>—</td>
+<td>=</td>
+<td>refus <code>busy</code></td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Open(s')</code></td>
+<td><code>s'</code> immédiat</td>
+<td><code>triggered</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Open(s')</code></td>
+<td>délai(s') plus court</td>
+<td>=</td>
+<td>échéance = min(échéance, maintenant + délai(s')) : raccourcie, jamais allongée</td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>Close(s)</code></td>
+<td>—</td>
+<td>=</td>
+<td>refermer n'annule rien</td>
+</tr>
+<tr>
+<td><code>pending</code></td>
+<td><code>EntryExpired</code> · <code>SkipDelay</code></td>
+<td>—</td>
+<td><code>triggered</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td><code>Disarm</code></td>
+<td>code valide</td>
+<td><code>disarmed</code></td>
+<td>sirènes coupées ; notification « fin d'alarme »</td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td><code>Arm(*)</code></td>
+<td>—</td>
+<td>=</td>
+<td>refus <code>busy</code></td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td><code>Open(s')</code></td>
+<td><code>s'</code> pas encore vu dans l'épisode, sirènes arrêtées</td>
+<td>=</td>
+<td><strong>un</strong> nouveau cycle de sirène pour ce capteur</td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td><code>SirenExpired</code></td>
+<td>—</td>
+<td>=</td>
+<td>sirènes coupées, l'épisode continue</td>
+</tr>
+<tr>
+<td><code>triggered</code></td>
+<td><code>TriggerExpired</code></td>
+<td>mode avec durée (&gt; 0)</td>
+<td><code>armed_m</code></td>
+<td>sirènes coupées ; capteurs encore ouverts <strong>exclus</strong> et listés (§ 18, écart 3) ; avec <code>after_trigger = "rearm_or_disarm"</code> et un capteur bloquant : <code>disarmed</code> (comme Alarmo)</td>
+</tr>
+<tr>
+<td>toute</td>
+<td>sortie de <code>triggered</code>, quelle qu'elle soit</td>
+<td>—</td>
+<td>—</td>
+<td>ordre d'arrêt à chaque sirène (§ 9)</td>
+</tr>
+</tbody>
+</table>
+<p>Toute combinaison absente du tableau est <strong>sans transition</strong> et journalisée en <code>debug</code> ;
+le test exhaustif (§ 19) parcourt chaque couple état × événement et vérifie qu'il est soit
+dans ce tableau, soit sans transition. Les points dérivés (<code>blocking</code>, <code>degraded</code>) sont
+recalculés à chaque changement d'un capteur couvert, hors de la machine d'états.</p>
+<h3 id="44-règles-transverses">4.4 Règles transverses</h3>
+<ul>
+<li><strong>Double armement</strong> : une même demande répétée (clavier pressé deux fois, deux onglets)
+ne relance jamais un délai ; une demande différente pendant <code>arming</code>, <code>pending</code> ou
+<code>triggered</code> est refusée (<code>busy</code>).</li>
+<li><strong>File</strong> : bornée à 64 ; pleine, une <strong>demande</strong> est refusée tout de suite (<code>busy</code>). Un
+événement de capteur n'est jamais perdu : si le bus du hub décroche (abonné en retard,
+instantané reçu à la place des changements), la centrale recalcule depuis l'état courant
+de chaque capteur couvert et émet les <code>Open</code> manquants.</li>
+<li><strong>Réponse</strong> : une demande reçoit son verdict quand <code>step</code> a tourné (acceptée, refusée
+avec motif), jamais quand la sirène ou le clavier ont obéi.</li>
+<li><strong>Délais</strong> par mode (<code>exit_s</code>, <code>entry_s</code>, <code>trigger_s</code>) ; <code>trigger_s = 0</code> = l'épisode dure
+jusqu'au désarmement (comme Alarmo), <strong>mais pas la sirène</strong> (§ 9).</li>
+</ul>
+<h2 id="5-couverture-des-capteurs">5. Couverture des capteurs</h2>
+<h3 id="51-politique-par-capteur">5.1 Politique par capteur</h3>
+<table>
+<thead>
+<tr>
+<th>Réglage</th>
+<th>Défaut</th>
+<th>Sens (comme Alarmo)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>point</code></td>
+<td>—</td>
+<td>le point lu (<code>appareil/clé</code>), identité stable, jamais un nom</td>
+</tr>
+<tr>
+<td><code>modes</code></td>
+<td>—</td>
+<td>modes où il est couvert</td>
+</tr>
+<tr>
+<td><code>exit</code></td>
+<td><code>true</code></td>
+<td>toléré ouvert pendant le délai de sortie ; <code>false</code> = actif dès le début de l'armement</td>
+</tr>
+<tr>
+<td><code>entry</code></td>
+<td><code>true</code></td>
+<td>passe par le délai d'entrée ; <code>false</code> = déclenchement immédiat</td>
+</tr>
+<tr>
+<td><code>entry_s</code></td>
+<td>délai du mode</td>
+<td>ne peut que <strong>raccourcir</strong> le délai du mode</td>
+</tr>
+<tr>
+<td><code>allow_open</code></td>
+<td><code>false</code></td>
+<td>peut être ouvert au moment d'armer (mouvement) ; reste surveillé ensuite</td>
+</tr>
+<tr>
+<td><code>auto_bypass</code></td>
+<td><code>[]</code></td>
+<td>modes où, ouvert à l'armement, il est exclu pour la période (listé, notifié)</td>
+</tr>
+<tr>
+<td><code>arm_on_close</code></td>
+<td><code>false</code></td>
+<td>sa fermeture, 5 s stable pendant <code>arming</code>, termine la sortie</td>
+</tr>
+<tr>
+<td><code>trigger_unavailable</code></td>
+<td><code>false</code></td>
+<td>injoignable = ouverture (sinon : couverture dégradée, visible)</td>
+</tr>
+<tr>
+<td><code>always_on</code></td>
+<td><code>false</code></td>
+<td>« 24 h » : déclenche même désarmée</td>
+</tr>
+</tbody>
+</table>
+<h3 id="52-interprétation-des-valeurs">5.2 Interprétation des valeurs</h3>
+<p>Par sémantique du point, jamais par son nom : <code>Contact</code> faux = ouvert ; <code>Occupancy</code> vrai =
+mouvement ; <code>Lock</code> lisible faux = déverrouillé = ouvert (sémantique livrée par le ticket
+Accès) ; <code>Tamper</code> vrai = sabotage (événement <code>Tamper</code>, pas <code>Open</code>). Toute autre valeur
+(<code>null</code>, texte inattendu) = <strong>inconnu</strong>, jamais ouvert ni fermé. Appareil hors ligne =
+injoignable.</p>
+<h3 id="53-valeurs-fraîches-et-premier-état-connu">5.3 Valeurs fraîches et premier état connu</h3>
+<ul>
+<li>Au démarrage, les valeurs rejouées depuis <code>state.json</code> sont <strong>en cache</strong>, pas observées :
+un capteur couvert reste « non confirmé » (<code>degraded</code>) jusqu'à sa première valeur
+postérieure au démarrage.</li>
+<li>Quand cette première valeur fraîche arrive, ou la première valeur connue après
+<code>inconnu</code>, et qu'elle est <strong>ouverte</strong> alors que la centrale surveille ce capteur, c'est
+un <code>Open</code> (délai d'entrée s'il en a un). Alarmo l'ignore ; ici c'est une ouverture.</li>
+<li>Une ouverture puis une fermeture <strong>pendant</strong> un arrêt de Moli ne se reconstitue pas
+(limite assumée, § 10).</li>
+</ul>
+<h3 id="54-prêt-à-armer-et-exclusions">5.4 Prêt à armer et exclusions</h3>
+<ul>
+<li><code>blocking</code> est recalculé à chaque changement d'un capteur couvert : l'interface montre,
+par mode, ce qui empêcherait d'armer, avant qu'on essaie.</li>
+<li><strong>Exclusion forcée</strong> (<code>force</code>) : seulement par une personne avec un code valide, depuis
+le tableau de bord, en nommant les capteurs exclus (pas « tout ce qui est ouvert » en
+aveugle). Les exclusions sont listées dans <code>bypassed</code>, dans la notification d'armement
+et au journal ; elles disparaissent au désarmement.</li>
+<li>Un capteur désactivé dans la configuration n'est pas une exclusion : il n'est simplement
+pas couvert, et la page de la centrale le dit.</li>
+</ul>
+<h2 id="6-codes-profils-et-rôles">6. Codes, profils et rôles</h2>
+<ul>
+<li><strong>Profil</strong> : <code>id</code> (jamais renommé), nom, personne de Moli liée (facultatif : un profil
+peut exister sans compte, par exemple pour une aide ménagère), <code>can_arm</code>, <code>can_disarm</code>,
+modes permis (défaut : tous), validité (<code>from</code>, <code>until</code>, facultatives). Un profil lié à un
+<strong>invité</strong> prend la validité du séjour de l'invité ; hors de cette fenêtre, son code est
+refusé.</li>
+<li><strong>Code</strong> : 4 à 8 chiffres (un clavier n'a que des chiffres). Stocké comme
+<strong>HMAC-SHA256</strong> sous une clé du coffre (<code>alarm/code_key</code>), comme les codes d'invitation :
+le fichier seul ne permet pas d'essayer les codes. Comparaison en temps constant. Deux
+profils ne partagent jamais un code (le code identifie la personne). Un code est saisi par
+sa personne ou par un propriétaire, dans le tableau de bord (session humaine) ou par un
+tube en CLI ; <strong>jamais</strong> vu, choisi ni lu par un agent.</li>
+<li><strong>Gestion</strong> : créer, modifier, révoquer un profil = un <strong>propriétaire</strong> avec session
+humaine. Révoquer est immédiat. Retirer une personne de Moli révoque ses profils.</li>
+<li><strong>Politique</strong> (parité Alarmo) : armer depuis <code>disarmed</code> sans code ; changer de mode armé
+<strong>avec</strong> code ; désarmer <strong>toujours</strong> avec code, quelle que soit la source (§ 7). Un code
+fourni pour armer est quand même vérifié, droit d'armer compris, et nomme la personne au
+journal (Alarmo l'ignore dans ce cas).</li>
+<li><strong>Codes faux répétés</strong>, par source (un clavier, un appelant du tableau de bord) : 5 refus
+en 10 min verrouillent cette source 15 min, doublé à chaque récidive jusqu'à 24 h ;
+notification au premier verrouillage. Le verrou est <strong>par source</strong> : un clavier verrouillé
+n'empêche ni le téléphone ni le tableau de bord. Pendant <code>pending</code>, un code faux n'allonge
+jamais le délai. Le verrou survit au redémarrage. Code inconnu, hors validité ou sans le
+droit : même réponse à la source (<code>invalid_code</code>), motif exact au journal seulement.</li>
+</ul>
+<h2 id="7-sources-et-propriétaire-de-chaque-commande">7. Sources et propriétaire de chaque commande</h2>
+<table>
+<thead>
+<tr>
+<th>Source</th>
+<th>Armer depuis <code>disarmed</code></th>
+<th>Changer de mode</th>
+<th>Désarmer</th>
+<th>Exclure</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>tableau de bord, session humaine (<code>ui</code>)</td>
+<td>oui</td>
+<td>code</td>
+<td>code (§ 20, Q1)</td>
+<td>code</td>
+<td></td>
+</tr>
+<tr>
+<td>tableau de bord sans code (<code>household</code>)</td>
+<td>oui</td>
+<td>code</td>
+<td>code</td>
+<td>code</td>
+<td>parité : armer sans code</td>
+</tr>
+<tr>
+<td>clavier</td>
+<td>oui (selon sa table)</td>
+<td>code</td>
+<td>code</td>
+<td>non</td>
+<td>§ 8</td>
+</tr>
+<tr>
+<td>automatisme validé (<code>automation</code>)</td>
+<td>oui (point <code>arm</code>)</td>
+<td>non</td>
+<td><strong>non</strong> (§ 20, Q3)</td>
+<td>non</td>
+<td>l'éditeur montre « arme l'alarme » avant validation</td>
+</tr>
+<tr>
+<td>agents (<code>api</code>, <code>mcp</code>, <code>cli</code>, <code>assistant</code>)</td>
+<td><strong>retenu</strong> : un humain approuve</td>
+<td>non</td>
+<td><strong>jamais</strong></td>
+<td>non</td>
+<td>même la demande de désarmer est refusée, pas retenue</td>
+</tr>
+<tr>
+<td>notification sur un téléphone</td>
+<td>—</td>
+<td>—</td>
+<td><strong>non</strong></td>
+<td>—</td>
+<td>elle ouvre la page de l'alarme, rien de plus</td>
+</tr>
+<tr>
+<td><code>system</code></td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>réservé aux effets de la centrale elle-même</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Les ordres de la centrale vers ses sorties (sirène, clavier, téléphones, Telegram) sont
+des commandes du hub d'origine <code>system</code>, acteur <code>alarme</code>, donc journalisées comme les
+autres.</li>
+<li>La garde retient l'écriture du point <code>arm</code> pour tout agent, <strong>dans toutes les pièces et
+à toute heure</strong> (comme ouvrir une serrure) : armer une maison où dort quelqu'un, sans
+délai, est un geste de personne.</li>
+</ul>
+<h2 id="8-clavier-zigbee2mqtt">8. Clavier Zigbee2MQTT</h2>
+<h3 id="81-le-code-nest-jamais-une-valeur">8.1 Le code n'est jamais une valeur</h3>
+<p><strong>Prérequis de sécurité livré (lot 1/9), indépendant du reste</strong> : les champs qui portent
+un code, dont <code>action_code</code>, sont exclus des points publics, de l'état, du bus, du SSE,
+de l'historique et du journal. Le pilote remet l'entrée par un canal privé borné à un seul
+consommateur (<code>Hub::take_keypad_inputs</code>) ; absent ou saturé, le canal jette l'entrée.
+L'audit public ne garde que l'identité du clavier. Les copies actives anciennes sont
+réparées au démarrage ; un échec de cette réparation empêche le démarrage. Les sauvegardes
+externes ne sont pas modifiées. Le raccordement du consommateur de la centrale reste à
+faire ; le même canal pourra servir à d'autres claviers (ESPHome, Z-Wave plus tard).</p>
+<h3 id="82-entrée">8.2 Entrée</h3>
+<ul>
+<li>Actions reconnues, selon la table du clavier (réglable) : <code>disarm</code>, <code>arm_all_zones</code> →
+<code>away</code>, <code>arm_day_zones</code> → <code>home</code>, <code>arm_night_zones</code> → <code>night</code> (absent du blueprint actuel,
+permis ici), <code>panic</code>/<code>emergency</code> → <code>Panic</code>. Le reste est journalisé et ignoré.</li>
+<li><strong>Anti-rejeu</strong> : un message MQTT <strong>retenu</strong> n'est jamais une action (un redémarrage de
+Moli ou du broker ne rejoue pas un ancien « désarmer ») ; une transaction déjà vue de ce
+clavier (60 s, 16 dernières) est ignorée ; un message sans action est ignoré.</li>
+</ul>
+<h3 id="83-retours">8.3 Retours</h3>
+<ul>
+<li>Réponse à chaque demande, avec sa transaction : mode armé, <code>invalid_code</code>, <code>not_ready</code>
+(ouvertures), <code>already_disarmed</code>, <code>busy</code>.</li>
+<li>À chaque changement d'état, tous les claviers reçoivent l'état : délai de sortie, délai
+d'entrée, déclenchée, armée dans tel mode, désarmée. Vocabulaire exact du modèle à
+confirmer sur captures réelles (§ 19, qualification).</li>
+</ul>
+<h3 id="84-hors-ligne">8.4 Hors ligne</h3>
+<ul>
+<li>Un clavier hors ligne n'empêche ni d'armer ni de désarmer par les autres sources ; il est
+signalé (page de l'alarme, une notice, pas de rafale). Aucun retour ne lui est mis en
+file : à son retour, il reçoit l'état courant.</li>
+<li>Une autre centrale qui répond au même clavier (publication <code>…/set</code> vers ce clavier qui ne
+vient pas de Moli) est signalée comme conflit (§ 15).</li>
+</ul>
+<h2 id="9-sirènes">9. Sirènes</h2>
+<ul>
+<li>Sortie = point <strong>binaire inscriptible</strong> (<code>on</code>/<code>off</code>), commandé par valeur absolue,
+<strong>jamais</strong> par bascule. Les sirènes IAS WD à commande composite (<code>warning</code>) attendent que
+<code>moli-z2m</code> sache écrire un composite : hors périmètre.</li>
+<li><strong>Marche</strong> à l'entrée en <code>triggered</code>, et une fois par nouveau capteur pendant l'épisode si
+elles se sont arrêtées.</li>
+<li><strong>Arrêt</strong> à la première de ces échéances : <code>siren_max_s</code> écoulé depuis la mise en marche
+(§ 20, Q2), sortie de <code>triggered</code> pour <strong>quelque raison que ce soit</strong> (désarmement,
+réarmement après la durée du mode, redémarrage qui conclut l'épisode).</li>
+<li><strong>Vérification</strong> : si le point de la sirène est lisible, son état doit suivre l'ordre en
+10 s ; sinon un seul nouvel ordre (même valeur absolue), puis <code>siren = unconfirmed</code> et
+notification. Un arrêt non confirmé est renvoyé à chaque minute pendant 10 min.</li>
+<li><strong>Garde-fou</strong> : une sirène vue allumée alors qu'aucun cycle n'est en cours (commande
+étrangère, ancien automatisme, sirène bloquée) reçoit un arrêt, et la maison est prévenue
+(« une autre commande a allumé la sirène »). En mode ombre (§ 15) : signalement seulement.</li>
+<li>Essai de sirène : session humaine seulement, durée courte, journalisé.</li>
+</ul>
+<h2 id="10-sabotage-et-pannes">10. Sabotage et pannes</h2>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Désarmée</th>
+<th>Armée, sortie, entrée</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>sabotage d'un capteur couvert, d'une sirène ou d'un clavier</td>
+<td>notification</td>
+<td><code>triggered</code>, cause « sabotage » (réglable)</td>
+</tr>
+<tr>
+<td>capteur couvert injoignable</td>
+<td>visible (<code>degraded</code>)</td>
+<td>notification une fois par période ; déclenche seulement si <code>trigger_unavailable</code></td>
+</tr>
+<tr>
+<td>pilote d'un capteur en panne (backoff)</td>
+<td>ses capteurs injoignables</td>
+<td>idem, une notification groupée</td>
+</tr>
+<tr>
+<td>clavier hors ligne</td>
+<td>signalé</td>
+<td>signalé ; les autres sources fonctionnent</td>
+</tr>
+<tr>
+<td>sirène hors ligne</td>
+<td>signalé</td>
+<td>notification ; au déclenchement, les autres sirènes et les notifications partent quand même</td>
+</tr>
+<tr>
+<td>Moli arrêté</td>
+<td>—</td>
+<td>rien n'est surveillé pendant l'arrêt ; la reprise applique les échéances échues (§ 12). Détecter l'arrêt lui-même relève d'une surveillance extérieure (astreinte), hors de cette centrale</td>
+</tr>
+<tr>
+<td>bouton panique</td>
+<td>notification</td>
+<td><code>triggered</code> si <code>panic = "trigger"</code>, sinon notification</td>
+</tr>
+</tbody>
+</table>
+<h2 id="11-notifications">11. Notifications</h2>
+<p>La centrale prévient d'elle-même ; aucune sécurité ne dépend d'un automatisme que quelqu'un
+aurait pensé à écrire. Canaux existants : <code>maison</code> (notice), téléphones de l'appli, Telegram,
+voix. Destinataires par défaut : propriétaires et membres, jamais un invité.</p>
+<table>
+<thead>
+<tr>
+<th>Événement</th>
+<th>Défaut</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>armée (état confirmé), avec exclusions et capteurs injoignables</td>
+<td>téléphones</td>
+</tr>
+<tr>
+<td>échec d'armement, avec les ouvertures</td>
+<td>téléphones, maison</td>
+</tr>
+<tr>
+<td>déclenchée (cause, mode)</td>
+<td>téléphones (alerte critique si l'appli le permet), Telegram, maison</td>
+</tr>
+<tr>
+<td>fin d'alarme (désarmée après un épisode, ou réarmée après la durée du mode)</td>
+<td>téléphones</td>
+</tr>
+<tr>
+<td>sabotage ; codes faux répétés (verrou)</td>
+<td>téléphones</td>
+</tr>
+<tr>
+<td>capteur couvert injoignable pendant l'armement</td>
+<td>téléphones</td>
+</tr>
+<tr>
+<td>sirène non confirmée ; sirène allumée hors alarme ; conflit avec une autre centrale</td>
+<td>téléphones, maison</td>
+</tr>
+<tr>
+<td>état de la centrale perdu au démarrage</td>
+<td>téléphones (critique)</td>
+</tr>
+</tbody>
+</table>
+<p>Contenu : zone, mode, noms donnés dans Moli ; jamais un code ; <strong>jamais une action qui
+désarme</strong> (le bouton « vérifier » d'Alarmo désarmait sans code). Une notification ouvre la
+page de l'alarme. Le choix des canaux par événement se règle ; on ne peut pas y supprimer
+« déclenchée » de tous les canaux.</p>
+<h2 id="12-persistance-et-reprise-après-redémarrage">12. Persistance et reprise après redémarrage</h2>
+<ul>
+<li><code>data/alarm.json</code>, écrit à chaque transition : état, mode, <code>retour</code>, génération,
+échéances <strong>en date absolue</strong> (ms), cause, exclusions de la période, cycle de sirène en
+cours (début, capteurs déjà vus), verrous de codes. Écriture à part, <code>fsync</code>, renommage,
+<code>.bak</code> gardé (comme <code>automations.json</code>). Un échec d'écriture est compté, visible dans
+<code>/api/health</code> et signalé à la maison. Les événements de capteur sans transition n'écrivent
+rien.</li>
+<li>Profils dans <code>data/alarm-profiles.json</code> (0600) ; codes (HMAC) et clé dans le coffre.</li>
+<li><strong>Reprise</strong> (<code>Restore</code>) : la durée restante d'une minuterie = <code>échéance − maintenant</code>,
+bornée entre 0 et la durée configurée (une horloge qui saute ne rallonge ni n'invente
+rien).</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Sauvegardé</th>
+<th>Reprise</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fichier et <code>.bak</code> illisibles ou absents (installation déjà configurée)</td>
+<td><code>disarmed</code>, notification critique « état perdu »</td>
+</tr>
+<tr>
+<td><code>disarmed</code></td>
+<td><code>disarmed</code></td>
+</tr>
+<tr>
+<td><code>arming</code>, échéance future</td>
+<td><code>arming</code>, temps restant seulement</td>
+</tr>
+<tr>
+<td><code>arming</code>, échéance passée</td>
+<td><code>ExitExpired</code> maintenant (valeurs en cache comptées comme bloquantes)</td>
+</tr>
+<tr>
+<td><code>armed_m</code></td>
+<td><code>armed_m</code> ; capteurs « non confirmés » jusqu'à leur première valeur fraîche (§ 5.3)</td>
+</tr>
+<tr>
+<td><code>pending</code>, échéance future</td>
+<td><code>pending</code>, temps restant seulement</td>
+</tr>
+<tr>
+<td><code>pending</code>, échéance <strong>passée</strong></td>
+<td><code>triggered</code>, cause « délai d'entrée écoulé pendant un arrêt » : couper le courant pendant le délai d'entrée ne désarme pas</td>
+</tr>
+<tr>
+<td><code>triggered</code>, sirène pas encore à échéance</td>
+<td>sirènes rallumées pour le temps restant</td>
+</tr>
+<tr>
+<td><code>triggered</code>, sirène échue</td>
+<td>ordre d'arrêt envoyé une fois (une sirène a pu rester bloquée)</td>
+</tr>
+<tr>
+<td><code>triggered</code>, durée du mode échue</td>
+<td><code>TriggerExpired</code> maintenant</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Les demandes en cours au moment de l'arrêt sont perdues (l'appelant n'a pas eu de
+réponse) ; aucune n'est rejouée au démarrage.</li>
+</ul>
+<h2 id="13-journal">13. Journal</h2>
+<p>Nouvelle action <code>Action::Alarm { zone, from, to, event, cause, source, profile? }</code> :
+chaque transition, chaque refus (motif), chaque exclusion, chaque verrou de code, chaque
+ordre de sortie (sirène, clavier, notification : ceux-là sont déjà des commandes <code>system</code>).
+Un profil est nommé, un code jamais. Les refus de code ne disent pas quel chiffre était
+faux.</p>
+<h2 id="14-articulation-avec-le-reste-de-la-maison">14. Articulation avec le reste de la maison</h2>
+<ul>
+<li><strong>Mode de la maison</strong> (aide <code>mode_maison</code>) : aucune liaison implicite. La centrale ne lit
+pas le mode ; le mode ne la commande pas. Un automatisme validé peut armer à un
+changement de mode ; rien ne désarme par ce chemin. L'interface montre séparément le mode
+choisi et l'état réel de l'alarme.</li>
+<li><strong>Invités et réservations</strong> : une réservation (calendrier) n'est pas une présence ; elle
+n'arme ni ne désarme. Un invité peut recevoir un profil d'alarme, borné à son séjour, avec
+ses propres droits (souvent : désarmer seulement).</li>
+<li><strong>Serrure</strong> (ticket Accès) : désarmer n'ouvre rien, ouvrir ne désarme rien. Une serrure
+peut être un capteur couvert (déverrouillée = ouverte). La coordination (verrouiller en
+armant, par exemple) passe par un automatisme validé ; déverrouiller reste un geste
+humain.</li>
+<li><strong>Aide <code>alarme_active</code></strong> : remplacée par l'état de la centrale ; à retirer de la
+configuration à la bascule.</li>
+</ul>
+<h2 id="15-coexistence-avec-alarmo-et-bascule">15. Coexistence avec Alarmo et bascule</h2>
+<table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Moteur</th>
+<th>Sirènes, clavier, notifications</th>
+<th>Moli</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0 (aujourd'hui)</td>
+<td>Alarmo</td>
+<td>Alarmo, règles internes et blueprint</td>
+<td>rien</td>
+</tr>
+<tr>
+<td>1, ombre (<code>outputs = "shadow"</code>)</td>
+<td>Alarmo</td>
+<td>Alarmo</td>
+<td>la centrale tourne sur les mêmes capteurs et les mêmes demandes du clavier (codes ressaisis par chacun dans Moli), décide et journalise, <strong>ne commande rien</strong> ; ses états sont marqués « ombre »</td>
+</tr>
+<tr>
+<td>2, bascule (<code>outputs = "live"</code>)</td>
+<td>Moli</td>
+<td>Moli</td>
+<td>dans HA, avant : désactiver les règles internes d'Alarmo, l'automatisme du clavier et la notification externe ; désarmer et désactiver le panneau</td>
+</tr>
+<tr>
+<td>retour arrière</td>
+<td>Alarmo</td>
+<td>Alarmo</td>
+<td><code>outputs = "shadow"</code>, réactiver les objets HA</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Un seul propriétaire par sortie</strong> : en ombre, Moli ne commande ni sirène, ni clavier,
+ni téléphone. En direct, il considère toute autre commande de ses sorties comme un conflit
+(sirène allumée hors cycle, réponse au clavier qui ne vient pas de lui) : arrêt de la
+sirène, notification « une autre centrale agit encore ».</li>
+<li>La comparaison ombre/Alarmo est faite par une personne (journal de Moli contre historique
+de HA), sur une durée fixée par le plan de qualification.</li>
+</ul>
+<h2 id="16-configuration">16. Configuration</h2>
+<p>Dans <code>moli.toml</code>, éditée par des humains seulement (comme <code>[guard]</code>) : aucune surface ne la
+modifie. Les codes n'y figurent jamais.</p>
+<pre><code class="language-toml">[alarm]
+zone = "maison"                # identité de l'appareil alarme:&lt;zone&gt;, jamais renommée
+outputs = "shadow"             # "shadow" ou "live" (§ 15)
+siren_max_s = 180              # § 9 (§ 20, Q2)
+after_trigger = "rearm_excluding"   # ou "rearm_or_disarm" (comme Alarmo)
+panic = "notify"               # ou "trigger"
+tamper_armed = "trigger"       # ou "notify"
+
+[alarm.modes.away]
+exit_s = 60
+entry_s = 30
+trigger_s = 1800               # 0 = jusqu'au désarmement (pas la sirène)
+[alarm.modes.home]
+exit_s = 0
+entry_s = 0
+trigger_s = 1800
+
+[[alarm.sensor]]
+point = "z2m:0x00124b0000000001/contact"
+modes = ["away", "home", "night", "vacation"]
+
+[[alarm.sensor]]
+point = "z2m:0x00124b0000000002/occupancy"
+modes = ["away", "vacation"]
+allow_open = true
+
+[[alarm.siren]]
+point = "z2m:0x00124b0000000003/alarm"
+
+[[alarm.keypad]]
+device = "z2m:0x00124b0000000004"
+arm_all_zones = "away"
+arm_day_zones = "home"
+arm_night_zones = "night"
+</code></pre>
+<p><code>moli-os check-config</code> refuse : point inconnu ou d'une sémantique non interprétable, mode
+couvert non activé, <code>entry_s</code> d'un capteur plus long que celui du mode, sirène non binaire
+ou en lecture seule, clavier qui n'expose pas de champ de code.</p>
+<h2 id="17-surfaces">17. Surfaces</h2>
+<table>
+<thead>
+<tr>
+<th>Surface</th>
+<th>Quoi</th>
+<th>Accès</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /api/alarm</code></td>
+<td>état, mode, échéance, <code>blocking</code> par mode, exclusions, <code>degraded</code>, sirène, claviers, profils (noms, droits, validité ; jamais un code)</td>
+<td>foyer ; un invité : l'état seulement</td>
+</tr>
+<tr>
+<td><code>POST /api/alarm</code></td>
+<td><code>{action: arm|disarm|skip_delay, mode?, code?, force?: [capteurs]}</code> → verdict (§ 4.4)</td>
+<td>foyer ; désarmer, changer de mode, exclure : code</td>
+</tr>
+<tr>
+<td>profils</td>
+<td>créer, modifier, révoquer, poser un code</td>
+<td>propriétaire, session humaine</td>
+</tr>
+<tr>
+<td>SSE</td>
+<td>événements <code>state</code> des points de <code>alarme:&lt;zone&gt;</code></td>
+<td>comme les autres appareils</td>
+</tr>
+<tr>
+<td>MCP</td>
+<td>lire l'état ; demander l'armement (retenu pour un humain)</td>
+<td>jamais désarmer, exclure ni voir un profil</td>
+</tr>
+<tr>
+<td>automatismes</td>
+<td>déclencheur sur <code>alarme:&lt;zone&gt;/state</code> ; action <code>set</code> sur <code>arm</code></td>
+<td>désarmer impossible</td>
+</tr>
+<tr>
+<td>interface</td>
+<td>carte résumé → détail → action explicite ; pavé de code ; « prêt à armer » ; exclusions et injoignables visibles ; compte à rebours ; sirène commandée ≠ confirmée</td>
+<td>fr et en</td>
+</tr>
+</tbody>
+</table>
+<h2 id="18-écarts-assumés-avec-alarmo">18. Écarts assumés avec Alarmo</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Alarmo</th>
+<th>Moli</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>sirène tant que l'alarme est déclenchée (30 min ou sans fin selon le mode)</td>
+<td>durée bornée <code>siren_max_s</code> (Q2)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>règles d'arrêt des sirènes au seul désarmement</td>
+<td>arrêt à toute sortie de <code>triggered</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>fin de durée : réarme, ou désarme si un capteur bloque</td>
+<td>réarme en excluant les capteurs encore ouverts, notifié (réglable)</td>
+</tr>
+<tr>
+<td>4</td>
+<td>délais recréés entiers au redémarrage</td>
+<td>échéances absolues ; entrée échue pendant l'arrêt = déclenchée</td>
+</tr>
+<tr>
+<td>5</td>
+<td>premier état connu après <code>unknown</code> ignoré</td>
+<td>ouverture traitée (§ 5.3)</td>
+</tr>
+<tr>
+<td>6</td>
+<td>bouton de notification qui désarme sans code</td>
+<td>aucune notification ne désarme</td>
+</tr>
+<tr>
+<td>7</td>
+<td>aucune limite de codes faux</td>
+<td>verrou par source</td>
+</tr>
+<tr>
+<td>8</td>
+<td>sabotage selon type de capteur</td>
+<td>sabotage pendant l'armement = déclenchement (réglable)</td>
+</tr>
+<tr>
+<td>9</td>
+<td>services accessibles à toute intégration</td>
+<td>agents : armer retenu, désarmer jamais</td>
+</tr>
+<tr>
+<td>10</td>
+<td>alias MQTT <code>force</code> fragile</td>
+<td>exclusion explicite, nominative, avec code</td>
+</tr>
+<tr>
+<td>11</td>
+<td>clavier : pas de mode nuit</td>
+<td>nuit permis</td>
+</tr>
+<tr>
+<td>12</td>
+<td>succès d'armement annoncé dès le début de la sortie</td>
+<td>« acceptée » puis « armée » confirmée, deux retours distincts</td>
+</tr>
+<tr>
+<td>13</td>
+<td>code optionnel au tableau de bord selon réglage</td>
+<td>code pour désarmer (Q1)</td>
+</tr>
+<tr>
+<td>14</td>
+<td>armer sans code ignore le droit d'armer du profil</td>
+<td>un code fourni à l'armement est vérifié, droit compris</td>
+</tr>
+</tbody>
+</table>
+<h2 id="19-tests-exigés">19. Tests exigés</h2>
+<p><strong>Normaux</strong> : chaque ligne du tableau § 4.3 ; armer chaque mode avec et sans délai ; sortie
+terminée par <code>arm_on_close</code> ; entrée puis désarmement ; capteur à délai plus court ;
+exclusion automatique et forcée ; changement de mode avec code ; réarmement après durée ;
+clavier (chaque action, transaction répétée, retours) ; notifications attendues par
+événement ; points publiés.</p>
+<p><strong>Dégradés</strong> : couple état × événement exhaustif (aucun effet hors du tableau) ;
+redémarrage dans chaque état, échéance future et passée, horloge en avance et en retard ;
+fichier d'état corrompu, <code>.bak</code> seul, aucun ; écriture d'état en échec ; bus en retard
+(ouverture rattrapée) ; file pleine ; code faux répété (verrou, doublement, persistance,
+autre source non touchée, délai d'entrée non allongé) ; code hors validité, révoqué, sans
+droit (même réponse) ; message de clavier retenu (jamais rejoué) ; clavier hors ligne puis
+retour ; sirène sans retour d'état, sirène allumée hors cycle, sirène en panne ; capteur
+injoignable avec et sans <code>trigger_unavailable</code> ; premier état frais ouvert ; sabotage dans
+chaque état ; agent qui arme (retenu) et qui désarme (refusé) ; automatisme qui tente de
+désarmer (refusé à la validation) ; <strong>le code n'apparaît nulle part</strong> (état, <code>state.json</code>,
+historique, journal, SSE, MCP, logs) ; mode ombre : aucune commande de sortie.</p>
+<p><strong>Qualification réelle</strong> (après le jalon humain H1, humain présent, jamais dans une pièce
+protégée, état remis à l'identique) : captures du clavier réel (fixtures anonymisées),
+retours lus sur le clavier, sirène sur une cible neutre et volume réduit si possible,
+arrêt confirmé, coupure de Moli pendant un délai d'entrée, phase d'ombre comparée à Alarmo,
+puis bascule et retour arrière répétés une fois. L'autre installation : inventaire de sa
+configuration Alarmo avant d'y appliquer ce plan (plusieurs zones : ticket à part).</p>
+<h2 id="20-décisions-du-propriétaire">20. Décisions du propriétaire</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Question</th>
+<th>Décision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Q1</td>
+<td>Désarmer depuis le tableau de bord</td>
+<td>code d'alarme à chaque fois, session PIN ou non (§ 7)</td>
+</tr>
+<tr>
+<td>Q2</td>
+<td>Durée de la sirène</td>
+<td>3 minutes au plus, <code>siren_max_s = 180</code> (§ 9, § 16)</td>
+</tr>
+<tr>
+<td>Q3</td>
+<td>Un automatisme peut-il désarmer</td>
+<td>non : armer seulement, refusé dès la validation (§ 7)</td>
+</tr>
+<tr>
+<td>Q4</td>
+<td>Le reste de cette spécification</td>
+<td>validé, découpage compris</td>
+</tr>
+</tbody>
+</table>
+<h2 id="21-hors-périmètre">21. Hors périmètre</h2>
+<p>Plusieurs zones ; codes de contrainte ; télésurveillance ; sirènes à commande composite ;
+claviers autres que Zigbee2MQTT (le canal privé du § 8.1 les prépare sans les écrire) ;
+surveillance de l'arrêt de Moli lui-même ; détecteurs d'environnement (fumée, fuite) :
+ils ont leurs propres alertes, pas cette centrale.</p>
+<h2 id="découpage">Découpage</h2>
+<p>Sous-tickets du ticket de spécification, dans l'ordre (chacun avec ses tests normaux et
+dégradés, § 19) : code de clavier jamais exposé (prérequis, indépendant) ; moteur pur ;
+codes et profils ; pilote interne, persistance et reprise ; sirènes et notifications ;
+clavier ; surfaces, garde et journal ; interface ; qualification réelle et bascule.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="alarme.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

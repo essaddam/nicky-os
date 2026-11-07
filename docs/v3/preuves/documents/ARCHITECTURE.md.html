@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Moli OS : architecture · Documentation V3</title><link rel="stylesheet" href="../../assets/lecture.css"><script defer src="../../assets/lecture.js"></script></head>
+<body data-home="../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="ARCHITECTURE.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../README.html">Accueil</a><a href="../../synthese.html">État et cible</a><a href="../../architecture/README.html">Architecture</a><a href="../../domaines/README.html">Domaines</a><a href="../../decisions/README.html">Décisions</a><a href="../../tests/README.html">Tests et preuves</a><a href="../../reference/README.html">Référence</a><a href="../../exploitation/README.html">Exploitation</a><a href="../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#règles-non-négociables">Règles non négociables</a><a class="h2" href="#vue-densemble">Vue d&#x27;ensemble</a><a class="h2" href="#crates">Crates</a><a class="h2" href="#commandes--le-chemin-dun-ordre">Commandes : le chemin d&#x27;un ordre</a><a class="h2" href="#origines-et-confiance">Origines et confiance</a><a class="h2" href="#le-paquet-dintégration">Le paquet d&#x27;intégration</a><a class="h2" href="#décisions-3-octobre-2026">Décisions (3 octobre 2026)</a><a class="h3" href="#d12--les-lumières--luminaires-groupes-interrupteurs-6-octobre-2026">D12 — Les lumières : luminaires, groupes, interrupteurs (6 octobre 2026)</a><a class="h3" href="#d13--stockage--le-récent-sur-turso-le-long-terme-dans-un-service-darchive-17-octobre-2026">D13 — Stockage : le récent sur Turso, le long terme dans un service d&#x27;archive (17 octobre 2026)</a><a class="h2" href="#sécurité-réseau-de-la-maison--cloudflare-access">Sécurité (réseau de la maison + Cloudflare Access)</a><a class="h2" href="#crochets-réservés-à-ne-pas-casser">Crochets réservés (à ne pas casser)</a><a class="h2" href="#décisions-dorigine-revisitées">Décisions d&#x27;origine revisitées</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="moli-os--architecture">Moli OS : architecture</h1>
+<blockquote>
+<p>État au 3 octobre 2026 au soir, avec les décisions prises après une revue adversariale du
+code et les arbitrages de l'auteur.</p>
+</blockquote>
+<p>Plateforme domotique <strong>agent-native</strong>, ultra-légère, en Rust. Thèse : Home Assistant a été
+pensé pour un humain qui clique ; Moli OS est pensé pour une famille qui veut que ça marche,
+et pour des agents qui configurent, créent les automatismes et <strong>écrivent les intégrations</strong>,
+sans jamais être aux commandes en temps réel.</p>
+<p>Étalon : un Home Assistant réel, sur la même machine, avec 59 intégrations, 171 appareils,
+1 591 entités, 90 automatisations, <strong>2,1 Go de mémoire</strong>. Moli OS à côté, ce jour-là : 71
+appareils, 446 valeurs, 18 pilotes, <strong>12 Mo</strong>, 0,23 % CPU, image 12 Mo (mesures à jour :
+<a href="../../tests/budget-performance.html">PERFORMANCE.md</a>).</p>
+<h2 id="règles-non-négociables">Règles non négociables</h2>
+<ol>
+<li><strong>Aucun LLM dans la boucle de contrôle.</strong> Le moteur est déterministe ; l'IA crée,
+explique, configure, rédige.</li>
+<li><strong>La famille commande sans friction, les agents proposent, un humain valide ce qui agit
+seul.</strong> Un clic dans le dashboard est obéi. Le PIN ne sert qu'à valider un automatisme et
+à autoriser un agent dans une pièce protégée ou aux heures calmes. (Changé le 3 oct. : la
+version précédente demandait un code à la famille aux heures calmes.)</li>
+<li><strong>L'identité ne dérive jamais d'un nom ni d'une adresse</strong> : <code>DeviceId = &lt;instance&gt;:&lt;id natif stable&gt;</code> ; nom et pièce sont des étiquettes.</li>
+<li><strong>Valeurs typées, unités explicites.</strong></li>
+<li><strong>Une panne de pilote n'emporte jamais le cœur</strong> (tâche supervisée, backoff, statut), et
+<strong>ses appareils passent hors ligne</strong> le temps de la panne.</li>
+<li><strong>Aucun secret en clair</strong> : coffre chiffré de Moli (clé maître tenue par un gestionnaire de
+secrets, livrée en tmpfs) ; la config ne contient que des noms ; un LLM ne voit jamais un
+secret.</li>
+<li><strong>Toute écriture est journalisée</strong> : commandes, étiquettes, approbations, <strong>et</strong> toute
+modification d'un automatisme (qui, par où, quoi, résultat).</li>
+<li><strong>Agnostique aux agents</strong> : tout est exposé en MCP, REST et CLI.</li>
+<li><strong>Le binaire fait respecter les règles.</strong> Un profil ou un pilote écrit par un agent ne
+peut écrire qu'en passant par le hub (donc par la garde), ne peut atteindre que l'hôte
+déclaré, et n'est chargé qu'une fois validé par un humain.</li>
+<li><strong>Toute entrée est bornée</strong> (taille des corps, des textes, des files, des fichiers) et
+<strong>tout ce qui vient du réseau est traité comme hostile</strong>, LAN compris.</li>
+<li><strong>Performance</strong> : chaque livraison est mesurée contre HA sous un budget
+(<a href="../../tests/budget-performance.html">PERFORMANCE.md</a>) ; une brique inactive ne coûte rien.</li>
+</ol>
+<h2 id="vue-densemble">Vue d'ensemble</h2>
+<pre><code> famille ─► Maison (Svelte, embarqué)        agents ─► MCP /mcp      scripts ─► REST /api/*
+              │  SSE /api/events                │                        │
+              └───────────────────────┬─────────┴────────────────────────┘
+                                      │ moli-api (garde Host, origines, sessions PIN, bornes)
+ ┌────────────────────────────────────▼──────────────────────────────────────────────┐
+ │ moli-runtime : Hub (état, bus, commandes avec échéance, GARDE, approbations,      │
+ │                journal, étiquettes, coffre chiffré, images caméras, notices)      │
+ └───▲───────────────────────────────▲───────────────────────────────▲───────────────┘
+     │ trait Driver                  │ abonnements au bus             │ briques
+ ┌───┴──────────────────────┐  ┌─────┴──────────┐   ┌────────────────┴──────────────────┐
+ │ pilotes natifs : z2m,    │  │ moli-history   │   │ moli-energy · moli-automation ·    │
+ │ hue, tuya, reolink,      │  │ (SQLite)       │   │ moli-assistant (LLM compatible     │
+ │ sonos, philips, frigate, │  └────────────────┘   │ OpenAI, outils, sous la garde)      │
+ │ bambu, tapo, igd         │                       └────────────────────────────────────┘
+ │ + profils déclaratifs    │  moli-net : HTTPS épinglé (TOFU), TLS public, HTTP, UPnP, web()
+ │   (catalogue)            │  moli-core : le vocabulaire (aucune entrée/sortie)
+ └──────────────────────────┘
+</code></pre>
+<p>La carte vivante de ce schéma est dans le dashboard : <code>#/systeme</code> (« Comment ça marche »).</p>
+<h2 id="crates">Crates</h2>
+<table>
+<thead>
+<tr>
+<th>Crate</th>
+<th>Rôle</th>
+<th>Doc</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>moli-core</code></td>
+<td>domaine pur : identifiants, points, valeurs, événements, origines, journal</td>
+<td><a href="../../reference/coeur.html">coeur</a></td>
+</tr>
+<tr>
+<td><code>moli-runtime</code></td>
+<td>hub, garde, superviseur, journal, étiquettes, coffre, médias</td>
+<td><a href="../../reference/coeur.html">coeur</a></td>
+</tr>
+<tr>
+<td><code>moli-net</code></td>
+<td>HTTPS avec certificat épinglé, TLS public, HTTP, UPnP, requêtes web bornées</td>
+<td><a href="../../reference/pilotes.html">pilotes</a></td>
+</tr>
+<tr>
+<td><code>moli-z2m</code>, <code>moli-hue</code>, <code>moli-tuya</code>, <code>moli-reolink</code>, <code>moli-sonos</code>, <code>moli-philips</code>, <code>moli-frigate</code>, <code>moli-bambu</code>, <code>moli-tapo</code>, <code>moli-igd</code></td>
+<td>pilotes natifs</td>
+<td><a href="../../reference/pilotes.html">pilotes</a></td>
+</tr>
+<tr>
+<td><code>moli-profile</code> + catalogue</td>
+<td>moteur de profils déclaratifs (lecture <strong>et écriture</strong> déclarées)</td>
+<td><a href="../../reference/profils.html">profils</a></td>
+</tr>
+<tr>
+<td><code>moli-history</code></td>
+<td>historique SQLite, SQL en lecture seule pour agents</td>
+<td><a href="../../reference/historique-energie.html">historique &amp; énergie</a></td>
+</tr>
+<tr>
+<td><code>moli-energy</code></td>
+<td>kWh et € par heure, Linky + circuits, import HA</td>
+<td><a href="../../reference/historique-energie.html">historique &amp; énergie</a></td>
+</tr>
+<tr>
+<td><code>moli-automation</code></td>
+<td>automatismes en graphe, moteur déterministe, validation humaine</td>
+<td><a href="../../reference/automatismes.html">automatismes</a></td>
+</tr>
+<tr>
+<td><code>moli-helpers</code></td>
+<td>aides de la maison (mode, alarme, budget), comme les <code>input_*</code> de HA</td>
+<td><a href="../../reference/pilotes.html">pilotes</a></td>
+</tr>
+<tr>
+<td><code>moli-reservations</code></td>
+<td>calendrier ICS borné, occurrences planifiées et fenêtres invitées éphémères, sans commande de serrure</td>
+<td><a href="../../reference/reservations.html">réservations</a></td>
+</tr>
+<tr>
+<td><code>moli-assistant</code></td>
+<td>Moli : conversation, création d'automatismes, import HA, textes</td>
+<td><a href="../../reference/moli.html">moli</a></td>
+</tr>
+<tr>
+<td><code>moli-api</code></td>
+<td>REST, SSE, MCP, sessions humaines, garde Host, bornes, dashboard embarqué</td>
+<td><a href="../../reference/api.html">api</a></td>
+</tr>
+<tr>
+<td><code>moli-os</code></td>
+<td>binaire : CLI, config TOML, démarrage, sauvegarde, santé</td>
+<td><a href="../../exploitation/operations.html">exploitation</a></td>
+</tr>
+<tr>
+<td><code>web/</code></td>
+<td>dashboard Maison + Atelier (Svelte 5), plan vivant</td>
+<td><a href="../../reference/dashboard.html">dashboard</a></td>
+</tr>
+</tbody>
+</table>
+<p>Une crate = une responsabilité. Un pilote ne dépend que de <code>moli-runtime</code>, <code>moli-net</code> et de son
+transport. Les briques s'abonnent au bus ; aucune ne parle directement à un pilote.</p>
+<h2 id="commandes--le-chemin-dun-ordre">Commandes : le chemin d'un ordre</h2>
+<ol>
+<li>le point existe et est inscriptible ; la valeur est validée contre son <code>PointSpec</code> (type,
+plage, <strong>longueur</strong>) ;</li>
+<li><strong>garde</strong> : selon l'origine, la pièce et l'heure → exécuté, ou retenu en demande
+d'approbation (202) qu'un humain libère ; le dashboard (<code>ui</code>) est toujours obéi ;</li>
+<li>routage vers le pilote propriétaire avec une <strong>échéance</strong> (5 s) : un ordre que personne
+n'attend plus n'est jamais exécuté, même après une reconnexion ;</li>
+<li>journal ;</li>
+<li>la confirmation d'état revient comme un événement <code>state</code>.</li>
+</ol>
+<h2 id="origines-et-confiance">Origines et confiance</h2>
+<table>
+<thead>
+<tr>
+<th>Origine</th>
+<th>Qui</th>
+<th>Garde</th>
+<th>Comment on la reconnaît</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ui</code></td>
+<td>une personne dans le dashboard</td>
+<td>jamais retenue</td>
+<td>en-tête <code>x-moli-origin: ui</code> <strong>et</strong> une session PIN</td>
+</tr>
+<tr>
+<td><code>household</code></td>
+<td>le dashboard du foyer sans code</td>
+<td>retenue en pièce protégée, sur une machine, pour sortir un appareil d'une pièce protégée ; jamais en heures calmes</td>
+<td>en-tête <code>x-moli-origin: ui</code> depuis le foyer, sans session (mode <code>dashboard = "trusted"</code>, défaut) ; en mode <code>"pin"</code>, c'est <code>api</code></td>
+</tr>
+<tr>
+<td><code>automation</code></td>
+<td>un automatisme validé par un humain</td>
+<td>jamais retenue</td>
+<td>lancé par le moteur</td>
+</tr>
+<tr>
+<td><code>system</code></td>
+<td>Moli lui-même</td>
+<td>jamais retenue</td>
+<td>interne</td>
+</tr>
+<tr>
+<td><code>api</code>, <code>mcp</code>, <code>cli</code>, <code>assistant</code></td>
+<td>agents et scripts</td>
+<td>retenue en pièce protégée, en heures calmes, sur appareil sans pièce</td>
+<td>tout le reste</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Le PIN</strong> (session liée à l'adresse, 30 jours) sert à : approuver une demande retenue,
+valider / allumer / restaurer un automatisme, importer, supprimer, renommer un appareil déjà
+nommé, et commander une pièce protégée ou une machine.</p>
+<p>Le mode <code>trusted</code> suppose un réseau domestique de confiance : un appareil compromis sur le
+LAN peut commander comme la famille hors des pièces protégées, mais ne peut ni y agir, ni
+valider un automatisme, ni autoriser un agent (n'importe qui peut envoyer l'en-tête <code>ui</code> :
+seule la session le prouve). Sur un réseau moins sûr : réseau IoT isolé, ou mode <code>pin</code>.</p>
+<h2 id="le-paquet-dintégration">Le paquet d'intégration</h2>
+<p>La forme que prend <strong>toute</strong> intégration, native ou déclarative, dans le catalogue interne
+(<code>integrations/&lt;id&gt;/</code>) :</p>
+<pre><code>integrations/daikin-brp069/
+├── integration.toml     # manifeste : id, nom, marques, modèles, transport (http|mqtt|…),
+│                        #   découverte (mdns, ssdp, ports), identifiants/variables/options
+│                        #   requis, origine (intégration HA « daikin », pydaikin, licence),
+│                        #   auteur, et la liste des fixtures ([[fixture]] file, request)
+├── profile.toml         # profil déclaratif (lectures [[request]], écritures [[write]])
+│   — ou —  crate = "moli-daikin"   dans le manifeste, pour un pilote natif
+├── fixtures/            # réponses réelles capturées sur l'appareil (anonymisées) ; pour un
+│                        #   profil, chacune nomme la requête dont elle est la réponse
+├── onboarding.md        # la procédure : questions à poser, appuis physiques, où trouver
+│                        #   les identifiants, comment tester ; écrite par l'agent fort,
+│                        #   déroulée par l'agent de Moli
+└── README.md            # ce qui a été réutilisé, ce qui a été deviné, ce qui reste
+</code></pre>
+<ul>
+<li><code>moli-os catalogue check</code> valide chaque paquet (manifeste, profil, fixtures rejouées).</li>
+<li>Les paquets embarqués dans le binaire sont de confiance. Un paquet externe (fichier)
+n'est chargé qu'après <code>moli-os profile trust &lt;chemin&gt;</code> par un humain, qui a vu la liste
+des chemins lus et écrits.</li>
+<li>Un profil déclare ses écritures (<code>[[write]]</code>, rendues depuis la dernière lecture) ; elles
+sont exécutées <strong>uniquement</strong> via <code>hub.command</code>, donc sous la garde et au journal.</li>
+<li>Tout secret est lié à l'hôte déclaré ; un profil qui utilise un secret doit déclarer <code>host</code>.</li>
+</ul>
+<p>C'est la forme MVP du catalogue. La forge de terrain (après MVP) produit exactement ces
+paquets ; l'onboarding par brique les consomme.</p>
+<h2 id="décisions-3-octobre-2026">Décisions (3 octobre 2026)</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Décision</th>
+<th>Choix</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D0</td>
+<td>Le dashboard et le PIN</td>
+<td>dashboard sur le LAN obéi sans code (<code>household</code>) hors des pièces protégées et des machines ; PIN pour la validation, l'autorisation et les chambres ; mode <code>pin</code> disponible en config</td>
+<td>Demander un code pour éteindre une lumière : inacceptable pour une famille. Mais l'en-tête du dashboard est public : sans code, un programme du LAN agissait dans les chambres comme la famille (audit du 12 oct.). Le code y est donc exigé, une fois par navigateur et par mois.</td>
+</tr>
+<tr>
+<td>D1</td>
+<td>Qu'est-ce qu'une brique</td>
+<td>module compilé <strong>dormant</strong> : aucune tâche, aucune minuterie, aucune mémoire tant qu'il n'est pas configuré ; cycle de vie <code>start(hub, config, cancel) → handle</code> ; <code>stop</code> = annulation + vidage des files + appareils hors ligne + désinscription</td>
+<td>« Une brique inactive ne coûte rien » se vérifie par <code>0 poll</code> ; les prérequis de <code>stop</code> sont ceux de l'activation à chaud, implémentés dès le durcissement (échéances, drain, hors ligne).</td>
+</tr>
+<tr>
+<td>D2</td>
+<td>Format des intégrations</td>
+<td><strong>paquet</strong> (ci-dessus) ; déclaratif étendu d'abord (écritures, puis MQTT et websocket), natif pour les transports lourds ; <strong>toute écriture passe par le hub</strong> ; WASM non retenu pour le MVP</td>
+<td>La revue a montré qu'un profil écrit : l'isolation qui compte est celle de la garde, pas celle de la mémoire. WASM se réévalue si des paquets non relus doivent tourner chez des tiers.</td>
+</tr>
+<tr>
+<td>D3</td>
+<td>Activation à chaud</td>
+<td>après le MVP ; la config vivante (<code>data/bricks.json</code>) et <code>stop_driver</code> arrivent avec la page Administration</td>
+<td>Choix de l'auteur : pas le système d'agents maintenant ; mais rien dans le code ne doit l'empêcher.</td>
+</tr>
+<tr>
+<td>D4</td>
+<td>Découverte réseau</td>
+<td>module <code>moli-discover</code> après le MVP, exposé en outils ; dès maintenant, SSDP n'accepte qu'une adresse privée du même sous-réseau, corps bornés, UDN mémorisé</td>
+<td>Une découverte qui accepte n'importe quelle réponse est une porte.</td>
+</tr>
+<tr>
+<td>D5</td>
+<td>Agent d'onboarding</td>
+<td>après le MVP ; règles figées maintenant : noms d'appareils bornés et filtrés, identité native affichée à toute validation, secrets saisis par l'humain directement dans le coffre, l'agent ne choisit jamais une URL</td>
+<td>Un agent peut rendre une phrase de validation mensongère ; <code>web()</code> vers <code>127.0.0.1</code> donnerait les droits <code>cli</code>.</td>
+</tr>
+<tr>
+<td>D6</td>
+<td>La forge et le catalogue</td>
+<td><strong>forge de terrain</strong> : un agent crée le paquet dans la maison, contre le vrai matériel, en lisant HA/HACS/docs, capture les traces, et le propose au catalogue commun ; licences HACS au cas par cas (HA core est Apache-2.0)</td>
+<td>Création sur place = validation sur l'appareil réel ; le catalogue évite que chaque maison soit un cas unique.</td>
+</tr>
+<tr>
+<td>D7</td>
+<td>Au-delà d'une maison</td>
+<td>après le MVP ; prérequis listés : bornes et débit (durcissement), HTTPS local, sessions d'appareil</td>
+<td>Ce qu'il faut avant d'exposer Moli plus largement que le réseau de la maison.</td>
+</tr>
+<tr>
+<td>D8</td>
+<td>Budget par brique</td>
+<td><code>tokio-metrics</code> <code>TaskMonitor</code> par tâche supervisée (stable, ~200 o), part de CPU et <code>0 poll</code> affichés sur la page Système ; <code>cache_size</code> SQLite explicite</td>
+<td>Le moins cher qui prouve « inactif = zéro ».</td>
+</tr>
+<tr>
+<td>D9</td>
+<td>Transports standards</td>
+<td>évaluer <strong>Matter</strong> (<code>rs-matter</code>) comme transport du cœur après le MVP ; liste de marques recommandées ; la flexibilité (rétro-ingénierie) reste</td>
+<td>Réduire la longue traîne au lieu de la courir, sans fermer la porte.</td>
+</tr>
+<tr>
+<td>D10</td>
+<td>Matériel cible</td>
+<td>Pi Zero 2 W (ou équivalent ARM 512 Mo), binaire seul sans Docker ; compiler pour ARM, puis mesurer</td>
+<td>30 € contre 150 € par installation.</td>
+</tr>
+<tr>
+<td>D11</td>
+<td>Le plan de la maison</td>
+<td><strong>la maison est une donnée</strong> (<code>data/plan.json</code> : par étage, taille, murs, pièces, ouvertures, éléments, appareils, en cm ; altitude et décalage pour empiler les étages), <strong>le rendu est un habillage</strong> : 2D en SVG (zoom, 4 habillages) et 3D (three.js, chargée à la demande) depuis la même donnée. Un agent écrit la donnée à partir d'une photo du plan (<code>scripts/plan-from-image.py</code> extrait les murs) ; la personne ajuste au doigt. Un étage peut rester une simple image (ancien mode).</td>
+<td>Le propriétaire veut zoomer, changer l'aspect, ajouter des choses, voir en 3D : impossible sur une image de fond. Une donnée géométrique sert aussi plus tard (présence par pièce, trajets, éclairage par zone).</td>
+</tr>
+</tbody>
+</table>
+<h3 id="d12--les-lumières--luminaires-groupes-interrupteurs-6-octobre-2026">D12 — Les lumières : luminaires, groupes, interrupteurs (6 octobre 2026)</h3>
+<p>Constat sur une installation réelle : une même lumière apparaît trois fois (le relais
+derrière l'interrupteur, chaque ampoule, la pièce Hue), éteindre « le salon » a pu couper la
+télé et l'enceinte, et une ampoule coupée au mur reste « allumée » (le pont Hue garde son
+dernier état).</p>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>Règle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Lampe</strong></td>
+<td>ce qui éclaire : une ampoule connectée, ou un relais qui alimente une lumière ordinaire.</td>
+</tr>
+<tr>
+<td><strong>Hors tension</strong></td>
+<td>une lampe injoignable n'éclaire pas : jamais comptée allumée, jamais de halo ; l'écran dit « coupée à l'interrupteur » (rallumer l'interrupteur, pas Moli).</td>
+</tr>
+<tr>
+<td><strong>Luminaire</strong> (<code>[[fixture]]</code> dans <code>moli.toml</code>, pilote interne <code>lumieres</code>)</td>
+<td>plusieurs ampoules et/ou le relais qui les alimente, vus et pilotés comme <strong>une</strong> lampe (<code>lumieres:&lt;id&gt;</code> : <code>on</code>, <code>powered</code>, <code>brightness</code>, <code>color_temp</code>, <code>color</code>). Ses membres disparaissent des vues de la famille (ils restent dans l'Atelier et dans la fiche du luminaire, pour les effets ampoule par ampoule).</td>
+</tr>
+<tr>
+<td><strong>Ordres d'un luminaire</strong></td>
+<td>les ampoules d'abord, le relais en dernier recours : éteindre = éteindre les ampoules joignables (le relais reste alimenté, les ampoules restent pilotables) ; le relais ne coupe que si aucune ampoule ne répond. Allumer = remettre le relais s'il est coupé (réponse dès que le relais a obéi), puis rallumer et régler les ampoules quand elles sont revenues (≤ 15 s, en tâche de fond).</td>
+</tr>
+<tr>
+<td><strong>Groupe</strong> (pièce ou zone Hue)</td>
+<td>pas une lampe : la commande « toute la pièce ». Allumé si une de ses ampoules joignables l'est (le pont compte les ampoules coupées au mur). Pas de pastille sur le plan.</td>
+</tr>
+<tr>
+<td><strong>Une pièce</strong></td>
+<td>« éteindre la pièce » = ses lampes et luminaires, <strong>jamais</strong> la télé, l'enceinte ni les prises.</td>
+</tr>
+<tr>
+<td><strong>Garde</strong></td>
+<td>un ordre au luminaire est jugé sur les pièces de ses membres ; les ordres qu'il donne ensuite aux membres sont ceux du système (déjà jugés).</td>
+</tr>
+</tbody>
+</table>
+<h3 id="d13--stockage--le-récent-sur-turso-le-long-terme-dans-un-service-darchive-17-octobre-2026">D13 — Stockage : le récent sur Turso, le long terme dans un service d'archive (17 octobre 2026)</h3>
+<p>Décidé. Les tickets de la vague 1 l'appliquent : C1 (bascule du cœur), C2 (lectures et outils),
+C3 (service d'archive). Chaque affirmation ci-dessous est prouvée à la version figée par le
+banc <a href="../../../../tools/storage-bench/README.md"><code>tools/storage-bench/</code></a> (une commande, hors workspace) ;
+les chiffres, leur dispersion et la façon de les rejouer sont dans
+<a href="../../tests/stockage-d13.html">l'annexe</a>. La référence est la mesure redb de l'étude de
+dimensionnement, pas un nouveau choix.</p>
+<p><strong>Les décisions du propriétaire et ce qu'elles entraînent</strong></p>
+<table>
+<thead>
+<tr>
+<th>Décision</th>
+<th>Conséquence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Turso remplace SQLite pour le stockage local : récent, état métier, journal d'export</td>
+<td>un seul fichier <code>data/moli.db</code> remplace <code>history.db</code> et <code>energy.db</code> ; <code>rusqlite</code> ne reste que le temps du retour arrière</td>
+</tr>
+<tr>
+<td>Le long terme : archives Parquet et résumés, tenus par un service Rust ; DuckDB facultatif et hors périmètre</td>
+<td>le cœur ne garde que des fenêtres chaudes ; chaque écriture alimente l'outbox et le journal d'export immuable dans la même transaction</td>
+</tr>
+<tr>
+<td>Le service d'archive tourne d'abord sur la même machine, déplaçable sur un VPS sans refonte</td>
+<td>contrat réseau dès le premier jour : HTTP borné, aucun disque partagé</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Ce que Turso 0.8.3 tient</strong></p>
+<table>
+<thead>
+<tr>
+<th>Besoin</th>
+<th>Résultat à 0.8.3</th>
+<th>Règle qui en découle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tables rowid et index secondaires : <code>UPDATE</code>, <code>DELETE</code>, UPSERT, <code>RETURNING</code>, <code>CHECK</code>, <code>STRICT</code></td>
+<td>tenu ; 20 000 opérations aléatoires (dont 57 transactions annulées) donnent le même contenu que SQLite, et SQLite trouve le fichier Turso intègre</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Tables <code>WITHOUT ROWID</code> (le schéma actuel)</td>
+<td><strong>non</strong> : Turso ouvre les fichiers actuels mais refuse <code>UPDATE</code> / <code>DELETE</code> et <strong>lit faux</strong> les plages de clé primaire (0 ligne au lieu de 200)</td>
+<td>jamais de <code>WITHOUT ROWID</code> ; le rangement par clé passe par un rowid calculé (schéma ci-dessous) ; Turso n'ouvre jamais les fichiers actuels, ils sont copiés</td>
+</tr>
+<tr>
+<td>Transactions</td>
+<td>tenu : validation, annulation, <code>SAVEPOINT</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>Lecteurs pendant une écriture</td>
+<td>tenu : ils ne bloquent pas, ne voient rien de la transaction en cours et gardent leur instantané</td>
+<td>un rédacteur, des lecteurs sur leurs connexions ; <code>BEGIN CONCURRENT</code> (MVCC) fonctionne mais reste expérimental : pas utilisé</td>
+</tr>
+<tr>
+<td>Durabilité</td>
+<td>tenu : <code>synchronous = FULL</code> par défaut, WAL, point de contrôle <code>TRUNCATE</code> ; sous <code>strace</code>, 200 validations font 214 fsync en <code>FULL</code>, 14 en <code>NORMAL</code> comme en <code>OFF</code> (ceux de la création du fichier) : seul <code>FULL</code> rend chaque validation durable</td>
+<td><code>FULL</code>, alors que les bases actuelles sont en <code>NORMAL</code> : une séquence déjà envoyée à l'archive ne doit jamais être perdue par le cœur, qui la réattribuerait à d'autres données ; lots d'écriture bornés (≤ 100 ms ou 500 opérations) pour borner le nombre de fsync</td>
+</tr>
+<tr>
+<td>Cohérence après <code>kill -9</code></td>
+<td>tenu : 31 arrêts brutaux pendant des transactions multi-tables et des points de contrôle ; rien d'annoncé validé n'est perdu, l'outbox reste contiguë, heures = totaux = état des compteurs, <code>integrity_check</code> correct ; SQLite relit aussi le fichier laissé par le crash</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Fichier compatible dans les deux sens</td>
+<td>tenu : SQLite lit, modifie et vérifie un fichier écrit par Turso, que Turso relit ensuite</td>
+<td>c'est la voie de secours : le schéma n'emploie rien que SQLite ne sache faire (ni MVCC, ni vecteur, ni plein texte)</td>
+</tr>
+<tr>
+<td>Autorisateur SQL</td>
+<td><strong>absent</strong> : ni autorisateur, ni limite de longueur, ni budget de temps dans la crate <code>turso</code> ; une connexion en lecture seule accepte <code>PRAGMA query_only = 0</code>, <code>PRAGMA journal_mode</code>, <code>BEGIN</code>, plusieurs instructions et 10 Mo de <code>zeroblob</code></td>
+<td><code>history_sql</code> devient un outil structuré (plus bas)</td>
+</tr>
+<tr>
+<td>Un second processus</td>
+<td><strong>refusé</strong> en écriture (verrou exclusif) ; une ouverture en lecture seule voit les données validées</td>
+<td>l'import en ligne de commande et la sauvegarde passent par le processus qui tourne</td>
+</tr>
+<tr>
+<td>Sauvegarde</td>
+<td>tenu : <code>VACUUM INTO</code> depuis le processus, avec un dossier temporaire (voir « Dossier temporaire ») ; SQLite trouve la copie intègre</td>
+<td><code>backup.rs</code> passe par le processus qui tourne</td>
+</tr>
+<tr>
+<td>Image <code>FROM scratch</code>, musl statique, linux/arm64, profil seccomp par défaut de Docker</td>
+<td>tenu ; io_uring y est refusé, Turso n'en a pas besoin (<code>pread</code>, <code>pwrite</code>, <code>fsync</code>)</td>
+<td>backend d'entrées / sorties par défaut, jamais <code>io_uring</code></td>
+</tr>
+<tr>
+<td>Dossier temporaire</td>
+<td><code>BEGIN IMMEDIATE</code> ouvre la base temporaire de la connexion, <strong>sur disque</strong> par défaut (<code>TURSO_TMPDIR</code>, <code>SQLITE_TMPDIR</code>, sinon <code>/tmp</code>) : sans <code>/tmp</code>, comme dans l'image <code>FROM scratch</code>, tout rédacteur échoue (SQLite, lui, se rabat sur le dossier courant). <code>PRAGMA temp_store = MEMORY</code> sauve les rédacteurs, pas <code>VACUUM INTO</code> (la sauvegarde), qui ouvre sa propre connexion. Trouvé par le banc dans l'image, invisible sur macOS</td>
+<td><code>TURSO_TMPDIR</code> sur le volume de données (<code>data/tmp</code>, créé au démarrage, aussi pour un déploiement sans Docker) et <code>temp_store = MEMORY</code> sur chaque connexion</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Schéma cible</strong> (un fichier, tables rowid, <code>STRICT</code> ; texte exact dans
+<code>tools/storage-bench/src/schema.rs</code>)</p>
+<pre><code class="language-sql">meta         (id = 1, schema_version, installation, next_seq, first_energy_hour)
+catalog      (id, point UNIQUE, family, unit, hot_days)
+samples      (id = point_id·2^44 + ts, point_id, ts, seq, kind, num, txt)      -- aucun index secondaire
+meter_state  (id ≤ 1023, meter UNIQUE, last_kwh, last_ts, first_ts, imported_until)
+energy_hour  (id = heure·1024 + compteur, meter_id, hour, kwh, cost, seq)      -- aucun index secondaire
+energy_total (id, span 'day'|'month', start, meter_id, kwh, cost)  UNIQUE (span, start, meter_id)
+outbox       (seq PRIMARY KEY, kind, ref)                           -- attente de publication
+export_journal (seq PRIMARY KEY, payload, published_at)               -- contenu immuable
+archive_ack  (id = 1, durable_upto, published_upto, generation, at, replay_floor)
+</code></pre>
+<ul>
+<li><strong><code>samples</code> est rangée par point puis par instant</strong>, comme la clé <code>(point_id, ts)</code> actuelle :
+rowid = <code>point_id · 2^44 + ts</code> (524 288 points, millisecondes jusqu'en 2527, vérifié par
+<code>CHECK</code>). Une courbe, une ancre, une purge sont des plages de rowid. Avec un rowid
+ordinaire et un index secondaire <code>(point_id, ts)</code>, chaque ligne coûte un aller-retour
+index → table : la courbe 7 jours du point actif était six fois plus lente (mesure
+exploratoire, annexe). Deux relevés d'un point à la même milliseconde : le second est
+ignoré (<code>ON CONFLICT (id) DO NOTHING</code>), comme aujourd'hui, et ne consomme pas de séquence.</li>
+<li><strong><code>energy_hour</code></strong> est rangée par heure puis par compteur (rowid = <code>heure · 1024 + compteur</code>) :
+un graphique horaire est une plage, l'UPSERT additif de <code>moli-energy</code> une recherche de rowid,
+sans <code>RETURNING</code> : la clé est connue d'avance, l'outbox la reçoit telle quelle.</li>
+<li><strong><code>energy_total</code></strong> tient les totaux de jour et de mois civils locaux (plus bas).</li>
+<li><strong><code>meter_state</code></strong> : dernier relevé, <code>first_ts</code> (l'actuel <code>meter_first</code>), <code>imported_until</code>
+(marqueur d'import) ; son <code>id</code> sert de numéro de compteur.</li>
+<li><strong><code>outbox</code></strong> : attente de publication, une ligne par opération. La transaction de la
+donnée ajoute aussi une ligne à <strong><code>export_journal</code></strong> : son contenu NDJSON autonome
+(séquence, type, point ou compteur nommé, valeurs) est sérialisé une seule fois.
+Ce contenu reste immuable, même si la même heure d'énergie change à la séquence
+suivante. Un export copie ces octets dans l'ordre des séquences ; il ne joint
+jamais l'outbox aux tables métier mutables.</li>
+<li><strong><code>seq</code></strong> vient de <code>meta.next_seq</code>, mis à jour dans la transaction : un
+<code>INTEGER PRIMARY KEY</code> seul réutilise les numéros libérés (prouvé). Le <code>seq</code> des
+tables métier sert au suivi et à la purge ; le rejeu vient du journal immuable.</li>
+<li><strong><code>export_journal.published_at</code></strong> est posé au reçu de la publication. L'outbox
+peut alors être vidée, mais le journal garde chaque opération au moins <strong>7 jours
+après publication</strong>, même pour un import portant sur une date ancienne. La purge
+avance par préfixes contigus de 10 000 opérations au plus et persiste
+<strong><code>archive_ack.replay_floor</code></strong>, la dernière séquence retirée. Le journal ne se
+purge pas avant publication ni au simple accusé de réception durable.</li>
+<li><strong><code>meta</code></strong> : version du schéma (migrations en avant seulement, vérifiées à l'ouverture),
+identité de l'installation (128 bits tirés au hasard à la création, jamais un nom ni une
+adresse), prochaine séquence, première heure d'énergie (le « depuis » de l'écran).</li>
+<li><strong>L'index d'expiration est la clé</strong> : la purge, une transaction courte par point, supprime
+<code>[point · 2^44, ancre)</code>, l'ancre étant la dernière valeur avant la limite (une valeur stable
+garde son « avant ») ; pour une famille archivée, seulement <code>seq ≤ published_upto</code>.</li>
+</ul>
+<p><strong>Totaux de période : accumulateurs persistants.</strong> Option écartée : garder deux mois civils
+d'heures et <code>Energy::summary()</code> inchangé. À la charge ×2, <code>summary()</code> lit 127 452 heures
+(p95 49,30–53,31 ms) ; depuis les totaux, 456 lignes (p95 0,48–0,52 ms), même réponse. <code>energy_total</code> est
+tenue dans la transaction de l'heure, par le même apport additif, sur tous les chemins qui
+écrivent une heure (relevé vivant, import, re-tarification) ; <code>kill -9</code> le vérifie. Les jours
+restent 62 jours, les mois 13 mois (le graphique 12 mois reste local, p95 2,64–3,21 ms), les heures
+deux mois civils (graphiques horaires jusqu'à 31 jours, recalcul des totaux). Au démarrage,
+somme des jours = somme des heures sur la fenêtre locale, sinon recalcul journalisé.</p>
+<p><strong>Durées par défaut par famille</strong> (les familles de <code>moli-history::policy</code>, réglables par
+point, puis par famille, puis en général ; une baisse sous le plancher d'un point passe par
+la garde existante, plan validé par PIN ; aucune vue actuelle n'y perd)</p>
+<table>
+<thead>
+<tr>
+<th>Famille</th>
+<th>Local</th>
+<th>Archive</th>
+<th>Vues servies en local</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>states</code> : états et événements (portes, présence, alarme, sonnette, passages)</td>
+<td>31 jours</td>
+<td>détail 365 jours</td>
+<td>Sécurité 720 h, Caméras 24 h, « dernier passage » 48 h</td>
+</tr>
+<tr>
+<td><code>power</code> : puissance</td>
+<td>7 jours</td>
+<td>détail 30 jours, heures 10 ans</td>
+<td>Énergie 168 h, Système 7 j</td>
+</tr>
+<tr>
+<td><code>climate</code> : température, humidité</td>
+<td>14 jours</td>
+<td>détail 90 jours, heures 5 ans</td>
+<td>Système 7 j</td>
+</tr>
+<tr>
+<td><code>energy</code> : énergie</td>
+<td>heures : 2 mois civils ; totaux : 62 jours, 13 mois</td>
+<td>heures 10 ans</td>
+<td>Énergie 24 h, 7 j, 30 j, 12 mois</td>
+</tr>
+<tr>
+<td><code>diagnostic</code> : diagnostic technique</td>
+<td>7 jours (pas 3 : Système propose 7 j pour tout point)</td>
+<td>aucune</td>
+<td>Système 7 j</td>
+</tr>
+<tr>
+<td><code>other</code> : le reste</td>
+<td>7 jours</td>
+<td>détail 30 jours</td>
+<td>Système 7 j</td>
+</tr>
+</tbody>
+</table>
+<p>Au-delà du local, <code>/api/history</code> et l'outil <code>history</code> complètent par l'archive ; archive
+injoignable : la partie locale seule, marquée <code>"archive": "unavailable"</code>.</p>
+<p><strong>Le contrat cœur ↔ archive (v1)</strong></p>
+<ul>
+<li><strong>Déploiement</strong> : un binaire dédié, <code>moli-archive</code> (sa crate, son image <code>FROM scratch</code>), pas
+une sous-commande de <code>moli-os</code> : Parquet et ses dépendances restent hors du budget d'image
+et de mémoire du cœur, une panne d'archive n'emporte pas le cœur, et l'image locale est
+celle qui partira sur le VPS. Par défaut, un second service du même <code>compose.yaml</code>, avec
+son propre volume ; sans Docker (D10), un second processus. Aucun disque partagé : tout
+passe par HTTP.</li>
+<li><strong>Envoi</strong> : <code>POST /v1/installations/{installation}/batches/{premier}-{dernier}</code>, corps
+NDJSON compressé gzip, au plus 5 000 opérations et 1 Mio compressé (8 Mio décompressé),
+séquences <strong>contiguës</strong> depuis <code>durable_upto + 1</code>. Chaque opération est autonome : le point
+ou le compteur y est nommé (les identifiants locaux ne sortent pas). Un relevé est un ajout ;
+une heure d'énergie est un état (la plus grande séquence gagne), donc idempotente.</li>
+<li><strong>Lot idempotent</strong> : identité = installation + plage + SHA-256 du <strong>NDJSON
+décompressé</strong>, concaténation des contenus persistés et d'un saut de ligne par
+opération. L'en-tête gzip ne participe pas à l'identité. Pour une même plage,
+les octets restent identiques après mise à jour métier et redémarrage. Le même
+lot rend le statut courant sans nouvelle écriture ; une plage déjà reçue avec un autre contenu → 409 ;
+un trou → 409 avec <code>durable_upto</code>. Après une erreur de transport ou un
+redémarrage, le cœur relit <code>status</code>, puis reprend à <code>durable_upto + 1</code> : un
+accusé perdu ne conduit pas à assembler une plage recouvrant un lot déjà reçu.</li>
+<li><strong>Deux accusés distincts</strong>, dans chaque réponse et dans <code>GET /v1/installations/{installation}/status</code> :
+<code>durable_upto</code> (reçu et écrit durablement côté archive : le cœur cesse de renvoyer) et
+<code>published_upto</code> (archives Parquet et résumés publiés : le cœur peut purger), plus
+<code>generation</code>. Le cœur les recopie dans <code>archive_ack</code>, marque les opérations du
+journal comme publiées et vide l'outbox jusqu'à <code>published_upto</code> dans la même
+transaction. Les sauts importants d'accusé sont traités par tranches bornées.</li>
+<li><strong>Génération</strong> : elle change quand l'archive repart d'une sauvegarde. Dans une
+génération, les accusés ne reculent pas. À une nouvelle génération, le cœur
+vérifie <code>replay_floor ≤ durable_upto ≤ next_seq - 1</code> et
+<code>0 ≤ published_upto ≤ durable_upto</code>. Il renvoie le <strong>journal immuable</strong> depuis
+<code>durable_upto + 1</code>, y compris les versions d'heures remplacées et les imports
+anciens dont les lignes locales ont été purgées. Les opérations au-delà du
+nouveau <code>published_upto</code> perdent leur ancien <code>published_at</code> : leur republication
+ouvre une nouvelle fenêtre de 7 jours. Une sauvegarde à <code>durable_upto</code> inférieur
+à <code>replay_floor</code> est explicitement refusée comme hors fenêtre ; aucune reprise
+sans perte n'est alors promise. Une séquence absente du journal bloque aussi
+l'envoi, sans fabriquer de remplacement depuis les tables métier.</li>
+<li><strong>Jeton</strong> : un porteur aléatoire, dans le coffre de Moli côté cœur (règle 6), dans un
+fichier secret côté archive ; jamais dans <code>moli.toml</code>.</li>
+<li><strong>Délais</strong> : connexion 5 s, lot 30 s, un seul lot en vol, reprise exponentielle de 1 s à
+5 min avec gigue ; lectures interactives 2 s, bornées en durée et en points comme
+<code>/api/history</code>.</li>
+<li><strong>Passage sur un VPS</strong> : même image derrière TLS (le cœur refuse <code>http://</code> hors adresse
+privée), nouveau jeton ; arrêter l'archive locale, copier son dossier, démarrer sur le VPS,
+vérifier que <code>status</code> rend les mêmes <code>durable_upto</code>, <code>published_upto</code> et <code>generation</code>,
+changer <code>[archive] url</code> et le jeton du cœur. Le VPS garde une sauvegarde
+<strong>cohérente et vérifiée</strong> des fichiers publiés, des lots reçus durablement et de
+leurs métadonnées. Elle doit avoir moins de 7 jours et son <code>durable_upto</code> doit
+rester dans la fenêtre de reprise du cœur (<code>≥ replay_floor</code>). Le journal, retenu
+selon la date de publication et non la date métier, permet alors de rejouer
+toutes les opérations postérieures à cette sauvegarde. Une indisponibilité du
+service, une sauvegarde trop ancienne ou une restauration hors fenêtre sont
+signalées ; la purge des données non publiées reste bloquée. La seule rétention
+des lignes métier, même de 7 jours, n'assure pas cette reprise.</li>
+</ul>
+<p><strong><code>history_sql</code> devient un outil structuré</strong> (C2), faute d'autorisateur : point ou motif de
+points, intervalle, opération (valeurs, seaux moyenne / min / max / nombre, comptes par
+valeur, première / dernière), 200 lignes au plus, servi par le cœur et l'archive. L'agent ne
+tape plus de SQL.</p>
+<p><strong>Bascule et retour arrière</strong></p>
+<ol>
+<li><strong>Bascule</strong> (C1), au démarrage, avant le hub : si <code>moli.db</code> manque et que <code>history.db</code> ou
+<code>energy.db</code> existe, copie dans <code>moli.db.tmp</code> (une séquence et une entrée d'outbox par
+ligne : l'archive reçoit l'historique existant ; totaux recalculés depuis les heures), fsync,
+renommage. Les anciens fichiers ne sont plus jamais écrits. Mesure : 100 200 opérations
+copiées en 9,33 s sur un CPU (séquences, outbox et totaux compris), soit quelques minutes
+pour un historique de 30 jours : une seule fois, hub arrêté, progression au journal.</li>
+<li><strong>Retour arrière</strong> : Moli arrêté, sur une <strong>copie</strong> des anciens fichiers, le SQL de
+<code>ROLLBACK_HISTORY</code> / <code>ROLLBACK_ENERGY</code> (SQLite seul, <code>ATTACH</code> du fichier Turso) y ajoute ce
+qui a été écrit depuis ; puis l'ancienne version. Prouvé à l'identique ; 100 200 lignes en 0,13 s.</li>
+<li><strong>Période de retour arrière : 30 jours.</strong> <code>rusqlite</code> reste lié (projection de 35,7 Mo), les anciens
+fichiers sont gardés, aucune purge plus courte que la rétention actuelle (30 jours) ; les
+durées par famille s'appliquent ensuite, puis <code>rusqlite</code> et les anciens fichiers partent.</li>
+</ol>
+<p><strong>Turso avant 1.0</strong></p>
+<ul>
+<li><code>turso = "=0.8.3"</code>, <code>default-features = false</code> (sans allocateur global <code>mimalloc</code> ni plein
+texte), <code>Cargo.lock</code> figé.</li>
+<li>Une montée de version = ce banc à la nouvelle version (compatibilité, <code>kill -9</code>, charge) sur
+linux/arm64, plus l'ouverture d'un fichier écrit par l'ancienne ; un échec bloque.
+Sauvegarde <code>VACUUM INTO</code> avant toute montée.</li>
+<li>Turso ne déclare pas de version minimale de Rust, et ses dépendances du jour demandent
+Rust 1.90 (<code>roaring</code> 0.11.5) et 1.89 (<code>uuid</code> 1.28) : <code>Cargo.lock</code> épingle <code>roaring</code> 0.11.3
+et <code>uuid</code> 1.26.1 (celle de Moli), et le banc compile alors en 1.88, le minimum annoncé. À
+noter hors de ce ticket : un compilateur 1.91 refuse déjà le dépôt (gardes <code>if let</code> dans
+<code>moli-net</code>), le minimum annoncé n'est donc plus vérifié par personne.</li>
+<li>Ultime recours : le fichier reste un fichier SQLite que <code>rusqlite</code> sait lire et écrire.</li>
+</ul>
+<p><strong>Budget d'image : 40 Mo, décision du propriétaire (17 octobre 2026).</strong> Mesuré en
+linux/arm64 musl avec le profil de release de Moli (<code>strip = "debuginfo"</code>) : Moli aujourd'hui
+23,1 Mo mesurés ; le delta des sondes Turso/SQLite est de +11,4 Mo : projection
+<strong>34,4 Mo</strong>, ou <strong>35,7 Mo</strong> avec les deux moteurs pendant le retour arrière.
+L’image réelle du cœur intégré reste à mesurer en C1. Le budget de 25 Mo ne tenait dans aucune
+configuration : <code>turso_core</code> réduit à ses fonctions minimales ne gagne qu'environ 1 Mo
+(collation Unicode, chiffrement et vecteurs ne se désactivent pas en 0.8.3), un strip
+complet donne encore 26,6 Mo. Retenu : les symboles restent (des traces lisibles en
+production), le budget passe à 40 Mo (<a href="../../tests/budget-performance.html">PERFORMANCE.md</a>), réévalué à chaque
+montée de Turso. Ce sont des pages de fichier, pas de la mémoire anonyme : le budget de
+32 Mio ne bouge pas.</p>
+<p><strong>Réserves avant bascule (série complète avec journal immuable, 18 octobre 2026).</strong>
+Le graphique d'énergie sur 168 h reste à 30,37–31,83 ms au p95 sur un CPU,
+avant HTTP ; la rafale vise 974 op/s et en atteint 949,24–965,17 avec cinq
+lecteurs. C1/C2 doivent prouver le budget de lecture et la capacité requise
+sur le cœur intégré avant mise en service. Pic RSS du processus comparant
+toutes les options : 53,21–54,32 Mio ; le budget de 32 Mio anonymes reste
+à mesurer avec les seuls chemins retenus. Le journal immuable porte le fichier
+à 465,14 Mo sur la charge ×2, contre 151,74 Mo sans ce journal : cette
+rétention locale est le coût de la reprise bornée. La projection de taille
+reste à vérifier sur l'image réelle de C1. Réserves aussi consignées dans
+<a href="../../tests/budget-performance.html">PERFORMANCE.md</a> ; choix et plafonds du propriétaire inchangés.</p>
+<p><strong>Ce qui invaliderait cette décision</strong></p>
+<ul>
+<li>Sur le matériel cible (D10), une lecture du tableau de bord au-delà de 25 ms au p95, ou la
+mémoire anonyme au-delà de 32 Mio, que le cache de pages ne suffit pas à ramener.</li>
+<li>Une version de Turso qui casse la compatibilité de fichier avec SQLite ou un essai du banc,
+sans version maintenue qui le tienne ; ou la fin de la crate Rust embarquée.</li>
+<li>L'image au-delà de 40 Mo.</li>
+<li>Un besoin d'agent que l'outil structuré ne sait pas servir et qui exigerait du SQL libre.</li>
+<li>Un service d'archive qui aurait besoin du disque du cœur.</li>
+</ul>
+<h2 id="sécurité-réseau-de-la-maison--cloudflare-access">Sécurité (réseau de la maison + Cloudflare Access)</h2>
+<p>Garde <code>Host</code> sur toutes les routes (anti DNS-rebinding). Pas de compte : la famille est
+reconnue par son réseau, ou par Cloudflare Access quand elle passe par le tunnel
+(par exemple <code>maison.example.org</code>, assertion vérifiée par Moli lui-même). <strong>Tout autre appelant est
+refusé (403)</strong>, y compris un appareil du réseau qui imite les en-têtes de Cloudflare : ils
+ne comptent que venus du tunnel, donc de la machine elle-même. Les actes qui engagent
+(validation, autorisation, import, plan) exigent une session PIN liée à l'appelant ; les
+agents sont soumis à la garde. Bornes de taille et de débit sur toutes les entrées ; les
+gros envois sont refusés avant d'être lus si personne n'est identifié. Avant une exposition
+plus large (appli mobile, accès distant) : sessions d'appareil.</p>
+<h2 id="crochets-réservés-à-ne-pas-casser">Crochets réservés (à ne pas casser)</h2>
+<ul>
+<li><code>DriverConfig { id, kind, enabled, options }</code> et <code>build_driver</code> : la page Administration
+remplacera le <code>match</code> par le catalogue, et <code>moli.toml</code> par <code>data/bricks.json</code> pour la
+config vivante. Garder <code>moli.toml</code> pour la config machine.</li>
+<li><code>Hub::register_driver</code> / <code>set_driver_status</code> : <code>unregister_driver(instance)</code> viendra avec
+l'activation à chaud ; ne pas supposer qu'une instance vit toujours.</li>
+<li><code>/api/system</code> : la liste des briques y est écrite à la main ; à rendre générique quand les
+briques auront un trait.</li>
+<li><code>Action</code> du journal : extensible (les automatismes y ont été ajoutés) ; l'astreinte lira ce
+journal.</li>
+<li><code>DriverStatus::Backoff { error, retry_in_ms }</code> : c'est le signal de l'astreinte.</li>
+</ul>
+<h2 id="décisions-dorigine-revisitées">Décisions d'origine revisitées</h2>
+<ul>
+<li>« Pas de WASM (trop lourd) » (2 oct.) : confirmé pour le MVP, pour une autre raison (D2).</li>
+<li>Transports natifs en Rust + profils déclaratifs pour la longue traîne : confirmé, avec les
+écritures déclarées et le paquet comme unité.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="ARCHITECTURE.md">Source Markdown</a> · <a href="../../README.html">Accueil</a></footer></main></div></body></html>

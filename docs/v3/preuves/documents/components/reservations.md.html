@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Réservations ICS et accès invités · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="reservations.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#calendrier-et-cycle">Calendrier et cycle</a><a class="h2" href="#liaison-humaine-dun-invité">Liaison humaine d’un invité</a><a class="h2" href="#coordination-facultative-avec-une-serrure">Coordination facultative avec une serrure</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="réservations-ics-et-accès-invités">Réservations ICS et accès invités</h1>
+<p><code>moli-reservations</code> lit un export ICS HTTPS <strong>choisi par un humain</strong>, au coffre de
+l’instance sous <code>url</code>. Configuration et mise en route :
+<a href="../../../../../integrations/reservations/onboarding.md">integrations/reservations/onboarding.md</a>.
+Aucun calendrier n’est découvert ou choisi par un agent. Aucun titre, participant,
+UID fournisseur ou URL embarquée ne devient un point de la maison.</p>
+<h2 id="calendrier-et-cycle">Calendrier et cycle</h2>
+<p>Un appareil calendrier, cinq emplacements de séjours courants/futurs triés par début.
+Les bornes sont des millisecondes Unix. Le cycle distingue <code>no_reservation</code>,
+<code>awaiting_checkin</code>, <code>checked_in</code> et <code>checked_out</code>, <strong>selon les horaires prévus seulement</strong>.
+Il ne modifie pas la présence, le mode de la maison, l’alarme, le ballon ou une serrure.</p>
+<p><code>arrival</code> et <code>departure</code> sont des occurrences portant une référence opaque de séjour.
+Le démarrage et le retour après panne recalculent l’état sans rejouer les occurrences
+manquées. Une interruption d’observation de plus de deux secondes et un recul d’horloge
+suppriment également le rattrapage. Il est donc possible de lire une fenêtre active sans
+recevoir une occurrence d’arrivée : cela évite une ouverture tardive après redémarrage.</p>
+<p>Le sous-ensemble RFC 5545 et ses limites sont décrits dans le
+<a href="../../../../../integrations/reservations/README.md">paquet</a>. Une heure ambiguë/inexistante ou une
+règle inconnue invalide tout le calendrier. Les dates seules gardent les jours civils et
+minuit local, y compris au changement d’heure. Aucun décalage d’arrivée/départ n’est ajouté.
+Les fixtures sont synthétiques ; aucune compatibilité de fournisseur réel n’est qualifiée.</p>
+<h2 id="liaison-humaine-dun-invité">Liaison humaine d’un invité</h2>
+<p>Dans <strong>Personnes</strong>, un propriétaire peut associer un invité à une réservation. La liaison
+s’ajoute aux pièces autorisées et à sa date d’expiration existante ; elle ne crée aucun
+compte ou droit. Sans liaison, la politique invitée existante est conservée. Un propriétaire
+ou membre ne conserve jamais de liaison de réservation.</p>
+<p>L’API des personnes accepte, en option :</p>
+<pre><code class="language-json">{
+  "name": "Invité exemple",
+  "role": "guest",
+  "rooms": ["Pièce exemple"],
+  "reservation": {
+    "instance": "sejours",
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}
+</code></pre>
+<p>L’identifiant est la référence opaque publiée par le pilote, <strong>pas le UID privé du fichier</strong>.
+La sélection dans l’interface propose les cinq fenêtres publiées. Une liaison devenue
+indisponible est conservée et ferme l’accès ; la retirer exige une action humaine explicite.
+Un champ absent lors d’une modification conserve la liaison existante. Le champ
+<code>reservation: null</code> enlève la restriction de calendrier, avec les mêmes droits
+humains que toute modification d’une personne. Les comptes existants restent compatibles.</p>
+<p>Le hub n’admet une liaison que si son propre pilote calendrier est en marche, son instantané
+est frais et <code>début &lt;= maintenant &lt; fin</code>. Les fenêtres ne sont jamais restaurées du cache.
+Une annulation ferme l’accès à la prochaine lecture ; une erreur constatée, un pilote arrêté
+ou un instantané expiré le ferme immédiatement. La fraîcheur maximale est de
+<code>poll_seconds + 10</code> secondes, vérifiée par horloge murale et monotone. Une modification chez
+le fournisseur reste naturellement inconnue jusqu’à la prochaine lecture.</p>
+<p>Un invité peut préparer son mot de passe avant le séjour ; cela n’ouvre aucun accès à
+la maison. Les sessions déjà ouvertes sont revérifiées à chaque requête. Une identité Access connue
+mais inactive est refusée plutôt que traitée comme un visiteur Access non répertorié.
+Les flux SSE vérifient les droits avant chaque donnée, première image comprise, et chaque
+seconde au repos. Un ordre invité, direct ou d’ambiance, conserve une autorisation vivante :
+le retrait de file, l’attente du transport et une approbation humaine en attente ne
+contournent pas la fermeture de la fenêtre. Les luminaires composés transmettent cette
+autorisation à leurs seuls membres déclarés, en vérifiant toujours le droit sur le
+luminaire parent ; la reprise différée après remise sous tension conserve ce droit.
+Un transport détaché conserve le point et la même politique dans son <code>SendPermit</code> ;
+<code>wanted()</code> et <code>begin_send()</code> la revérifient avant tout premier envoi, même si la
+tâche du pilote n’a pas encore repris. Après l’émission, le suivi du résultat et le
+journal demeurent indépendants de la survie de l’appelant.</p>
+<h2 id="coordination-facultative-avec-une-serrure">Coordination facultative avec une serrure</h2>
+<p>Le pilote n’a aucun client de serrure et n’envoie aucun ordre. Si le propriétaire souhaite
+coordonner une serrure, il crée puis valide explicitement un automatisme sur l’occurrence
+avec l’origine <code>automation</code>. L’état <code>checked_in</code> ne vaut pas une autorisation de produire
+une ouverture après une panne. La garde <code>lock</code>, les pièces protégées et le journal restent
+sur le chemin des commandes. Aucun effet physique n’a servi aux tests de cette brique.</p>
+<p>HA reste propriétaire tant que le propriétaire n’a pas qualifié cette version sur sa
+source réelle ; aucun transfert de propriété ni déploiement n’est effectué par ce lot.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="reservations.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

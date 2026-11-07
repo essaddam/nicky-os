@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>ASUSWRT : client JSON authentifié de lecture · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-asuswrt-lecture.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contrat-retenu">Contrat retenu</a><a class="h2" href="#séquence-tdd">Séquence TDD</a><a class="h2" href="#risques-de-revue">Risques de revue</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="asuswrt--client-json-authentifié-de-lecture">ASUSWRT : client JSON authentifié de lecture</h1>
+<p>Exécution directe dans la session Réseau ; revue finale par Database, sans étape de
+relecture par l'architecte (consigne du chef : mêmes règles que Netgear).
+Base : main local <code>87691c54e560b4cb4a9db524dc47f96bff048201</code> ; aucun contenu non commité
+du checkout principal n'est repris. Netgear demeure indépendant et ses corrections
+passent en priorité.</p>
+<h2 id="contrat-retenu">Contrat retenu</h2>
+<p>Crate <code>moli-asuswrt</code>, paquet <code>integrations/asuswrt/</code>, dépendances standards du workspace.
+Source publique figée : AsusRouter a897f28e1e07229a16f3fb553035575fbf2b2328,
+Apache-2.0 ; connaissance du protocole seulement, aucun code tiers copié.</p>
+<ul>
+<li>Hôte/port/transport fournis par l'humain, HTTP authentifié uniquement sur choix explicite.
+TLS épinglé et persistance au coffre avant l'envoi d'identifiants. Pas de redirection,
+détection, variante automatique, SSH/Telnet, administration ou déconnexion humaine.</li>
+<li>POST <code>/login.cgi</code>, login_authorization en base64, puis cookie asus_token issu du JSON.
+Token ASCII borné à 1 Kio ; pas de cookie jar ni adoption des attributs Set-Cookie.
+Le format de corps suit l'encodage de la bibliothèque amont ; aucune valeur de secret
+ne figure dans les fixtures, messages ou journaux.</li>
+<li>POST <code>/appGet.cgi</code> seulement, trois corps fixes : identité (label_mac, productid et
+firmware par nvram_get), télémétrie (cpu_usage(appobj), memory_usage(appobj),
+netdev(appobj)), inventaire vivant (get_clientlist). Aucun hook fourni par la config.</li>
+<li>L'identité label_mac doit être présente et stable ; elle est conservée au coffre.
+Aucun repli IP/nom ni publication de métadonnées personnelles comme points.</li>
+<li>JSON strict uniquement : 1 Mio avant parsing, profondeur 16, 10 000 valeurs,
+textes/clefs 4 Kio, doublons refusés (dont interfaces WAN ambiguës). HTML/JS refusés.</li>
+<li>Un échange en vol, 5 s par échange, 30 s et 16 échanges par cycle. Un relogin au plus
+par cycle avec rejeu de la seule lecture expirée. Refus/captcha/verrouillage en attente
+humaine ; panne de transport au superviseur. Annulation et refus des commandes.</li>
+<li>Cadences 60 s/300 s/3600 s (min 30 s), sans rattrapage. Inventaire &lt;=512 entrées,
+sélection &lt;=32 vide par défaut, 16 points routeur et 4 par client au maximum.</li>
+<li>CPU dérivé des compteurs ticks entre relevés compatibles ; mémoire KiB vers octets,
+compteur WAN INTERNET en octets, débits B/s par delta monotone. Réinitialisation ou
+changement de session =&gt; pas de débit inventé. Les conversions suivent les schémas
+amont ; un autre schéma reste non qualifié. Clients : type de lien, signal brut,
+taux de lien selon la convention amont explicitée. Aucune présence ou association
+déduite de isOnline/isWL. Clients absents =&gt; inconnu, jamais faux par simple absence.</li>
+<li>Température non exposée dans ce premier contrat JSON : les routes amont connues
+renvoient du JavaScript. Pas d'interpréteur ni de conversion supposée.</li>
+<li>Publication atomique du cycle, points fixes en lecture seule, Diagnostic/SignalStrength,
+valeurs absentes en Null et valeurs inchangées sans nouvel événement. HA garde ses usages.</li>
+</ul>
+<h2 id="séquence-tdd">Séquence TDD</h2>
+<ol>
+<li>Config/JSON/modèles : fixtures synthétiques et assertions des bornes, identité,
+compteurs/réinitialisations, inventaire vide/duplication/513 entrées, unités et champs
+absents. Observer le rouge, implémenter le contrat, puis vert.</li>
+<li>Protocole/session et réseau : requêtes figées, encodage, token hostile, erreur JSON
+dans HTTP 200, un seul relogin, erreur d'identité/capacités, budgets, taille/délai,
+annulation et TLS avant secrets ; serveurs locaux éphémères, clés générées en mémoire.</li>
+<li>Runtime/hub : secrets absents sans réseau, panne initiale récupérable, cadences,
+atomicité/Null, clients sélectionnés seulement, absence de présence et de commandes,
+stabilité sans événements supplémentaires.</li>
+<li>Enregistrement alphabétique dans le binaire/workspace/catalogue, documentation,
+onboarding et textes fr/en. Pas de nouveau point d'accès REST ni modification web.</li>
+<li>Validation native Rust 1.99.1, deux jobs : fmt, Clippy workspace strict, tests ciblés
+des crates modifiées, catalogue, i18n, fuites. Commit puis soumission à Database.
+Aucun contrôle complet avant approbation ; pas de Docker ni appareil réel.
+La fusion attend le tour explicite ; aucune publication distante.</li>
+</ol>
+<h2 id="risques-de-revue">Risques de revue</h2>
+<p>Distinguer expiration et refus/captcha ; traiter une liste invalide comme une erreur,
+jamais une déconnexion ; refuser les clefs JSON dupliquées ; ne pas calculer de débit
+sur un changement d'identité/session ou un compteur en baisse ; garder l'identité hors
+points et logs. Les fixtures ne qualifient aucun matériel, firmware ou budget physique.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-asuswrt-lecture.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

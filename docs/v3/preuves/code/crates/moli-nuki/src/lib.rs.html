@@ -1,0 +1,683 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-nuki/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-nuki/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>c1653ae02c01b1f5fa7e0a067b91df24cc361445a344f6192600c40d66f3ede7</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Nuki smart locks behind a Nuki Bridge, over the bridge&#x27;s local HTTP API</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! (hashed token: the token itself never travels).</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Reads `/list` (the bridge&#x27;s cached state: asking a lock directly drains</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! its batteries) every 30 s, every 3 s for a while after an order. Writes:</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! `locked` (lock, unlock) and `unlatch`, with the `lock` semantic: opening</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! is held by the guard for a person (an agent asks, so does the dashboard</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! without a code), and every attempt is in the journal.</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! The bridge serves one request at a time: this loop never sends two.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> pub mod model;</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use std::collections::HashSet;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use std::hash::Hash;</span>
+<span id="L16" class="line"><a href="#L16">16</a> use std::time::Duration;</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> use http::{Method, Request, StatusCode};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use moli_core::{Device, DeviceId, PointSpec, Value};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use ring::rand::{SecureRandom, SystemRandom};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde::Deserialize;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use tokio::time::{Instant, sleep_until};</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> use crate::model::{Last, Lock};</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> /// The vault&#x27;s name for the bridge&#x27;s API token.</span>
+<span id="L28" class="line"><a href="#L28">28</a> pub const TOKEN: &amp;str = &quot;token&quot;;</span>
+<span id="L29" class="line"><a href="#L29">29</a> const IDLE: Duration = Duration::from_secs(30);</span>
+<span id="L30" class="line"><a href="#L30">30</a> /// After an order: the bolt moves for a few seconds.</span>
+<span id="L31" class="line"><a href="#L31">31</a> const FOLLOW: Duration = Duration::from_secs(3);</span>
+<span id="L32" class="line"><a href="#L32">32</a> const FOLLOW_FOR: Duration = Duration::from_secs(30);</span>
+<span id="L33" class="line"><a href="#L33">33</a> const RETRY: Duration = Duration::from_secs(60);</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L36" class="line"><a href="#L36">36</a> #[serde(deny_unknown_fields)]</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub struct Config {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub host: String,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub port: u16,</span>
+<span id="L41" class="line"><a href="#L41">41</a> }</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> fn default_port() -&gt; u16 {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     8080</span>
+<span id="L45" class="line"><a href="#L45">45</a> }</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> #[derive(Debug)]</span>
+<span id="L48" class="line"><a href="#L48">48</a> pub struct Nuki {</span>
+<span id="L49" class="line"><a href="#L49">49</a>     config: Config,</span>
+<span id="L50" class="line"><a href="#L50">50</a> }</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> impl Nuki {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     #[must_use]</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L55" class="line"><a href="#L55">55</a>         Self { config }</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> impl Driver for Nuki {</span>
+<span id="L60" class="line"><a href="#L60">60</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L61" class="line"><a href="#L61">61</a>         &quot;nuki&quot;</span>
+<span id="L62" class="line"><a href="#L62">62</a>     }</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L65" class="line"><a href="#L65">65</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L66" class="line"><a href="#L66">66</a>     }</span>
+<span id="L67" class="line"><a href="#L67">67</a> }</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> /// Why a call failed, as far as the driver cares.</span>
+<span id="L70" class="line"><a href="#L70">70</a> #[derive(Debug)]</span>
+<span id="L71" class="line"><a href="#L71">71</a> enum Failure {</span>
+<span id="L72" class="line"><a href="#L72">72</a>     /// 401 or 403: the token, the bridge&#x27;s clock, or the API switched off.</span>
+<span id="L73" class="line"><a href="#L73">73</a>     Refused(StatusCode),</span>
+<span id="L74" class="line"><a href="#L74">74</a>     Other(anyhow::Error),</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> impl std::fmt::Display for Failure {</span>
+<span id="L78" class="line"><a href="#L78">78</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L79" class="line"><a href="#L79">79</a>         match self {</span>
+<span id="L80" class="line"><a href="#L80">80</a>             Self::Refused(status) =&gt; write!(f, &quot;Nuki bridge {}&quot;, status.as_u16()),</span>
+<span id="L81" class="line"><a href="#L81">81</a>             Self::Other(e) =&gt; write!(f, &quot;{}&quot;, e.root_cause()),</span>
+<span id="L82" class="line"><a href="#L82">82</a>         }</span>
+<span id="L83" class="line"><a href="#L83">83</a>     }</span>
+<span id="L84" class="line"><a href="#L84">84</a> }</span>
+<span id="L85" class="line"><a href="#L85">85</a> </span>
+<span id="L86" class="line"><a href="#L86">86</a> /// Whether a failed order may still have reached the bridge.</span>
+<span id="L87" class="line"><a href="#L87">87</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L88" class="line"><a href="#L88">88</a> enum Sent {</span>
+<span id="L89" class="line"><a href="#L89">89</a>     /// Refused before leaving: nothing can have happened.</span>
+<span id="L90" class="line"><a href="#L90">90</a>     No,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     /// Left (or may have): no answer is not a proof it did nothing.</span>
+<span id="L92" class="line"><a href="#L92">92</a>     Maybe,</span>
+<span id="L93" class="line"><a href="#L93">93</a> }</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> struct Bridge&lt;&#x27;a&gt; {</span>
+<span id="L96" class="line"><a href="#L96">96</a>     config: &amp;&#x27;a Config,</span>
+<span id="L97" class="line"><a href="#L97">97</a>     token: String,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     rng: SystemRandom,</span>
+<span id="L99" class="line"><a href="#L99">99</a> }</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a> impl Bridge&lt;&#x27;_&gt; {</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// One call; `query` without the authentication. `wanted` is asked</span>
+<span id="L103" class="line"><a href="#L103">103</a>     /// before each step up to the request leaving (see</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// [`moli_net::plain_if`]).</span>
+<span id="L105" class="line"><a href="#L105">105</a>     async fn get(</span>
+<span id="L106" class="line"><a href="#L106">106</a>         &amp;self,</span>
+<span id="L107" class="line"><a href="#L107">107</a>         path: &amp;str,</span>
+<span id="L108" class="line"><a href="#L108">108</a>         query: &amp;str,</span>
+<span id="L109" class="line"><a href="#L109">109</a>         wanted: impl Fn() -&gt; bool,</span>
+<span id="L110" class="line"><a href="#L110">110</a>     ) -&gt; Result&lt;Vec&lt;u8&gt;, Failure&gt; {</span>
+<span id="L111" class="line"><a href="#L111">111</a>         let mut rnr = [0u8; 2];</span>
+<span id="L112" class="line"><a href="#L112">112</a>         self.rng</span>
+<span id="L113" class="line"><a href="#L113">113</a>             .fill(&amp;mut rnr)</span>
+<span id="L114" class="line"><a href="#L114">114</a>             .map_err(|_| Failure::Other(anyhow::anyhow!(&quot;no randomness&quot;)))?;</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let ts = jiff::Timestamp::now()</span>
+<span id="L116" class="line"><a href="#L116">116</a>             .strftime(&quot;%Y-%m-%dT%H:%M:%SZ&quot;)</span>
+<span id="L117" class="line"><a href="#L117">117</a>             .to_string();</span>
+<span id="L118" class="line"><a href="#L118">118</a>         let auth = model::auth(&amp;self.token, &amp;ts, u16::from_be_bytes(rnr));</span>
+<span id="L119" class="line"><a href="#L119">119</a>         let sep = if query.is_empty() { &quot;&quot; } else { &quot;&amp;&quot; };</span>
+<span id="L120" class="line"><a href="#L120">120</a>         let request = Request::builder()</span>
+<span id="L121" class="line"><a href="#L121">121</a>             .method(Method::GET)</span>
+<span id="L122" class="line"><a href="#L122">122</a>             .uri(format!(&quot;{path}?{query}{sep}{auth}&quot;));</span>
+<span id="L123" class="line"><a href="#L123">123</a>         let (status, body) = moli_net::plain_if(</span>
+<span id="L124" class="line"><a href="#L124">124</a>             &amp;self.config.host,</span>
+<span id="L125" class="line"><a href="#L125">125</a>             self.config.port,</span>
+<span id="L126" class="line"><a href="#L126">126</a>             moli_net::empty(request).map_err(Failure::Other)?,</span>
+<span id="L127" class="line"><a href="#L127">127</a>             wanted,</span>
+<span id="L128" class="line"><a href="#L128">128</a>         )</span>
+<span id="L129" class="line"><a href="#L129">129</a>         .await</span>
+<span id="L130" class="line"><a href="#L130">130</a>         .map_err(Failure::Other)?;</span>
+<span id="L131" class="line"><a href="#L131">131</a>         match status {</span>
+<span id="L132" class="line"><a href="#L132">132</a>             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN =&gt; Err(Failure::Refused(status)),</span>
+<span id="L133" class="line"><a href="#L133">133</a>             s if s.is_success() =&gt; Ok(body.to_vec()),</span>
+<span id="L134" class="line"><a href="#L134">134</a>             s =&gt; Err(Failure::Other(anyhow::anyhow!(</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 &quot;Nuki bridge {}&quot;,</span>
+<span id="L136" class="line"><a href="#L136">136</a>                 s.as_u16()</span>
+<span id="L137" class="line"><a href="#L137">137</a>             ))),</span>
+<span id="L138" class="line"><a href="#L138">138</a>         }</span>
+<span id="L139" class="line"><a href="#L139">139</a>     }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a>     async fn list(&amp;self) -&gt; Result&lt;Vec&lt;(Lock, Option&lt;Last&gt;)&gt;, Failure&gt; {</span>
+<span id="L142" class="line"><a href="#L142">142</a>         let body = self.get(&quot;/list&quot;, &quot;&quot;, || true).await?;</span>
+<span id="L143" class="line"><a href="#L143">143</a>         model::locks(&amp;body).map_err(|e| Failure::Other(e.context(&quot;Nuki bridge: not a list&quot;)))</span>
+<span id="L144" class="line"><a href="#L144">144</a>     }</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a>     /// Sends a lock action while `wanted`. The error says whether it may</span>
+<span id="L147" class="line"><a href="#L147">147</a>     /// have left (then its effect is followed) or surely did not.</span>
+<span id="L148" class="line"><a href="#L148">148</a>     async fn act(</span>
+<span id="L149" class="line"><a href="#L149">149</a>         &amp;self,</span>
+<span id="L150" class="line"><a href="#L150">150</a>         lock: &amp;Lock,</span>
+<span id="L151" class="line"><a href="#L151">151</a>         action: u8,</span>
+<span id="L152" class="line"><a href="#L152">152</a>         wanted: impl Fn() -&gt; bool,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     ) -&gt; Result&lt;(), (String, Sent)&gt; {</span>
+<span id="L154" class="line"><a href="#L154">154</a>         let query = format!(</span>
+<span id="L155" class="line"><a href="#L155">155</a>             &quot;nukiId={}&amp;deviceType={}&amp;action={action}&amp;nowait=1&quot;,</span>
+<span id="L156" class="line"><a href="#L156">156</a>             lock.nuki_id, lock.device_type</span>
+<span id="L157" class="line"><a href="#L157">157</a>         );</span>
+<span id="L158" class="line"><a href="#L158">158</a>         match self.get(&quot;/lockAction&quot;, &amp;query, wanted).await {</span>
+<span id="L159" class="line"><a href="#L159">159</a>             Err(Failure::Other(e)) if e.is::&lt;moli_net::NotSent&gt;() =&gt; {</span>
+<span id="L160" class="line"><a href="#L160">160</a>                 Err((moli_i18n::tr!(&quot;pilotes.nuki.trop_tard&quot;), Sent::No))</span>
+<span id="L161" class="line"><a href="#L161">161</a>             }</span>
+<span id="L162" class="line"><a href="#L162">162</a>             Err(e) =&gt; Err((e.to_string(), Sent::Maybe)),</span>
+<span id="L163" class="line"><a href="#L163">163</a>             Ok(body) if model::succeeded(&amp;body) =&gt; Ok(()),</span>
+<span id="L164" class="line"><a href="#L164">164</a>             Ok(_) =&gt; Err((moli_i18n::tr!(&quot;pilotes.nuki.refuse&quot;), Sent::Maybe)),</span>
+<span id="L165" class="line"><a href="#L165">165</a>         }</span>
+<span id="L166" class="line"><a href="#L166">166</a>     }</span>
+<span id="L167" class="line"><a href="#L167">167</a> }</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> /// Whether a lock may be published: one already admitted always, a new one</span>
+<span id="L170" class="line"><a href="#L170">170</a> /// while fewer than [`model::MAX_LOCKS`] are. Bounds the instance over time,</span>
+<span id="L171" class="line"><a href="#L171">171</a> /// not only one answer: locks that come and go never pile up.</span>
+<span id="L172" class="line"><a href="#L172">172</a> fn admit&lt;T: Eq + Hash + Clone&gt;(admitted: &amp;mut HashSet&lt;T&gt;, id: &amp;T) -&gt; bool {</span>
+<span id="L173" class="line"><a href="#L173">173</a>     admitted.contains(id) || (admitted.len() &lt; model::MAX_LOCKS &amp;&amp; admitted.insert(id.clone()))</span>
+<span id="L174" class="line"><a href="#L174">174</a> }</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> /// A lock as published: its points and values, to republish only what</span>
+<span id="L177" class="line"><a href="#L177">177</a> /// changed.</span>
+<span id="L178" class="line"><a href="#L178">178</a> struct Known {</span>
+<span id="L179" class="line"><a href="#L179">179</a>     lock: Lock,</span>
+<span id="L180" class="line"><a href="#L180">180</a>     id: DeviceId,</span>
+<span id="L181" class="line"><a href="#L181">181</a>     points: Vec&lt;PointSpec&gt;,</span>
+<span id="L182" class="line"><a href="#L182">182</a>     /// The values last published: the same memory of the bridge read again</span>
+<span id="L183" class="line"><a href="#L183">183</a>     /// is not a new observation (its time would lie about freshness).</span>
+<span id="L184" class="line"><a href="#L184">184</a>     published: Vec&lt;(&amp;&#x27;static str, Value)&gt;,</span>
+<span id="L185" class="line"><a href="#L185">185</a>     online: bool,</span>
+<span id="L186" class="line"><a href="#L186">186</a> }</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> /// Publishes what `/list` said: new locks, what the bridge heard since,</span>
+<span id="L189" class="line"><a href="#L189">189</a> /// who went quiet.</span>
+<span id="L190" class="line"><a href="#L190">190</a> fn publish(</span>
+<span id="L191" class="line"><a href="#L191">191</a>     ctx: &amp;DriverCtx,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     known: &amp;mut Vec&lt;Known&gt;,</span>
+<span id="L193" class="line"><a href="#L193">193</a>     admitted: &amp;mut HashSet&lt;DeviceId&gt;,</span>
+<span id="L194" class="line"><a href="#L194">194</a>     listed: Vec&lt;(Lock, Option&lt;Last&gt;)&gt;,</span>
+<span id="L195" class="line"><a href="#L195">195</a> ) {</span>
+<span id="L196" class="line"><a href="#L196">196</a>     let mut seen = Vec::with_capacity(listed.len());</span>
+<span id="L197" class="line"><a href="#L197">197</a>     for (lock, last) in listed {</span>
+<span id="L198" class="line"><a href="#L198">198</a>         let id = ctx.device_id(&amp;lock.native);</span>
+<span id="L199" class="line"><a href="#L199">199</a>         if !admit(admitted, &amp;id) {</span>
+<span id="L200" class="line"><a href="#L200">200</a>             tracing::warn!(</span>
+<span id="L201" class="line"><a href="#L201">201</a>                 &quot;{}&quot;,</span>
+<span id="L202" class="line"><a href="#L202">202</a>                 moli_i18n::tr!(</span>
+<span id="L203" class="line"><a href="#L203">203</a>                     &quot;pilotes.nuki.trop_de_serrures&quot;,</span>
+<span id="L204" class="line"><a href="#L204">204</a>                     max = model::MAX_LOCKS,</span>
+<span id="L205" class="line"><a href="#L205">205</a>                     name = lock.name</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 )</span>
+<span id="L207" class="line"><a href="#L207">207</a>             );</span>
+<span id="L208" class="line"><a href="#L208">208</a>             continue;</span>
+<span id="L209" class="line"><a href="#L209">209</a>         }</span>
+<span id="L210" class="line"><a href="#L210">210</a>         let points = model::points(last.as_ref());</span>
+<span id="L211" class="line"><a href="#L211">211</a>         let index = known.iter().position(|k| k.id == id).unwrap_or_else(|| {</span>
+<span id="L212" class="line"><a href="#L212">212</a>             known.push(Known {</span>
+<span id="L213" class="line"><a href="#L213">213</a>                 lock: lock.clone(),</span>
+<span id="L214" class="line"><a href="#L214">214</a>                 id: id.clone(),</span>
+<span id="L215" class="line"><a href="#L215">215</a>                 points: Vec::new(),</span>
+<span id="L216" class="line"><a href="#L216">216</a>                 published: Vec::new(),</span>
+<span id="L217" class="line"><a href="#L217">217</a>                 online: false,</span>
+<span id="L218" class="line"><a href="#L218">218</a>             });</span>
+<span id="L219" class="line"><a href="#L219">219</a>             known.len() - 1</span>
+<span id="L220" class="line"><a href="#L220">220</a>         });</span>
+<span id="L221" class="line"><a href="#L221">221</a>         let entry = &amp;mut known[index];</span>
+<span id="L222" class="line"><a href="#L222">222</a>         if entry.points != points {</span>
+<span id="L223" class="line"><a href="#L223">223</a>             // Points gone and back (a lock that said nothing for a while)</span>
+<span id="L224" class="line"><a href="#L224">224</a>             // come back empty: everything is published again.</span>
+<span id="L225" class="line"><a href="#L225">225</a>             entry.published.clear();</span>
+<span id="L226" class="line"><a href="#L226">226</a>         }</span>
+<span id="L227" class="line"><a href="#L227">227</a>         if entry.points != points || entry.lock != lock {</span>
+<span id="L228" class="line"><a href="#L228">228</a>             ctx.upsert_device(Device {</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 id: id.clone(),</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 instance: ctx.instance().clone(),</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 native_name: lock.name.as_str().into(),</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 manufacturer: Some(&quot;Nuki&quot;.into()),</span>
+<span id="L233" class="line"><a href="#L233">233</a>                 model: Some(lock.model.into()),</span>
+<span id="L234" class="line"><a href="#L234">234</a>                 description: Some(moli_i18n::tr!(&quot;pilotes.nuki.serrure&quot;).into()),</span>
+<span id="L235" class="line"><a href="#L235">235</a>                 native_room: None,</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 members: Vec::new(),</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 points: points.clone(),</span>
+<span id="L238" class="line"><a href="#L238">238</a>             });</span>
+<span id="L239" class="line"><a href="#L239">239</a>             entry.points = points;</span>
+<span id="L240" class="line"><a href="#L240">240</a>             entry.lock = lock;</span>
+<span id="L241" class="line"><a href="#L241">241</a>         }</span>
+<span id="L242" class="line"><a href="#L242">242</a>         let online = last.is_some();</span>
+<span id="L243" class="line"><a href="#L243">243</a>         if let Some(last) = &amp;last {</span>
+<span id="L244" class="line"><a href="#L244">244</a>             let values = model::values(last);</span>
+<span id="L245" class="line"><a href="#L245">245</a>             if values != entry.published {</span>
+<span id="L246" class="line"><a href="#L246">246</a>                 for (key, value) in &amp;values {</span>
+<span id="L247" class="line"><a href="#L247">247</a>                     ctx.set_state(&amp;id, key, value.clone());</span>
+<span id="L248" class="line"><a href="#L248">248</a>                 }</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 entry.published = values;</span>
+<span id="L250" class="line"><a href="#L250">250</a>             }</span>
+<span id="L251" class="line"><a href="#L251">251</a>         }</span>
+<span id="L252" class="line"><a href="#L252">252</a>         if entry.online != online {</span>
+<span id="L253" class="line"><a href="#L253">253</a>             entry.online = online;</span>
+<span id="L254" class="line"><a href="#L254">254</a>             ctx.set_availability(&amp;id, online);</span>
+<span id="L255" class="line"><a href="#L255">255</a>         }</span>
+<span id="L256" class="line"><a href="#L256">256</a>         seen.push(id);</span>
+<span id="L257" class="line"><a href="#L257">257</a>     }</span>
+<span id="L258" class="line"><a href="#L258">258</a>     for entry in known.iter_mut().filter(|k| !seen.contains(&amp;k.id)) {</span>
+<span id="L259" class="line"><a href="#L259">259</a>         if entry.online {</span>
+<span id="L260" class="line"><a href="#L260">260</a>             entry.online = false;</span>
+<span id="L261" class="line"><a href="#L261">261</a>             ctx.set_availability(&amp;entry.id, false);</span>
+<span id="L262" class="line"><a href="#L262">262</a>         }</span>
+<span id="L263" class="line"><a href="#L263">263</a>     }</span>
+<span id="L264" class="line"><a href="#L264">264</a> }</span>
+<span id="L265" class="line"><a href="#L265">265</a> </span>
+<span id="L266" class="line"><a href="#L266">266</a> fn offline(ctx: &amp;DriverCtx, known: &amp;mut [Known]) {</span>
+<span id="L267" class="line"><a href="#L267">267</a>     for entry in known.iter_mut().filter(|k| k.online) {</span>
+<span id="L268" class="line"><a href="#L268">268</a>         entry.online = false;</span>
+<span id="L269" class="line"><a href="#L269">269</a>         ctx.set_availability(&amp;entry.id, false);</span>
+<span id="L270" class="line"><a href="#L270">270</a>     }</span>
+<span id="L271" class="line"><a href="#L271">271</a> }</span>
+<span id="L272" class="line"><a href="#L272">272</a> </span>
+<span id="L273" class="line"><a href="#L273">273</a> /// Carries out an order. Returns whether it may have reached the bridge:</span>
+<span id="L274" class="line"><a href="#L274">274</a> /// its effect is then followed closely, answered or not.</span>
+<span id="L275" class="line"><a href="#L275">275</a> async fn obey(bridge: &amp;Bridge&lt;&#x27;_&gt;, known: &amp;[Known], command: CommandRequest) -&gt; bool {</span>
+<span id="L276" class="line"><a href="#L276">276</a>     let Some(entry) = known.iter().find(|k| k.id == command.device.id) else {</span>
+<span id="L277" class="line"><a href="#L277">277</a>         command.reply(Err(moli_i18n::tr!(&quot;pilotes.nuki.inconnue&quot;)));</span>
+<span id="L278" class="line"><a href="#L278">278</a>         return false;</span>
+<span id="L279" class="line"><a href="#L279">279</a>     };</span>
+<span id="L280" class="line"><a href="#L280">280</a>     let (result, sent) = match model::action(&amp;command.key, &amp;command.value) {</span>
+<span id="L281" class="line"><a href="#L281">281</a>         Err(why) =&gt; (Err(why), Sent::No),</span>
+<span id="L282" class="line"><a href="#L282">282</a>         // Its caller gone or its deadline past before it left: it never</span>
+<span id="L283" class="line"><a href="#L283">283</a>         // leaves. Once left, its answer is awaited and kept.</span>
+<span id="L284" class="line"><a href="#L284">284</a>         Ok(action) =&gt; match bridge</span>
+<span id="L285" class="line"><a href="#L285">285</a>             .act(&amp;entry.lock, action, || !command.abandoned())</span>
+<span id="L286" class="line"><a href="#L286">286</a>             .await</span>
+<span id="L287" class="line"><a href="#L287">287</a>         {</span>
+<span id="L288" class="line"><a href="#L288">288</a>             Ok(()) =&gt; (Ok(()), Sent::Maybe),</span>
+<span id="L289" class="line"><a href="#L289">289</a>             Err((why, sent)) =&gt; (Err(why), sent),</span>
+<span id="L290" class="line"><a href="#L290">290</a>         },</span>
+<span id="L291" class="line"><a href="#L291">291</a>     };</span>
+<span id="L292" class="line"><a href="#L292">292</a>     command.reply(result);</span>
+<span id="L293" class="line"><a href="#L293">293</a>     sent == Sent::Maybe</span>
+<span id="L294" class="line"><a href="#L294">294</a> }</span>
+<span id="L295" class="line"><a href="#L295">295</a> </span>
+<span id="L296" class="line"><a href="#L296">296</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L297" class="line"><a href="#L297">297</a>     let Some(token) = ctx.secret(TOKEN) else {</span>
+<span id="L298" class="line"><a href="#L298">298</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L299" class="line"><a href="#L299">299</a>             &quot;pilotes.nuki.jeton_manquant&quot;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>             instance = ctx.instance(),</span>
+<span id="L301" class="line"><a href="#L301">301</a>             key = TOKEN</span>
+<span id="L302" class="line"><a href="#L302">302</a>         ));</span>
+<span id="L303" class="line"><a href="#L303">303</a>         ctx.cancelled().await;</span>
+<span id="L304" class="line"><a href="#L304">304</a>         return Ok(());</span>
+<span id="L305" class="line"><a href="#L305">305</a>     };</span>
+<span id="L306" class="line"><a href="#L306">306</a>     let bridge = Bridge {</span>
+<span id="L307" class="line"><a href="#L307">307</a>         config,</span>
+<span id="L308" class="line"><a href="#L308">308</a>         token,</span>
+<span id="L309" class="line"><a href="#L309">309</a>         rng: SystemRandom::new(),</span>
+<span id="L310" class="line"><a href="#L310">310</a>     };</span>
+<span id="L311" class="line"><a href="#L311">311</a>     let mut known: Vec&lt;Known&gt; = Vec::new();</span>
+<span id="L312" class="line"><a href="#L312">312</a>     // Locks published before a restart count against the bound.</span>
+<span id="L313" class="line"><a href="#L313">313</a>     let mut admitted = HashSet::new();</span>
+<span id="L314" class="line"><a href="#L314">314</a>     for id in ctx.known_devices() {</span>
+<span id="L315" class="line"><a href="#L315">315</a>         ctx.set_availability(&amp;id, false);</span>
+<span id="L316" class="line"><a href="#L316">316</a>         admit(&amp;mut admitted, &amp;id);</span>
+<span id="L317" class="line"><a href="#L317">317</a>     }</span>
+<span id="L318" class="line"><a href="#L318">318</a>     let mut next = Instant::now();</span>
+<span id="L319" class="line"><a href="#L319">319</a>     let mut follow_until = Instant::now();</span>
+<span id="L320" class="line"><a href="#L320">320</a>     loop {</span>
+<span id="L321" class="line"><a href="#L321">321</a>         tokio::select! {</span>
+<span id="L322" class="line"><a href="#L322">322</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L323" class="line"><a href="#L323">323</a>                 Some(command) =&gt; {</span>
+<span id="L324" class="line"><a href="#L324">324</a>                     if obey(&amp;bridge, &amp;known, command).await {</span>
+<span id="L325" class="line"><a href="#L325">325</a>                         follow_until = Instant::now() + FOLLOW_FOR;</span>
+<span id="L326" class="line"><a href="#L326">326</a>                         next = Instant::now() + FOLLOW;</span>
+<span id="L327" class="line"><a href="#L327">327</a>                     }</span>
+<span id="L328" class="line"><a href="#L328">328</a>                 }</span>
+<span id="L329" class="line"><a href="#L329">329</a>                 None =&gt; return Ok(()),</span>
+<span id="L330" class="line"><a href="#L330">330</a>             },</span>
+<span id="L331" class="line"><a href="#L331">331</a>             () = sleep_until(next) =&gt; {</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 match bridge.list().await {</span>
+<span id="L333" class="line"><a href="#L333">333</a>                     Ok(listed) =&gt; {</span>
+<span id="L334" class="line"><a href="#L334">334</a>                         publish(ctx, &amp;mut known, &amp;mut admitted, listed);</span>
+<span id="L335" class="line"><a href="#L335">335</a>                         ctx.ready();</span>
+<span id="L336" class="line"><a href="#L336">336</a>                         let pace = if Instant::now() &lt; follow_until { FOLLOW } else { IDLE };</span>
+<span id="L337" class="line"><a href="#L337">337</a>                         next = Instant::now() + pace;</span>
+<span id="L338" class="line"><a href="#L338">338</a>                     }</span>
+<span id="L339" class="line"><a href="#L339">339</a>                     Err(Failure::Refused(status)) =&gt; {</span>
+<span id="L340" class="line"><a href="#L340">340</a>                         offline(ctx, &amp;mut known);</span>
+<span id="L341" class="line"><a href="#L341">341</a>                         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L342" class="line"><a href="#L342">342</a>                             &quot;pilotes.nuki.jeton_refuse&quot;,</span>
+<span id="L343" class="line"><a href="#L343">343</a>                             status = status.as_u16(),</span>
+<span id="L344" class="line"><a href="#L344">344</a>                             instance = ctx.instance(),</span>
+<span id="L345" class="line"><a href="#L345">345</a>                             key = TOKEN</span>
+<span id="L346" class="line"><a href="#L346">346</a>                         ));</span>
+<span id="L347" class="line"><a href="#L347">347</a>                         next = Instant::now() + RETRY;</span>
+<span id="L348" class="line"><a href="#L348">348</a>                     }</span>
+<span id="L349" class="line"><a href="#L349">349</a>                     Err(Failure::Other(e)) =&gt; {</span>
+<span id="L350" class="line"><a href="#L350">350</a>                         offline(ctx, &amp;mut known);</span>
+<span id="L351" class="line"><a href="#L351">351</a>                         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L352" class="line"><a href="#L352">352</a>                             &quot;pilotes.nuki.injoignable&quot;,</span>
+<span id="L353" class="line"><a href="#L353">353</a>                             cause = e.root_cause()</span>
+<span id="L354" class="line"><a href="#L354">354</a>                         ));</span>
+<span id="L355" class="line"><a href="#L355">355</a>                         next = Instant::now() + RETRY;</span>
+<span id="L356" class="line"><a href="#L356">356</a>                     }</span>
+<span id="L357" class="line"><a href="#L357">357</a>                 }</span>
+<span id="L358" class="line"><a href="#L358">358</a>             }</span>
+<span id="L359" class="line"><a href="#L359">359</a>         }</span>
+<span id="L360" class="line"><a href="#L360">360</a>     }</span>
+<span id="L361" class="line"><a href="#L361">361</a> }</span>
+<span id="L362" class="line"><a href="#L362">362</a> </span>
+<span id="L363" class="line"><a href="#L363">363</a> #[cfg(test)]</span>
+<span id="L364" class="line"><a href="#L364">364</a> mod tests {</span>
+<span id="L365" class="line"><a href="#L365">365</a>     use super::*;</span>
+<span id="L366" class="line"><a href="#L366">366</a>     use std::sync::Arc;</span>
+<span id="L367" class="line"><a href="#L367">367</a> </span>
+<span id="L368" class="line"><a href="#L368">368</a>     #[test]</span>
+<span id="L369" class="line"><a href="#L369">369</a>     fn options_are_bounded_to_what_is_known() {</span>
+<span id="L370" class="line"><a href="#L370">370</a>         let config: Config = serde_json::from_str(r#&quot;{&quot;host&quot;:&quot;192.168.1.x&quot;}&quot;#).unwrap();</span>
+<span id="L371" class="line"><a href="#L371">371</a>         assert_eq!(config.port, 8080);</span>
+<span id="L372" class="line"><a href="#L372">372</a>         assert!(serde_json::from_str::&lt;Config&gt;(r#&quot;{&quot;host&quot;:&quot;h&quot;,&quot;token&quot;:&quot;x&quot;}&quot;#).is_err());</span>
+<span id="L373" class="line"><a href="#L373">373</a>         let refused = Failure::Refused(StatusCode::UNAUTHORIZED).to_string();</span>
+<span id="L374" class="line"><a href="#L374">374</a>         assert_eq!(refused, &quot;Nuki bridge 401&quot;);</span>
+<span id="L375" class="line"><a href="#L375">375</a>     }</span>
+<span id="L376" class="line"><a href="#L376">376</a> </span>
+<span id="L377" class="line"><a href="#L377">377</a>     /// Runs the real `publish` against a real hub: what reaches the hub.</span>
+<span id="L378" class="line"><a href="#L378">378</a>     struct Replay {</span>
+<span id="L379" class="line"><a href="#L379">379</a>         hub: moli_runtime::Hub,</span>
+<span id="L380" class="line"><a href="#L380">380</a>         report: std::sync::Mutex&lt;Option&lt;tokio::sync::oneshot::Sender&lt;(u64, u64, usize)&gt;&gt;&gt;,</span>
+<span id="L381" class="line"><a href="#L381">381</a>     }</span>
+<span id="L382" class="line"><a href="#L382">382</a> </span>
+<span id="L383" class="line"><a href="#L383">383</a>     fn list(range: std::ops::Range&lt;u32&gt;, timestamp: &amp;str) -&gt; Vec&lt;(Lock, Option&lt;Last&gt;)&gt; {</span>
+<span id="L384" class="line"><a href="#L384">384</a>         let entries: Vec&lt;String&gt; = range</span>
+<span id="L385" class="line"><a href="#L385">385</a>             .map(|i| {</span>
+<span id="L386" class="line"><a href="#L386">386</a>                 format!(</span>
+<span id="L387" class="line"><a href="#L387">387</a>                     r#&quot;{{&quot;nukiId&quot;:{i},&quot;deviceType&quot;:4,&quot;name&quot;:&quot;n{i}&quot;,&quot;lastKnownState&quot;:{{&quot;state&quot;:1,&quot;timestamp&quot;:&quot;{timestamp}&quot;}}}}&quot;#</span>
+<span id="L388" class="line"><a href="#L388">388</a>                 )</span>
+<span id="L389" class="line"><a href="#L389">389</a>             })</span>
+<span id="L390" class="line"><a href="#L390">390</a>             .collect();</span>
+<span id="L391" class="line"><a href="#L391">391</a>         model::locks(format!(&quot;[{}]&quot;, entries.join(&quot;,&quot;)).as_bytes()).unwrap()</span>
+<span id="L392" class="line"><a href="#L392">392</a>     }</span>
+<span id="L393" class="line"><a href="#L393">393</a> </span>
+<span id="L394" class="line"><a href="#L394">394</a>     impl Driver for Replay {</span>
+<span id="L395" class="line"><a href="#L395">395</a>         fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L396" class="line"><a href="#L396">396</a>             &quot;nuki&quot;</span>
+<span id="L397" class="line"><a href="#L397">397</a>         }</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a>         fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L400" class="line"><a href="#L400">400</a>             Box::pin(async move {</span>
+<span id="L401" class="line"><a href="#L401">401</a>                 let (mut known, mut admitted) = (Vec::new(), HashSet::new());</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 let point = moli_core::PointId::from(&quot;serrure:0/locked&quot;);</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 let max = u32::try_from(model::MAX_LOCKS).unwrap();</span>
+<span id="L404" class="line"><a href="#L404">404</a>                 // An old state, read twice: the same observation, not two.</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 publish(</span>
+<span id="L406" class="line"><a href="#L406">406</a>                     ctx,</span>
+<span id="L407" class="line"><a href="#L407">407</a>                     &amp;mut known,</span>
+<span id="L408" class="line"><a href="#L408">408</a>                     &amp;mut admitted,</span>
+<span id="L409" class="line"><a href="#L409">409</a>                     list(0..max, &quot;2000-01-01T00:00:00+00:00&quot;),</span>
+<span id="L410" class="line"><a href="#L410">410</a>                 );</span>
+<span id="L411" class="line"><a href="#L411">411</a>                 let first = self.hub.state(&amp;point).map_or(0, |s| s.ts);</span>
+<span id="L412" class="line"><a href="#L412">412</a>                 tokio::time::sleep(Duration::from_millis(20)).await;</span>
+<span id="L413" class="line"><a href="#L413">413</a>                 publish(</span>
+<span id="L414" class="line"><a href="#L414">414</a>                     ctx,</span>
+<span id="L415" class="line"><a href="#L415">415</a>                     &amp;mut known,</span>
+<span id="L416" class="line"><a href="#L416">416</a>                     &amp;mut admitted,</span>
+<span id="L417" class="line"><a href="#L417">417</a>                     list(0..max, &quot;2000-01-01T00:00:00+00:00&quot;),</span>
+<span id="L418" class="line"><a href="#L418">418</a>                 );</span>
+<span id="L419" class="line"><a href="#L419">419</a>                 let again = self.hub.state(&amp;point).map_or(0, |s| s.ts);</span>
+<span id="L420" class="line"><a href="#L420">420</a>                 // Then as many other locks: none admitted.</span>
+<span id="L421" class="line"><a href="#L421">421</a>                 publish(</span>
+<span id="L422" class="line"><a href="#L422">422</a>                     ctx,</span>
+<span id="L423" class="line"><a href="#L423">423</a>                     &amp;mut known,</span>
+<span id="L424" class="line"><a href="#L424">424</a>                     &amp;mut admitted,</span>
+<span id="L425" class="line"><a href="#L425">425</a>                     list(1000..1000 + max, &quot;2000-01-01T00:00:00+00:00&quot;),</span>
+<span id="L426" class="line"><a href="#L426">426</a>                 );</span>
+<span id="L427" class="line"><a href="#L427">427</a>                 let devices = self</span>
+<span id="L428" class="line"><a href="#L428">428</a>                     .hub</span>
+<span id="L429" class="line"><a href="#L429">429</a>                     .snapshot()</span>
+<span id="L430" class="line"><a href="#L430">430</a>                     .devices</span>
+<span id="L431" class="line"><a href="#L431">431</a>                     .iter()</span>
+<span id="L432" class="line"><a href="#L432">432</a>                     .filter(|d| d.device.id.as_str().starts_with(&quot;serrure:&quot;))</span>
+<span id="L433" class="line"><a href="#L433">433</a>                     .count();</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 if let Some(tx) = self.report.lock().unwrap().take() {</span>
+<span id="L435" class="line"><a href="#L435">435</a>                     let _ = tx.send((first, again, devices));</span>
+<span id="L436" class="line"><a href="#L436">436</a>                 }</span>
+<span id="L437" class="line"><a href="#L437">437</a>                 ctx.cancelled().await;</span>
+<span id="L438" class="line"><a href="#L438">438</a>                 Ok(())</span>
+<span id="L439" class="line"><a href="#L439">439</a>             })</span>
+<span id="L440" class="line"><a href="#L440">440</a>         }</span>
+<span id="L441" class="line"><a href="#L441">441</a>     }</span>
+<span id="L442" class="line"><a href="#L442">442</a> </span>
+<span id="L443" class="line"><a href="#L443">443</a>     /// A lock that reports its battery and door, then nothing, then the</span>
+<span id="L444" class="line"><a href="#L444">444</a>     /// same again: its points come back with their values.</span>
+<span id="L445" class="line"><a href="#L445">445</a>     struct Silence {</span>
+<span id="L446" class="line"><a href="#L446">446</a>         hub: moli_runtime::Hub,</span>
+<span id="L447" class="line"><a href="#L447">447</a>         report: std::sync::Mutex&lt;Option&lt;tokio::sync::oneshot::Sender&lt;Vec&lt;Option&lt;Value&gt;&gt;&gt;&gt;&gt;,</span>
+<span id="L448" class="line"><a href="#L448">448</a>     }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a>     impl Driver for Silence {</span>
+<span id="L451" class="line"><a href="#L451">451</a>         fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L452" class="line"><a href="#L452">452</a>             &quot;nuki&quot;</span>
+<span id="L453" class="line"><a href="#L453">453</a>         }</span>
+<span id="L454" class="line"><a href="#L454">454</a> </span>
+<span id="L455" class="line"><a href="#L455">455</a>         fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L456" class="line"><a href="#L456">456</a>             Box::pin(async move {</span>
+<span id="L457" class="line"><a href="#L457">457</a>                 let (mut known, mut admitted) = (Vec::new(), HashSet::new());</span>
+<span id="L458" class="line"><a href="#L458">458</a>                 let full = br#&quot;[{&quot;nukiId&quot;:7,&quot;deviceType&quot;:4,&quot;lastKnownState&quot;:{&quot;state&quot;:1,&quot;batteryChargeState&quot;:80,&quot;doorsensorState&quot;:2,&quot;timestamp&quot;:&quot;2026-01-01T08:00:00+00:00&quot;}}]&quot;#;</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 let silent = br#&quot;[{&quot;nukiId&quot;:7,&quot;deviceType&quot;:4}]&quot;#;</span>
+<span id="L460" class="line"><a href="#L460">460</a>                 for body in [&amp;full[..], &amp;silent[..], &amp;full[..], &amp;full[..]] {</span>
+<span id="L461" class="line"><a href="#L461">461</a>                     publish(ctx, &amp;mut known, &amp;mut admitted, model::locks(body).unwrap());</span>
+<span id="L462" class="line"><a href="#L462">462</a>                 }</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 let values = [&quot;battery&quot;, &quot;door&quot;, &quot;observed&quot;]</span>
+<span id="L464" class="line"><a href="#L464">464</a>                     .iter()</span>
+<span id="L465" class="line"><a href="#L465">465</a>                     .map(|k| {</span>
+<span id="L466" class="line"><a href="#L466">466</a>                         self.hub</span>
+<span id="L467" class="line"><a href="#L467">467</a>                             .state(&amp;moli_core::PointId::from(format!(&quot;serrure:7/{k}&quot;)))</span>
+<span id="L468" class="line"><a href="#L468">468</a>                             .map(|s| s.value)</span>
+<span id="L469" class="line"><a href="#L469">469</a>                     })</span>
+<span id="L470" class="line"><a href="#L470">470</a>                     .collect();</span>
+<span id="L471" class="line"><a href="#L471">471</a>                 if let Some(tx) = self.report.lock().unwrap().take() {</span>
+<span id="L472" class="line"><a href="#L472">472</a>                     let _ = tx.send(values);</span>
+<span id="L473" class="line"><a href="#L473">473</a>                 }</span>
+<span id="L474" class="line"><a href="#L474">474</a>                 ctx.cancelled().await;</span>
+<span id="L475" class="line"><a href="#L475">475</a>                 Ok(())</span>
+<span id="L476" class="line"><a href="#L476">476</a>             })</span>
+<span id="L477" class="line"><a href="#L477">477</a>         }</span>
+<span id="L478" class="line"><a href="#L478">478</a>     }</span>
+<span id="L479" class="line"><a href="#L479">479</a> </span>
+<span id="L480" class="line"><a href="#L480">480</a>     #[tokio::test]</span>
+<span id="L481" class="line"><a href="#L481">481</a>     async fn points_that_come_back_come_back_with_their_values() {</span>
+<span id="L482" class="line"><a href="#L482">482</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L483" class="line"><a href="#L483">483</a>         let (tx, rx) = tokio::sync::oneshot::channel();</span>
+<span id="L484" class="line"><a href="#L484">484</a>         let cancel = tokio_util::sync::CancellationToken::new();</span>
+<span id="L485" class="line"><a href="#L485">485</a>         moli_runtime::spawn_driver(</span>
+<span id="L486" class="line"><a href="#L486">486</a>             &amp;hub,</span>
+<span id="L487" class="line"><a href="#L487">487</a>             moli_core::InstanceId::from(&quot;serrure&quot;),</span>
+<span id="L488" class="line"><a href="#L488">488</a>             std::sync::Arc::new(Silence {</span>
+<span id="L489" class="line"><a href="#L489">489</a>                 hub: hub.clone(),</span>
+<span id="L490" class="line"><a href="#L490">490</a>                 report: std::sync::Mutex::new(Some(tx)),</span>
+<span id="L491" class="line"><a href="#L491">491</a>             }),</span>
+<span id="L492" class="line"><a href="#L492">492</a>             cancel.clone(),</span>
+<span id="L493" class="line"><a href="#L493">493</a>         );</span>
+<span id="L494" class="line"><a href="#L494">494</a>         let values = rx.await.unwrap();</span>
+<span id="L495" class="line"><a href="#L495">495</a>         cancel.cancel();</span>
+<span id="L496" class="line"><a href="#L496">496</a>         assert_eq!(</span>
+<span id="L497" class="line"><a href="#L497">497</a>             values,</span>
+<span id="L498" class="line"><a href="#L498">498</a>             [</span>
+<span id="L499" class="line"><a href="#L499">499</a>                 Some(Value::Int(80)),</span>
+<span id="L500" class="line"><a href="#L500">500</a>                 Some(Value::Bool(true)),</span>
+<span id="L501" class="line"><a href="#L501">501</a>                 Some(Value::from(&quot;2026-01-01T08:00:00Z&quot;))</span>
+<span id="L502" class="line"><a href="#L502">502</a>             ]</span>
+<span id="L503" class="line"><a href="#L503">503</a>         );</span>
+<span id="L504" class="line"><a href="#L504">504</a>     }</span>
+<span id="L505" class="line"><a href="#L505">505</a> </span>
+<span id="L506" class="line"><a href="#L506">506</a>     #[tokio::test]</span>
+<span id="L507" class="line"><a href="#L507">507</a>     async fn the_bridge_memory_read_again_is_not_fresh_and_locks_stay_bounded() {</span>
+<span id="L508" class="line"><a href="#L508">508</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L509" class="line"><a href="#L509">509</a>         let (tx, rx) = tokio::sync::oneshot::channel();</span>
+<span id="L510" class="line"><a href="#L510">510</a>         let cancel = tokio_util::sync::CancellationToken::new();</span>
+<span id="L511" class="line"><a href="#L511">511</a>         moli_runtime::spawn_driver(</span>
+<span id="L512" class="line"><a href="#L512">512</a>             &amp;hub,</span>
+<span id="L513" class="line"><a href="#L513">513</a>             moli_core::InstanceId::from(&quot;serrure&quot;),</span>
+<span id="L514" class="line"><a href="#L514">514</a>             std::sync::Arc::new(Replay {</span>
+<span id="L515" class="line"><a href="#L515">515</a>                 hub: hub.clone(),</span>
+<span id="L516" class="line"><a href="#L516">516</a>                 report: std::sync::Mutex::new(Some(tx)),</span>
+<span id="L517" class="line"><a href="#L517">517</a>             }),</span>
+<span id="L518" class="line"><a href="#L518">518</a>             cancel.clone(),</span>
+<span id="L519" class="line"><a href="#L519">519</a>         );</span>
+<span id="L520" class="line"><a href="#L520">520</a>         let (first, again, devices) = rx.await.unwrap();</span>
+<span id="L521" class="line"><a href="#L521">521</a>         cancel.cancel();</span>
+<span id="L522" class="line"><a href="#L522">522</a>         assert!(first &gt; 0);</span>
+<span id="L523" class="line"><a href="#L523">523</a>         assert_eq!(first, again, &quot;an unchanged observation must keep its time&quot;);</span>
+<span id="L524" class="line"><a href="#L524">524</a>         assert_eq!(</span>
+<span id="L525" class="line"><a href="#L525">525</a>             hub.state(&amp;moli_core::PointId::from(&quot;serrure:0/observed&quot;))</span>
+<span id="L526" class="line"><a href="#L526">526</a>                 .unwrap()</span>
+<span id="L527" class="line"><a href="#L527">527</a>                 .value,</span>
+<span id="L528" class="line"><a href="#L528">528</a>             Value::from(&quot;2000-01-01T00:00:00Z&quot;)</span>
+<span id="L529" class="line"><a href="#L529">529</a>         );</span>
+<span id="L530" class="line"><a href="#L530">530</a>         assert_eq!(devices, model::MAX_LOCKS);</span>
+<span id="L531" class="line"><a href="#L531">531</a>     }</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a>     #[test]</span>
+<span id="L534" class="line"><a href="#L534">534</a>     fn locks_that_come_and_go_never_pile_up() {</span>
+<span id="L535" class="line"><a href="#L535">535</a>         let mut admitted = HashSet::new();</span>
+<span id="L536" class="line"><a href="#L536">536</a>         // Two answers of MAX_LOCKS locks each, all different.</span>
+<span id="L537" class="line"><a href="#L537">537</a>         let first = (0..model::MAX_LOCKS)</span>
+<span id="L538" class="line"><a href="#L538">538</a>             .filter(|i| admit(&amp;mut admitted, i))</span>
+<span id="L539" class="line"><a href="#L539">539</a>             .count();</span>
+<span id="L540" class="line"><a href="#L540">540</a>         let second = (1000..1000 + model::MAX_LOCKS)</span>
+<span id="L541" class="line"><a href="#L541">541</a>             .filter(|i| admit(&amp;mut admitted, i))</span>
+<span id="L542" class="line"><a href="#L542">542</a>             .count();</span>
+<span id="L543" class="line"><a href="#L543">543</a>         assert_eq!((first, second), (model::MAX_LOCKS, 0));</span>
+<span id="L544" class="line"><a href="#L544">544</a>         assert_eq!(admitted.len(), model::MAX_LOCKS);</span>
+<span id="L545" class="line"><a href="#L545">545</a>         // One already admitted stays so.</span>
+<span id="L546" class="line"><a href="#L546">546</a>         assert!(admit(&amp;mut admitted, &amp;3));</span>
+<span id="L547" class="line"><a href="#L547">547</a>     }</span>
+<span id="L548" class="line"><a href="#L548">548</a> </span>
+<span id="L549" class="line"><a href="#L549">549</a>     /// A bridge on the loopback: says when an order arrived, answers it</span>
+<span id="L550" class="line"><a href="#L550">550</a>     /// `{&quot;success&quot;:true}` when told to.</span>
+<span id="L551" class="line"><a href="#L551">551</a>     async fn bridge_on_loopback() -&gt; (u16, Arc&lt;tokio::sync::Notify&gt;, Arc&lt;tokio::sync::Notify&gt;) {</span>
+<span id="L552" class="line"><a href="#L552">552</a>         use tokio::io::{AsyncReadExt, AsyncWriteExt};</span>
+<span id="L553" class="line"><a href="#L553">553</a>         let listener = tokio::net::TcpListener::bind(&quot;127.0.0.1:0&quot;).await.unwrap();</span>
+<span id="L554" class="line"><a href="#L554">554</a>         let port = listener.local_addr().unwrap().port();</span>
+<span id="L555" class="line"><a href="#L555">555</a>         let got = Arc::new(tokio::sync::Notify::new());</span>
+<span id="L556" class="line"><a href="#L556">556</a>         let go = Arc::new(tokio::sync::Notify::new());</span>
+<span id="L557" class="line"><a href="#L557">557</a>         let (g, o) = (Arc::clone(&amp;got), Arc::clone(&amp;go));</span>
+<span id="L558" class="line"><a href="#L558">558</a>         tokio::spawn(async move {</span>
+<span id="L559" class="line"><a href="#L559">559</a>             while let Ok((mut socket, _)) = listener.accept().await {</span>
+<span id="L560" class="line"><a href="#L560">560</a>                 let (g, o) = (Arc::clone(&amp;g), Arc::clone(&amp;o));</span>
+<span id="L561" class="line"><a href="#L561">561</a>                 tokio::spawn(async move {</span>
+<span id="L562" class="line"><a href="#L562">562</a>                     let mut seen = Vec::new();</span>
+<span id="L563" class="line"><a href="#L563">563</a>                     let mut buf = [0u8; 2048];</span>
+<span id="L564" class="line"><a href="#L564">564</a>                     while let Ok(n) = socket.read(&amp;mut buf).await {</span>
+<span id="L565" class="line"><a href="#L565">565</a>                         if n == 0 {</span>
+<span id="L566" class="line"><a href="#L566">566</a>                             return;</span>
+<span id="L567" class="line"><a href="#L567">567</a>                         }</span>
+<span id="L568" class="line"><a href="#L568">568</a>                         seen.extend_from_slice(&amp;buf[..n]);</span>
+<span id="L569" class="line"><a href="#L569">569</a>                         if seen.windows(4).any(|w| w == b&quot;\r\n\r\n&quot;) {</span>
+<span id="L570" class="line"><a href="#L570">570</a>                             g.notify_one();</span>
+<span id="L571" class="line"><a href="#L571">571</a>                             o.notified().await;</span>
+<span id="L572" class="line"><a href="#L572">572</a>                             let _ = socket</span>
+<span id="L573" class="line"><a href="#L573">573</a>                                 .write_all(b&quot;HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n{\&quot;success\&quot;:true}&quot;)</span>
+<span id="L574" class="line"><a href="#L574">574</a>                                 .await;</span>
+<span id="L575" class="line"><a href="#L575">575</a>                             return;</span>
+<span id="L576" class="line"><a href="#L576">576</a>                         }</span>
+<span id="L577" class="line"><a href="#L577">577</a>                     }</span>
+<span id="L578" class="line"><a href="#L578">578</a>                 });</span>
+<span id="L579" class="line"><a href="#L579">579</a>             }</span>
+<span id="L580" class="line"><a href="#L580">580</a>         });</span>
+<span id="L581" class="line"><a href="#L581">581</a>         (port, got, go)</span>
+<span id="L582" class="line"><a href="#L582">582</a>     }</span>
+<span id="L583" class="line"><a href="#L583">583</a> </span>
+<span id="L584" class="line"><a href="#L584">584</a>     /// The real `obey`, on the orders the hub hands it, against `port`.</span>
+<span id="L585" class="line"><a href="#L585">585</a>     struct Obeys {</span>
+<span id="L586" class="line"><a href="#L586">586</a>         port: u16,</span>
+<span id="L587" class="line"><a href="#L587">587</a>         followed: tokio::sync::mpsc::UnboundedSender&lt;bool&gt;,</span>
+<span id="L588" class="line"><a href="#L588">588</a>     }</span>
+<span id="L589" class="line"><a href="#L589">589</a> </span>
+<span id="L590" class="line"><a href="#L590">590</a>     impl Driver for Obeys {</span>
+<span id="L591" class="line"><a href="#L591">591</a>         fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L592" class="line"><a href="#L592">592</a>             &quot;nuki&quot;</span>
+<span id="L593" class="line"><a href="#L593">593</a>         }</span>
+<span id="L594" class="line"><a href="#L594">594</a> </span>
+<span id="L595" class="line"><a href="#L595">595</a>         fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L596" class="line"><a href="#L596">596</a>             Box::pin(async move {</span>
+<span id="L597" class="line"><a href="#L597">597</a>                 let config = Config {</span>
+<span id="L598" class="line"><a href="#L598">598</a>                     host: &quot;127.0.0.1&quot;.into(),</span>
+<span id="L599" class="line"><a href="#L599">599</a>                     port: self.port,</span>
+<span id="L600" class="line"><a href="#L600">600</a>                 };</span>
+<span id="L601" class="line"><a href="#L601">601</a>                 let bridge = Bridge {</span>
+<span id="L602" class="line"><a href="#L602">602</a>                     config: &amp;config,</span>
+<span id="L603" class="line"><a href="#L603">603</a>                     token: &quot;123456&quot;.into(),</span>
+<span id="L604" class="line"><a href="#L604">604</a>                     rng: SystemRandom::new(),</span>
+<span id="L605" class="line"><a href="#L605">605</a>                 };</span>
+<span id="L606" class="line"><a href="#L606">606</a>                 let (mut known, mut admitted) = (Vec::new(), HashSet::new());</span>
+<span id="L607" class="line"><a href="#L607">607</a>                 let list = br#&quot;[{&quot;nukiId&quot;:7,&quot;deviceType&quot;:4,&quot;lastKnownState&quot;:{&quot;state&quot;:1}}]&quot;#;</span>
+<span id="L608" class="line"><a href="#L608">608</a>                 publish(ctx, &amp;mut known, &amp;mut admitted, model::locks(list).unwrap());</span>
+<span id="L609" class="line"><a href="#L609">609</a>                 ctx.ready();</span>
+<span id="L610" class="line"><a href="#L610">610</a>                 while let Some(command) = ctx.next_command().await {</span>
+<span id="L611" class="line"><a href="#L611">611</a>                     let followed = obey(&amp;bridge, &amp;known, command).await;</span>
+<span id="L612" class="line"><a href="#L612">612</a>                     let _ = self.followed.send(followed);</span>
+<span id="L613" class="line"><a href="#L613">613</a>                 }</span>
+<span id="L614" class="line"><a href="#L614">614</a>                 Ok(())</span>
+<span id="L615" class="line"><a href="#L615">615</a>             })</span>
+<span id="L616" class="line"><a href="#L616">616</a>         }</span>
+<span id="L617" class="line"><a href="#L617">617</a>     }</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a>     #[tokio::test]</span>
+<span id="L620" class="line"><a href="#L620">620</a>     async fn an_answer_after_the_order_left_is_kept_even_if_the_caller_left() {</span>
+<span id="L621" class="line"><a href="#L621">621</a>         for approval in [false, true] {</span>
+<span id="L622" class="line"><a href="#L622">622</a>             for leaves in [false, true] {</span>
+<span id="L623" class="line"><a href="#L623">623</a>                 let (port, got, go) = bridge_on_loopback().await;</span>
+<span id="L624" class="line"><a href="#L624">624</a>                 let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L625" class="line"><a href="#L625">625</a>                 let (tx, mut followed) = tokio::sync::mpsc::unbounded_channel();</span>
+<span id="L626" class="line"><a href="#L626">626</a>                 let cancel = tokio_util::sync::CancellationToken::new();</span>
+<span id="L627" class="line"><a href="#L627">627</a>                 moli_runtime::spawn_driver(</span>
+<span id="L628" class="line"><a href="#L628">628</a>                     &amp;hub,</span>
+<span id="L629" class="line"><a href="#L629">629</a>                     moli_core::InstanceId::from(&quot;serrure&quot;),</span>
+<span id="L630" class="line"><a href="#L630">630</a>                     Arc::new(Obeys { port, followed: tx }),</span>
+<span id="L631" class="line"><a href="#L631">631</a>                     cancel.clone(),</span>
+<span id="L632" class="line"><a href="#L632">632</a>                 );</span>
+<span id="L633" class="line"><a href="#L633">633</a>                 let door = moli_core::PointId::from(&quot;serrure:7/locked&quot;);</span>
+<span id="L634" class="line"><a href="#L634">634</a>                 while hub.state(&amp;door).is_none() {</span>
+<span id="L635" class="line"><a href="#L635">635</a>                     tokio::time::sleep(Duration::from_millis(5)).await;</span>
+<span id="L636" class="line"><a href="#L636">636</a>                 }</span>
+<span id="L637" class="line"><a href="#L637">637</a>                 let call = if approval {</span>
+<span id="L638" class="line"><a href="#L638">638</a>                     let held = hub</span>
+<span id="L639" class="line"><a href="#L639">639</a>                         .command(&amp;door, Value::Bool(false), moli_core::Origin::Mcp, None)</span>
+<span id="L640" class="line"><a href="#L640">640</a>                         .await;</span>
+<span id="L641" class="line"><a href="#L641">641</a>                     let Err(moli_runtime::CommandError::NeedsApproval { id, .. }) = held else {</span>
+<span id="L642" class="line"><a href="#L642">642</a>                         panic!(&quot;held: {held:?}&quot;);</span>
+<span id="L643" class="line"><a href="#L643">643</a>                     };</span>
+<span id="L644" class="line"><a href="#L644">644</a>                     let (hub, door) = (hub.clone(), door.clone());</span>
+<span id="L645" class="line"><a href="#L645">645</a>                     tokio::spawn(async move {</span>
+<span id="L646" class="line"><a href="#L646">646</a>                         let _ = hub</span>
+<span id="L647" class="line"><a href="#L647">647</a>                             .resolve_approval(id, &amp;door, true, moli_core::Origin::Ui, None)</span>
+<span id="L648" class="line"><a href="#L648">648</a>                             .await;</span>
+<span id="L649" class="line"><a href="#L649">649</a>                     })</span>
+<span id="L650" class="line"><a href="#L650">650</a>                 } else {</span>
+<span id="L651" class="line"><a href="#L651">651</a>                     let (hub, door) = (hub.clone(), door.clone());</span>
+<span id="L652" class="line"><a href="#L652">652</a>                     tokio::spawn(async move {</span>
+<span id="L653" class="line"><a href="#L653">653</a>                         let _ = hub</span>
+<span id="L654" class="line"><a href="#L654">654</a>                             .command(&amp;door, Value::Bool(false), moli_core::Origin::Ui, None)</span>
+<span id="L655" class="line"><a href="#L655">655</a>                             .await;</span>
+<span id="L656" class="line"><a href="#L656">656</a>                     })</span>
+<span id="L657" class="line"><a href="#L657">657</a>                 };</span>
+<span id="L658" class="line"><a href="#L658">658</a>                 // The bridge has the whole request; then its caller may leave.</span>
+<span id="L659" class="line"><a href="#L659">659</a>                 got.notified().await;</span>
+<span id="L660" class="line"><a href="#L660">660</a>                 if leaves {</span>
+<span id="L661" class="line"><a href="#L661">661</a>                     call.abort();</span>
+<span id="L662" class="line"><a href="#L662">662</a>                     let _ = call.await;</span>
+<span id="L663" class="line"><a href="#L663">663</a>                 }</span>
+<span id="L664" class="line"><a href="#L664">664</a>                 go.notify_one();</span>
+<span id="L665" class="line"><a href="#L665">665</a>                 let case = format!(&quot;approval={approval} leaves={leaves}&quot;);</span>
+<span id="L666" class="line"><a href="#L666">666</a>                 assert!(followed.recv().await.unwrap(), &quot;followed: {case}&quot;);</span>
+<span id="L667" class="line"><a href="#L667">667</a>                 tokio::time::sleep(Duration::from_millis(100)).await;</span>
+<span id="L668" class="line"><a href="#L668">668</a>                 let lines: Vec&lt;moli_core::Outcome&gt; = hub</span>
+<span id="L669" class="line"><a href="#L669">669</a>                     .journal(50)</span>
+<span id="L670" class="line"><a href="#L670">670</a>                     .iter()</span>
+<span id="L671" class="line"><a href="#L671">671</a>                     .filter(|e| match &amp;e.action {</span>
+<span id="L672" class="line"><a href="#L672">672</a>                         moli_core::Action::Command { .. } =&gt; !approval,</span>
+<span id="L673" class="line"><a href="#L673">673</a>                         moli_core::Action::Approval { .. } =&gt; approval,</span>
+<span id="L674" class="line"><a href="#L674">674</a>                         _ =&gt; false,</span>
+<span id="L675" class="line"><a href="#L675">675</a>                     })</span>
+<span id="L676" class="line"><a href="#L676">676</a>                     .map(|e| e.outcome.clone())</span>
+<span id="L677" class="line"><a href="#L677">677</a>                     .collect();</span>
+<span id="L678" class="line"><a href="#L678">678</a>                 assert_eq!(lines, [moli_core::Outcome::Ok], &quot;{case}&quot;);</span>
+<span id="L679" class="line"><a href="#L679">679</a>                 cancel.cancel();</span>
+<span id="L680" class="line"><a href="#L680">680</a>             }</span>
+<span id="L681" class="line"><a href="#L681">681</a>         }</span>
+<span id="L682" class="line"><a href="#L682">682</a>     }</span>
+<span id="L683" class="line"><a href="#L683">683</a> }</span></pre></body></html>

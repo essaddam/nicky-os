@@ -1,0 +1,769 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-overkiz/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-overkiz/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>f07a09349489ec4d0f31dbc0713432f2d0b54dd95f20678b97f1f70c451e3d39</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Somfy TaHoma and Connectivity Kit boxes (Overkiz API): RTS shutters and</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! gate openers, OGP gate, light and outlet.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Two roads to the same API: the box&#x27;s **local** API (developer mode, its</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! certificate pinned at first contact, a token a human made), or the</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! **Somfy cloud** (a Connectivity Kit has no local API). Either way: the</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! devices are loaded, an event listener is registered and fetched (states,</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! availability, executions), and orders go out as executions.</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! An order is handed to the box **once** (never retried, never replayed</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! after a reconnection) and followed: the caller hears « done » when the</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! box says the execution completed, its failure when it failed, and, if</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! the box is still at work when the hub stops waiting, « accepted »; a</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! failure after that is told to the household. Every wait on the network</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! runs beside the driver&#x27;s loop, so no slow fetch or slow order ever</span>
+<span id="L16" class="line"><a href="#L16">16</a> //! delays an answer past its deadline. An RTS motor never says where it is:</span>
+<span id="L17" class="line"><a href="#L17">17</a> //! Moli never shows a position it does not know.</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> mod api;</span>
+<span id="L20" class="line"><a href="#L20">20</a> #[cfg(test)]</span>
+<span id="L21" class="line"><a href="#L21">21</a> mod bridge_tests;</span>
+<span id="L22" class="line"><a href="#L22">22</a> #[cfg(test)]</span>
+<span id="L23" class="line"><a href="#L23">23</a> mod fake;</span>
+<span id="L24" class="line"><a href="#L24">24</a> mod follow;</span>
+<span id="L25" class="line"><a href="#L25">25</a> /// Pure device/state/command codec, also used by modular MQTT hosts.</span>
+<span id="L26" class="line"><a href="#L26">26</a> pub mod model;</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> use std::collections::VecDeque;</span>
+<span id="L29" class="line"><a href="#L29">29</a> use std::sync::Arc;</span>
+<span id="L30" class="line"><a href="#L30">30</a> use std::time::{Duration, Instant};</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> use anyhow::{Context as _, bail};</span>
+<span id="L33" class="line"><a href="#L33">33</a> use moli_core::DeviceId;</span>
+<span id="L34" class="line"><a href="#L34">34</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, SendPermit};</span>
+<span id="L35" class="line"><a href="#L35">35</a> use serde::Deserialize;</span>
+<span id="L36" class="line"><a href="#L36">36</a> use serde_json::Value as Json;</span>
+<span id="L37" class="line"><a href="#L37">37</a> use tokio::task::JoinSet;</span>
+<span id="L38" class="line"><a href="#L38">38</a> use tokio::time::sleep_until;</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> use crate::follow::{About, Due, Outcome, Tracker};</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> pub use api::{Api, Cloud, Local, Refused, SharedSession};</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub use model::{Event, Execution, Index, Load, MOVES, Order, Refusal, SUPPORTED};</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> const TOKEN: &amp;str = &quot;token&quot;;</span>
+<span id="L46" class="line"><a href="#L46">46</a> const CERT: &amp;str = &quot;cert_sha256&quot;;</span>
+<span id="L47" class="line"><a href="#L47">47</a> const USERNAME: &amp;str = &quot;username&quot;;</span>
+<span id="L48" class="line"><a href="#L48">48</a> const PASSWORD: &amp;str = &quot;password&quot;;</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> /// Between two fetches when nothing is going on. The cloud counts calls.</span>
+<span id="L51" class="line"><a href="#L51">51</a> const IDLE_LOCAL: Duration = Duration::from_secs(10);</span>
+<span id="L52" class="line"><a href="#L52">52</a> const IDLE_CLOUD: Duration = Duration::from_secs(30);</span>
+<span id="L53" class="line"><a href="#L53">53</a> /// While an execution is followed. Somfy asks for one fetch a second at most.</span>
+<span id="L54" class="line"><a href="#L54">54</a> const FOLLOW_LOCAL: Duration = Duration::from_secs(1);</span>
+<span id="L55" class="line"><a href="#L55">55</a> const FOLLOW_CLOUD: Duration = Duration::from_secs(2);</span>
+<span id="L56" class="line"><a href="#L56">56</a> /// Quota reached, queue full, maintenance: leave the box alone this long,</span>
+<span id="L57" class="line"><a href="#L57">57</a> /// reads and orders alike.</span>
+<span id="L58" class="line"><a href="#L58">58</a> const BUSY_PAUSE: Duration = Duration::from_secs(60);</span>
+<span id="L59" class="line"><a href="#L59">59</a> /// The caller is answered this long before the hub stops waiting.</span>
+<span id="L60" class="line"><a href="#L60">60</a> const REPLY_MARGIN: Duration = Duration::from_millis(400);</span>
+<span id="L61" class="line"><a href="#L61">61</a> /// Refused sessions in a row before a human is asked (the cloud bans</span>
+<span id="L62" class="line"><a href="#L62">62</a> /// accounts that log in too often).</span>
+<span id="L63" class="line"><a href="#L63">63</a> const MAX_SESSION_REFUSALS: u32 = 3;</span>
+<span id="L64" class="line"><a href="#L64">64</a> /// Orders waiting for the box behind the one being sent; more are refused</span>
+<span id="L65" class="line"><a href="#L65">65</a> /// at once (the hub&#x27;s own queue must not turn into unbounded work here).</span>
+<span id="L66" class="line"><a href="#L66">66</a> const MAX_WAITING: usize = 8;</span>
+<span id="L67" class="line"><a href="#L67">67</a> /// Callers waiting for an answer, orders sent or not: the bound of the</span>
+<span id="L68" class="line"><a href="#L68">68</a> /// whole path, confirmations included.</span>
+<span id="L69" class="line"><a href="#L69">69</a> const MAX_PENDING: usize = 16;</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> /// Which road leads to the box.</span>
+<span id="L72" class="line"><a href="#L72">72</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]</span>
+<span id="L73" class="line"><a href="#L73">73</a> #[serde(rename_all = &quot;lowercase&quot;)]</span>
+<span id="L74" class="line"><a href="#L74">74</a> pub enum Transport {</span>
+<span id="L75" class="line"><a href="#L75">75</a>     /// The box&#x27;s local API (TaHoma in developer mode).</span>
+<span id="L76" class="line"><a href="#L76">76</a>     Local,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     /// The Somfy cloud (Connectivity Kit, or a box without developer mode).</span>
+<span id="L78" class="line"><a href="#L78">78</a>     Cloud,</span>
+<span id="L79" class="line"><a href="#L79">79</a> }</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a> /// Driver configuration (`[driver.options]` in `moli.toml`).</span>
+<span id="L82" class="line"><a href="#L82">82</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L83" class="line"><a href="#L83">83</a> #[serde(deny_unknown_fields)]</span>
+<span id="L84" class="line"><a href="#L84">84</a> pub struct Config {</span>
+<span id="L85" class="line"><a href="#L85">85</a>     pub transport: Transport,</span>
+<span id="L86" class="line"><a href="#L86">86</a>     /// The box&#x27;s address on the home network (local only).</span>
+<span id="L87" class="line"><a href="#L87">87</a>     #[serde(default)]</span>
+<span id="L88" class="line"><a href="#L88">88</a>     pub host: Option&lt;String&gt;,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L90" class="line"><a href="#L90">90</a>     pub port: u16,</span>
+<span id="L91" class="line"><a href="#L91">91</a> }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> fn default_port() -&gt; u16 {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     8443</span>
+<span id="L95" class="line"><a href="#L95">95</a> }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> #[derive(Debug)]</span>
+<span id="L98" class="line"><a href="#L98">98</a> pub struct Overkiz {</span>
+<span id="L99" class="line"><a href="#L99">99</a>     config: Config,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     /// The cloud session outlives a restart of the driver.</span>
+<span id="L101" class="line"><a href="#L101">101</a>     session: SharedSession,</span>
+<span id="L102" class="line"><a href="#L102">102</a> }</span>
+<span id="L103" class="line"><a href="#L103">103</a> </span>
+<span id="L104" class="line"><a href="#L104">104</a> impl Overkiz {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub fn new(mut config: Config) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L106" class="line"><a href="#L106">106</a>         // Home Assistant stores the box as `ip:port`: accept that form</span>
+<span id="L107" class="line"><a href="#L107">107</a>         // (a bare IPv6 address, with several colons, is left alone).</span>
+<span id="L108" class="line"><a href="#L108">108</a>         if let Some((name, port)) = config</span>
+<span id="L109" class="line"><a href="#L109">109</a>             .host</span>
+<span id="L110" class="line"><a href="#L110">110</a>             .as_deref()</span>
+<span id="L111" class="line"><a href="#L111">111</a>             .map(str::trim)</span>
+<span id="L112" class="line"><a href="#L112">112</a>             .and_then(|h| h.rsplit_once(&#x27;:&#x27;))</span>
+<span id="L113" class="line"><a href="#L113">113</a>             &amp;&amp; !name.contains(&#x27;:&#x27;)</span>
+<span id="L114" class="line"><a href="#L114">114</a>             &amp;&amp; let Ok(port) = port.parse::&lt;u16&gt;()</span>
+<span id="L115" class="line"><a href="#L115">115</a>         {</span>
+<span id="L116" class="line"><a href="#L116">116</a>             if config.port != default_port() &amp;&amp; config.port != port {</span>
+<span id="L117" class="line"><a href="#L117">117</a>                 bail!(&quot;host gives port {port} but port is {}&quot;, config.port);</span>
+<span id="L118" class="line"><a href="#L118">118</a>             }</span>
+<span id="L119" class="line"><a href="#L119">119</a>             config.host = Some(name.to_owned());</span>
+<span id="L120" class="line"><a href="#L120">120</a>             config.port = port;</span>
+<span id="L121" class="line"><a href="#L121">121</a>         }</span>
+<span id="L122" class="line"><a href="#L122">122</a>         match (config.transport, config.host.as_deref().map(str::trim)) {</span>
+<span id="L123" class="line"><a href="#L123">123</a>             (Transport::Local, None | Some(&quot;&quot;)) =&gt; {</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 bail!(&quot;transport \&quot;local\&quot; needs the box&#x27;s address: host&quot;)</span>
+<span id="L125" class="line"><a href="#L125">125</a>             }</span>
+<span id="L126" class="line"><a href="#L126">126</a>             (Transport::Cloud, Some(_)) =&gt; {</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 bail!(&quot;transport \&quot;cloud\&quot; takes no host: the Somfy cloud&#x27;s address is fixed&quot;)</span>
+<span id="L128" class="line"><a href="#L128">128</a>             }</span>
+<span id="L129" class="line"><a href="#L129">129</a>             _ =&gt; Ok(Self {</span>
+<span id="L130" class="line"><a href="#L130">130</a>                 config,</span>
+<span id="L131" class="line"><a href="#L131">131</a>                 session: SharedSession::default(),</span>
+<span id="L132" class="line"><a href="#L132">132</a>             }),</span>
+<span id="L133" class="line"><a href="#L133">133</a>         }</span>
+<span id="L134" class="line"><a href="#L134">134</a>     }</span>
+<span id="L135" class="line"><a href="#L135">135</a> }</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a> impl Driver for Overkiz {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L139" class="line"><a href="#L139">139</a>         &quot;overkiz&quot;</span>
+<span id="L140" class="line"><a href="#L140">140</a>     }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L143" class="line"><a href="#L143">143</a>         Box::pin(run(self, ctx))</span>
+<span id="L144" class="line"><a href="#L144">144</a>     }</span>
+<span id="L145" class="line"><a href="#L145">145</a> }</span>
+<span id="L146" class="line"><a href="#L146">146</a> </span>
+<span id="L147" class="line"><a href="#L147">147</a> /// Shows `reason` on every surface and idles until shutdown. Nothing is</span>
+<span id="L148" class="line"><a href="#L148">148</a> /// read any more: the devices are offline until a human acts and Moli</span>
+<span id="L149" class="line"><a href="#L149">149</a> /// restarts (the supervisor only does it when `run` returns).</span>
+<span id="L150" class="line"><a href="#L150">150</a> async fn park(ctx: &amp;DriverCtx, reason: String) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L151" class="line"><a href="#L151">151</a>     for id in ctx.devices() {</span>
+<span id="L152" class="line"><a href="#L152">152</a>         ctx.set_availability(&amp;id, false);</span>
+<span id="L153" class="line"><a href="#L153">153</a>     }</span>
+<span id="L154" class="line"><a href="#L154">154</a>     ctx.wait_for(reason);</span>
+<span id="L155" class="line"><a href="#L155">155</a>     ctx.cancelled().await;</span>
+<span id="L156" class="line"><a href="#L156">156</a>     Ok(())</span>
+<span id="L157" class="line"><a href="#L157">157</a> }</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a> /// The road to the box, or `None` when a human must act first (parked).</span>
+<span id="L160" class="line"><a href="#L160">160</a> async fn connect(driver: &amp;Overkiz, ctx: &amp;DriverCtx) -&gt; anyhow::Result&lt;Option&lt;Api&gt;&gt; {</span>
+<span id="L161" class="line"><a href="#L161">161</a>     let instance = ctx.instance().to_string();</span>
+<span id="L162" class="line"><a href="#L162">162</a>     if driver.config.transport == Transport::Cloud {</span>
+<span id="L163" class="line"><a href="#L163">163</a>         let (Some(user), Some(password)) = (ctx.secret(USERNAME), ctx.secret(PASSWORD)) else {</span>
+<span id="L164" class="line"><a href="#L164">164</a>             let reason =</span>
+<span id="L165" class="line"><a href="#L165">165</a>                 moli_i18n::tr!(&quot;pilotes.overkiz.identifiants_absents&quot;, instance = instance);</span>
+<span id="L166" class="line"><a href="#L166">166</a>             park(ctx, reason).await?;</span>
+<span id="L167" class="line"><a href="#L167">167</a>             return Ok(None);</span>
+<span id="L168" class="line"><a href="#L168">168</a>         };</span>
+<span id="L169" class="line"><a href="#L169">169</a>         return Ok(Some(Api::Cloud(Cloud::new(</span>
+<span id="L170" class="line"><a href="#L170">170</a>             user,</span>
+<span id="L171" class="line"><a href="#L171">171</a>             password,</span>
+<span id="L172" class="line"><a href="#L172">172</a>             Arc::clone(&amp;driver.session),</span>
+<span id="L173" class="line"><a href="#L173">173</a>         ))));</span>
+<span id="L174" class="line"><a href="#L174">174</a>     }</span>
+<span id="L175" class="line"><a href="#L175">175</a>     let host = driver.config.host.as_deref().unwrap_or_default().trim();</span>
+<span id="L176" class="line"><a href="#L176">176</a>     let port = driver.config.port;</span>
+<span id="L177" class="line"><a href="#L177">177</a>     let Some(token) = ctx.secret(TOKEN) else {</span>
+<span id="L178" class="line"><a href="#L178">178</a>         let reason = moli_i18n::tr!(&quot;pilotes.overkiz.jeton_absent&quot;, instance = instance);</span>
+<span id="L179" class="line"><a href="#L179">179</a>         park(ctx, reason).await?;</span>
+<span id="L180" class="line"><a href="#L180">180</a>         return Ok(None);</span>
+<span id="L181" class="line"><a href="#L181">181</a>     };</span>
+<span id="L182" class="line"><a href="#L182">182</a>     let pin = match ctx.secret(CERT) {</span>
+<span id="L183" class="line"><a href="#L183">183</a>         Some(pin) =&gt; pin,</span>
+<span id="L184" class="line"><a href="#L184">184</a>         None if !ctx.can_store_secrets() =&gt; {</span>
+<span id="L185" class="line"><a href="#L185">185</a>             let problem = ctx.secrets_problem().map_or_else(</span>
+<span id="L186" class="line"><a href="#L186">186</a>                 || moli_i18n::tr!(&quot;pilotes.overkiz.coffre_indisponible&quot;),</span>
+<span id="L187" class="line"><a href="#L187">187</a>                 str::to_owned,</span>
+<span id="L188" class="line"><a href="#L188">188</a>             );</span>
+<span id="L189" class="line"><a href="#L189">189</a>             let reason = moli_i18n::tr!(&quot;pilotes.overkiz.epinglage_impossible&quot;, problem = problem);</span>
+<span id="L190" class="line"><a href="#L190">190</a>             park(ctx, reason).await?;</span>
+<span id="L191" class="line"><a href="#L191">191</a>             return Ok(None);</span>
+<span id="L192" class="line"><a href="#L192">192</a>         }</span>
+<span id="L193" class="line"><a href="#L193">193</a>         // Pinned and stored before the token ever leaves.</span>
+<span id="L194" class="line"><a href="#L194">194</a>         None =&gt; {</span>
+<span id="L195" class="line"><a href="#L195">195</a>             let seen = Local::first_contact(host, port).await?;</span>
+<span id="L196" class="line"><a href="#L196">196</a>             ctx.store_secret(CERT, &amp;seen).await?;</span>
+<span id="L197" class="line"><a href="#L197">197</a>             tracing::info!(instance = %ctx.instance(), &quot;overkiz box certificate pinned&quot;);</span>
+<span id="L198" class="line"><a href="#L198">198</a>             seen</span>
+<span id="L199" class="line"><a href="#L199">199</a>         }</span>
+<span id="L200" class="line"><a href="#L200">200</a>     };</span>
+<span id="L201" class="line"><a href="#L201">201</a>     Ok(Some(Api::Local(Box::new(Local::new(</span>
+<span id="L202" class="line"><a href="#L202">202</a>         host, port, pin, token,</span>
+<span id="L203" class="line"><a href="#L203">203</a>     )?))))</span>
+<span id="L204" class="line"><a href="#L204">204</a> }</span>
+<span id="L205" class="line"><a href="#L205">205</a> </span>
+<span id="L206" class="line"><a href="#L206">206</a> async fn run(driver: &amp;Overkiz, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L207" class="line"><a href="#L207">207</a>     let Some(api) = connect(driver, ctx).await? else {</span>
+<span id="L208" class="line"><a href="#L208">208</a>         return Ok(());</span>
+<span id="L209" class="line"><a href="#L209">209</a>     };</span>
+<span id="L210" class="line"><a href="#L210">210</a>     let pace = if matches!(api, Api::Cloud(_)) {</span>
+<span id="L211" class="line"><a href="#L211">211</a>         (IDLE_CLOUD, FOLLOW_CLOUD)</span>
+<span id="L212" class="line"><a href="#L212">212</a>     } else {</span>
+<span id="L213" class="line"><a href="#L213">213</a>         (IDLE_LOCAL, FOLLOW_LOCAL)</span>
+<span id="L214" class="line"><a href="#L214">214</a>     };</span>
+<span id="L215" class="line"><a href="#L215">215</a>     drive(</span>
+<span id="L216" class="line"><a href="#L216">216</a>         api,</span>
+<span id="L217" class="line"><a href="#L217">217</a>         ctx,</span>
+<span id="L218" class="line"><a href="#L218">218</a>         pace,</span>
+<span id="L219" class="line"><a href="#L219">219</a>         driver.config.host.as_deref().unwrap_or_default(),</span>
+<span id="L220" class="line"><a href="#L220">220</a>     )</span>
+<span id="L221" class="line"><a href="#L221">221</a>     .await</span>
+<span id="L222" class="line"><a href="#L222">222</a> }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> /// Runs the link to the box until shutdown, a failure for the supervisor,</span>
+<span id="L225" class="line"><a href="#L225">225</a> /// or a refusal only a human can lift (then parked, devices offline).</span>
+<span id="L226" class="line"><a href="#L226">226</a> async fn drive(</span>
+<span id="L227" class="line"><a href="#L227">227</a>     api: Api,</span>
+<span id="L228" class="line"><a href="#L228">228</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L229" class="line"><a href="#L229">229</a>     (idle, follow): (Duration, Duration),</span>
+<span id="L230" class="line"><a href="#L230">230</a>     host: &amp;str,</span>
+<span id="L231" class="line"><a href="#L231">231</a> ) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L232" class="line"><a href="#L232">232</a>     let cloud = matches!(api, Api::Cloud(_));</span>
+<span id="L233" class="line"><a href="#L233">233</a>     let mut link = Link::new(api, idle, follow);</span>
+<span id="L234" class="line"><a href="#L234">234</a>     let result = link.serve(ctx).await;</span>
+<span id="L235" class="line"><a href="#L235">235</a>     // Whatever is still on its way is dropped here, never sent later.</span>
+<span id="L236" class="line"><a href="#L236">236</a>     link.jobs.abort_all();</span>
+<span id="L237" class="line"><a href="#L237">237</a>     for queued in link.queue.drain(..) {</span>
+<span id="L238" class="line"><a href="#L238">238</a>         if let Some(command) = link.tracker.refused(queued.key) {</span>
+<span id="L239" class="line"><a href="#L239">239</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.non_envoye&quot;)));</span>
+<span id="L240" class="line"><a href="#L240">240</a>         }</span>
+<span id="L241" class="line"><a href="#L241">241</a>     }</span>
+<span id="L242" class="line"><a href="#L242">242</a>     // Sent, never confirmed: say so rather than let the hub call it a crash.</span>
+<span id="L243" class="line"><a href="#L243">243</a>     for command in link.tracker.abandon() {</span>
+<span id="L244" class="line"><a href="#L244">244</a>         command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.confirmation_perdue&quot;)));</span>
+<span id="L245" class="line"><a href="#L245">245</a>     }</span>
+<span id="L246" class="line"><a href="#L246">246</a>     let Err(e) = result else { return Ok(()) };</span>
+<span id="L247" class="line"><a href="#L247">247</a>     let instance = ctx.instance().to_string();</span>
+<span id="L248" class="line"><a href="#L248">248</a>     // A local box has no session to renew: a refused bearer means its token</span>
+<span id="L249" class="line"><a href="#L249">249</a>     // was revoked, a human&#x27;s call like a refused account.</span>
+<span id="L250" class="line"><a href="#L250">250</a>     let denied = e</span>
+<span id="L251" class="line"><a href="#L251">251</a>         .downcast_ref::&lt;Refused&gt;()</span>
+<span id="L252" class="line"><a href="#L252">252</a>         .filter(|r| r.kind == Refusal::Denied || (r.kind == Refusal::Session &amp;&amp; !cloud));</span>
+<span id="L253" class="line"><a href="#L253">253</a>     if let Some(Refused { message, .. }) = denied {</span>
+<span id="L254" class="line"><a href="#L254">254</a>         let reason = if let Api::Cloud(cloud) = &amp;*link.api {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             cloud.forget();</span>
+<span id="L256" class="line"><a href="#L256">256</a>             moli_i18n::tr!(</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 &quot;pilotes.overkiz.identifiants_refuses&quot;,</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 cause = message,</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 instance = instance</span>
+<span id="L260" class="line"><a href="#L260">260</a>             )</span>
+<span id="L261" class="line"><a href="#L261">261</a>         } else {</span>
+<span id="L262" class="line"><a href="#L262">262</a>             moli_i18n::tr!(</span>
+<span id="L263" class="line"><a href="#L263">263</a>                 &quot;pilotes.overkiz.jeton_refuse&quot;,</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 cause = message,</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 instance = instance</span>
+<span id="L266" class="line"><a href="#L266">266</a>             )</span>
+<span id="L267" class="line"><a href="#L267">267</a>         };</span>
+<span id="L268" class="line"><a href="#L268">268</a>         return park(ctx, reason).await;</span>
+<span id="L269" class="line"><a href="#L269">269</a>     }</span>
+<span id="L270" class="line"><a href="#L270">270</a>     if format!(&quot;{e:#}&quot;).contains(moli_net::PIN_MISMATCH) {</span>
+<span id="L271" class="line"><a href="#L271">271</a>         let reason = moli_i18n::tr!(</span>
+<span id="L272" class="line"><a href="#L272">272</a>             &quot;pilotes.overkiz.certificat_change&quot;,</span>
+<span id="L273" class="line"><a href="#L273">273</a>             host = host,</span>
+<span id="L274" class="line"><a href="#L274">274</a>             instance = instance,</span>
+<span id="L275" class="line"><a href="#L275">275</a>             key = CERT</span>
+<span id="L276" class="line"><a href="#L276">276</a>         );</span>
+<span id="L277" class="line"><a href="#L277">277</a>         return park(ctx, reason).await;</span>
+<span id="L278" class="line"><a href="#L278">278</a>     }</span>
+<span id="L279" class="line"><a href="#L279">279</a>     Err(e)</span>
+<span id="L280" class="line"><a href="#L280">280</a> }</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> /// A read of the box, done beside the loop.</span>
+<span id="L283" class="line"><a href="#L283">283</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L284" class="line"><a href="#L284">284</a> enum Read {</span>
+<span id="L285" class="line"><a href="#L285">285</a>     /// A new event listener, then every device (start, listener expired).</span>
+<span id="L286" class="line"><a href="#L286">286</a>     Sync,</span>
+<span id="L287" class="line"><a href="#L287">287</a>     /// Every device again (added, removed, renamed; a box back).</span>
+<span id="L288" class="line"><a href="#L288">288</a>     Load,</span>
+<span id="L289" class="line"><a href="#L289">289</a>     /// The events since the last fetch.</span>
+<span id="L290" class="line"><a href="#L290">290</a>     Fetch,</span>
+<span id="L291" class="line"><a href="#L291">291</a> }</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> /// What a task beside the loop brings back.</span>
+<span id="L294" class="line"><a href="#L294">294</a> #[derive(Debug)]</span>
+<span id="L295" class="line"><a href="#L295">295</a> enum Done {</span>
+<span id="L296" class="line"><a href="#L296">296</a>     Read(Read, anyhow::Result&lt;(Option&lt;String&gt;, Json)&gt;),</span>
+<span id="L297" class="line"><a href="#L297">297</a>     /// The box&#x27;s answer to order `key`: its execution, or why not.</span>
+<span id="L298" class="line"><a href="#L298">298</a>     Applied(u64, anyhow::Result&lt;String&gt;),</span>
+<span id="L299" class="line"><a href="#L299">299</a> }</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> /// The box did not answer an order within its time: maybe sent, never resent.</span>
+<span id="L302" class="line"><a href="#L302">302</a> #[derive(Debug)]</span>
+<span id="L303" class="line"><a href="#L303">303</a> struct NoAnswer;</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a> impl std::fmt::Display for NoAnswer {</span>
+<span id="L306" class="line"><a href="#L306">306</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L307" class="line"><a href="#L307">307</a>         f.write_str(&quot;no answer in time&quot;)</span>
+<span id="L308" class="line"><a href="#L308">308</a>     }</span>
+<span id="L309" class="line"><a href="#L309">309</a> }</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a> impl std::error::Error for NoAnswer {}</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a> #[derive(Debug)]</span>
+<span id="L314" class="line"><a href="#L314">314</a> struct Link {</span>
+<span id="L315" class="line"><a href="#L315">315</a>     api: Arc&lt;Api&gt;,</span>
+<span id="L316" class="line"><a href="#L316">316</a>     idle: Duration,</span>
+<span id="L317" class="line"><a href="#L317">317</a>     follow: Duration,</span>
+<span id="L318" class="line"><a href="#L318">318</a>     index: Index,</span>
+<span id="L319" class="line"><a href="#L319">319</a>     listener: String,</span>
+<span id="L320" class="line"><a href="#L320">320</a>     tracker: Tracker&lt;CommandRequest&gt;,</span>
+<span id="L321" class="line"><a href="#L321">321</a>     /// Network work in flight: one read at most, and the orders.</span>
+<span id="L322" class="line"><a href="#L322">322</a>     jobs: JoinSet&lt;Done&gt;,</span>
+<span id="L323" class="line"><a href="#L323">323</a>     reading: bool,</span>
+<span id="L324" class="line"><a href="#L324">324</a>     /// The next read and when (a failed one is tried again).</span>
+<span id="L325" class="line"><a href="#L325">325</a>     next: Read,</span>
+<span id="L326" class="line"><a href="#L326">326</a>     next_at: Instant,</span>
+<span id="L327" class="line"><a href="#L327">327</a>     /// Quota, full queue or maintenance: nothing goes to the box before.</span>
+<span id="L328" class="line"><a href="#L328">328</a>     busy_until: Option&lt;Instant&gt;,</span>
+<span id="L329" class="line"><a href="#L329">329</a>     synced: bool,</span>
+<span id="L330" class="line"><a href="#L330">330</a>     /// Orders not sent yet, in the order the hub gave them: they leave one</span>
+<span id="L331" class="line"><a href="#L331">331</a>     /// at a time, so they reach the box in that order too.</span>
+<span id="L332" class="line"><a href="#L332">332</a>     queue: VecDeque&lt;Queued&gt;,</span>
+<span id="L333" class="line"><a href="#L333">333</a>     /// An order is being handed to the box.</span>
+<span id="L334" class="line"><a href="#L334">334</a>     writing: bool,</span>
+<span id="L335" class="line"><a href="#L335">335</a>     orders: u64,</span>
+<span id="L336" class="line"><a href="#L336">336</a> }</span>
+<span id="L337" class="line"><a href="#L337">337</a> </span>
+<span id="L338" class="line"><a href="#L338">338</a> /// An order waiting for its turn.</span>
+<span id="L339" class="line"><a href="#L339">339</a> #[derive(Debug)]</span>
+<span id="L340" class="line"><a href="#L340">340</a> struct Queued {</span>
+<span id="L341" class="line"><a href="#L341">341</a>     key: u64,</span>
+<span id="L342" class="line"><a href="#L342">342</a>     order: Order,</span>
+<span id="L343" class="line"><a href="#L343">343</a>     /// The absolute instant past which it must not leave.</span>
+<span id="L344" class="line"><a href="#L344">344</a>     reply_by: Instant,</span>
+<span id="L345" class="line"><a href="#L345">345</a>     permit: SendPermit,</span>
+<span id="L346" class="line"><a href="#L346">346</a> }</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a> impl Link {</span>
+<span id="L349" class="line"><a href="#L349">349</a>     fn new(api: Api, idle: Duration, follow: Duration) -&gt; Self {</span>
+<span id="L350" class="line"><a href="#L350">350</a>         Self {</span>
+<span id="L351" class="line"><a href="#L351">351</a>             api: Arc::new(api),</span>
+<span id="L352" class="line"><a href="#L352">352</a>             idle,</span>
+<span id="L353" class="line"><a href="#L353">353</a>             follow,</span>
+<span id="L354" class="line"><a href="#L354">354</a>             index: Index::default(),</span>
+<span id="L355" class="line"><a href="#L355">355</a>             listener: String::new(),</span>
+<span id="L356" class="line"><a href="#L356">356</a>             tracker: Tracker::default(),</span>
+<span id="L357" class="line"><a href="#L357">357</a>             jobs: JoinSet::new(),</span>
+<span id="L358" class="line"><a href="#L358">358</a>             reading: false,</span>
+<span id="L359" class="line"><a href="#L359">359</a>             next: Read::Sync,</span>
+<span id="L360" class="line"><a href="#L360">360</a>             next_at: Instant::now(),</span>
+<span id="L361" class="line"><a href="#L361">361</a>             busy_until: None,</span>
+<span id="L362" class="line"><a href="#L362">362</a>             synced: false,</span>
+<span id="L363" class="line"><a href="#L363">363</a>             queue: VecDeque::new(),</span>
+<span id="L364" class="line"><a href="#L364">364</a>             writing: false,</span>
+<span id="L365" class="line"><a href="#L365">365</a>             orders: 0,</span>
+<span id="L366" class="line"><a href="#L366">366</a>         }</span>
+<span id="L367" class="line"><a href="#L367">367</a>     }</span>
+<span id="L368" class="line"><a href="#L368">368</a> </span>
+<span id="L369" class="line"><a href="#L369">369</a>     fn busy(&amp;self, now: Instant) -&gt; bool {</span>
+<span id="L370" class="line"><a href="#L370">370</a>         self.busy_until.is_some_and(|until| now &lt; until)</span>
+<span id="L371" class="line"><a href="#L371">371</a>     }</span>
+<span id="L372" class="line"><a href="#L372">372</a> </span>
+<span id="L373" class="line"><a href="#L373">373</a>     async fn serve(&amp;mut self, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L374" class="line"><a href="#L374">374</a>         loop {</span>
+<span id="L375" class="line"><a href="#L375">375</a>             let now = Instant::now();</span>
+<span id="L376" class="line"><a href="#L376">376</a>             // Answers first: due callers never wait on anything.</span>
+<span id="L377" class="line"><a href="#L377">377</a>             for due in self.tracker.due(now) {</span>
+<span id="L378" class="line"><a href="#L378">378</a>                 match due {</span>
+<span id="L379" class="line"><a href="#L379">379</a>                     Due::Accepted(command) =&gt; command.reply(Ok(())),</span>
+<span id="L380" class="line"><a href="#L380">380</a>                     Due::Unanswered(command) =&gt; {</span>
+<span id="L381" class="line"><a href="#L381">381</a>                         command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.box_muette&quot;)));</span>
+<span id="L382" class="line"><a href="#L382">382</a>                     }</span>
+<span id="L383" class="line"><a href="#L383">383</a>                     Due::NotSent(command) =&gt; {</span>
+<span id="L384" class="line"><a href="#L384">384</a>                         command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.non_envoye&quot;)));</span>
+<span id="L385" class="line"><a href="#L385">385</a>                     }</span>
+<span id="L386" class="line"><a href="#L386">386</a>                 }</span>
+<span id="L387" class="line"><a href="#L387">387</a>             }</span>
+<span id="L388" class="line"><a href="#L388">388</a>             self.pump(now);</span>
+<span id="L389" class="line"><a href="#L389">389</a>             if !self.reading &amp;&amp; now &gt;= self.next_at &amp;&amp; !self.busy(now) {</span>
+<span id="L390" class="line"><a href="#L390">390</a>                 self.read();</span>
+<span id="L391" class="line"><a href="#L391">391</a>             }</span>
+<span id="L392" class="line"><a href="#L392">392</a>             let read_at =</span>
+<span id="L393" class="line"><a href="#L393">393</a>                 (!self.reading).then(|| self.next_at.max(self.busy_until.unwrap_or(self.next_at)));</span>
+<span id="L394" class="line"><a href="#L394">394</a>             let wake = self.tracker.next_reply().into_iter().chain(read_at).min();</span>
+<span id="L395" class="line"><a href="#L395">395</a>             tokio::select! {</span>
+<span id="L396" class="line"><a href="#L396">396</a>                 () = sleep(wake) =&gt; {}</span>
+<span id="L397" class="line"><a href="#L397">397</a>                 Some(done) = self.jobs.join_next() =&gt; {</span>
+<span id="L398" class="line"><a href="#L398">398</a>                     let done = done.context(&quot;overkiz task&quot;)?;</span>
+<span id="L399" class="line"><a href="#L399">399</a>                     self.done(ctx, done)?;</span>
+<span id="L400" class="line"><a href="#L400">400</a>                 }</span>
+<span id="L401" class="line"><a href="#L401">401</a>                 command = ctx.next_command() =&gt; match command {</span>
+<span id="L402" class="line"><a href="#L402">402</a>                     Some(command) =&gt; self.order(command),</span>
+<span id="L403" class="line"><a href="#L403">403</a>                     None =&gt; return Ok(()),</span>
+<span id="L404" class="line"><a href="#L404">404</a>                 },</span>
+<span id="L405" class="line"><a href="#L405">405</a>             }</span>
+<span id="L406" class="line"><a href="#L406">406</a>         }</span>
+<span id="L407" class="line"><a href="#L407">407</a>     }</span>
+<span id="L408" class="line"><a href="#L408">408</a> </span>
+<span id="L409" class="line"><a href="#L409">409</a>     /// Starts the next read beside the loop.</span>
+<span id="L410" class="line"><a href="#L410">410</a>     fn read(&amp;mut self) {</span>
+<span id="L411" class="line"><a href="#L411">411</a>         let api = Arc::clone(&amp;self.api);</span>
+<span id="L412" class="line"><a href="#L412">412</a>         let kind = self.next;</span>
+<span id="L413" class="line"><a href="#L413">413</a>         let listener = self.listener.clone();</span>
+<span id="L414" class="line"><a href="#L414">414</a>         self.reading = true;</span>
+<span id="L415" class="line"><a href="#L415">415</a>         self.jobs.spawn(async move {</span>
+<span id="L416" class="line"><a href="#L416">416</a>             let result: anyhow::Result&lt;(Option&lt;String&gt;, Json)&gt; = async {</span>
+<span id="L417" class="line"><a href="#L417">417</a>                 match kind {</span>
+<span id="L418" class="line"><a href="#L418">418</a>                     Read::Sync =&gt; {</span>
+<span id="L419" class="line"><a href="#L419">419</a>                         let answer = api.post(&quot;/events/register&quot;).await?;</span>
+<span id="L420" class="line"><a href="#L420">420</a>                         let listener = api::identifier(&amp;answer[&quot;id&quot;])?;</span>
+<span id="L421" class="line"><a href="#L421">421</a>                         Ok((Some(listener), api.get(&quot;/setup/devices&quot;).await?))</span>
+<span id="L422" class="line"><a href="#L422">422</a>                     }</span>
+<span id="L423" class="line"><a href="#L423">423</a>                     Read::Load =&gt; Ok((None, api.get(&quot;/setup/devices&quot;).await?)),</span>
+<span id="L424" class="line"><a href="#L424">424</a>                     Read::Fetch =&gt; {</span>
+<span id="L425" class="line"><a href="#L425">425</a>                         Ok((None, api.post(&amp;format!(&quot;/events/{listener}/fetch&quot;)).await?))</span>
+<span id="L426" class="line"><a href="#L426">426</a>                     }</span>
+<span id="L427" class="line"><a href="#L427">427</a>                 }</span>
+<span id="L428" class="line"><a href="#L428">428</a>             }</span>
+<span id="L429" class="line"><a href="#L429">429</a>             .await;</span>
+<span id="L430" class="line"><a href="#L430">430</a>             Done::Read(kind, result)</span>
+<span id="L431" class="line"><a href="#L431">431</a>         });</span>
+<span id="L432" class="line"><a href="#L432">432</a>     }</span>
+<span id="L433" class="line"><a href="#L433">433</a> </span>
+<span id="L434" class="line"><a href="#L434">434</a>     fn done(&amp;mut self, ctx: &amp;DriverCtx, done: Done) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L435" class="line"><a href="#L435">435</a>         let now = Instant::now();</span>
+<span id="L436" class="line"><a href="#L436">436</a>         // A caller may have given up while this was on the network: its</span>
+<span id="L437" class="line"><a href="#L437">437</a>         // order, if sent, is watched before any outcome is applied, so a</span>
+<span id="L438" class="line"><a href="#L438">438</a>         // failure reaches the household instead of a closed channel.</span>
+<span id="L439" class="line"><a href="#L439">439</a>         self.prune(now);</span>
+<span id="L440" class="line"><a href="#L440">440</a>         match done {</span>
+<span id="L441" class="line"><a href="#L441">441</a>             Done::Read(kind, Ok((listener, answer))) =&gt; {</span>
+<span id="L442" class="line"><a href="#L442">442</a>                 self.reading = false;</span>
+<span id="L443" class="line"><a href="#L443">443</a>                 if let Some(listener) = listener {</span>
+<span id="L444" class="line"><a href="#L444">444</a>                     self.listener = listener;</span>
+<span id="L445" class="line"><a href="#L445">445</a>                 }</span>
+<span id="L446" class="line"><a href="#L446">446</a>                 let reload = match kind {</span>
+<span id="L447" class="line"><a href="#L447">447</a>                     Read::Sync | Read::Load =&gt; {</span>
+<span id="L448" class="line"><a href="#L448">448</a>                         self.publish(ctx, &amp;answer);</span>
+<span id="L449" class="line"><a href="#L449">449</a>                         if !self.synced {</span>
+<span id="L450" class="line"><a href="#L450">450</a>                             self.synced = true;</span>
+<span id="L451" class="line"><a href="#L451">451</a>                             ctx.ready();</span>
+<span id="L452" class="line"><a href="#L452">452</a>                         }</span>
+<span id="L453" class="line"><a href="#L453">453</a>                         false</span>
+<span id="L454" class="line"><a href="#L454">454</a>                     }</span>
+<span id="L455" class="line"><a href="#L455">455</a>                     Read::Fetch =&gt; self.events(ctx, &amp;answer),</span>
+<span id="L456" class="line"><a href="#L456">456</a>                 };</span>
+<span id="L457" class="line"><a href="#L457">457</a>                 self.next = if reload { Read::Load } else { Read::Fetch };</span>
+<span id="L458" class="line"><a href="#L458">458</a>                 self.next_at = if reload {</span>
+<span id="L459" class="line"><a href="#L459">459</a>                     now</span>
+<span id="L460" class="line"><a href="#L460">460</a>                 } else if self.tracker.watching() {</span>
+<span id="L461" class="line"><a href="#L461">461</a>                     now + self.follow</span>
+<span id="L462" class="line"><a href="#L462">462</a>                 } else {</span>
+<span id="L463" class="line"><a href="#L463">463</a>                     now + self.idle</span>
+<span id="L464" class="line"><a href="#L464">464</a>                 };</span>
+<span id="L465" class="line"><a href="#L465">465</a>             }</span>
+<span id="L466" class="line"><a href="#L466">466</a>             Done::Read(kind, Err(e)) =&gt; {</span>
+<span id="L467" class="line"><a href="#L467">467</a>                 self.reading = false;</span>
+<span id="L468" class="line"><a href="#L468">468</a>                 self.next = kind;</span>
+<span id="L469" class="line"><a href="#L469">469</a>                 self.next_at = now + self.follow;</span>
+<span id="L470" class="line"><a href="#L470">470</a>                 match api::refused(&amp;e) {</span>
+<span id="L471" class="line"><a href="#L471">471</a>                     Some(Refusal::Listener) =&gt; {</span>
+<span id="L472" class="line"><a href="#L472">472</a>                         tracing::info!(instance = %ctx.instance(), &quot;overkiz listener expired, registering again&quot;);</span>
+<span id="L473" class="line"><a href="#L473">473</a>                         self.next = Read::Sync;</span>
+<span id="L474" class="line"><a href="#L474">474</a>                         self.next_at = now;</span>
+<span id="L475" class="line"><a href="#L475">475</a>                     }</span>
+<span id="L476" class="line"><a href="#L476">476</a>                     Some(Refusal::Busy | Refusal::Session) =&gt; self.refused(ctx, &amp;e)?,</span>
+<span id="L477" class="line"><a href="#L477">477</a>                     // A fetch whose answer was lost may have taken events</span>
+<span id="L478" class="line"><a href="#L478">478</a>                     // with it: the link is no longer trusted (the callers</span>
+<span id="L479" class="line"><a href="#L479">479</a>                     // are told, nothing is resent).</span>
+<span id="L480" class="line"><a href="#L480">480</a>                     _ =&gt; return Err(e),</span>
+<span id="L481" class="line"><a href="#L481">481</a>                 }</span>
+<span id="L482" class="line"><a href="#L482">482</a>             }</span>
+<span id="L483" class="line"><a href="#L483">483</a>             Done::Applied(key, Ok(execution)) =&gt; {</span>
+<span id="L484" class="line"><a href="#L484">484</a>                 self.writing = false;</span>
+<span id="L485" class="line"><a href="#L485">485</a>                 if let Some(outcome) = self.tracker.taken(key, execution) {</span>
+<span id="L486" class="line"><a href="#L486">486</a>                     outcome_of(ctx, outcome);</span>
+<span id="L487" class="line"><a href="#L487">487</a>                 }</span>
+<span id="L488" class="line"><a href="#L488">488</a>                 // Follow it closely.</span>
+<span id="L489" class="line"><a href="#L489">489</a>                 self.next_at = self.next_at.min(now + self.follow);</span>
+<span id="L490" class="line"><a href="#L490">490</a>             }</span>
+<span id="L491" class="line"><a href="#L491">491</a>             Done::Applied(key, Err(e)) =&gt; {</span>
+<span id="L492" class="line"><a href="#L492">492</a>                 self.writing = false;</span>
+<span id="L493" class="line"><a href="#L493">493</a>                 let message = if e.is::&lt;NoAnswer&gt;() {</span>
+<span id="L494" class="line"><a href="#L494">494</a>                     moli_i18n::tr!(&quot;pilotes.overkiz.box_muette&quot;)</span>
+<span id="L495" class="line"><a href="#L495">495</a>                 } else if e.is::&lt;api::NotSent&gt;() {</span>
+<span id="L496" class="line"><a href="#L496">496</a>                     moli_i18n::tr!(&quot;pilotes.overkiz.non_envoye&quot;)</span>
+<span id="L497" class="line"><a href="#L497">497</a>                 } else {</span>
+<span id="L498" class="line"><a href="#L498">498</a>                     let cause = e.to_string();</span>
+<span id="L499" class="line"><a href="#L499">499</a>                     match api::refused(&amp;e) {</span>
+<span id="L500" class="line"><a href="#L500">500</a>                         Some(Refusal::Busy) =&gt; {</span>
+<span id="L501" class="line"><a href="#L501">501</a>                             moli_i18n::tr!(&quot;pilotes.overkiz.occupee&quot;, cause = cause)</span>
+<span id="L502" class="line"><a href="#L502">502</a>                         }</span>
+<span id="L503" class="line"><a href="#L503">503</a>                         Some(_) =&gt; moli_i18n::tr!(&quot;pilotes.overkiz.refus&quot;, cause = cause),</span>
+<span id="L504" class="line"><a href="#L504">504</a>                         None =&gt; format!(&quot;{e:#}&quot;),</span>
+<span id="L505" class="line"><a href="#L505">505</a>                     }</span>
+<span id="L506" class="line"><a href="#L506">506</a>                 };</span>
+<span id="L507" class="line"><a href="#L507">507</a>                 if let Some(command) = self.tracker.refused(key) {</span>
+<span id="L508" class="line"><a href="#L508">508</a>                     command.reply(Err(message));</span>
+<span id="L509" class="line"><a href="#L509">509</a>                 }</span>
+<span id="L510" class="line"><a href="#L510">510</a>                 match api::refused(&amp;e) {</span>
+<span id="L511" class="line"><a href="#L511">511</a>                     Some(Refusal::Busy | Refusal::Session) =&gt; self.refused(ctx, &amp;e)?,</span>
+<span id="L512" class="line"><a href="#L512">512</a>                     Some(Refusal::Denied) =&gt; return Err(e),</span>
+<span id="L513" class="line"><a href="#L513">513</a>                     _ =&gt; {}</span>
+<span id="L514" class="line"><a href="#L514">514</a>                 }</span>
+<span id="L515" class="line"><a href="#L515">515</a>             }</span>
+<span id="L516" class="line"><a href="#L516">516</a>         }</span>
+<span id="L517" class="line"><a href="#L517">517</a>         Ok(())</span>
+<span id="L518" class="line"><a href="#L518">518</a>     }</span>
+<span id="L519" class="line"><a href="#L519">519</a> </span>
+<span id="L520" class="line"><a href="#L520">520</a>     /// A refusal the link survives: a pause, or a new session (bounded).</span>
+<span id="L521" class="line"><a href="#L521">521</a>     fn refused(&amp;mut self, ctx: &amp;DriverCtx, e: &amp;anyhow::Error) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L522" class="line"><a href="#L522">522</a>         match api::refused(e) {</span>
+<span id="L523" class="line"><a href="#L523">523</a>             Some(Refusal::Busy) =&gt; {</span>
+<span id="L524" class="line"><a href="#L524">524</a>                 tracing::warn!(instance = %ctx.instance(), error = %e, &quot;overkiz busy, pausing&quot;);</span>
+<span id="L525" class="line"><a href="#L525">525</a>                 self.busy_until = Some(Instant::now() + BUSY_PAUSE);</span>
+<span id="L526" class="line"><a href="#L526">526</a>             }</span>
+<span id="L527" class="line"><a href="#L527">527</a>             // The cloud ended the session (forgotten by the transport): the</span>
+<span id="L528" class="line"><a href="#L528">528</a>             // next call logs in again, a few times at most.</span>
+<span id="L529" class="line"><a href="#L529">529</a>             Some(Refusal::Session) if matches!(*self.api, Api::Cloud(_)) =&gt; {</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 if self.api.refused_sessions() &gt;= MAX_SESSION_REFUSALS {</span>
+<span id="L531" class="line"><a href="#L531">531</a>                     return Err(Refused {</span>
+<span id="L532" class="line"><a href="#L532">532</a>                         kind: Refusal::Denied,</span>
+<span id="L533" class="line"><a href="#L533">533</a>                         message: e.to_string(),</span>
+<span id="L534" class="line"><a href="#L534">534</a>                     }</span>
+<span id="L535" class="line"><a href="#L535">535</a>                     .into());</span>
+<span id="L536" class="line"><a href="#L536">536</a>                 }</span>
+<span id="L537" class="line"><a href="#L537">537</a>             }</span>
+<span id="L538" class="line"><a href="#L538">538</a>             _ =&gt; {</span>
+<span id="L539" class="line"><a href="#L539">539</a>                 return Err(Refused {</span>
+<span id="L540" class="line"><a href="#L540">540</a>                     kind: Refusal::Session,</span>
+<span id="L541" class="line"><a href="#L541">541</a>                     message: e.to_string(),</span>
+<span id="L542" class="line"><a href="#L542">542</a>                 }</span>
+<span id="L543" class="line"><a href="#L543">543</a>                 .into());</span>
+<span id="L544" class="line"><a href="#L544">544</a>             }</span>
+<span id="L545" class="line"><a href="#L545">545</a>         }</span>
+<span id="L546" class="line"><a href="#L546">546</a>         Ok(())</span>
+<span id="L547" class="line"><a href="#L547">547</a>     }</span>
+<span id="L548" class="line"><a href="#L548">548</a> </span>
+<span id="L549" class="line"><a href="#L549">549</a>     /// Publishes every device of a `/setup/devices` answer.</span>
+<span id="L550" class="line"><a href="#L550">550</a>     fn publish(&amp;mut self, ctx: &amp;DriverCtx, answer: &amp;Json) {</span>
+<span id="L551" class="line"><a href="#L551">551</a>         let load = model::load(ctx.instance(), answer);</span>
+<span id="L552" class="line"><a href="#L552">552</a>         let keep: Vec&lt;&amp;DeviceId&gt; = load.devices.iter().map(|f| &amp;f.device.id).collect();</span>
+<span id="L553" class="line"><a href="#L553">553</a>         for id in ctx.devices() {</span>
+<span id="L554" class="line"><a href="#L554">554</a>             if !keep.contains(&amp;&amp;id) {</span>
+<span id="L555" class="line"><a href="#L555">555</a>                 ctx.remove_device(&amp;id);</span>
+<span id="L556" class="line"><a href="#L556">556</a>             }</span>
+<span id="L557" class="line"><a href="#L557">557</a>         }</span>
+<span id="L558" class="line"><a href="#L558">558</a>         if !load.skipped.is_empty() {</span>
+<span id="L559" class="line"><a href="#L559">559</a>             tracing::info!(instance = %ctx.instance(), skipped = ?load.skipped, &quot;overkiz classes not published&quot;);</span>
+<span id="L560" class="line"><a href="#L560">560</a>         }</span>
+<span id="L561" class="line"><a href="#L561">561</a>         let count = load.devices.len();</span>
+<span id="L562" class="line"><a href="#L562">562</a>         for model::Found {</span>
+<span id="L563" class="line"><a href="#L563">563</a>             device,</span>
+<span id="L564" class="line"><a href="#L564">564</a>             online,</span>
+<span id="L565" class="line"><a href="#L565">565</a>             values,</span>
+<span id="L566" class="line"><a href="#L566">566</a>         } in load.devices</span>
+<span id="L567" class="line"><a href="#L567">567</a>         {</span>
+<span id="L568" class="line"><a href="#L568">568</a>             let id = device.id.clone();</span>
+<span id="L569" class="line"><a href="#L569">569</a>             ctx.upsert_device(device);</span>
+<span id="L570" class="line"><a href="#L570">570</a>             for (key, value) in values {</span>
+<span id="L571" class="line"><a href="#L571">571</a>                 ctx.set_state(&amp;id, key, value);</span>
+<span id="L572" class="line"><a href="#L572">572</a>             }</span>
+<span id="L573" class="line"><a href="#L573">573</a>             ctx.set_availability(&amp;id, online);</span>
+<span id="L574" class="line"><a href="#L574">574</a>         }</span>
+<span id="L575" class="line"><a href="#L575">575</a>         self.index = load.index;</span>
+<span id="L576" class="line"><a href="#L576">576</a>         tracing::info!(instance = %ctx.instance(), devices = count, &quot;overkiz devices loaded&quot;);</span>
+<span id="L577" class="line"><a href="#L577">577</a>     }</span>
+<span id="L578" class="line"><a href="#L578">578</a> </span>
+<span id="L579" class="line"><a href="#L579">579</a>     /// Applies fetched events. `true` when the devices must be loaded again.</span>
+<span id="L580" class="line"><a href="#L580">580</a>     fn events(&amp;mut self, ctx: &amp;DriverCtx, answer: &amp;Json) -&gt; bool {</span>
+<span id="L581" class="line"><a href="#L581">581</a>         let mut reload = false;</span>
+<span id="L582" class="line"><a href="#L582">582</a>         for event in model::events(answer) {</span>
+<span id="L583" class="line"><a href="#L583">583</a>             match event {</span>
+<span id="L584" class="line"><a href="#L584">584</a>                 Event::States { url, values } =&gt; {</span>
+<span id="L585" class="line"><a href="#L585">585</a>                     if let Some(id) = self.index.device(&amp;url) {</span>
+<span id="L586" class="line"><a href="#L586">586</a>                         for (key, value) in values {</span>
+<span id="L587" class="line"><a href="#L587">587</a>                             ctx.set_state(id, key, value);</span>
+<span id="L588" class="line"><a href="#L588">588</a>                         }</span>
+<span id="L589" class="line"><a href="#L589">589</a>                     }</span>
+<span id="L590" class="line"><a href="#L590">590</a>                 }</span>
+<span id="L591" class="line"><a href="#L591">591</a>                 Event::Available { url, online } =&gt; {</span>
+<span id="L592" class="line"><a href="#L592">592</a>                     if let Some(id) = self.index.device(&amp;url) {</span>
+<span id="L593" class="line"><a href="#L593">593</a>                         ctx.set_availability(id, online);</span>
+<span id="L594" class="line"><a href="#L594">594</a>                     }</span>
+<span id="L595" class="line"><a href="#L595">595</a>                 }</span>
+<span id="L596" class="line"><a href="#L596">596</a>                 Event::GatewayDown { gateway } =&gt; {</span>
+<span id="L597" class="line"><a href="#L597">597</a>                     for id in self.index.devices_on(&amp;gateway) {</span>
+<span id="L598" class="line"><a href="#L598">598</a>                         ctx.set_availability(id, false);</span>
+<span id="L599" class="line"><a href="#L599">599</a>                     }</span>
+<span id="L600" class="line"><a href="#L600">600</a>                 }</span>
+<span id="L601" class="line"><a href="#L601">601</a>                 Event::Execution { id, state, cause } =&gt; {</span>
+<span id="L602" class="line"><a href="#L602">602</a>                     if let Some(outcome) = self.tracker.moved(&amp;id, state, cause) {</span>
+<span id="L603" class="line"><a href="#L603">603</a>                         outcome_of(ctx, outcome);</span>
+<span id="L604" class="line"><a href="#L604">604</a>                     }</span>
+<span id="L605" class="line"><a href="#L605">605</a>                 }</span>
+<span id="L606" class="line"><a href="#L606">606</a>                 Event::Reload =&gt; reload = true,</span>
+<span id="L607" class="line"><a href="#L607">607</a>             }</span>
+<span id="L608" class="line"><a href="#L608">608</a>         }</span>
+<span id="L609" class="line"><a href="#L609">609</a>         reload</span>
+<span id="L610" class="line"><a href="#L610">610</a>     }</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a>     /// Takes an order from the hub: refused at once, or queued for the box.</span>
+<span id="L613" class="line"><a href="#L613">613</a>     fn order(&amp;mut self, command: CommandRequest) {</span>
+<span id="L614" class="line"><a href="#L614">614</a>         let now = Instant::now();</span>
+<span id="L615" class="line"><a href="#L615">615</a>         if !self.synced {</span>
+<span id="L616" class="line"><a href="#L616">616</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.pas_pret&quot;)));</span>
+<span id="L617" class="line"><a href="#L617">617</a>             return;</span>
+<span id="L618" class="line"><a href="#L618">618</a>         }</span>
+<span id="L619" class="line"><a href="#L619">619</a>         if let Some(refusal) = self.paused(now) {</span>
+<span id="L620" class="line"><a href="#L620">620</a>             command.reply(Err(refusal));</span>
+<span id="L621" class="line"><a href="#L621">621</a>             return;</span>
+<span id="L622" class="line"><a href="#L622">622</a>         }</span>
+<span id="L623" class="line"><a href="#L623">623</a>         let Some(order) = self</span>
+<span id="L624" class="line"><a href="#L624">624</a>             .index</span>
+<span id="L625" class="line"><a href="#L625">625</a>             .encode(&amp;command.device.id, &amp;command.key, &amp;command.value)</span>
+<span id="L626" class="line"><a href="#L626">626</a>         else {</span>
+<span id="L627" class="line"><a href="#L627">627</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.point_non_ecrivable&quot;)));</span>
+<span id="L628" class="line"><a href="#L628">628</a>             return;</span>
+<span id="L629" class="line"><a href="#L629">629</a>         };</span>
+<span id="L630" class="line"><a href="#L630">630</a>         self.prune(now);</span>
+<span id="L631" class="line"><a href="#L631">631</a>         if self.queue.len() &gt;= MAX_WAITING || self.tracker.awaiting() &gt;= MAX_PENDING {</span>
+<span id="L632" class="line"><a href="#L632">632</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.trop_d_ordres&quot;)));</span>
+<span id="L633" class="line"><a href="#L633">633</a>             return;</span>
+<span id="L634" class="line"><a href="#L634">634</a>         }</span>
+<span id="L635" class="line"><a href="#L635">635</a>         let reply_by = command</span>
+<span id="L636" class="line"><a href="#L636">636</a>             .deadline</span>
+<span id="L637" class="line"><a href="#L637">637</a>             .checked_sub(REPLY_MARGIN)</span>
+<span id="L638" class="line"><a href="#L638">638</a>             .unwrap_or(command.deadline);</span>
+<span id="L639" class="line"><a href="#L639">639</a>         if now &gt;= reply_by {</span>
+<span id="L640" class="line"><a href="#L640">640</a>             command.reply(Err(&quot;expired&quot;.into()));</span>
+<span id="L641" class="line"><a href="#L641">641</a>             return;</span>
+<span id="L642" class="line"><a href="#L642">642</a>         }</span>
+<span id="L643" class="line"><a href="#L643">643</a>         self.orders += 1;</span>
+<span id="L644" class="line"><a href="#L644">644</a>         let key = self.orders;</span>
+<span id="L645" class="line"><a href="#L645">645</a>         let about = About {</span>
+<span id="L646" class="line"><a href="#L646">646</a>             device: Arc::clone(&amp;command.device.native_name),</span>
+<span id="L647" class="line"><a href="#L647">647</a>             order: order.command,</span>
+<span id="L648" class="line"><a href="#L648">648</a>         };</span>
+<span id="L649" class="line"><a href="#L649">649</a>         let permit = command.send_permit(reply_by);</span>
+<span id="L650" class="line"><a href="#L650">650</a>         self.tracker.track(key, command, about, reply_by);</span>
+<span id="L651" class="line"><a href="#L651">651</a>         self.queue.push_back(Queued {</span>
+<span id="L652" class="line"><a href="#L652">652</a>             key,</span>
+<span id="L653" class="line"><a href="#L653">653</a>             order,</span>
+<span id="L654" class="line"><a href="#L654">654</a>             reply_by,</span>
+<span id="L655" class="line"><a href="#L655">655</a>             permit,</span>
+<span id="L656" class="line"><a href="#L656">656</a>         });</span>
+<span id="L657" class="line"><a href="#L657">657</a>     }</span>
+<span id="L658" class="line"><a href="#L658">658</a> </span>
+<span id="L659" class="line"><a href="#L659">659</a>     /// Forgets the callers that gave up: their orders not sent yet never</span>
+<span id="L660" class="line"><a href="#L660">660</a>     /// leave, and their places are free again.</span>
+<span id="L661" class="line"><a href="#L661">661</a>     fn prune(&amp;mut self, now: Instant) {</span>
+<span id="L662" class="line"><a href="#L662">662</a>         let unsent = self.tracker.prune(CommandRequest::abandoned, now);</span>
+<span id="L663" class="line"><a href="#L663">663</a>         if !unsent.is_empty() {</span>
+<span id="L664" class="line"><a href="#L664">664</a>             self.queue.retain(|q| !unsent.contains(&amp;q.key));</span>
+<span id="L665" class="line"><a href="#L665">665</a>         }</span>
+<span id="L666" class="line"><a href="#L666">666</a>     }</span>
+<span id="L667" class="line"><a href="#L667">667</a> </span>
+<span id="L668" class="line"><a href="#L668">668</a>     /// Why no order may leave now, if so.</span>
+<span id="L669" class="line"><a href="#L669">669</a>     fn paused(&amp;self, now: Instant) -&gt; Option&lt;String&gt; {</span>
+<span id="L670" class="line"><a href="#L670">670</a>         let until = self.busy_until.filter(|until| now &lt; *until)?;</span>
+<span id="L671" class="line"><a href="#L671">671</a>         let seconds = until.saturating_duration_since(now).as_secs().max(1);</span>
+<span id="L672" class="line"><a href="#L672">672</a>         Some(moli_i18n::tr!(</span>
+<span id="L673" class="line"><a href="#L673">673</a>             &quot;pilotes.overkiz.en_pause&quot;,</span>
+<span id="L674" class="line"><a href="#L674">674</a>             seconds = seconds</span>
+<span id="L675" class="line"><a href="#L675">675</a>         ))</span>
+<span id="L676" class="line"><a href="#L676">676</a>     }</span>
+<span id="L677" class="line"><a href="#L677">677</a> </span>
+<span id="L678" class="line"><a href="#L678">678</a>     /// Sends the next order if none is on its way, oldest first. Each is</span>
+<span id="L679" class="line"><a href="#L679">679</a>     /// checked just before it leaves: still awaited, box not paused, still</span>
+<span id="L680" class="line"><a href="#L680">680</a>     /// in time (an order past its instant stays home, never sent late).</span>
+<span id="L681" class="line"><a href="#L681">681</a>     fn pump(&amp;mut self, now: Instant) {</span>
+<span id="L682" class="line"><a href="#L682">682</a>         self.prune(now);</span>
+<span id="L683" class="line"><a href="#L683">683</a>         while !self.writing {</span>
+<span id="L684" class="line"><a href="#L684">684</a>             let Some(next) = self.queue.pop_front() else {</span>
+<span id="L685" class="line"><a href="#L685">685</a>                 return;</span>
+<span id="L686" class="line"><a href="#L686">686</a>             };</span>
+<span id="L687" class="line"><a href="#L687">687</a>             if !self.tracker.waiting(next.key) {</span>
+<span id="L688" class="line"><a href="#L688">688</a>                 continue; // its caller already heard « not sent »</span>
+<span id="L689" class="line"><a href="#L689">689</a>             }</span>
+<span id="L690" class="line"><a href="#L690">690</a>             if let Some(refusal) = self.paused(now) {</span>
+<span id="L691" class="line"><a href="#L691">691</a>                 if let Some(command) = self.tracker.refused(next.key) {</span>
+<span id="L692" class="line"><a href="#L692">692</a>                     command.reply(Err(refusal));</span>
+<span id="L693" class="line"><a href="#L693">693</a>                 }</span>
+<span id="L694" class="line"><a href="#L694">694</a>                 continue;</span>
+<span id="L695" class="line"><a href="#L695">695</a>             }</span>
+<span id="L696" class="line"><a href="#L696">696</a>             if now &gt;= next.reply_by {</span>
+<span id="L697" class="line"><a href="#L697">697</a>                 if let Some(command) = self.tracker.refused(next.key) {</span>
+<span id="L698" class="line"><a href="#L698">698</a>                     command.reply(Err(moli_i18n::tr!(&quot;pilotes.overkiz.non_envoye&quot;)));</span>
+<span id="L699" class="line"><a href="#L699">699</a>                 }</span>
+<span id="L700" class="line"><a href="#L700">700</a>                 continue;</span>
+<span id="L701" class="line"><a href="#L701">701</a>             }</span>
+<span id="L702" class="line"><a href="#L702">702</a>             self.tracker.sending(next.key);</span>
+<span id="L703" class="line"><a href="#L703">703</a>             self.writing = true;</span>
+<span id="L704" class="line"><a href="#L704">704</a>             let api = Arc::clone(&amp;self.api);</span>
+<span id="L705" class="line"><a href="#L705">705</a>             self.jobs.spawn(async move {</span>
+<span id="L706" class="line"><a href="#L706">706</a>                 Done::Applied(</span>
+<span id="L707" class="line"><a href="#L707">707</a>                     next.key,</span>
+<span id="L708" class="line"><a href="#L708">708</a>                     emit(&amp;api, &amp;next.order, next.reply_by, Some(&amp;next.permit)).await,</span>
+<span id="L709" class="line"><a href="#L709">709</a>                 )</span>
+<span id="L710" class="line"><a href="#L710">710</a>             });</span>
+<span id="L711" class="line"><a href="#L711">711</a>         }</span>
+<span id="L712" class="line"><a href="#L712">712</a>     }</span>
+<span id="L713" class="line"><a href="#L713">713</a> }</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a> /// One order to the box, never after `deadline`: refused unsent if the</span>
+<span id="L716" class="line"><a href="#L716">716</a> /// task starts late, abandoned at that instant if the box is slow (maybe</span>
+<span id="L717" class="line"><a href="#L717">717</a> /// sent then, never sent again).</span>
+<span id="L718" class="line"><a href="#L718">718</a> async fn emit(</span>
+<span id="L719" class="line"><a href="#L719">719</a>     api: &amp;Api,</span>
+<span id="L720" class="line"><a href="#L720">720</a>     order: &amp;Order,</span>
+<span id="L721" class="line"><a href="#L721">721</a>     deadline: Instant,</span>
+<span id="L722" class="line"><a href="#L722">722</a>     permit: Option&lt;&amp;SendPermit&gt;,</span>
+<span id="L723" class="line"><a href="#L723">723</a> ) -&gt; anyhow::Result&lt;String&gt; {</span>
+<span id="L724" class="line"><a href="#L724">724</a>     if Instant::now() &gt;= deadline || permit.is_some_and(|permit| !permit.wanted()) {</span>
+<span id="L725" class="line"><a href="#L725">725</a>         return Err(api::NotSent.into());</span>
+<span id="L726" class="line"><a href="#L726">726</a>     }</span>
+<span id="L727" class="line"><a href="#L727">727</a>     let applying = async {</span>
+<span id="L728" class="line"><a href="#L728">728</a>         match permit {</span>
+<span id="L729" class="line"><a href="#L729">729</a>             Some(permit) =&gt; api.apply_with_permit(order, permit).await,</span>
+<span id="L730" class="line"><a href="#L730">730</a>             None =&gt; api.apply(order, deadline).await,</span>
+<span id="L731" class="line"><a href="#L731">731</a>         }</span>
+<span id="L732" class="line"><a href="#L732">732</a>     };</span>
+<span id="L733" class="line"><a href="#L733">733</a>     tokio::time::timeout_at(deadline.into(), applying)</span>
+<span id="L734" class="line"><a href="#L734">734</a>         .await</span>
+<span id="L735" class="line"><a href="#L735">735</a>         .unwrap_or_else(|_| {</span>
+<span id="L736" class="line"><a href="#L736">736</a>             Err(if permit.is_some_and(|permit| !permit.emitted()) {</span>
+<span id="L737" class="line"><a href="#L737">737</a>                 api::NotSent.into()</span>
+<span id="L738" class="line"><a href="#L738">738</a>             } else {</span>
+<span id="L739" class="line"><a href="#L739">739</a>                 NoAnswer.into()</span>
+<span id="L740" class="line"><a href="#L740">740</a>             })</span>
+<span id="L741" class="line"><a href="#L741">741</a>         })</span>
+<span id="L742" class="line"><a href="#L742">742</a> }</span>
+<span id="L743" class="line"><a href="#L743">743</a> </span>
+<span id="L744" class="line"><a href="#L744">744</a> /// What an execution&#x27;s end means for its caller or the household.</span>
+<span id="L745" class="line"><a href="#L745">745</a> fn outcome_of(ctx: &amp;DriverCtx, outcome: Outcome&lt;CommandRequest&gt;) {</span>
+<span id="L746" class="line"><a href="#L746">746</a>     match outcome {</span>
+<span id="L747" class="line"><a href="#L747">747</a>         Outcome::Answer(command, result) =&gt; command</span>
+<span id="L748" class="line"><a href="#L748">748</a>             .reply(result.map_err(|cause| moli_i18n::tr!(&quot;pilotes.overkiz.echec&quot;, cause = cause))),</span>
+<span id="L749" class="line"><a href="#L749">749</a>         Outcome::Tell(about, cause) =&gt; ctx.media_publisher().tell(</span>
+<span id="L750" class="line"><a href="#L750">750</a>             ctx.instance().as_str(),</span>
+<span id="L751" class="line"><a href="#L751">751</a>             moli_i18n::tr!(</span>
+<span id="L752" class="line"><a href="#L752">752</a>                 &quot;pilotes.overkiz.echec_tardif&quot;,</span>
+<span id="L753" class="line"><a href="#L753">753</a>                 device = about.device,</span>
+<span id="L754" class="line"><a href="#L754">754</a>                 order = about.order,</span>
+<span id="L755" class="line"><a href="#L755">755</a>                 cause = cause</span>
+<span id="L756" class="line"><a href="#L756">756</a>             ),</span>
+<span id="L757" class="line"><a href="#L757">757</a>         ),</span>
+<span id="L758" class="line"><a href="#L758">758</a>     }</span>
+<span id="L759" class="line"><a href="#L759">759</a> }</span>
+<span id="L760" class="line"><a href="#L760">760</a> </span>
+<span id="L761" class="line"><a href="#L761">761</a> async fn sleep(until: Option&lt;Instant&gt;) {</span>
+<span id="L762" class="line"><a href="#L762">762</a>     match until {</span>
+<span id="L763" class="line"><a href="#L763">763</a>         Some(until) =&gt; sleep_until(until.into()).await,</span>
+<span id="L764" class="line"><a href="#L764">764</a>         None =&gt; std::future::pending().await,</span>
+<span id="L765" class="line"><a href="#L765">765</a>     }</span>
+<span id="L766" class="line"><a href="#L766">766</a> }</span>
+<span id="L767" class="line"><a href="#L767">767</a> </span>
+<span id="L768" class="line"><a href="#L768">768</a> #[cfg(test)]</span>
+<span id="L769" class="line"><a href="#L769">769</a> mod tests;</span></pre></body></html>

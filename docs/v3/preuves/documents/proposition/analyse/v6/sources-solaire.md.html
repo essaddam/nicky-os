@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Météo et soleil du POC modulaire · Documentation V3</title><link rel="stylesheet" href="../../../../../assets/lecture.css"><script defer src="../../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="sources-solaire.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../../README.html">Accueil</a><a href="../../../../../synthese.html">État et cible</a><a href="../../../../../architecture/README.html">Architecture</a><a href="../../../../../domaines/README.html">Domaines</a><a href="../../../../../decisions/README.html">Décisions</a><a href="../../../../../tests/README.html">Tests et preuves</a><a href="../../../../../reference/README.html">Référence</a><a href="../../../../../exploitation/README.html">Exploitation</a><a href="../../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contrat-des-valeurs">Contrat des valeurs</a><a class="h2" href="#méthode-et-sources-primaires">Méthode et sources primaires</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="météo-et-soleil-du-poc-modulaire">Météo et soleil du POC modulaire</h1>
+<p>Ce module d’essai (<code>tools/module-host-poc/src/weather.rs</code>) ne contacte aucun fournisseur,
+n’utilise aucun capteur et n’exécute aucune commande. Il décrit deux appareils de test :
+<code>synthetic-weather</code> et <code>synthetic-sun</code>. Leurs points sont tous en lecture seule.</p>
+<p>Les conditions météo sont des fixtures, pas des prévisions. La position solaire est
+calculée localement à des coordonnées de test constantes : latitude 45° nord,
+longitude 0° est. Ces constantes ne proviennent d’aucune maison. L’horloge vaut
+<code>2026-03-20T12:00:00Z + step × 60 secondes</code>, avec au plus 527 040 pas ; un dépassement
+est refusé. À pas égal, les différentes instances et topologies suivent le même scénario.
+Le fuseau <code>UTC</code>, l’origine synthétique, les coordonnées et l’horloge sont dans les
+descriptions froides des appareils, jamais dans une valeur temporelle changeante.</p>
+<h2 id="contrat-des-valeurs">Contrat des valeurs</h2>
+<table>
+<thead>
+<tr>
+<th>Points</th>
+<th>Représentation et convention</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>observed_at</code>, événements du jour et <code>next_*</code>, <code>next_event_at</code></td>
+<td><code>Value::Int</code>, secondes Unix UTC ; unité <code>s</code></td>
+</tr>
+<tr>
+<td><code>day_length</code></td>
+<td><code>Value::Int</code>, durée entre lever et coucher, en secondes ; 0 ou 86 400 en nuit ou jour polaire</td>
+</tr>
+<tr>
+<td><code>temperature</code>, <code>apparent_temperature</code></td>
+<td><code>Value::Float</code>, °C</td>
+</tr>
+<tr>
+<td><code>humidity</code>, <code>precipitation_probability</code>, <code>cloud_cover</code></td>
+<td>Pourcentage borné entre 0 et 100</td>
+</tr>
+<tr>
+<td><code>rain</code></td>
+<td>Quantité fictive sur l’heure précédente, en mm ; pas un débit en mm/h</td>
+</tr>
+<tr>
+<td><code>wind_speed</code>, <code>wind_gusts</code></td>
+<td>m/s ; vitesse et rafales fictives à 10 m</td>
+</tr>
+<tr>
+<td><code>wind_direction</code></td>
+<td>Direction de provenance du vent, degrés depuis le nord, dans le sens horaire</td>
+</tr>
+<tr>
+<td><code>pressure</code></td>
+<td>Pression fictive au niveau de la mer, hPa</td>
+</tr>
+<tr>
+<td><code>uv_index</code></td>
+<td>Indice sans unité, fixture diurne ou nulle la nuit</td>
+</tr>
+<tr>
+<td><code>weather_code</code></td>
+<td><code>Kind::Enum</code>, code WMO natif sous forme <code>Value::Text</code>, choix fermés ; encodage compact effectué par l’hôte</td>
+</tr>
+<tr>
+<td><code>daylight</code></td>
+<td>Booléen : entre les instants calculés du lever et du coucher</td>
+</tr>
+<tr>
+<td><code>elevation</code></td>
+<td>Élévation géométrique du centre solaire, degrés entre −90 et +90 ; sans correction de réfraction</td>
+</tr>
+<tr>
+<td><code>azimuth</code></td>
+<td>Degrés depuis le nord dans le sens horaire, intervalle [0, 360[ ; <code>Null</code> si la projection horizontale est indéfinie</td>
+</tr>
+<tr>
+<td><code>next_event</code></td>
+<td>Enum fermée nommant le prochain événement solaire, sans date sous forme de texte</td>
+</tr>
+</tbody>
+</table>
+<p>Les événements sont : aubes astronomique, nautique et civile ; lever ; midi solaire ;
+coucher ; crépuscules civil, nautique et astronomique. Chaque <code>next_&lt;événement&gt;</code> est
+strictement après l’horloge observée. Une recherche bornée à 370 jours suivant le jour
+courant est utilisée ; l’absence de résultat reste <code>Null</code>. Un événement absent d’une
+journée polaire reste <code>Null</code> pour cette journée, même si son prochain événement existe
+plusieurs jours après. Le midi solaire est un transit et reste défini pendant la nuit polaire.</p>
+<h2 id="méthode-et-sources-primaires">Méthode et sources primaires</h2>
+<ul>
+<li><a href="https://www.gml.noaa.gov/grad/solcalc/solareqns.PDF">NOAA, équations générales de position solaire</a> :
+approximation harmonique de déclinaison et d’équation du temps, temps solaire vrai,
+angle horaire, élévation et azimut. Longitude positive vers l’est ; azimut horaire
+depuis le nord.</li>
+<li><a href="https://www.gml.noaa.gov/grad/solcalc/calcdetails.html">NOAA, détails et limites du calculateur</a> :
+convention de lever/coucher à 90,833° de distance zénithale, incluant une correction
+conventionnelle liée au disque solaire et à la réfraction. Les conditions observées
+peuvent différer ; le calculateur n’est plus maintenu activement.</li>
+<li><a href="https://aa.usno.navy.mil/faq/RST_defs">USNO, définitions des levers, couchers et crépuscules</a> :
+centre du Soleil à −6°, −12° et −18° sous l’horizon pour les limites civile,
+nautique et astronomique. Relief, hauteur d’observation et atmosphère peuvent
+modifier les horaires observés, particulièrement aux hautes latitudes.</li>
+<li><a href="https://open-meteo.com/en/docs">Open-Meteo, variables et codes WMO</a> : vocabulaire des
+variables météo, unités et ensemble fini de codes. Cette documentation sert à définir
+le contrat du POC ; aucune requête météo n’est effectuée.</li>
+</ul>
+<p>Le lever et le coucher réutilisent directement <code>crates/moli-automation/src/sun.rs</code>,
+inclus sans modifier cette crate. Les crépuscules généralisent la même formule avec
+un seul helper paramétré par la dépression solaire. Le calcul d’élévation et d’azimut
+réutilise les mêmes termes journaliers.</p>
+<p>Il s’agit d’une approximation journalière pour workflows d’essai : déclinaison et
+équation du temps sont constantes dans la journée, année fractionnaire sur 365 jours
+comme le helper existant, sans raffinement itératif ni correction des années bissextiles.
+Les limites de précision annoncées pour le calculateur NOAA complet ne constituent
+donc pas une garantie de précision pour cette implémentation simplifiée. Le relief,
+l’altitude, la pression réelle et la réfraction locale ne sont pas modélisés. Ce POC
+ne certifie ni une observation physique, ni un horaire de sécurité.</p>
+<p>Les tests contrôlent l’ordre des événements, la durée entre lever et coucher,
+l’absence des événements polaires, les conventions angulaires, les prochains
+événements, les entiers UTC, la parité déterministe et le refus des commandes. Ils ne
+remplacent pas une comparaison à un éphéméride de référence.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="sources-solaire.md">Source Markdown</a> · <a href="../../../../../README.html">Accueil</a></footer></main></div></body></html>

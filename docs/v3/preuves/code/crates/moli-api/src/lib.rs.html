@@ -1,0 +1,416 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-api/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>36116f9527addc8408ce31072f2a46d4804a66a274ef337c61260876ee6ee59e</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Moli OS surfaces, all served by one router:</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! - `/api/*`    REST (snapshot, commands, labels, journal, approvals, health)</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! - `/api/energy` consumption and cost (headline figures, series)</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! - `/api/weather` the forecast and the clouds seen from space</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! - `/api/assistant` Moli, the conversation that acts and picks what to show</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! - `/api/automations` automations (graphs), their runs and Moli&#x27;s drafts</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! - `/api/events` server-sent events: a snapshot, then every change</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! - `/api/session` human sessions (PIN) — what makes a click a human&#x27;s</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! - `/mcp`      Model Context Protocol (streamable HTTP) for any agent</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! - `/`         the dashboard, embedded in the binary</span>
+<span id="L12" class="line"><a href="#L12">12</a> //!</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! Every route sits behind the same `Host` allowlist (DNS-rebinding guard),</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! then knows who is calling (`caller`: home network, this machine, or a</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! person Cloudflare Access let in through the tunnel).</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> mod access;</span>
+<span id="L18" class="line"><a href="#L18">18</a> mod alarm_access;</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub use alarm_access::AlarmOwner;</span>
+<span id="L20" class="line"><a href="#L20">20</a> pub use moli_alarm_access::SECRET_NAMESPACE as ALARM_SECRET_NAMESPACE;</span>
+<span id="L21" class="line"><a href="#L21">21</a> mod androidtv;</span>
+<span id="L22" class="line"><a href="#L22">22</a> mod assets;</span>
+<span id="L23" class="line"><a href="#L23">23</a> mod assistant;</span>
+<span id="L24" class="line"><a href="#L24">24</a> mod automations;</span>
+<span id="L25" class="line"><a href="#L25">25</a> mod caller;</span>
+<span id="L26" class="line"><a href="#L26">26</a> mod cast;</span>
+<span id="L27" class="line"><a href="#L27">27</a> mod dependencies;</span>
+<span id="L28" class="line"><a href="#L28">28</a> mod guard;</span>
+<span id="L29" class="line"><a href="#L29">29</a> mod home_assistant;</span>
+<span id="L30" class="line"><a href="#L30">30</a> mod integrations;</span>
+<span id="L31" class="line"><a href="#L31">31</a> mod limit;</span>
+<span id="L32" class="line"><a href="#L32">32</a> mod machines;</span>
+<span id="L33" class="line"><a href="#L33">33</a> mod mcp;</span>
+<span id="L34" class="line"><a href="#L34">34</a> mod netatmo;</span>
+<span id="L35" class="line"><a href="#L35">35</a> mod people;</span>
+<span id="L36" class="line"><a href="#L36">36</a> mod people_api;</span>
+<span id="L37" class="line"><a href="#L37">37</a> mod scenes;</span>
+<span id="L38" class="line"><a href="#L38">38</a> mod whereabouts;</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> pub use whereabouts::INSTANCE as PEOPLE_INSTANCE;</span>
+<span id="L41" class="line"><a href="#L41">41</a> mod phones;</span>
+<span id="L42" class="line"><a href="#L42">42</a> mod plan;</span>
+<span id="L43" class="line"><a href="#L43">43</a> mod rest;</span>
+<span id="L44" class="line"><a href="#L44">44</a> mod session;</span>
+<span id="L45" class="line"><a href="#L45">45</a> pub mod settings;</span>
+<span id="L46" class="line"><a href="#L46">46</a> mod sse;</span>
+<span id="L47" class="line"><a href="#L47">47</a> mod system;</span>
+<span id="L48" class="line"><a href="#L48">48</a> mod weather;</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> use std::sync::Arc;</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> use axum::extract::DefaultBodyLimit;</span>
+<span id="L53" class="line"><a href="#L53">53</a> use axum::routing::{MethodRouter, get, post, put};</span>
+<span id="L54" class="line"><a href="#L54">54</a> use axum::{Extension, Router, middleware};</span>
+<span id="L55" class="line"><a href="#L55">55</a> use moli_history::History;</span>
+<span id="L56" class="line"><a href="#L56">56</a> use moli_runtime::Hub;</span>
+<span id="L57" class="line"><a href="#L57">57</a> use tokio_util::sync::CancellationToken;</span>
+<span id="L58" class="line"><a href="#L58">58</a> use tower_http::compression::CompressionLayer;</span>
+<span id="L59" class="line"><a href="#L59">59</a> use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> pub use access::AccessConfig;</span>
+<span id="L62" class="line"><a href="#L62">62</a> pub use netatmo::Endpoint as NetatmoEndpoint;</span>
+<span id="L63" class="line"><a href="#L63">63</a> pub use plan::image_name_ok as plan_image_name_ok;</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> /// A JSON request is small: orders, labels, a graph, a conversation turn.</span>
+<span id="L66" class="line"><a href="#L66">66</a> const BODY: usize = 256 * 1024;</span>
+<span id="L67" class="line"><a href="#L67">67</a> /// Recorded speech, a Home Assistant export.</span>
+<span id="L68" class="line"><a href="#L68">68</a> const BIG_BODY: usize = 4 * 1024 * 1024;</span>
+<span id="L69" class="line"><a href="#L69">69</a> pub use session::UiPin;</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> /// The household&#x27;s people (`data/people.json`, their sessions), shared by</span>
+<span id="L72" class="line"><a href="#L72">72</a> /// the surfaces and the driver that says where each one is.</span>
+<span id="L73" class="line"><a href="#L73">73</a> #[derive(Clone, Debug)]</span>
+<span id="L74" class="line"><a href="#L74">74</a> pub struct Household(Arc&lt;people::People&gt;);</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> impl Household {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     /// `owners`: the Access e-mails of `[server.access]` (owners at once).</span>
+<span id="L78" class="line"><a href="#L78">78</a>     #[must_use]</span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub fn open(hub: &amp;Hub, data_dir: Option&lt;&amp;std::path::Path&gt;, owners: &amp;[String]) -&gt; Self {</span>
+<span id="L80" class="line"><a href="#L80">80</a>         Self(Arc::new(people::People::open(</span>
+<span id="L81" class="line"><a href="#L81">81</a>             hub.clone(),</span>
+<span id="L82" class="line"><a href="#L82">82</a>             data_dir,</span>
+<span id="L83" class="line"><a href="#L83">83</a>             owners,</span>
+<span id="L84" class="line"><a href="#L84">84</a>         )))</span>
+<span id="L85" class="line"><a href="#L85">85</a>     }</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a>     /// The driver of `personnes:*` (where each person is, from their phones).</span>
+<span id="L88" class="line"><a href="#L88">88</a>     #[must_use]</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub fn whereabouts(</span>
+<span id="L90" class="line"><a href="#L90">90</a>         &amp;self,</span>
+<span id="L91" class="line"><a href="#L91">91</a>         hub: &amp;Hub,</span>
+<span id="L92" class="line"><a href="#L92">92</a>         phones: Option&lt;moli_phones::Gateway&gt;,</span>
+<span id="L93" class="line"><a href="#L93">93</a>     ) -&gt; Arc&lt;dyn moli_runtime::Driver&gt; {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         Arc::new(whereabouts::Whereabouts {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             people: self.0.clone(),</span>
+<span id="L96" class="line"><a href="#L96">96</a>             hub: hub.clone(),</span>
+<span id="L97" class="line"><a href="#L97">97</a>             phones,</span>
+<span id="L98" class="line"><a href="#L98">98</a>         })</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a> }</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a> /// Surface settings.</span>
+<span id="L103" class="line"><a href="#L103">103</a> #[derive(Clone, Debug, Default)]</span>
+<span id="L104" class="line"><a href="#L104">104</a> pub struct Options {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     /// Explicit Cast activation endpoints for configured receivers.</span>
+<span id="L106" class="line"><a href="#L106">106</a>     pub cast: std::collections::BTreeMap&lt;String, moli_cast::gateway::Gateway&gt;,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     /// Host names (or IPs) this instance is reached by, besides localhost.</span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub allowed_hosts: Vec&lt;String&gt;,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     /// Pairing controls for enabled Android TV instances only.</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub androidtv:</span>
+<span id="L111" class="line"><a href="#L111">111</a>         std::collections::BTreeMap&lt;String, moli_androidtv_driver::pairing::PairingGateway&gt;,</span>
+<span id="L112" class="line"><a href="#L112">112</a>     /// Migration registry gateways for configured Home Assistant bridges.</span>
+<span id="L113" class="line"><a href="#L113">113</a>     pub home_assistant: std::collections::BTreeMap&lt;String, moli_home_assistant::Gateway&gt;,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     /// PIN that opens a human session in the dashboard. `None`: nobody is</span>
+<span id="L115" class="line"><a href="#L115">115</a>     /// recognized as human, so guarded orders can only wait (safe default).</span>
+<span id="L116" class="line"><a href="#L116">116</a>     pub ui_pin: Option&lt;UiPin&gt;,</span>
+<span id="L117" class="line"><a href="#L117">117</a>     /// Recorded history, when enabled.</span>
+<span id="L118" class="line"><a href="#L118">118</a>     pub history: Option&lt;History&gt;,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     /// Comparison with Home Assistant, written by a host script</span>
+<span id="L120" class="line"><a href="#L120">120</a>     /// (`bench.json` in the data directory), served as-is when present.</span>
+<span id="L121" class="line"><a href="#L121">121</a>     pub bench_path: Option&lt;std::path::PathBuf&gt;,</span>
+<span id="L122" class="line"><a href="#L122">122</a>     /// Energy meters, when `[energy]` is configured.</span>
+<span id="L123" class="line"><a href="#L123">123</a>     pub energy: Option&lt;moli_energy::Energy&gt;,</span>
+<span id="L124" class="line"><a href="#L124">124</a>     /// The family dashboard&#x27;s layout (rooms, favourites…), a JSON file</span>
+<span id="L125" class="line"><a href="#L125">125</a>     /// served as-is.</span>
+<span id="L126" class="line"><a href="#L126">126</a>     pub home_path: Option&lt;std::path::PathBuf&gt;,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     /// The home&#x27;s own assistant, when `[assistant]` is configured.</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub assistant: Option&lt;moli_assistant::Assistant&gt;,</span>
+<span id="L129" class="line"><a href="#L129">129</a>     /// The automations engine.</span>
+<span id="L130" class="line"><a href="#L130">130</a>     pub automations: Option&lt;moli_automation::Automations&gt;,</span>
+<span id="L131" class="line"><a href="#L131">131</a>     /// The Cloudflare Access application in front of the tunnel, whose</span>
+<span id="L132" class="line"><a href="#L132">132</a>     /// signed assertions name the person (`[server.access]`).</span>
+<span id="L133" class="line"><a href="#L133">133</a>     pub access: Option&lt;AccessConfig&gt;,</span>
+<span id="L134" class="line"><a href="#L134">134</a>     /// A demo house (no real devices): anyone is let in, as a visitor</span>
+<span id="L135" class="line"><a href="#L135">135</a>     /// (`[server] demo = true`).</span>
+<span id="L136" class="line"><a href="#L136">136</a>     pub demo: bool,</span>
+<span id="L137" class="line"><a href="#L137">137</a>     /// The household&#x27;s people; none: opened from `home_path`&#x27;s folder.</span>
+<span id="L138" class="line"><a href="#L138">138</a>     pub household: Option&lt;Household&gt;,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     /// The household&#x27;s phones (the Moli app), when a `phones` driver runs.</span>
+<span id="L140" class="line"><a href="#L140">140</a>     pub phones: Option&lt;moli_phones::Gateway&gt;,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     /// The house&#x27;s computers&#x27; Moli agents, when a host driver runs.</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub machines: Option&lt;moli_host::agents::Agents&gt;,</span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// Human weather authorization, for enabled native instances only.</span>
+<span id="L144" class="line"><a href="#L144">144</a>     pub netatmo: std::collections::BTreeMap&lt;moli_core::InstanceId, NetatmoEndpoint&gt;,</span>
+<span id="L145" class="line"><a href="#L145">145</a>     /// The sky over the house (forecast, satellite), when its position is</span>
+<span id="L146" class="line"><a href="#L146">146</a>     /// known.</span>
+<span id="L147" class="line"><a href="#L147">147</a>     pub weather: Option&lt;moli_weather::Weather&gt;,</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> /// Builds the complete HTTP application. Live streams end when `shutdown`</span>
+<span id="L151" class="line"><a href="#L151">151</a> /// fires, so a graceful shutdown never waits on an open dashboard.</span>
+<span id="L152" class="line"><a href="#L152">152</a> /// A big upload: its own body limit, and only a person sends one (checked</span>
+<span id="L153" class="line"><a href="#L153">153</a> /// before the body is read).</span>
+<span id="L154" class="line"><a href="#L154">154</a> fn upload(</span>
+<span id="L155" class="line"><a href="#L155">155</a>     route: MethodRouter&lt;Hub&gt;,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     max: usize,</span>
+<span id="L157" class="line"><a href="#L157">157</a>     humans: &amp;Arc&lt;session::Sessions&gt;,</span>
+<span id="L158" class="line"><a href="#L158">158</a> ) -&gt; MethodRouter&lt;Hub&gt; {</span>
+<span id="L159" class="line"><a href="#L159">159</a>     route</span>
+<span id="L160" class="line"><a href="#L160">160</a>         .layer(DefaultBodyLimit::max(max))</span>
+<span id="L161" class="line"><a href="#L161">161</a>         .layer(middleware::from_fn_with_state(</span>
+<span id="L162" class="line"><a href="#L162">162</a>             Arc::clone(humans),</span>
+<span id="L163" class="line"><a href="#L163">163</a>             session::human_first,</span>
+<span id="L164" class="line"><a href="#L164">164</a>         ))</span>
+<span id="L165" class="line"><a href="#L165">165</a> }</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> /// The devices, their images, their printing.</span>
+<span id="L168" class="line"><a href="#L168">168</a> fn device_routes() -&gt; Router&lt;Hub&gt; {</span>
+<span id="L169" class="line"><a href="#L169">169</a>     Router::new()</span>
+<span id="L170" class="line"><a href="#L170">170</a>         .route(&quot;/api/devices&quot;, get(rest::devices))</span>
+<span id="L171" class="line"><a href="#L171">171</a>         .route(&quot;/api/devices/{id}&quot;, get(rest::device))</span>
+<span id="L172" class="line"><a href="#L172">172</a>         .route(&quot;/api/devices/{id}/snapshot&quot;, get(rest::snapshot))</span>
+<span id="L173" class="line"><a href="#L173">173</a>         .route(</span>
+<span id="L174" class="line"><a href="#L174">174</a>             &quot;/api/devices/{id}/print&quot;,</span>
+<span id="L175" class="line"><a href="#L175">175</a>             post(rest::print).layer(DefaultBodyLimit::max(rest::MAX_PAGE)),</span>
+<span id="L176" class="line"><a href="#L176">176</a>         )</span>
+<span id="L177" class="line"><a href="#L177">177</a> }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> /// The house&#x27;s plan, its phones, its machines, the sky over it.</span>
+<span id="L180" class="line"><a href="#L180">180</a> fn house_routes(humans: &amp;Arc&lt;session::Sessions&gt;, options: &amp;Options) -&gt; Router&lt;Hub&gt; {</span>
+<span id="L181" class="line"><a href="#L181">181</a>     // The host script writes it next to `home.json`.</span>
+<span id="L182" class="line"><a href="#L182">182</a>     let infra = options</span>
+<span id="L183" class="line"><a href="#L183">183</a>         .home_path</span>
+<span id="L184" class="line"><a href="#L184">184</a>         .as_deref()</span>
+<span id="L185" class="line"><a href="#L185">185</a>         .and_then(std::path::Path::parent)</span>
+<span id="L186" class="line"><a href="#L186">186</a>         .map(|dir| dir.join(&quot;infra.json&quot;));</span>
+<span id="L187" class="line"><a href="#L187">187</a>     Router::new()</span>
+<span id="L188" class="line"><a href="#L188">188</a>         .merge(weather::routes(options.weather.clone()))</span>
+<span id="L189" class="line"><a href="#L189">189</a>         .route(&quot;/api/infra&quot;, get(rest::infra))</span>
+<span id="L190" class="line"><a href="#L190">190</a>         .layer(Extension(rest::InfraFile(infra)))</span>
+<span id="L191" class="line"><a href="#L191">191</a>         .route(&quot;/api/plan&quot;, get(plan::get).put(plan::put))</span>
+<span id="L192" class="line"><a href="#L192">192</a>         .route(</span>
+<span id="L193" class="line"><a href="#L193">193</a>             &quot;/api/plan/images&quot;,</span>
+<span id="L194" class="line"><a href="#L194">194</a>             upload(post(plan::upload), plan::MAX_IMAGE, humans),</span>
+<span id="L195" class="line"><a href="#L195">195</a>         )</span>
+<span id="L196" class="line"><a href="#L196">196</a>         .route(&quot;/api/plan/images/{name}&quot;, get(plan::image))</span>
+<span id="L197" class="line"><a href="#L197">197</a>         .route(&quot;/api/mobile/register&quot;, post(phones::register))</span>
+<span id="L198" class="line"><a href="#L198">198</a>         .route(&quot;/api/phones/{id}/report&quot;, post(phones::report))</span>
+<span id="L199" class="line"><a href="#L199">199</a>         // Under /api/mobile: behind Cloudflare Access like the dashboard</span>
+<span id="L200" class="line"><a href="#L200">200</a>         // (/api/phones is the phones&#x27; own way in, Access lets it through).</span>
+<span id="L201" class="line"><a href="#L201">201</a>         .route(&quot;/api/mobile/phones&quot;, get(phones::list))</span>
+<span id="L202" class="line"><a href="#L202">202</a>         .route(&quot;/api/mobile/phones/{id}&quot;, put(phones::assign))</span>
+<span id="L203" class="line"><a href="#L203">203</a>         .route(&quot;/api/phones/{id}&quot;, axum::routing::delete(phones::remove))</span>
+<span id="L204" class="line"><a href="#L204">204</a>         .route(</span>
+<span id="L205" class="line"><a href="#L205">205</a>             &quot;/api/integrations/tuya-cloud&quot;,</span>
+<span id="L206" class="line"><a href="#L206">206</a>             get(integrations::tuya_cloud).put(integrations::set_tuya_cloud),</span>
+<span id="L207" class="line"><a href="#L207">207</a>         )</span>
+<span id="L208" class="line"><a href="#L208">208</a>         .route(&quot;/api/session/pin&quot;, put(rest::set_pin))</span>
+<span id="L209" class="line"><a href="#L209">209</a>         .route(</span>
+<span id="L210" class="line"><a href="#L210">210</a>             &quot;/api/people&quot;,</span>
+<span id="L211" class="line"><a href="#L211">211</a>             get(people_api::list).post(people_api::create),</span>
+<span id="L212" class="line"><a href="#L212">212</a>         )</span>
+<span id="L213" class="line"><a href="#L213">213</a>         .route(</span>
+<span id="L214" class="line"><a href="#L214">214</a>             &quot;/api/people/{id}&quot;,</span>
+<span id="L215" class="line"><a href="#L215">215</a>             put(people_api::update).delete(people_api::remove),</span>
+<span id="L216" class="line"><a href="#L216">216</a>         )</span>
+<span id="L217" class="line"><a href="#L217">217</a>         .route(&quot;/api/people/{id}/invite&quot;, post(people_api::invite))</span>
+<span id="L218" class="line"><a href="#L218">218</a>         .route(&quot;/api/people/{id}/password&quot;, put(people_api::password))</span>
+<span id="L219" class="line"><a href="#L219">219</a>         .route(&quot;/api/zones&quot;, put(people_api::zones))</span>
+<span id="L220" class="line"><a href="#L220">220</a>         .route(&quot;/api/invitation&quot;, post(people_api::redeem))</span>
+<span id="L221" class="line"><a href="#L221">221</a>         .route(&quot;/api/session/setup&quot;, post(rest::setup))</span>
+<span id="L222" class="line"><a href="#L222">222</a>         .route(&quot;/api/machines/{id}&quot;, get(machines::view))</span>
+<span id="L223" class="line"><a href="#L223">223</a>         .route(&quot;/api/machines/{id}/report&quot;, post(machines::report))</span>
+<span id="L224" class="line"><a href="#L224">224</a>         .route(&quot;/api/machines/{id}/remote&quot;, post(machines::remote))</span>
+<span id="L225" class="line"><a href="#L225">225</a>         .layer(Extension(machines::MachinesGate(options.machines.clone())))</span>
+<span id="L226" class="line"><a href="#L226">226</a>         .layer(Extension(rest::SettingsFile(</span>
+<span id="L227" class="line"><a href="#L227">227</a>             options</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 .home_path</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 .as_deref()</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 .and_then(std::path::Path::parent)</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 .map(|dir| dir.join(&quot;settings.json&quot;)),</span>
+<span id="L232" class="line"><a href="#L232">232</a>         )))</span>
+<span id="L233" class="line"><a href="#L233">233</a> }</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> /// Who is who: the human sessions (the code, its owners) and the Cloudflare</span>
+<span id="L236" class="line"><a href="#L236">236</a> /// Access check.</span>
+<span id="L237" class="line"><a href="#L237">237</a> fn people(</span>
+<span id="L238" class="line"><a href="#L238">238</a>     hub: &amp;Hub,</span>
+<span id="L239" class="line"><a href="#L239">239</a>     options: &amp;Options,</span>
+<span id="L240" class="line"><a href="#L240">240</a> ) -&gt; (Arc&lt;session::Sessions&gt;, caller::Gate, Arc&lt;people::People&gt;) {</span>
+<span id="L241" class="line"><a href="#L241">241</a>     let owners = options</span>
+<span id="L242" class="line"><a href="#L242">242</a>         .access</span>
+<span id="L243" class="line"><a href="#L243">243</a>         .as_ref()</span>
+<span id="L244" class="line"><a href="#L244">244</a>         .map(|a| a.owners.as_slice())</span>
+<span id="L245" class="line"><a href="#L245">245</a>         .unwrap_or_default();</span>
+<span id="L246" class="line"><a href="#L246">246</a>     let humans = session::Sessions::new(hub.clone(), options.ui_pin.clone(), owners);</span>
+<span id="L247" class="line"><a href="#L247">247</a>     let access = options.access.as_ref().map(access::Verifier::new);</span>
+<span id="L248" class="line"><a href="#L248">248</a>     let persons = options.household.as_ref().map_or_else(</span>
+<span id="L249" class="line"><a href="#L249">249</a>         || {</span>
+<span id="L250" class="line"><a href="#L250">250</a>             let data_dir = options</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 .home_path</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 .as_deref()</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 .and_then(std::path::Path::parent);</span>
+<span id="L254" class="line"><a href="#L254">254</a>             Arc::new(people::People::open(hub.clone(), data_dir, owners))</span>
+<span id="L255" class="line"><a href="#L255">255</a>         },</span>
+<span id="L256" class="line"><a href="#L256">256</a>         |h| h.0.clone(),</span>
+<span id="L257" class="line"><a href="#L257">257</a>     );</span>
+<span id="L258" class="line"><a href="#L258">258</a>     // The phone of someone no longer of the house hears nothing more of it.</span>
+<span id="L259" class="line"><a href="#L259">259</a>     if let Some(phones) = &amp;options.phones {</span>
+<span id="L260" class="line"><a href="#L260">260</a>         let persons = Arc::clone(&amp;persons);</span>
+<span id="L261" class="line"><a href="#L261">261</a>         phones.members(move |person| persons.get(person).is_some());</span>
+<span id="L262" class="line"><a href="#L262">262</a>     }</span>
+<span id="L263" class="line"><a href="#L263">263</a>     let gate = caller::Gate {</span>
+<span id="L264" class="line"><a href="#L264">264</a>         access: access.map(Arc::new),</span>
+<span id="L265" class="line"><a href="#L265">265</a>         demo: options.demo,</span>
+<span id="L266" class="line"><a href="#L266">266</a>         people: persons.clone(),</span>
+<span id="L267" class="line"><a href="#L267">267</a>     };</span>
+<span id="L268" class="line"><a href="#L268">268</a>     (Arc::new(humans), gate, persons)</span>
+<span id="L269" class="line"><a href="#L269">269</a> }</span>
+<span id="L270" class="line"><a href="#L270">270</a> </span>
+<span id="L271" class="line"><a href="#L271">271</a> /// Moli: the conversation, the voice, its history and its settings.</span>
+<span id="L272" class="line"><a href="#L272">272</a> fn assistant_routes() -&gt; Router&lt;Hub&gt; {</span>
+<span id="L273" class="line"><a href="#L273">273</a>     Router::new()</span>
+<span id="L274" class="line"><a href="#L274">274</a>         .route(</span>
+<span id="L275" class="line"><a href="#L275">275</a>             &quot;/api/assistant&quot;,</span>
+<span id="L276" class="line"><a href="#L276">276</a>             get(assistant::status).post(assistant::turn),</span>
+<span id="L277" class="line"><a href="#L277">277</a>         )</span>
+<span id="L278" class="line"><a href="#L278">278</a>         // Voice (audio) and Home Assistant imports are the only big bodies.</span>
+<span id="L279" class="line"><a href="#L279">279</a>         .route(</span>
+<span id="L280" class="line"><a href="#L280">280</a>             &quot;/api/assistant/listen&quot;,</span>
+<span id="L281" class="line"><a href="#L281">281</a>             post(assistant::listen).layer(DefaultBodyLimit::max(BIG_BODY)),</span>
+<span id="L282" class="line"><a href="#L282">282</a>         )</span>
+<span id="L283" class="line"><a href="#L283">283</a>         .route(&quot;/api/assistant/speak&quot;, post(assistant::speak))</span>
+<span id="L284" class="line"><a href="#L284">284</a>         .route(&quot;/api/assistant/exchanges&quot;, get(assistant::exchanges))</span>
+<span id="L285" class="line"><a href="#L285">285</a>         .route(&quot;/api/assistant/recap&quot;, post(assistant::recap))</span>
+<span id="L286" class="line"><a href="#L286">286</a>         .route(&quot;/api/assistant/recording&quot;, put(assistant::set_recording))</span>
+<span id="L287" class="line"><a href="#L287">287</a>         .route(</span>
+<span id="L288" class="line"><a href="#L288">288</a>             &quot;/api/assistant/recordings/{name}&quot;,</span>
+<span id="L289" class="line"><a href="#L289">289</a>             get(assistant::recording),</span>
+<span id="L290" class="line"><a href="#L290">290</a>         )</span>
+<span id="L291" class="line"><a href="#L291">291</a>         .route(&quot;/api/voice/{name}&quot;, get(assistant::satellite_voice))</span>
+<span id="L292" class="line"><a href="#L292">292</a>         .route(</span>
+<span id="L293" class="line"><a href="#L293">293</a>             &quot;/api/assistant/settings&quot;,</span>
+<span id="L294" class="line"><a href="#L294">294</a>             get(assistant::settings).put(assistant::set_settings),</span>
+<span id="L295" class="line"><a href="#L295">295</a>         )</span>
+<span id="L296" class="line"><a href="#L296">296</a>         .route(&quot;/api/assistant/key&quot;, put(assistant::set_key))</span>
+<span id="L297" class="line"><a href="#L297">297</a> }</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a> /// Native bridges share the same household router and human-session boundary.</span>
+<span id="L300" class="line"><a href="#L300">300</a> fn native_integration_routes(humans: &amp;Arc&lt;session::Sessions&gt;, options: &amp;Options) -&gt; Router&lt;Hub&gt; {</span>
+<span id="L301" class="line"><a href="#L301">301</a>     Router::new()</span>
+<span id="L302" class="line"><a href="#L302">302</a>         .merge(cast::routes(options.cast.clone(), options.demo))</span>
+<span id="L303" class="line"><a href="#L303">303</a>         .merge(androidtv::routes(options.androidtv.clone(), options.demo))</span>
+<span id="L304" class="line"><a href="#L304">304</a>         .merge(home_assistant::routes(</span>
+<span id="L305" class="line"><a href="#L305">305</a>             options.home_assistant.clone(),</span>
+<span id="L306" class="line"><a href="#L306">306</a>             options.demo,</span>
+<span id="L307" class="line"><a href="#L307">307</a>         ))</span>
+<span id="L308" class="line"><a href="#L308">308</a>         .merge(netatmo::routes(humans, options))</span>
+<span id="L309" class="line"><a href="#L309">309</a> }</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a> pub fn router(hub: Hub, shutdown: CancellationToken, options: &amp;Options) -&gt; Router {</span>
+<span id="L312" class="line"><a href="#L312">312</a>     let allowed = guard::AllowedHosts::new(&amp;options.allowed_hosts);</span>
+<span id="L313" class="line"><a href="#L313">313</a>     let (humans, gate, persons) = people(&amp;hub, options);</span>
+<span id="L314" class="line"><a href="#L314">314</a>     Router::new()</span>
+<span id="L315" class="line"><a href="#L315">315</a>         .route(&quot;/api/health&quot;, get(rest::health))</span>
+<span id="L316" class="line"><a href="#L316">316</a>         .merge(device_routes())</span>
+<span id="L317" class="line"><a href="#L317">317</a>         .merge(dependencies::routes())</span>
+<span id="L318" class="line"><a href="#L318">318</a>         .merge(scenes::routes())</span>
+<span id="L319" class="line"><a href="#L319">319</a>         .merge(native_integration_routes(&amp;humans, options))</span>
+<span id="L320" class="line"><a href="#L320">320</a>         .route(&quot;/api/media/{name}&quot;, get(rest::media))</span>
+<span id="L321" class="line"><a href="#L321">321</a>         .route(&quot;/api/command&quot;, post(rest::command))</span>
+<span id="L322" class="line"><a href="#L322">322</a>         .route(&quot;/api/ambiances&quot;, get(rest::ambiances))</span>
+<span id="L323" class="line"><a href="#L323">323</a>         .route(&quot;/api/ambiance&quot;, post(rest::ambiance))</span>
+<span id="L324" class="line"><a href="#L324">324</a>         .route(&quot;/api/labels/{id}&quot;, put(rest::set_label))</span>
+<span id="L325" class="line"><a href="#L325">325</a>         .route(&quot;/api/journal&quot;, get(rest::journal))</span>
+<span id="L326" class="line"><a href="#L326">326</a>         .route(&quot;/api/approvals&quot;, get(rest::approvals))</span>
+<span id="L327" class="line"><a href="#L327">327</a>         .route(&quot;/api/approvals/{id}&quot;, post(rest::decide))</span>
+<span id="L328" class="line"><a href="#L328">328</a>         .route(</span>
+<span id="L329" class="line"><a href="#L329">329</a>             &quot;/api/session&quot;,</span>
+<span id="L330" class="line"><a href="#L330">330</a>             get(rest::session).post(rest::login).delete(rest::logout),</span>
+<span id="L331" class="line"><a href="#L331">331</a>         )</span>
+<span id="L332" class="line"><a href="#L332">332</a>         .route(&quot;/api/history&quot;, get(rest::history))</span>
+<span id="L333" class="line"><a href="#L333">333</a>         .route(&quot;/api/history/retention&quot;, get(rest::retention))</span>
+<span id="L334" class="line"><a href="#L334">334</a>         .route(</span>
+<span id="L335" class="line"><a href="#L335">335</a>             &quot;/api/history/retention/validate&quot;,</span>
+<span id="L336" class="line"><a href="#L336">336</a>             post(rest::validate_retention),</span>
+<span id="L337" class="line"><a href="#L337">337</a>         )</span>
+<span id="L338" class="line"><a href="#L338">338</a>         .route(&quot;/api/bench&quot;, get(rest::bench))</span>
+<span id="L339" class="line"><a href="#L339">339</a>         .route(&quot;/api/home&quot;, get(rest::home))</span>
+<span id="L340" class="line"><a href="#L340">340</a>         .merge(house_routes(&amp;humans, options))</span>
+<span id="L341" class="line"><a href="#L341">341</a>         .route(&quot;/api/system&quot;, get(system::system))</span>
+<span id="L342" class="line"><a href="#L342">342</a>         .route(&quot;/api/energy&quot;, get(rest::energy))</span>
+<span id="L343" class="line"><a href="#L343">343</a>         .route(&quot;/api/energy/series&quot;, get(rest::energy_series))</span>
+<span id="L344" class="line"><a href="#L344">344</a>         .merge(assistant_routes())</span>
+<span id="L345" class="line"><a href="#L345">345</a>         .route(</span>
+<span id="L346" class="line"><a href="#L346">346</a>             &quot;/api/automations&quot;,</span>
+<span id="L347" class="line"><a href="#L347">347</a>             get(automations::list).post(automations::create),</span>
+<span id="L348" class="line"><a href="#L348">348</a>         )</span>
+<span id="L349" class="line"><a href="#L349">349</a>         .route(&quot;/api/automations/check&quot;, post(automations::check))</span>
+<span id="L350" class="line"><a href="#L350">350</a>         .route(&quot;/api/automations/draft&quot;, post(automations::draft))</span>
+<span id="L351" class="line"><a href="#L351">351</a>         .route(</span>
+<span id="L352" class="line"><a href="#L352">352</a>             &quot;/api/automations/import&quot;,</span>
+<span id="L353" class="line"><a href="#L353">353</a>             upload(post(automations::import), BIG_BODY, &amp;humans),</span>
+<span id="L354" class="line"><a href="#L354">354</a>         )</span>
+<span id="L355" class="line"><a href="#L355">355</a>         .route(&quot;/api/automations/runs&quot;, get(automations::runs))</span>
+<span id="L356" class="line"><a href="#L356">356</a>         .route(&quot;/api/automations/live&quot;, get(automations::live))</span>
+<span id="L357" class="line"><a href="#L357">357</a>         .route(</span>
+<span id="L358" class="line"><a href="#L358">358</a>             &quot;/api/automations/{id}&quot;,</span>
+<span id="L359" class="line"><a href="#L359">359</a>             get(automations::get)</span>
+<span id="L360" class="line"><a href="#L360">360</a>                 .put(automations::update)</span>
+<span id="L361" class="line"><a href="#L361">361</a>                 .delete(automations::delete),</span>
+<span id="L362" class="line"><a href="#L362">362</a>         )</span>
+<span id="L363" class="line"><a href="#L363">363</a>         .route(&quot;/api/automations/{id}/approve&quot;, post(automations::approve))</span>
+<span id="L364" class="line"><a href="#L364">364</a>         .route(&quot;/api/automations/{id}/enabled&quot;, post(automations::enabled))</span>
+<span id="L365" class="line"><a href="#L365">365</a>         .route(&quot;/api/automations/{id}/run&quot;, post(automations::run))</span>
+<span id="L366" class="line"><a href="#L366">366</a>         .route(&quot;/api/automations/{id}/test&quot;, post(automations::test))</span>
+<span id="L367" class="line"><a href="#L367">367</a>         .route(&quot;/api/automations/{id}/restore&quot;, post(automations::restore))</span>
+<span id="L368" class="line"><a href="#L368">368</a>         .route(&quot;/api/events&quot;, get(sse::events))</span>
+<span id="L369" class="line"><a href="#L369">369</a>         .nest_service(</span>
+<span id="L370" class="line"><a href="#L370">370</a>             &quot;/mcp&quot;,</span>
+<span id="L371" class="line"><a href="#L371">371</a>             mcp::service(</span>
+<span id="L372" class="line"><a href="#L372">372</a>                 hub.clone(),</span>
+<span id="L373" class="line"><a href="#L373">373</a>                 options.history.clone(),</span>
+<span id="L374" class="line"><a href="#L374">374</a>                 options.bench_path.clone(),</span>
+<span id="L375" class="line"><a href="#L375">375</a>                 options.energy.clone(),</span>
+<span id="L376" class="line"><a href="#L376">376</a>                 options.automations.clone(),</span>
+<span id="L377" class="line"><a href="#L377">377</a>                 options.demo,</span>
+<span id="L378" class="line"><a href="#L378">378</a>             ),</span>
+<span id="L379" class="line"><a href="#L379">379</a>         )</span>
+<span id="L380" class="line"><a href="#L380">380</a>         .fallback(assets::serve)</span>
+<span id="L381" class="line"><a href="#L381">381</a>         .layer(Extension(shutdown))</span>
+<span id="L382" class="line"><a href="#L382">382</a>         .layer(Extension(sse::Streams::default()))</span>
+<span id="L383" class="line"><a href="#L383">383</a>         .layer(Extension(rest::Recorded(options.history.clone())))</span>
+<span id="L384" class="line"><a href="#L384">384</a>         .layer(Extension(rest::BenchFile(options.bench_path.clone())))</span>
+<span id="L385" class="line"><a href="#L385">385</a>         .layer(Extension(rest::HomeFile(options.home_path.clone())))</span>
+<span id="L386" class="line"><a href="#L386">386</a>         .layer(Extension(plan::PlanDir(</span>
+<span id="L387" class="line"><a href="#L387">387</a>             options</span>
+<span id="L388" class="line"><a href="#L388">388</a>                 .home_path</span>
+<span id="L389" class="line"><a href="#L389">389</a>                 .as_deref()</span>
+<span id="L390" class="line"><a href="#L390">390</a>                 .and_then(std::path::Path::parent)</span>
+<span id="L391" class="line"><a href="#L391">391</a>                 .map(std::path::Path::to_path_buf),</span>
+<span id="L392" class="line"><a href="#L392">392</a>         )))</span>
+<span id="L393" class="line"><a href="#L393">393</a>         .layer(Extension(rest::Metered(options.energy.clone())))</span>
+<span id="L394" class="line"><a href="#L394">394</a>         .layer(Extension(assistant::Moli(options.assistant.clone())))</span>
+<span id="L395" class="line"><a href="#L395">395</a>         .layer(Extension(automations::Autos(options.automations.clone())))</span>
+<span id="L396" class="line"><a href="#L396">396</a>         .layer(Extension(phones::PhonesGate(options.phones.clone())))</span>
+<span id="L397" class="line"><a href="#L397">397</a>         .layer(Extension(humans))</span>
+<span id="L398" class="line"><a href="#L398">398</a>         .layer(Extension(persons))</span>
+<span id="L399" class="line"><a href="#L399">399</a>         .layer(DefaultBodyLimit::max(BODY))</span>
+<span id="L400" class="line"><a href="#L400">400</a>         .layer(middleware::from_fn_with_state(</span>
+<span id="L401" class="line"><a href="#L401">401</a>             Arc::new(limit::Limits::default()),</span>
+<span id="L402" class="line"><a href="#L402">402</a>             limit::check,</span>
+<span id="L403" class="line"><a href="#L403">403</a>         ))</span>
+<span id="L404" class="line"><a href="#L404">404</a>         .layer(middleware::from_fn_with_state(gate, caller::identify))</span>
+<span id="L405" class="line"><a href="#L405">405</a>         .layer(middleware::from_fn_with_state(allowed, guard::check))</span>
+<span id="L406" class="line"><a href="#L406">406</a>         .layer(compression())</span>
+<span id="L407" class="line"><a href="#L407">407</a>         .layer(middleware::from_fn(guard::headers))</span>
+<span id="L408" class="line"><a href="#L408">408</a>         .with_state(hub)</span>
+<span id="L409" class="line"><a href="#L409">409</a> }</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a> /// Answers compressed, never audio: it hardly shrinks, and a voice streamed</span>
+<span id="L412" class="line"><a href="#L412">412</a> /// while it is made would wait for the compressor&#x27;s buffer.</span>
+<span id="L413" class="line"><a href="#L413">413</a> fn compression() -&gt; CompressionLayer&lt;impl Predicate&gt; {</span>
+<span id="L414" class="line"><a href="#L414">414</a>     CompressionLayer::new()</span>
+<span id="L415" class="line"><a href="#L415">415</a>         .compress_when(DefaultPredicate::new().and(NotForContentType::const_new(&quot;audio/&quot;)))</span>
+<span id="L416" class="line"><a href="#L416">416</a> }</span></pre></body></html>

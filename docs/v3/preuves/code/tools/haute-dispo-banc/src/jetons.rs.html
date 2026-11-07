@@ -1,0 +1,181 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/jetons.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="jetons.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/jetons.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>cd12b6fc5e650629b758c9ef0aa52cc0c69c8f3f8529f967a60651acd84774f4</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Les jetons qui tournent : un compte cloud, deux machines, un refresh token qui change à chaque</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! renouvellement (Netatmo le fait ; RFC 9700 § 4.14.2, janvier 2025).</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Le fournisseur suit la RFC : chaque renouvellement rend un nouveau refresh token et invalide le</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! précédent ; s&#x27;il revoit un jeton déjà utilisé, il ne sait pas qui l&#x27;a présenté et révoque le jeton</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! actif. Le banc joue quatre façons de tenir un compte à deux machines, sur 30 jours, avec un</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! renouvellement toutes les 3 h (la durée d&#x27;un jeton d&#x27;accès Netatmo).</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::time::Instant;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use chacha20poly1305::aead::{Aead, KeyInit};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use chacha20poly1305::{ChaCha20Poly1305, Nonce};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use crate::outils::{Alea, resultat};</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> #[derive(Debug, PartialEq, Eq, Clone, Copy)]</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub enum Refus {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     /// Le jeton n&#x27;est pas le dernier : `invalid_grant`.</span>
+<span id="L19" class="line"><a href="#L19">19</a>     Invalide,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     /// Un jeton déjà utilisé est revenu : toute la famille est révoquée, un humain doit réautoriser.</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Revoque,</span>
+<span id="L22" class="line"><a href="#L22">22</a> }</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> /// Le fournisseur, selon la RFC 9700 § 4.14.2.</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub struct Fournisseur {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     actif: u64,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     utilises: Vec&lt;u64&gt;,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     revoque: bool,</span>
+<span id="L29" class="line"><a href="#L29">29</a> }</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> impl Fournisseur {</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub fn new() -&gt; Self {</span>
+<span id="L33" class="line"><a href="#L33">33</a>         Fournisseur { actif: 1, utilises: Vec::new(), revoque: false }</span>
+<span id="L34" class="line"><a href="#L34">34</a>     }</span>
+<span id="L35" class="line"><a href="#L35">35</a>     pub fn renouveler(&amp;mut self, rt: u64) -&gt; Result&lt;u64, Refus&gt; {</span>
+<span id="L36" class="line"><a href="#L36">36</a>         if self.revoque {</span>
+<span id="L37" class="line"><a href="#L37">37</a>             return Err(Refus::Revoque);</span>
+<span id="L38" class="line"><a href="#L38">38</a>         }</span>
+<span id="L39" class="line"><a href="#L39">39</a>         if rt == self.actif {</span>
+<span id="L40" class="line"><a href="#L40">40</a>             self.utilises.push(rt);</span>
+<span id="L41" class="line"><a href="#L41">41</a>             self.actif += 1;</span>
+<span id="L42" class="line"><a href="#L42">42</a>             return Ok(self.actif);</span>
+<span id="L43" class="line"><a href="#L43">43</a>         }</span>
+<span id="L44" class="line"><a href="#L44">44</a>         if self.utilises.contains(&amp;rt) {</span>
+<span id="L45" class="line"><a href="#L45">45</a>             self.revoque = true;</span>
+<span id="L46" class="line"><a href="#L46">46</a>             return Err(Refus::Revoque);</span>
+<span id="L47" class="line"><a href="#L47">47</a>         }</span>
+<span id="L48" class="line"><a href="#L48">48</a>         Err(Refus::Invalide)</span>
+<span id="L49" class="line"><a href="#L49">49</a>     }</span>
+<span id="L50" class="line"><a href="#L50">50</a> }</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> const JOUR_MS: u64 = 86_400_000;</span>
+<span id="L53" class="line"><a href="#L53">53</a> const PERIODE_MS: u64 = 3 * 3_600_000;</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> /// A. Les deux machines renouvellent chacune de leur côté : jours avant la première révocation.</span>
+<span id="L56" class="line"><a href="#L56">56</a> pub fn deux_renouveleurs(a: &amp;mut Alea) -&gt; Option&lt;f64&gt; {</span>
+<span id="L57" class="line"><a href="#L57">57</a>     let mut f = Fournisseur::new();</span>
+<span id="L58" class="line"><a href="#L58">58</a>     // Chacune garde sa copie du jeton ; leurs horloges de renouvellement sont décalées.</span>
+<span id="L59" class="line"><a href="#L59">59</a>     let mut rts = [1u64, 1u64];</span>
+<span id="L60" class="line"><a href="#L60">60</a>     let phases = [0u64, a.sous(PERIODE_MS as usize) as u64];</span>
+<span id="L61" class="line"><a href="#L61">61</a>     let mut evts: Vec&lt;(u64, usize)&gt; = (1..=240u64).flat_map(|k| [(k * PERIODE_MS + phases[0], 0), (k * PERIODE_MS + phases[1], 1)]).collect();</span>
+<span id="L62" class="line"><a href="#L62">62</a>     evts.sort_unstable();</span>
+<span id="L63" class="line"><a href="#L63">63</a>     for (t, m) in evts {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         match f.renouveler(rts[m]) {</span>
+<span id="L65" class="line"><a href="#L65">65</a>             Ok(n) =&gt; rts[m] = n,</span>
+<span id="L66" class="line"><a href="#L66">66</a>             Err(_) =&gt; return Some(t as f64 / JOUR_MS as f64),</span>
+<span id="L67" class="line"><a href="#L67">67</a>         }</span>
+<span id="L68" class="line"><a href="#L68">68</a>     }</span>
+<span id="L69" class="line"><a href="#L69">69</a>     None</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> /// B. L&#x27;actif seul renouvelle et copie le nouveau jeton au secours, qui le reçoit `delai_ms` plus</span>
+<span id="L73" class="line"><a href="#L73">73</a> /// tard. Une bascule tombe à un instant tiré au hasard : le secours renouvelle avec sa copie.</span>
+<span id="L74" class="line"><a href="#L74">74</a> /// Rend vrai si le secours réussit.</span>
+<span id="L75" class="line"><a href="#L75">75</a> pub fn un_renouveleur(a: &amp;mut Alea, delai_ms: u64, hors_ligne: &amp;[(u64, u64)]) -&gt; bool {</span>
+<span id="L76" class="line"><a href="#L76">76</a>     let mut f = Fournisseur::new();</span>
+<span id="L77" class="line"><a href="#L77">77</a>     let mut actif = 1u64;</span>
+<span id="L78" class="line"><a href="#L78">78</a>     // (instant d&#x27;arrivée chez le secours, jeton)</span>
+<span id="L79" class="line"><a href="#L79">79</a>     let mut copies: Vec&lt;(u64, u64)&gt; = vec![(0, 1)];</span>
+<span id="L80" class="line"><a href="#L80">80</a>     let bascule = a.sous((30 * JOUR_MS) as usize) as u64;</span>
+<span id="L81" class="line"><a href="#L81">81</a>     let mut t = PERIODE_MS;</span>
+<span id="L82" class="line"><a href="#L82">82</a>     while t &lt; bascule {</span>
+<span id="L83" class="line"><a href="#L83">83</a>         actif = f.renouveler(actif).expect(&quot;l&#x27;actif seul renouvelle&quot;);</span>
+<span id="L84" class="line"><a href="#L84">84</a>         // La copie part aussitôt ; un secours hors ligne la reçoit à son retour (le journal).</span>
+<span id="L85" class="line"><a href="#L85">85</a>         let mut arrivee = t + delai_ms;</span>
+<span id="L86" class="line"><a href="#L86">86</a>         for &amp;(debut, fin) in hors_ligne {</span>
+<span id="L87" class="line"><a href="#L87">87</a>             if arrivee &gt;= debut &amp;&amp; arrivee &lt; fin {</span>
+<span id="L88" class="line"><a href="#L88">88</a>                 arrivee = fin;</span>
+<span id="L89" class="line"><a href="#L89">89</a>             }</span>
+<span id="L90" class="line"><a href="#L90">90</a>         }</span>
+<span id="L91" class="line"><a href="#L91">91</a>         copies.push((arrivee, actif));</span>
+<span id="L92" class="line"><a href="#L92">92</a>         t += PERIODE_MS;</span>
+<span id="L93" class="line"><a href="#L93">93</a>     }</span>
+<span id="L94" class="line"><a href="#L94">94</a>     let copie = copies.iter().filter(|c| c.0 &lt;= bascule).max_by_key(|c| c.1).map_or(1, |c| c.1);</span>
+<span id="L95" class="line"><a href="#L95">95</a>     f.renouveler(copie).is_ok()</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> /// D. Un jeton par machine : deux autorisations, deux familles, aucune copie.</span>
+<span id="L99" class="line"><a href="#L99">99</a> pub fn par_machine(a: &amp;mut Alea) -&gt; bool {</span>
+<span id="L100" class="line"><a href="#L100">100</a>     let (mut f1, mut f2) = (Fournisseur::new(), Fournisseur::new());</span>
+<span id="L101" class="line"><a href="#L101">101</a>     let (mut r1, mut r2) = (1, 1);</span>
+<span id="L102" class="line"><a href="#L102">102</a>     for _ in 0..240 {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         if a.sous(2) == 0 {</span>
+<span id="L104" class="line"><a href="#L104">104</a>             r1 = f1.renouveler(r1).unwrap();</span>
+<span id="L105" class="line"><a href="#L105">105</a>         } else {</span>
+<span id="L106" class="line"><a href="#L106">106</a>             r2 = f2.renouveler(r2).unwrap();</span>
+<span id="L107" class="line"><a href="#L107">107</a>         }</span>
+<span id="L108" class="line"><a href="#L108">108</a>     }</span>
+<span id="L109" class="line"><a href="#L109">109</a>     f1.renouveler(r1).is_ok() &amp;&amp; f2.renouveler(r2).is_ok()</span>
+<span id="L110" class="line"><a href="#L110">110</a> }</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> pub fn banc(echelle: u32) {</span>
+<span id="L113" class="line"><a href="#L113">113</a>     let sec = &quot;jetons&quot;;</span>
+<span id="L114" class="line"><a href="#L114">114</a>     let r = |cle: &amp;str, v: f64, u: &amp;str| resultat(sec, echelle, cle, v, u);</span>
+<span id="L115" class="line"><a href="#L115">115</a>     let mut a = Alea::new(41);</span>
+<span id="L116" class="line"><a href="#L116">116</a>     let essais = 10_000;</span>
+<span id="L117" class="line"><a href="#L117">117</a>     // A.</span>
+<span id="L118" class="line"><a href="#L118">118</a>     let jours: Vec&lt;f64&gt; = (0..1_000).filter_map(|_| deux_renouveleurs(&amp;mut a)).collect();</span>
+<span id="L119" class="line"><a href="#L119">119</a>     r(&quot;a_deux_renouveleurs_revoques&quot;, jours.len() as f64, &quot;sur 1 000&quot;);</span>
+<span id="L120" class="line"><a href="#L120">120</a>     r(&quot;a_jours_avant_revocation_max&quot;, jours.iter().copied().fold(0.0, f64::max), &quot;jours&quot;);</span>
+<span id="L121" class="line"><a href="#L121">121</a>     // B, réseau local : la copie arrive en 5 ms.</span>
+<span id="L122" class="line"><a href="#L122">122</a>     let ok = (0..essais).filter(|_| un_renouveleur(&amp;mut a, 5, &amp;[])).count();</span>
+<span id="L123" class="line"><a href="#L123">123</a>     r(&quot;b_local_echecs&quot;, (essais - ok) as f64, &quot;sur 10 000 bascules&quot;);</span>
+<span id="L124" class="line"><a href="#L124">124</a>     // B, secours distant : 200 ms de lien, et hors ligne 1 h par jour (une coupure de la box).</span>
+<span id="L125" class="line"><a href="#L125">125</a>     let hors_ligne: Vec&lt;(u64, u64)&gt; = (0..30).map(|j| (j * JOUR_MS + 3 * 3_600_000, j * JOUR_MS + 4 * 3_600_000)).collect();</span>
+<span id="L126" class="line"><a href="#L126">126</a>     let ok = (0..essais).filter(|_| un_renouveleur(&amp;mut a, 200, &amp;hors_ligne)).count();</span>
+<span id="L127" class="line"><a href="#L127">127</a>     r(&quot;c_distant_hors_ligne_1h_jour_echecs&quot;, (essais - ok) as f64, &quot;sur 10 000 bascules&quot;);</span>
+<span id="L128" class="line"><a href="#L128">128</a>     // La part théorique : un renouvellement sur 8 par jour tombe dans l&#x27;heure hors ligne.</span>
+<span id="L129" class="line"><a href="#L129">129</a>     // D.</span>
+<span id="L130" class="line"><a href="#L130">130</a>     let ok = (0..1_000).filter(|_| par_machine(&amp;mut a)).count();</span>
+<span id="L131" class="line"><a href="#L131">131</a>     r(&quot;d_par_machine_echecs&quot;, (1_000 - ok) as f64, &quot;sur 1 000&quot;);</span>
+<span id="L132" class="line"><a href="#L132">132</a>     // Le coût de sceller un jeton pour le secours (2 Kio, ChaCha20-Poly1305 comme le coffre).</span>
+<span id="L133" class="line"><a href="#L133">133</a>     let cle = ChaCha20Poly1305::new(&amp;[7u8; 32].into());</span>
+<span id="L134" class="line"><a href="#L134">134</a>     let jeton = vec![0x5au8; 2_048];</span>
+<span id="L135" class="line"><a href="#L135">135</a>     let nonce = Nonce::from_slice(&amp;[1u8; 12]);</span>
+<span id="L136" class="line"><a href="#L136">136</a>     let tours = 2_001;</span>
+<span id="L137" class="line"><a href="#L137">137</a>     let d = Instant::now();</span>
+<span id="L138" class="line"><a href="#L138">138</a>     let mut scelle = Vec::new();</span>
+<span id="L139" class="line"><a href="#L139">139</a>     for _ in 0..tours {</span>
+<span id="L140" class="line"><a href="#L140">140</a>         scelle = cle.encrypt(nonce, jeton.as_slice()).expect(&quot;scellement&quot;);</span>
+<span id="L141" class="line"><a href="#L141">141</a>     }</span>
+<span id="L142" class="line"><a href="#L142">142</a>     r(&quot;sceller_2kio&quot;, d.elapsed().as_secs_f64() * 1e6 / tours as f64, &quot;µs&quot;);</span>
+<span id="L143" class="line"><a href="#L143">143</a>     let d = Instant::now();</span>
+<span id="L144" class="line"><a href="#L144">144</a>     for _ in 0..tours {</span>
+<span id="L145" class="line"><a href="#L145">145</a>         assert_eq!(cle.decrypt(nonce, scelle.as_slice()).expect(&quot;ouverture&quot;).len(), 2_048);</span>
+<span id="L146" class="line"><a href="#L146">146</a>     }</span>
+<span id="L147" class="line"><a href="#L147">147</a>     r(&quot;ouvrir_2kio&quot;, d.elapsed().as_secs_f64() * 1e6 / tours as f64, &quot;µs&quot;);</span>
+<span id="L148" class="line"><a href="#L148">148</a>     r(&quot;octets_scelles_2kio&quot;, scelle.len() as f64, &quot;o&quot;);</span>
+<span id="L149" class="line"><a href="#L149">149</a> }</span>
+<span id="L150" class="line"><a href="#L150">150</a> </span>
+<span id="L151" class="line"><a href="#L151">151</a> #[cfg(test)]</span>
+<span id="L152" class="line"><a href="#L152">152</a> mod tests {</span>
+<span id="L153" class="line"><a href="#L153">153</a>     use super::*;</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a>     #[test]</span>
+<span id="L156" class="line"><a href="#L156">156</a>     fn le_fournisseur_revoque_quand_un_vieux_jeton_revient() {</span>
+<span id="L157" class="line"><a href="#L157">157</a>         let mut f = Fournisseur::new();</span>
+<span id="L158" class="line"><a href="#L158">158</a>         let n = f.renouveler(1).unwrap();</span>
+<span id="L159" class="line"><a href="#L159">159</a>         assert_eq!(f.renouveler(1), Err(Refus::Revoque), &quot;le jeton 1 revient : révocation&quot;);</span>
+<span id="L160" class="line"><a href="#L160">160</a>         assert_eq!(f.renouveler(n), Err(Refus::Revoque), &quot;même le bon jeton ne passe plus&quot;);</span>
+<span id="L161" class="line"><a href="#L161">161</a>     }</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a>     #[test]</span>
+<span id="L164" class="line"><a href="#L164">164</a>     fn deux_renouveleurs_se_font_toujours_revoquer() {</span>
+<span id="L165" class="line"><a href="#L165">165</a>         let mut a = Alea::new(1);</span>
+<span id="L166" class="line"><a href="#L166">166</a>         for _ in 0..50 {</span>
+<span id="L167" class="line"><a href="#L167">167</a>             let j = deux_renouveleurs(&amp;mut a).expect(&quot;révoqués&quot;);</span>
+<span id="L168" class="line"><a href="#L168">168</a>             assert!(j &lt;= 0.25 + 1e-9, &quot;au plus tard au second renouvellement, 6 h ({j} j)&quot;);</span>
+<span id="L169" class="line"><a href="#L169">169</a>         }</span>
+<span id="L170" class="line"><a href="#L170">170</a>     }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a>     #[test]</span>
+<span id="L173" class="line"><a href="#L173">173</a>     fn un_seul_renouveleur_tient_si_la_copie_arrive() {</span>
+<span id="L174" class="line"><a href="#L174">174</a>         let mut a = Alea::new(2);</span>
+<span id="L175" class="line"><a href="#L175">175</a>         assert!((0..2_000).all(|_| un_renouveleur(&amp;mut a, 0, &amp;[])));</span>
+<span id="L176" class="line"><a href="#L176">176</a>         // Un secours hors ligne tout le mois n&#x27;a que le premier jeton : il échoue.</span>
+<span id="L177" class="line"><a href="#L177">177</a>         let mut b = Alea::new(3);</span>
+<span id="L178" class="line"><a href="#L178">178</a>         let echecs = (0..2_000).filter(|_| !un_renouveleur(&amp;mut b, 0, &amp;[(0, 31 * JOUR_MS)])).count();</span>
+<span id="L179" class="line"><a href="#L179">179</a>         assert!(echecs &gt; 1_900);</span>
+<span id="L180" class="line"><a href="#L180">180</a>     }</span>
+<span id="L181" class="line"><a href="#L181">181</a> }</span></pre></body></html>

@@ -1,0 +1,232 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/storage-bench/src/journal.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="journal.rs">Code brut</a></p><h1>tools/storage-bench/src/journal.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>a8f575ad792c64fcc19d881b0c8123d8e971c25dad7cbfdaca3448074c9974ab</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Export immuable et reprise après restauration : le contenu ne vient jamais</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! des tables métier au moment d&#x27;un réessai. Le journal et l&#x27;outbox sont écrits</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! dans la transaction de la donnée ; l&#x27;outbox peut être vidée à publication.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use serde_json::{Value as Json, json};</span>
+<span id="L6" class="line"><a href="#L6">6</a> use turso::{Connection, Value};</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use crate::schema::{OP_ENERGY_HOUR, OP_SAMPLE};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use crate::util::{R, block_on, exec, int, one, rows};</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> pub const REPLAY_WINDOW_MS: i64 = 7 * 86_400_000;</span>
+<span id="L12" class="line"><a href="#L12">12</a> pub const MAX_BATCH: i64 = 5_000;</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> fn value(v: &amp;Value) -&gt; Json {</span>
+<span id="L15" class="line"><a href="#L15">15</a>     match v {</span>
+<span id="L16" class="line"><a href="#L16">16</a>         Value::Integer(n) =&gt; json!(n),</span>
+<span id="L17" class="line"><a href="#L17">17</a>         Value::Real(n) =&gt; json!(n),</span>
+<span id="L18" class="line"><a href="#L18">18</a>         Value::Text(s) =&gt; json!(s),</span>
+<span id="L19" class="line"><a href="#L19">19</a>         _ =&gt; Json::Null,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     }</span>
+<span id="L21" class="line"><a href="#L21">21</a> }</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> /// À appeler après l&#x27;écriture métier, dans la même transaction du rédacteur.</span>
+<span id="L24" class="line"><a href="#L24">24</a> /// Le contrôle de `seq` empêche de capturer une version ultérieure par erreur.</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub fn append(c: &amp;Connection, seq: i64, kind: i64, reference: i64) -&gt; R&lt;()&gt; {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     let payload = match kind {</span>
+<span id="L27" class="line"><a href="#L27">27</a>         OP_SAMPLE =&gt; {</span>
+<span id="L28" class="line"><a href="#L28">28</a>             let data = rows(c,</span>
+<span id="L29" class="line"><a href="#L29">29</a>                 &quot;SELECT c.point, s.ts, s.kind, s.num, s.txt FROM samples s JOIN catalog c ON c.id = s.point_id WHERE s.id = ?1 AND s.seq = ?2&quot;,</span>
+<span id="L30" class="line"><a href="#L30">30</a>                 (reference, seq))?;</span>
+<span id="L31" class="line"><a href="#L31">31</a>             let r = data.first().ok_or(&quot;journal : relevé ou séquence absent&quot;)?;</span>
+<span id="L32" class="line"><a href="#L32">32</a>             json!({&quot;type&quot;: &quot;sample&quot;, &quot;seq&quot;: seq, &quot;point&quot;: value(&amp;r[0]), &quot;ts&quot;: int(&amp;r[1]),</span>
+<span id="L33" class="line"><a href="#L33">33</a>                    &quot;kind&quot;: value(&amp;r[2]), &quot;num&quot;: value(&amp;r[3]), &quot;txt&quot;: value(&amp;r[4])})</span>
+<span id="L34" class="line"><a href="#L34">34</a>         }</span>
+<span id="L35" class="line"><a href="#L35">35</a>         OP_ENERGY_HOUR =&gt; {</span>
+<span id="L36" class="line"><a href="#L36">36</a>             let data = rows(c,</span>
+<span id="L37" class="line"><a href="#L37">37</a>                 &quot;SELECT m.meter, e.hour, e.kwh, e.cost FROM energy_hour e JOIN meter_state m ON m.id = e.meter_id WHERE e.id = ?1 AND e.seq = ?2&quot;,</span>
+<span id="L38" class="line"><a href="#L38">38</a>                 (reference, seq))?;</span>
+<span id="L39" class="line"><a href="#L39">39</a>             let r = data.first().ok_or(&quot;journal : heure ou séquence absente&quot;)?;</span>
+<span id="L40" class="line"><a href="#L40">40</a>             json!({&quot;type&quot;: &quot;energy_hour&quot;, &quot;seq&quot;: seq, &quot;meter&quot;: value(&amp;r[0]), &quot;hour&quot;: int(&amp;r[1]),</span>
+<span id="L41" class="line"><a href="#L41">41</a>                    &quot;kwh&quot;: value(&amp;r[2]), &quot;cost&quot;: value(&amp;r[3])})</span>
+<span id="L42" class="line"><a href="#L42">42</a>         }</span>
+<span id="L43" class="line"><a href="#L43">43</a>         _ =&gt; return Err(&quot;journal : type d&#x27;opération inconnu&quot;.into()),</span>
+<span id="L44" class="line"><a href="#L44">44</a>     };</span>
+<span id="L45" class="line"><a href="#L45">45</a>     let encoded = serde_json::to_string(&amp;payload)?;</span>
+<span id="L46" class="line"><a href="#L46">46</a>     block_on(c.execute(&quot;INSERT INTO outbox (seq, kind, ref) VALUES (?1, ?2, ?3)&quot;, (seq, kind, reference)))?;</span>
+<span id="L47" class="line"><a href="#L47">47</a>     block_on(c.execute(&quot;INSERT INTO export_journal (seq, payload) VALUES (?1, ?2)&quot;, (seq, encoded)))?;</span>
+<span id="L48" class="line"><a href="#L48">48</a>     Ok(())</span>
+<span id="L49" class="line"><a href="#L49">49</a> }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> /// Les octets NDJSON sont copiés tels qu&#x27;enregistrés, dans l&#x27;ordre des séquences.</span>
+<span id="L52" class="line"><a href="#L52">52</a> /// Une plage tronquée ou sortie de la fenêtre de reprise est une erreur explicite.</span>
+<span id="L53" class="line"><a href="#L53">53</a> pub fn body(c: &amp;Connection, after: i64, count: i64) -&gt; R&lt;Vec&lt;u8&gt;&gt; {</span>
+<span id="L54" class="line"><a href="#L54">54</a>     if after &lt; 0 || !(1..=MAX_BATCH).contains(&amp;count) {</span>
+<span id="L55" class="line"><a href="#L55">55</a>         return Err(&quot;journal : plage invalide&quot;.into());</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a>     let floor = one(c, &quot;SELECT replay_floor FROM archive_ack&quot;, ())?;</span>
+<span id="L58" class="line"><a href="#L58">58</a>     if after &lt; floor {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         return Err(format!(&quot;reprise expirée : archive à {after}, journal disponible après {floor}&quot;).into());</span>
+<span id="L60" class="line"><a href="#L60">60</a>     }</span>
+<span id="L61" class="line"><a href="#L61">61</a>     let end = after.checked_add(count).ok_or(&quot;journal : dépassement de séquence&quot;)?;</span>
+<span id="L62" class="line"><a href="#L62">62</a>     let data = rows(c, &quot;SELECT seq, payload FROM export_journal WHERE seq &gt; ?1 AND seq &lt;= ?2 ORDER BY seq&quot;, (after, end))?;</span>
+<span id="L63" class="line"><a href="#L63">63</a>     if data.len() != count as usize || data.iter().enumerate().any(|(k, r)| int(&amp;r[0]) != after + k as i64 + 1) {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         return Err(&quot;journal : plage non contiguë&quot;.into());</span>
+<span id="L65" class="line"><a href="#L65">65</a>     }</span>
+<span id="L66" class="line"><a href="#L66">66</a>     let mut body = Vec::new();</span>
+<span id="L67" class="line"><a href="#L67">67</a>     for row in data {</span>
+<span id="L68" class="line"><a href="#L68">68</a>         let Value::Text(payload) = &amp;row[1] else { return Err(&quot;journal : contenu absent&quot;.into()) };</span>
+<span id="L69" class="line"><a href="#L69">69</a>         body.extend_from_slice(payload.as_bytes());</span>
+<span id="L70" class="line"><a href="#L70">70</a>         body.push(b&#x27;\n&#x27;);</span>
+<span id="L71" class="line"><a href="#L71">71</a>     }</span>
+<span id="L72" class="line"><a href="#L72">72</a>     Ok(body)</span>
+<span id="L73" class="line"><a href="#L73">73</a> }</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a> fn transaction&lt;T&gt;(c: &amp;Connection, write: impl FnOnce() -&gt; R&lt;T&gt;) -&gt; R&lt;T&gt; {</span>
+<span id="L76" class="line"><a href="#L76">76</a>     exec(c, &quot;BEGIN IMMEDIATE&quot;)?;</span>
+<span id="L77" class="line"><a href="#L77">77</a>     match write() {</span>
+<span id="L78" class="line"><a href="#L78">78</a>         Ok(result) =&gt; { exec(c, &quot;COMMIT&quot;)?; Ok(result) }</span>
+<span id="L79" class="line"><a href="#L79">79</a>         Err(error) =&gt; { let _ = exec(c, &quot;ROLLBACK&quot;); Err(error) }</span>
+<span id="L80" class="line"><a href="#L80">80</a>     }</span>
+<span id="L81" class="line"><a href="#L81">81</a> }</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> /// Acquittement reçu durablement / publié. Une nouvelle génération peut reculer</span>
+<span id="L84" class="line"><a href="#L84">84</a> /// jusqu&#x27;au plancher de reprise. Les opérations à republier repartent pour une</span>
+<span id="L85" class="line"><a href="#L85">85</a> /// fenêtre entière, même si leur première publication datait d&#x27;avant restauration.</span>
+<span id="L86" class="line"><a href="#L86">86</a> pub fn acknowledge(c: &amp;Connection, generation: i64, durable: i64, published: i64, at: i64) -&gt; R&lt;()&gt; {</span>
+<span id="L87" class="line"><a href="#L87">87</a>     transaction(c, || {</span>
+<span id="L88" class="line"><a href="#L88">88</a>         let ack = rows(c, &quot;SELECT durable_upto, published_upto, generation, replay_floor FROM archive_ack&quot;, ())?;</span>
+<span id="L89" class="line"><a href="#L89">89</a>         let ack = &amp;ack[0];</span>
+<span id="L90" class="line"><a href="#L90">90</a>         let next = one(c, &quot;SELECT next_seq FROM meta&quot;, ())?;</span>
+<span id="L91" class="line"><a href="#L91">91</a>         if at &lt; 0 || published &lt; 0 || published &gt; durable || durable &gt;= next || durable &lt; int(&amp;ack[3]) {</span>
+<span id="L92" class="line"><a href="#L92">92</a>             return Err(&quot;accusé invalide ou sauvegarde hors de la fenêtre de reprise&quot;.into());</span>
+<span id="L93" class="line"><a href="#L93">93</a>         }</span>
+<span id="L94" class="line"><a href="#L94">94</a>         if generation == int(&amp;ack[2]) &amp;&amp; (durable &lt; int(&amp;ack[0]) || published &lt; int(&amp;ack[1])) {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             return Err(&quot;accusé rétrograde dans la même génération&quot;.into());</span>
+<span id="L96" class="line"><a href="#L96">96</a>         }</span>
+<span id="L97" class="line"><a href="#L97">97</a>         if generation != int(&amp;ack[2]) {</span>
+<span id="L98" class="line"><a href="#L98">98</a>             block_on(c.execute(&quot;UPDATE export_journal SET published_at = NULL WHERE seq &gt; ?1&quot;, (published,)))?;</span>
+<span id="L99" class="line"><a href="#L99">99</a>         }</span>
+<span id="L100" class="line"><a href="#L100">100</a>         let from = if generation == int(&amp;ack[2]) { int(&amp;ack[1]) } else { 0 };</span>
+<span id="L101" class="line"><a href="#L101">101</a>         block_on(c.execute(&quot;UPDATE export_journal SET published_at = ?1 WHERE seq &gt; ?2 AND seq &lt;= ?3 AND published_at IS NULL&quot;, (at, from, published)))?;</span>
+<span id="L102" class="line"><a href="#L102">102</a>         block_on(c.execute(&quot;DELETE FROM outbox WHERE seq &lt;= ?1&quot;, (published,)))?;</span>
+<span id="L103" class="line"><a href="#L103">103</a>         block_on(c.execute(&quot;UPDATE archive_ack SET generation = ?1, durable_upto = ?2, published_upto = ?3, at = ?4&quot;, (generation, durable, published, at)))?;</span>
+<span id="L104" class="line"><a href="#L104">104</a>         Ok(())</span>
+<span id="L105" class="line"><a href="#L105">105</a>     })</span>
+<span id="L106" class="line"><a href="#L106">106</a> }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a> /// Ne retire qu&#x27;un préfixe contigu publié depuis au moins sept jours. Un recul</span>
+<span id="L109" class="line"><a href="#L109">109</a> /// d&#x27;horloge ou une publication partielle laisse le préfixe protégé en place.</span>
+<span id="L110" class="line"><a href="#L110">110</a> /// Le plancher persistant permet de refuser une restauration trop ancienne.</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub fn prune(c: &amp;Connection, now: i64, limit: i64) -&gt; R&lt;u64&gt; {</span>
+<span id="L112" class="line"><a href="#L112">112</a>     if !(1..=10_000).contains(&amp;limit) { return Err(&quot;journal : tranche de purge invalide&quot;.into()) }</span>
+<span id="L113" class="line"><a href="#L113">113</a>     transaction(c, || {</span>
+<span id="L114" class="line"><a href="#L114">114</a>         let ack = rows(c, &quot;SELECT published_upto, replay_floor FROM archive_ack&quot;, ())?;</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let (published, floor) = (int(&amp;ack[0][0]), int(&amp;ack[0][1]));</span>
+<span id="L116" class="line"><a href="#L116">116</a>         let data = rows(c, &quot;SELECT seq, published_at FROM export_journal WHERE seq &gt; ?1 ORDER BY seq LIMIT ?2&quot;, (floor, limit))?;</span>
+<span id="L117" class="line"><a href="#L117">117</a>         let mut end = floor;</span>
+<span id="L118" class="line"><a href="#L118">118</a>         for row in data {</span>
+<span id="L119" class="line"><a href="#L119">119</a>             let seq = int(&amp;row[0]);</span>
+<span id="L120" class="line"><a href="#L120">120</a>             if seq != end + 1 { return Err(&quot;journal : trou avant purge&quot;.into()) }</span>
+<span id="L121" class="line"><a href="#L121">121</a>             let Value::Integer(at) = row[1] else { break };</span>
+<span id="L122" class="line"><a href="#L122">122</a>             if seq &gt; published || at &gt; now.saturating_sub(REPLAY_WINDOW_MS) { break }</span>
+<span id="L123" class="line"><a href="#L123">123</a>             end = seq;</span>
+<span id="L124" class="line"><a href="#L124">124</a>         }</span>
+<span id="L125" class="line"><a href="#L125">125</a>         if end == floor { return Ok(0) }</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let deleted = block_on(c.execute(&quot;DELETE FROM export_journal WHERE seq &gt; ?1 AND seq &lt;= ?2&quot;, (floor, end)))?;</span>
+<span id="L127" class="line"><a href="#L127">127</a>         block_on(c.execute(&quot;UPDATE archive_ack SET replay_floor = ?1&quot;, (end,)))?;</span>
+<span id="L128" class="line"><a href="#L128">128</a>         Ok(deleted)</span>
+<span id="L129" class="line"><a href="#L129">129</a>     })</span>
+<span id="L130" class="line"><a href="#L130">130</a> }</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> fn fixture(dir: &amp;str, name: &amp;str) -&gt; R&lt;(turso::Database, Connection, String)&gt; {</span>
+<span id="L133" class="line"><a href="#L133">133</a>     let path = format!(&quot;{dir}/{name}.db&quot;);</span>
+<span id="L134" class="line"><a href="#L134">134</a>     crate::util::remove_db(&amp;path);</span>
+<span id="L135" class="line"><a href="#L135">135</a>     let (db, c) = crate::util::open(&amp;path)?;</span>
+<span id="L136" class="line"><a href="#L136">136</a>     exec(&amp;c, crate::schema::TARGET)?;</span>
+<span id="L137" class="line"><a href="#L137">137</a>     exec(&amp;c, &quot;INSERT INTO catalog (id, point, family) VALUES (1, &#x27;fixture:state/value&#x27;, &#x27;states&#x27;); INSERT INTO meter_state (id, meter) VALUES (0, &#x27;meter-test&#x27;)&quot;)?;</span>
+<span id="L138" class="line"><a href="#L138">138</a>     Ok((db, c, path))</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> fn write_hour(c: &amp;Connection, seq: i64, cost: Option&lt;f64&gt;) -&gt; R&lt;()&gt; {</span>
+<span id="L142" class="line"><a href="#L142">142</a>     transaction(c, || {</span>
+<span id="L143" class="line"><a href="#L143">143</a>         block_on(c.execute(crate::schema::ENERGY_UPSERT, (0i64, 0i64, 1.0, cost, seq)))?;</span>
+<span id="L144" class="line"><a href="#L144">144</a>         append(c, seq, OP_ENERGY_HOUR, 0)?;</span>
+<span id="L145" class="line"><a href="#L145">145</a>         block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq + 1,)))?;</span>
+<span id="L146" class="line"><a href="#L146">146</a>         Ok(())</span>
+<span id="L147" class="line"><a href="#L147">147</a>     })</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> pub fn proof_retry(dir: &amp;str) -&gt; R&lt;Json&gt; {</span>
+<span id="L151" class="line"><a href="#L151">151</a>     let (db, c, path) = fixture(dir, &quot;journal-retry&quot;)?;</span>
+<span id="L152" class="line"><a href="#L152">152</a>     write_hour(&amp;c, 1, None)?;</span>
+<span id="L153" class="line"><a href="#L153">153</a>     let original = body(&amp;c, 0, 1)?;</span>
+<span id="L154" class="line"><a href="#L154">154</a>     write_hour(&amp;c, 2, Some(0.2))?;</span>
+<span id="L155" class="line"><a href="#L155">155</a>     drop(c);</span>
+<span id="L156" class="line"><a href="#L156">156</a>     drop(db);</span>
+<span id="L157" class="line"><a href="#L157">157</a>     let (_db, c) = crate::util::open(&amp;path)?;</span>
+<span id="L158" class="line"><a href="#L158">158</a>     let retry = body(&amp;c, 0, 1)?;</span>
+<span id="L159" class="line"><a href="#L159">159</a>     let operation: Json = serde_json::from_slice(&amp;original)?;</span>
+<span id="L160" class="line"><a href="#L160">160</a>     let all = body(&amp;c, 0, 2)?;</span>
+<span id="L161" class="line"><a href="#L161">161</a>     let operations: Vec&lt;Json&gt; = all.split(|b| *b == b&#x27;\n&#x27;).filter(|s| !s.is_empty())</span>
+<span id="L162" class="line"><a href="#L162">162</a>         .map(serde_json::from_slice).collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L163" class="line"><a href="#L163">163</a>     let current = rows(&amp;c, &quot;SELECT kwh FROM energy_hour&quot;, ())?;</span>
+<span id="L164" class="line"><a href="#L164">164</a>     let pass = original == retry &amp;&amp; operation[&quot;kwh&quot;] == 1.0 &amp;&amp; operation[&quot;cost&quot;].is_null()</span>
+<span id="L165" class="line"><a href="#L165">165</a>         &amp;&amp; operations.len() == 2 &amp;&amp; operations[0][&quot;seq&quot;] == 1 &amp;&amp; operations[1][&quot;seq&quot;] == 2</span>
+<span id="L166" class="line"><a href="#L166">166</a>         &amp;&amp; operations[1][&quot;kwh&quot;] == 2.0 &amp;&amp; crate::util::real(&amp;current[0][0]) == 2.0;</span>
+<span id="L167" class="line"><a href="#L167">167</a>     Ok(json!({&quot;pass&quot;: pass, &quot;retry_bytes_identical_after_update_and_reopen&quot;: original == retry,</span>
+<span id="L168" class="line"><a href="#L168">168</a>               &quot;first_kwh&quot;: operation[&quot;kwh&quot;], &quot;latest_kwh&quot;: operations[1][&quot;kwh&quot;], &quot;unknown_cost_kept_null&quot;: operation[&quot;cost&quot;].is_null()}))</span>
+<span id="L169" class="line"><a href="#L169">169</a> }</span>
+<span id="L170" class="line"><a href="#L170">170</a> </span>
+<span id="L171" class="line"><a href="#L171">171</a> pub fn proof_restore(dir: &amp;str) -&gt; R&lt;Json&gt; {</span>
+<span id="L172" class="line"><a href="#L172">172</a>     let (db, c, path) = fixture(dir, &quot;journal-restore&quot;)?;</span>
+<span id="L173" class="line"><a href="#L173">173</a>     write_hour(&amp;c, 1, None)?;</span>
+<span id="L174" class="line"><a href="#L174">174</a>     write_hour(&amp;c, 2, Some(0.2))?;</span>
+<span id="L175" class="line"><a href="#L175">175</a>     transaction(&amp;c, || {</span>
+<span id="L176" class="line"><a href="#L176">176</a>         block_on(c.execute(crate::schema::SAMPLE_INSERT, (1i64, 0i64, 3i64, 3.0)))?;</span>
+<span id="L177" class="line"><a href="#L177">177</a>         append(&amp;c, 3, OP_SAMPLE, crate::schema::key(1, 0))?;</span>
+<span id="L178" class="line"><a href="#L178">178</a>         exec(&amp;c, &quot;UPDATE meta SET next_seq = 4&quot;)</span>
+<span id="L179" class="line"><a href="#L179">179</a>     })?;</span>
+<span id="L180" class="line"><a href="#L180">180</a>     let expected = body(&amp;c, 0, 3)?;</span>
+<span id="L181" class="line"><a href="#L181">181</a>     let published_at = 10 * 86_400_000;</span>
+<span id="L182" class="line"><a href="#L182">182</a>     acknowledge(&amp;c, 1, 3, 3, published_at)?;</span>
+<span id="L183" class="line"><a href="#L183">183</a>     let pending = one(&amp;c, &quot;SELECT count(*) FROM outbox&quot;, ())?;</span>
+<span id="L184" class="line"><a href="#L184">184</a>     // L&#x27;import est ancien en temps métier mais nouveau dans le journal : les</span>
+<span id="L185" class="line"><a href="#L185">185</a>     // tables peuvent être purgées immédiatement après publication.</span>
+<span id="L186" class="line"><a href="#L186">186</a>     exec(&amp;c, &quot;DELETE FROM samples; DELETE FROM energy_hour&quot;)?;</span>
+<span id="L187" class="line"><a href="#L187">187</a>     let before_restore = prune(&amp;c, published_at + 6 * 86_400_000, 10_000)?;</span>
+<span id="L188" class="line"><a href="#L188">188</a>     drop(c);</span>
+<span id="L189" class="line"><a href="#L189">189</a>     drop(db);</span>
+<span id="L190" class="line"><a href="#L190">190</a>     let (_db, c) = crate::util::open(&amp;path)?;</span>
+<span id="L191" class="line"><a href="#L191">191</a>     let restored_at = published_at + 6 * 86_400_000;</span>
+<span id="L192" class="line"><a href="#L192">192</a>     acknowledge(&amp;c, 2, 0, 0, restored_at)?;</span>
+<span id="L193" class="line"><a href="#L193">193</a>     let replay = body(&amp;c, 0, 3)?;</span>
+<span id="L194" class="line"><a href="#L194">194</a>     let operations: Vec&lt;Json&gt; = replay.split(|b| *b == b&#x27;\n&#x27;).filter(|s| !s.is_empty())</span>
+<span id="L195" class="line"><a href="#L195">195</a>         .map(serde_json::from_slice).collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L196" class="line"><a href="#L196">196</a>     acknowledge(&amp;c, 2, 3, 3, restored_at)?;</span>
+<span id="L197" class="line"><a href="#L197">197</a>     let after_original_window = prune(&amp;c, published_at + REPLAY_WINDOW_MS + 1, 10_000)?;</span>
+<span id="L198" class="line"><a href="#L198">198</a>     let after_new_window = prune(&amp;c, restored_at + REPLAY_WINDOW_MS + 1, 10_000)?;</span>
+<span id="L199" class="line"><a href="#L199">199</a>     let expired = acknowledge(&amp;c, 3, 0, 0, restored_at + REPLAY_WINDOW_MS + 1).is_err();</span>
+<span id="L200" class="line"><a href="#L200">200</a>     let floor = one(&amp;c, &quot;SELECT replay_floor FROM archive_ack&quot;, ())?;</span>
+<span id="L201" class="line"><a href="#L201">201</a>     let ordered = operations.iter().map(|o| o[&quot;seq&quot;].as_i64().unwrap_or(-1)).collect::&lt;Vec&lt;_&gt;&gt;() == [1, 2, 3];</span>
+<span id="L202" class="line"><a href="#L202">202</a>     let late_import = operations.iter().any(|o| o[&quot;type&quot;] == &quot;sample&quot; &amp;&amp; o[&quot;ts&quot;] == 0 &amp;&amp; o[&quot;num&quot;] == 3.0);</span>
+<span id="L203" class="line"><a href="#L203">203</a>     Ok(json!({&quot;pass&quot;: pending == 0 &amp;&amp; expected == replay &amp;&amp; ordered &amp;&amp; late_import</span>
+<span id="L204" class="line"><a href="#L204">204</a>                   &amp;&amp; before_restore == 0 &amp;&amp; after_original_window == 0 &amp;&amp; after_new_window == 3 &amp;&amp; floor == 3 &amp;&amp; expired,</span>
+<span id="L205" class="line"><a href="#L205">205</a>               &quot;pending_outbox_after_publish&quot;: pending, &quot;replay_bytes_identical_after_hot_purge&quot;: expected == replay,</span>
+<span id="L206" class="line"><a href="#L206">206</a>               &quot;contiguous_sequences&quot;: ordered, &quot;late_import_replayed_after_purge&quot;: late_import,</span>
+<span id="L207" class="line"><a href="#L207">207</a>               &quot;protected_before_window&quot;: before_restore == 0, &quot;window_restarted_after_generation_change&quot;: after_original_window == 0,</span>
+<span id="L208" class="line"><a href="#L208">208</a>               &quot;expired_journal_rows_removed&quot;: after_new_window, &quot;replay_floor&quot;: floor, &quot;expired_restore_refused&quot;: expired}))</span>
+<span id="L209" class="line"><a href="#L209">209</a> }</span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a> #[cfg(test)]</span>
+<span id="L212" class="line"><a href="#L212">212</a> mod tests {</span>
+<span id="L213" class="line"><a href="#L213">213</a>     use super::*;</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a>     #[test]</span>
+<span id="L216" class="line"><a href="#L216">216</a>     fn immutable_retry_survives_a_reopen() -&gt; R&lt;()&gt; {</span>
+<span id="L217" class="line"><a href="#L217">217</a>         let dir = format!(&quot;/tmp/moli-journal-retry-{}&quot;, std::process::id());</span>
+<span id="L218" class="line"><a href="#L218">218</a>         std::fs::create_dir_all(&amp;dir)?;</span>
+<span id="L219" class="line"><a href="#L219">219</a>         let result = proof_retry(&amp;dir)?;</span>
+<span id="L220" class="line"><a href="#L220">220</a>         assert_eq!(result[&quot;pass&quot;], true, &quot;{result}&quot;);</span>
+<span id="L221" class="line"><a href="#L221">221</a>         Ok(())</span>
+<span id="L222" class="line"><a href="#L222">222</a>     }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a>     #[test]</span>
+<span id="L225" class="line"><a href="#L225">225</a>     fn restoration_covers_late_imports_and_restarts_retention() -&gt; R&lt;()&gt; {</span>
+<span id="L226" class="line"><a href="#L226">226</a>         let dir = format!(&quot;/tmp/moli-journal-restore-{}&quot;, std::process::id());</span>
+<span id="L227" class="line"><a href="#L227">227</a>         std::fs::create_dir_all(&amp;dir)?;</span>
+<span id="L228" class="line"><a href="#L228">228</a>         let result = proof_restore(&amp;dir)?;</span>
+<span id="L229" class="line"><a href="#L229">229</a>         assert_eq!(result[&quot;pass&quot;], true, &quot;{result}&quot;);</span>
+<span id="L230" class="line"><a href="#L230">230</a>         Ok(())</span>
+<span id="L231" class="line"><a href="#L231">231</a>     }</span>
+<span id="L232" class="line"><a href="#L232">232</a> }</span></pre></body></html>

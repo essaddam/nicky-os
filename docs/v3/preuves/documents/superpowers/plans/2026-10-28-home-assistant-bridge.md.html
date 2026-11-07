@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Home Assistant bridge Implementation Plan · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-28-home-assistant-bridge.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#global-constraints">Global Constraints</a><a class="h2" href="#review-focus">Review Focus</a><a class="h3" href="#task-1-autorité-native-dans-le-hub">Task 1: Autorité native dans le Hub</a><a class="h3" href="#task-2-dernière-frontière-démission-overkiz">Task 2: Dernière frontière d’émission Overkiz</a><a class="h3" href="#task-3-registre-durable-de-migration">Task 3: Registre durable de migration</a><a class="h3" href="#task-4-protocole-et-pilote-mqtt">Task 4: Protocole et pilote MQTT</a><a class="h3" href="#task-5-compagnon-ha">Task 5: Compagnon HA</a><a class="h3" href="#task-6-intégration-et-preuves">Task 6: Intégration et preuves</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="home-assistant-bridge-implementation-plan">Home Assistant bridge Implementation Plan</h1>
+<blockquote>
+<p><strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.</p>
+</blockquote>
+<p><strong>Goal:</strong> Préparer les briques de migration progressive et qualifier le premier chemin HA→MQTT→Hub→Overkiz sur transports simulés.</p>
+<p><strong>Architecture:</strong> Un compagnon HA et un pilote Rust échangent sur MQTT. Un registre durable détient les correspondances et phases ; le Hub applique la génération d’autorité et Overkiz la recontrôle jusqu’à l’émission.</p>
+<p><strong>Tech Stack:</strong> Rust1.99.1, Tokio, rumqttc0.25, StateFile, Python du compagnon HA, tests synthétiques locaux.</p>
+<p><strong>Spec:</strong> <code>docs/proposition/pont-home-assistant-moli-v1.md</code>.</p>
+<h2 id="global-constraints">Global Constraints</h2>
+<ul>
+<li>Aucun ordre physique ni modification de HA pendant le développement.</li>
+<li>Pas de secret dans un fichier ou une sortie ; identités fictives dans les tests.</li>
+<li>Messages visibles traduits FR/EN ; origines déterminées par le serveur.</li>
+<li>Échéance absolue, pas de rejeu, entrées et files bornées.</li>
+<li>Préserver l’arbre partagé et les changements préexistants ; aucun staging global.</li>
+</ul>
+<h2 id="review-focus">Review Focus</h2>
+<ul>
+<li>Ancienne commande réactivée après plusieurs changements de propriétaire.</li>
+<li>Révocation pendant OAuth, connexion ou TLS, avant la remise HTTP.</li>
+<li>Erreur de stockage après renommage et redémarrage sur opération incertaine.</li>
+<li>Message retained, dupliqué ou émis avant la session actuelle du destinataire.</li>
+<li>Commande HA assimilée à tort à une action humaine Moli ou feedback RTS inventé.</li>
+</ul>
+<h3 id="task-1-autorité-native-dans-le-hub">Task 1: Autorité native dans le Hub</h3>
+<p>Files: <code>moli-runtime/src/{write_authority,hub,lib}.rs</code>.</p>
+<ul>
+<li>[x] Capturer et composer un permis de génération dans tous les chemins de commande et d’approbation.</li>
+<li>[x] Tester révocation, clôture d’urgence, non-résurrection, composition avec la garde et absence de cycle de rétention.</li>
+</ul>
+<h3 id="task-2-dernière-frontière-démission-overkiz">Task 2: Dernière frontière d’émission Overkiz</h3>
+<p>Files: <code>moli-net/src/lib.rs</code>, <code>moli-overkiz/src/{api,lib,fake,tests}.rs</code>.</p>
+<ul>
+<li>[x] Transmettre SendPermit jusqu’au dernier handoff HTTP, sans retry d’action.</li>
+<li>[x] Tester abandon et révocation pendant connexion/OAuth, délai absolu et réponse après émission.</li>
+</ul>
+<h3 id="task-3-registre-durable-de-migration">Task 3: Registre durable de migration</h3>
+<p>Files: nouvelle crate <code>moli-migration</code>.</p>
+<ul>
+<li>[x] Implémenter phases, empreintes de plan, révisions attendues et preuves exactes.</li>
+<li>[x] Fermer les écritures avant toute décision incertaine et au redémarrage ; réconcilier avec défi neuf.</li>
+<li>[x] Tester retour inverse, bornes, erreurs pré/postcommit et provenance inactive des automatismes.</li>
+</ul>
+<h3 id="task-4-protocole-et-pilote-mqtt">Task 4: Protocole et pilote MQTT</h3>
+<p>Files: nouvelle crate <code>moli-home-assistant</code>, paquet <code>integrations/home-assistant</code> et raccord de démarrage explicite.</p>
+<ul>
+<li>[x] Importer des canaux indépendants et exposer les volets sélectionnés.</li>
+<li>[x] Valider chaque commande, session, échéance, révision et génération avant le Hub sous Origin::Api.</li>
+<li>[x] Qualifier les refus et les échanges réels avec un broker et des effecteurs simulés.</li>
+</ul>
+<h3 id="task-5-compagnon-ha">Task 5: Compagnon HA</h3>
+<p>Files: <code>tools/home-assistant/custom_components/moli/</code> et ses tests.</p>
+<ul>
+<li>[x] Fournir configuration, inventaire MQTT, cover sans optimisme RTS et bouton favori distinct.</li>
+<li>[x] Refuser toute preuve de neutralisation qui n’est pas réellement observée par un adaptateur qualifié.</li>
+<li>[x] Tester le codec, les états inconnus, le contrôle des sessions et les commandes sans rejeu.</li>
+</ul>
+<h3 id="task-6-intégration-et-preuves">Task 6: Intégration et preuves</h3>
+<ul>
+<li>[x] Raccorder les options et sauvegardes nécessaires, avec activation explicite.</li>
+<li>[x] Exécuter fmt, Clippy strict, tests ciblés, catalogue, traductions et contrôle de fuites.</li>
+<li>[x] Publier les résultats simulés et les limites de qualification réelle, puis répondre à la délégation.</li>
+</ul>
+<p>Qualification du premier lot : voir <code>docs/proposition/analyse/v6/pont-ha-moli-tests.json</code>. Les étapes réelles de neutralisation HA et de migration du moteur d’automatismes restent hors de ce jalon ; elles ne sont pas marquées comme exécutées.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-28-home-assistant-bridge.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

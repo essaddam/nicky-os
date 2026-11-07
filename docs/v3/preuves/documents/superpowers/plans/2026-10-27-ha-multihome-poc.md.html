@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>POC actif chez soi et passif pour l’autre — Implementation Plan · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-27-ha-multihome-poc.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#global-constraints">Global Constraints</a><a class="h2" href="#review-focus">Review Focus</a><a class="h3" href="#task-1--modèle-et-contrat-ha-pur">Task 1 — Modèle et contrat HA pur</a><a class="h3" href="#task-2--transport-et-répliques-en-processus">Task 2 — Transport et répliques en processus</a><a class="h3" href="#task-3--scénario-et-service-interactif">Task 3 — Scénario et service interactif</a><a class="h3" href="#task-4--interface-commune-aux-deux-maisons">Task 4 — Interface commune aux deux maisons</a><a class="h3" href="#task-5--preuves-et-mesure">Task 5 — Preuves et mesure</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="poc-actif-chez-soi-et-passif-pour-lautre--implementation-plan">POC actif chez soi et passif pour l’autre — Implementation Plan</h1>
+<blockquote>
+<p><strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (<code>- [x]</code>) syntax for tracking.</p>
+</blockquote>
+<p><strong>Goal:</strong> Deux serveurs portent chacun deux maisons : actif pour sa maison, passif pour l’autre, avec une interface commune et une réplication optionnelle configurable.</p>
+<p><strong>Architecture:</strong> Un POC Rust autonome supervise des processus de nœuds, un transport MQTT de test et une autorité de baux par maison. Le master minimal et les pilotes physiques restent indépendants. L’interface passe par le même serveur web que le POC existant via un proxy loopback fixe ; les seules actions sont des simulations sur les enfants du banc.</p>
+<p><strong>Tech Stack:</strong> Rust 1.99.1, Tokio, rumqttc, broker POC existant, Axum, serde, SHA-256 ; HTML/JS autonome, catalogues FR/EN.</p>
+<p><strong>Spec:</strong> Demande utilisateur du 27 octobre et précisions : « maison A active pour elle, passive pour B », symétriquement pour B ; accès aux deux maisons. Décisions conservées de <code>docs/proposition/haute-disponibilite-v2.md</code> : pas de journal de réplication sur disque, sorties et horodatages de l’actif recopiés, secours distant limité au cloud sur geste humain.</p>
+<h2 id="global-constraints">Global Constraints</h2>
+<ul>
+<li>Aucun ordre physique, arrêt de HA, appairage, copie de coffre ou renouvellement de jeton.</li>
+<li>IDs de maison et de nœud stables ; rôle par maison, jamais un unique rôle global du serveur.</li>
+<li>Topologie optionnelle : aucune copie, copie locale, copie cloud, deux passifs ou secours croisés.</li>
+<li>Maximum 2 maisons, 8 nœuds, 4 détenteurs par maison ; instantanés bornés, messages par morceaux, files bornées.</li>
+<li>Activation automatique uniquement pour un secours du même site et avec témoin ; distant manuel/cloud seulement.</li>
+<li>Sans témoin, reprise uniquement après arrêt confirmé de l’ancien processus du banc ; perte de lien seule insuffisante.</li>
+<li>Données initiales : deux exports HA privés, normalisés par le vrai pont existant et anonymisés ; distinction explicite entre rejeu et transport vivant observé.</li>
+<li>Pas de secret/donnée personnelle dans les sources et preuves. Deux processus locaux ne prouvent pas deux sites réels, un VPN, un quorum distribué ou la qualification des horloges.</li>
+<li>Le serveur 1414 conserve ses commandes et son proxy WebSocket authentifié ; le nouveau service écoute seulement en loopback.</li>
+</ul>
+<h2 id="review-focus">Review Focus</h2>
+<ul>
+<li>Partition réseau : pas de double autorité d’effet, aucun ancien epoch accepté.</li>
+<li>Passif en retard ou état tronqué : pas de promotion à jour fictive ; contrôle d’intégrité avant publication atomique.</li>
+<li>Deux maisons : compteurs, baux, copies et effets indépendants, dont après arrêt d’un seul nœud.</li>
+<li>Secours distant : aucune capacité radio/LAN déduite de la promotion.</li>
+<li>Configuration et interface : doublons/IDs absents/bornes refusés, maisons toujours distinguables, erreur visible sans brouillon perdu.</li>
+</ul>
+<h3 id="task-1--modèle-et-contrat-ha-pur">Task 1 — Modèle et contrat HA pur</h3>
+<p>Files: <code>tools/ha-multihome-poc/src/{config,authority}.rs</code>.</p>
+<ul>
+<li>[x] Configurations et validation ; presets sans HA/local/cloud/deux-passifs/croisé.</li>
+<li>[x] Baux et epochs indépendants par maison, reprise après expiration/fencing et copie au rang requis.</li>
+<li>[x] Validation d’effets simulés : propriétaire, epoch, bail, portée locale/cloud, ID dédupliqué.</li>
+<li>[x] Tests de partition, absence de témoin, copie périmée et identités partagées sans confusion.</li>
+</ul>
+<h3 id="task-2--transport-et-répliques-en-processus">Task 2 — Transport et répliques en processus</h3>
+<p>Files: <code>tools/ha-multihome-poc/src/transport.rs</code> et point d’entrée worker.</p>
+<ul>
+<li>[x] Broker loopback et enfants détenus ; instantanés SHA-256 découpés, application atomique.</li>
+<li>[x] Deltas ordonnés, refus de trou/stale epoch, remise à jour par instantané au redémarrage.</li>
+<li>[x] Mesures RSS/CPU par nœud, octets logiques par copie ; arrêt/récolte même après erreur.</li>
+</ul>
+<h3 id="task-3--scénario-et-service-interactif">Task 3 — Scénario et service interactif</h3>
+<p>Files: <code>tools/ha-multihome-poc/src/{main,engine,server}.rs</code>, <code>tools/mqtt-live-probe/src/ha_seed.rs</code>.</p>
+<ul>
+<li>[x] Exporter les deux structures HA par SourceFixture + House/Hub existants, sans identité privée en sortie.</li>
+<li>[x] Faire vivre la topologie croisée ; arrêt/reprise de nœud, coupure/rétablissement, promotion contrôlée et workflows factices.</li>
+<li>[x] API bornée de simulation et état agrégé ; republier l’état du banc sur MQTT virtuel.</li>
+</ul>
+<h3 id="task-4--interface-commune-aux-deux-maisons">Task 4 — Interface commune aux deux maisons</h3>
+<p>Files: page POC HA, catalogues <code>locales/{fr,en}/ha-poc.json</code>, POC principal et proxy de passerelle.</p>
+<ul>
+<li>[x] Sélection et accès A/B ; matrice serveur × maison, état de synchronisation et paramètres optionnels.</li>
+<li>[x] Presets local/cloud/deux-passifs/croisé ; contrôles de simulation clairement identifiés.</li>
+<li>[x] Ajouter un sélecteur de maison au POC existant sans retirer les canaux secondaires ni les commandes.</li>
+</ul>
+<h3 id="task-5--preuves-et-mesure">Task 5 — Preuves et mesure</h3>
+<p>Files: script de banc et complément V6 HTML/JSON.</p>
+<ul>
+<li>[x] Tests unitaires et campagnes réelles de processus : croisé, zéro copie, deux secours, partition, ancien actif, rattrapage et refus de copie périmée.</li>
+<li>[x] Mesurer mémoire/CPU par nœud et coût d’une seconde copie à jeux de données comparables.</li>
+<li>[x] Vérifier l’interface en Chrome AgentsRoom bureau/mobile et les catalogues FR/EN.</li>
+<li>[x] Documenter ce qui fonctionne et ce qui manque ; ne pas présenter le témoin central de test comme un quorum distribué prêt pour la production.</li>
+</ul>
+<p>Aucun commit automatique prévu pour ce lot ; le précédent travail est sauvegardé dans 077aebb.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-27-ha-multihome-poc.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

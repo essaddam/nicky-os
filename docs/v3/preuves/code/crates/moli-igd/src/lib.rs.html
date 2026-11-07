@@ -1,0 +1,455 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-igd/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-igd/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>274a38154a98f6ef8d3546dc4b81b421b0e6db177eca7d2f7d088433d47bb9d8</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! The internet box (Livebox, Freebox… any UPnP Internet Gateway Device):</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! is the connection up, public address, uptime, line speed. Found where it</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! was last (`data/addresses.json`), at a configured description URL, by an</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! SSDP search, or by listening to its announcements (a Livebox answers no</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! search for its gateway, and moves its description at every restart).</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! Known by its serial number: its UDN changes at every restart too.</span>
+<span id="L7" class="line"><a href="#L7">7</a> //!</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! No throughput: boxes&#x27; UPnP byte counters are unreliable (a Livebox</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! reports gigabytes per second on a 1 Gbit/s line). A wrong number is</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! worse than none.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::time::Duration;</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L15" class="line"><a href="#L15">15</a> use moli_net::upnp::{self, Location, tag};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use moli_runtime::{BoxFuture, Driver, DriverCtx, KnownAddress};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use serde::Deserialize;</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> const POLL: Duration = Duration::from_secs(10);</span>
+<span id="L20" class="line"><a href="#L20">20</a> const WAN_IP: &amp;str = &quot;urn:schemas-upnp-org:service:WANIPConnection:&quot;;</span>
+<span id="L21" class="line"><a href="#L21">21</a> const WAN_COMMON: &amp;str = &quot;urn:schemas-upnp-org:service:WANCommonInterfaceConfig:&quot;;</span>
+<span id="L22" class="line"><a href="#L22">22</a> const IGD: &amp;str = &quot;urn:schemas-upnp-org:device:InternetGatewayDevice:&quot;;</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> #[derive(Clone, Debug, Default, Deserialize)]</span>
+<span id="L25" class="line"><a href="#L25">25</a> #[serde(deny_unknown_fields)]</span>
+<span id="L26" class="line"><a href="#L26">26</a> pub struct Config {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     /// Skip discovery: the box&#x27;s description URL.</span>
+<span id="L28" class="line"><a href="#L28">28</a>     #[serde(default)]</span>
+<span id="L29" class="line"><a href="#L29">29</a>     pub location: Option&lt;String&gt;,</span>
+<span id="L30" class="line"><a href="#L30">30</a> }</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> #[derive(Debug)]</span>
+<span id="L33" class="line"><a href="#L33">33</a> pub struct Igd {</span>
+<span id="L34" class="line"><a href="#L34">34</a>     config: Config,</span>
+<span id="L35" class="line"><a href="#L35">35</a> }</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> impl Igd {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     #[must_use]</span>
+<span id="L39" class="line"><a href="#L39">39</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L40" class="line"><a href="#L40">40</a>         Self { config }</span>
+<span id="L41" class="line"><a href="#L41">41</a>     }</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> impl Driver for Igd {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L46" class="line"><a href="#L46">46</a>         &quot;igd&quot;</span>
+<span id="L47" class="line"><a href="#L47">47</a>     }</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L50" class="line"><a href="#L50">50</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L51" class="line"><a href="#L51">51</a>     }</span>
+<span id="L52" class="line"><a href="#L52">52</a> }</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> struct Gateway {</span>
+<span id="L55" class="line"><a href="#L55">55</a>     at: Location,</span>
+<span id="L56" class="line"><a href="#L56">56</a>     ip: (String, String),</span>
+<span id="L57" class="line"><a href="#L57">57</a>     common: Option&lt;(String, String)&gt;,</span>
+<span id="L58" class="line"><a href="#L58">58</a> }</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> /// The box as found: where, its name, who it is.</span>
+<span id="L61" class="line"><a href="#L61">61</a> struct Found {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     gw: Gateway,</span>
+<span id="L63" class="line"><a href="#L63">63</a>     name: String,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     serial: String,</span>
+<span id="L65" class="line"><a href="#L65">65</a> }</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a> /// Who the box is, for good: its serial number (a Livebox draws a new UDN at</span>
+<span id="L68" class="line"><a href="#L68">68</a> /// every restart), else its UDN, else its address.</span>
+<span id="L69" class="line"><a href="#L69">69</a> fn identity&lt;&#x27;a&gt;(description: &amp;&#x27;a str, at: &amp;&#x27;a Location) -&gt; &amp;&#x27;a str {</span>
+<span id="L70" class="line"><a href="#L70">70</a>     tag(description, &quot;serialNumber&quot;)</span>
+<span id="L71" class="line"><a href="#L71">71</a>         .map(str::trim)</span>
+<span id="L72" class="line"><a href="#L72">72</a>         .filter(|s| !s.is_empty())</span>
+<span id="L73" class="line"><a href="#L73">73</a>         .or_else(|| tag(description, &quot;UDN&quot;).map(|u| u.trim().trim_start_matches(&quot;uuid:&quot;)))</span>
+<span id="L74" class="line"><a href="#L74">74</a>         .unwrap_or(&amp;at.host)</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> /// The first of `candidates` that is an internet box (and the expected one</span>
+<span id="L78" class="line"><a href="#L78">78</a> /// when it is known: another box answering is not ours).</span>
+<span id="L79" class="line"><a href="#L79">79</a> async fn first_box(candidates: Vec&lt;Location&gt;, expected: Option&lt;&amp;str&gt;) -&gt; Option&lt;Found&gt; {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     for at in candidates {</span>
+<span id="L81" class="line"><a href="#L81">81</a>         let Ok(description) = upnp::fetch(&amp;at.host, at.port, &amp;at.path).await else {</span>
+<span id="L82" class="line"><a href="#L82">82</a>             continue;</span>
+<span id="L83" class="line"><a href="#L83">83</a>         };</span>
+<span id="L84" class="line"><a href="#L84">84</a>         let Some(ip) = upnp::control_url(&amp;description, WAN_IP) else {</span>
+<span id="L85" class="line"><a href="#L85">85</a>             continue;</span>
+<span id="L86" class="line"><a href="#L86">86</a>         };</span>
+<span id="L87" class="line"><a href="#L87">87</a>         let serial = identity(&amp;description, &amp;at).to_owned();</span>
+<span id="L88" class="line"><a href="#L88">88</a>         if expected.is_some_and(|e| e != serial) {</span>
+<span id="L89" class="line"><a href="#L89">89</a>             continue;</span>
+<span id="L90" class="line"><a href="#L90">90</a>         }</span>
+<span id="L91" class="line"><a href="#L91">91</a>         let name = tag(&amp;description, &quot;friendlyName&quot;)</span>
+<span id="L92" class="line"><a href="#L92">92</a>             .map_or_else(|| moli_i18n::tr!(&quot;pilotes.igd.box_internet&quot;), str::to_owned);</span>
+<span id="L93" class="line"><a href="#L93">93</a>         let common = upnp::control_url(&amp;description, WAN_COMMON);</span>
+<span id="L94" class="line"><a href="#L94">94</a>         return Some(Found {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             gw: Gateway { at, ip, common },</span>
+<span id="L96" class="line"><a href="#L96">96</a>             name,</span>
+<span id="L97" class="line"><a href="#L97">97</a>             serial,</span>
+<span id="L98" class="line"><a href="#L98">98</a>         });</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a>     None</span>
+<span id="L101" class="line"><a href="#L101">101</a> }</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a> /// Where to look: where it was found last, the configured description,</span>
+<span id="L104" class="line"><a href="#L104">104</a> /// then whatever answers a search. `expected`: the box it must be.</span>
+<span id="L105" class="line"><a href="#L105">105</a> async fn find(</span>
+<span id="L106" class="line"><a href="#L106">106</a>     config: &amp;Config,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     known: Option&lt;&amp;KnownAddress&gt;,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     expected: Option&lt;&amp;str&gt;,</span>
+<span id="L109" class="line"><a href="#L109">109</a> ) -&gt; Option&lt;Found&gt; {</span>
+<span id="L110" class="line"><a href="#L110">110</a>     let mut candidates: Vec&lt;Location&gt; = known</span>
+<span id="L111" class="line"><a href="#L111">111</a>         .and_then(|k| Location::parse(&amp;k.host))</span>
+<span id="L112" class="line"><a href="#L112">112</a>         .into_iter()</span>
+<span id="L113" class="line"><a href="#L113">113</a>         .chain(config.location.as_deref().and_then(Location::parse))</span>
+<span id="L114" class="line"><a href="#L114">114</a>         .collect();</span>
+<span id="L115" class="line"><a href="#L115">115</a>     // Some boxes answer the generic search; a Livebox only for another of</span>
+<span id="L116" class="line"><a href="#L116">116</a>     // its services (its gateway is known by its announcements).</span>
+<span id="L117" class="line"><a href="#L117">117</a>     candidates.extend(</span>
+<span id="L118" class="line"><a href="#L118">118</a>         upnp::discover(&quot;upnp:rootdevice&quot;, Duration::from_secs(3))</span>
+<span id="L119" class="line"><a href="#L119">119</a>             .await</span>
+<span id="L120" class="line"><a href="#L120">120</a>             .unwrap_or_default(),</span>
+<span id="L121" class="line"><a href="#L121">121</a>     );</span>
+<span id="L122" class="line"><a href="#L122">122</a>     candidates.dedup();</span>
+<span id="L123" class="line"><a href="#L123">123</a>     match first_box(candidates, expected).await {</span>
+<span id="L124" class="line"><a href="#L124">124</a>         Some(found) =&gt; Some(found),</span>
+<span id="L125" class="line"><a href="#L125">125</a>         // The configured description is a person&#x27;s word: their box.</span>
+<span id="L126" class="line"><a href="#L126">126</a>         None if expected.is_some() =&gt; {</span>
+<span id="L127" class="line"><a href="#L127">127</a>             first_box(</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 config</span>
+<span id="L129" class="line"><a href="#L129">129</a>                     .location</span>
+<span id="L130" class="line"><a href="#L130">130</a>                     .as_deref()</span>
+<span id="L131" class="line"><a href="#L131">131</a>                     .and_then(Location::parse)</span>
+<span id="L132" class="line"><a href="#L132">132</a>                     .into_iter()</span>
+<span id="L133" class="line"><a href="#L133">133</a>                     .collect(),</span>
+<span id="L134" class="line"><a href="#L134">134</a>                 None,</span>
+<span id="L135" class="line"><a href="#L135">135</a>             )</span>
+<span id="L136" class="line"><a href="#L136">136</a>             .await</span>
+<span id="L137" class="line"><a href="#L137">137</a>         }</span>
+<span id="L138" class="line"><a href="#L138">138</a>         None =&gt; None,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     }</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> fn spec(key: &amp;str, label: &amp;str, kind: Kind, unit: Option&lt;Unit&gt;) -&gt; PointSpec {</span>
+<span id="L143" class="line"><a href="#L143">143</a>     PointSpec {</span>
+<span id="L144" class="line"><a href="#L144">144</a>         key: key.into(),</span>
+<span id="L145" class="line"><a href="#L145">145</a>         label: label.into(),</span>
+<span id="L146" class="line"><a href="#L146">146</a>         semantic: Semantic::infer(key, unit.as_ref()),</span>
+<span id="L147" class="line"><a href="#L147">147</a>         kind,</span>
+<span id="L148" class="line"><a href="#L148">148</a>         access: Access {</span>
+<span id="L149" class="line"><a href="#L149">149</a>             read: true,</span>
+<span id="L150" class="line"><a href="#L150">150</a>             write: false,</span>
+<span id="L151" class="line"><a href="#L151">151</a>         },</span>
+<span id="L152" class="line"><a href="#L152">152</a>         unit,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     }</span>
+<span id="L154" class="line"><a href="#L154">154</a> }</span>
+<span id="L155" class="line"><a href="#L155">155</a> </span>
+<span id="L156" class="line"><a href="#L156">156</a> fn numeric() -&gt; Kind {</span>
+<span id="L157" class="line"><a href="#L157">157</a>     Kind::Numeric {</span>
+<span id="L158" class="line"><a href="#L158">158</a>         min: Some(0.0),</span>
+<span id="L159" class="line"><a href="#L159">159</a>         max: None,</span>
+<span id="L160" class="line"><a href="#L160">160</a>         step: None,</span>
+<span id="L161" class="line"><a href="#L161">161</a>     }</span>
+<span id="L162" class="line"><a href="#L162">162</a> }</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a> fn device(ctx: &amp;DriverCtx, id: &amp;DeviceId, name: &amp;str) -&gt; Device {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     let mbps = Unit::parse(&quot;Mbit/s&quot;);</span>
+<span id="L166" class="line"><a href="#L166">166</a>     Device {</span>
+<span id="L167" class="line"><a href="#L167">167</a>         id: id.clone(),</span>
+<span id="L168" class="line"><a href="#L168">168</a>         instance: ctx.instance().clone(),</span>
+<span id="L169" class="line"><a href="#L169">169</a>         native_name: name.into(),</span>
+<span id="L170" class="line"><a href="#L170">170</a>         manufacturer: None,</span>
+<span id="L171" class="line"><a href="#L171">171</a>         model: Some(moli_i18n::tr!(&quot;pilotes.igd.box_internet&quot;).into()),</span>
+<span id="L172" class="line"><a href="#L172">172</a>         description: None,</span>
+<span id="L173" class="line"><a href="#L173">173</a>         native_room: None,</span>
+<span id="L174" class="line"><a href="#L174">174</a>         members: Vec::new(),</span>
+<span id="L175" class="line"><a href="#L175">175</a>         points: vec![</span>
+<span id="L176" class="line"><a href="#L176">176</a>             spec(</span>
+<span id="L177" class="line"><a href="#L177">177</a>                 &quot;connected&quot;,</span>
+<span id="L178" class="line"><a href="#L178">178</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.internet&quot;),</span>
+<span id="L179" class="line"><a href="#L179">179</a>                 Kind::Binary,</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 None,</span>
+<span id="L181" class="line"><a href="#L181">181</a>             ),</span>
+<span id="L182" class="line"><a href="#L182">182</a>             spec(</span>
+<span id="L183" class="line"><a href="#L183">183</a>                 &quot;external_ip&quot;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.adresse_publique&quot;),</span>
+<span id="L185" class="line"><a href="#L185">185</a>                 Kind::Text,</span>
+<span id="L186" class="line"><a href="#L186">186</a>                 None,</span>
+<span id="L187" class="line"><a href="#L187">187</a>             ),</span>
+<span id="L188" class="line"><a href="#L188">188</a>             spec(</span>
+<span id="L189" class="line"><a href="#L189">189</a>                 &quot;uptime&quot;,</span>
+<span id="L190" class="line"><a href="#L190">190</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.connectee_depuis&quot;),</span>
+<span id="L191" class="line"><a href="#L191">191</a>                 numeric(),</span>
+<span id="L192" class="line"><a href="#L192">192</a>                 Some(Unit::Second),</span>
+<span id="L193" class="line"><a href="#L193">193</a>             ),</span>
+<span id="L194" class="line"><a href="#L194">194</a>             spec(</span>
+<span id="L195" class="line"><a href="#L195">195</a>                 &quot;line&quot;,</span>
+<span id="L196" class="line"><a href="#L196">196</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.lien_physique&quot;),</span>
+<span id="L197" class="line"><a href="#L197">197</a>                 Kind::Binary,</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 None,</span>
+<span id="L199" class="line"><a href="#L199">199</a>             ),</span>
+<span id="L200" class="line"><a href="#L200">200</a>             spec(</span>
+<span id="L201" class="line"><a href="#L201">201</a>                 &quot;line_down&quot;,</span>
+<span id="L202" class="line"><a href="#L202">202</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.debit_reception&quot;),</span>
+<span id="L203" class="line"><a href="#L203">203</a>                 numeric(),</span>
+<span id="L204" class="line"><a href="#L204">204</a>                 mbps.clone(),</span>
+<span id="L205" class="line"><a href="#L205">205</a>             ),</span>
+<span id="L206" class="line"><a href="#L206">206</a>             spec(</span>
+<span id="L207" class="line"><a href="#L207">207</a>                 &quot;line_up&quot;,</span>
+<span id="L208" class="line"><a href="#L208">208</a>                 &amp;moli_i18n::tr!(&quot;pilotes.igd.debit_emission&quot;),</span>
+<span id="L209" class="line"><a href="#L209">209</a>                 numeric(),</span>
+<span id="L210" class="line"><a href="#L210">210</a>                 mbps,</span>
+<span id="L211" class="line"><a href="#L211">211</a>             ),</span>
+<span id="L212" class="line"><a href="#L212">212</a>         ],</span>
+<span id="L213" class="line"><a href="#L213">213</a>     }</span>
+<span id="L214" class="line"><a href="#L214">214</a> }</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a> async fn call(</span>
+<span id="L217" class="line"><a href="#L217">217</a>     gw: &amp;Gateway,</span>
+<span id="L218" class="line"><a href="#L218">218</a>     (service, path): &amp;(String, String),</span>
+<span id="L219" class="line"><a href="#L219">219</a>     action: &amp;str,</span>
+<span id="L220" class="line"><a href="#L220">220</a> ) -&gt; anyhow::Result&lt;String&gt; {</span>
+<span id="L221" class="line"><a href="#L221">221</a>     upnp::soap(&amp;gw.at.host, gw.at.port, path, service, action, &amp;[]).await</span>
+<span id="L222" class="line"><a href="#L222">222</a> }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> /// Bits per second → Mbit/s.</span>
+<span id="L225" class="line"><a href="#L225">225</a> #[allow(clippy::cast_precision_loss)]</span>
+<span id="L226" class="line"><a href="#L226">226</a> fn mbps(bits: u64) -&gt; f64 {</span>
+<span id="L227" class="line"><a href="#L227">227</a>     (bits as f64 / 1_000_000.0 * 10.0).round() / 10.0</span>
+<span id="L228" class="line"><a href="#L228">228</a> }</span>
+<span id="L229" class="line"><a href="#L229">229</a> </span>
+<span id="L230" class="line"><a href="#L230">230</a> /// Announcements heard from an internet box (the device or its WAN service).</span>
+<span id="L231" class="line"><a href="#L231">231</a> fn from_a_box(heard: &amp;upnp::Announcement) -&gt; bool {</span>
+<span id="L232" class="line"><a href="#L232">232</a>     heard.kind.starts_with(IGD) || heard.kind.starts_with(WAN_IP)</span>
+<span id="L233" class="line"><a href="#L233">233</a> }</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> /// How long each listening lasts while the box is not found.</span>
+<span id="L236" class="line"><a href="#L236">236</a> const LISTEN: Duration = Duration::from_secs(60);</span>
+<span id="L237" class="line"><a href="#L237">237</a> /// Rounds (of about a minute) the known box is waited for; after that,</span>
+<span id="L238" class="line"><a href="#L238">238</a> /// another one is taken (the box was replaced).</span>
+<span id="L239" class="line"><a href="#L239">239</a> const GIVE_UP: u32 = 60;</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a> /// Finds the box, waiting (and refusing orders) while it cannot be found.</span>
+<span id="L242" class="line"><a href="#L242">242</a> /// Meanwhile it listens to the boxes announcing themselves: one that</span>
+<span id="L243" class="line"><a href="#L243">243</a> /// restarted announces where its description is now. `None`: stopping.</span>
+<span id="L244" class="line"><a href="#L244">244</a> async fn locate(</span>
+<span id="L245" class="line"><a href="#L245">245</a>     config: &amp;Config,</span>
+<span id="L246" class="line"><a href="#L246">246</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L247" class="line"><a href="#L247">247</a>     known: Option&lt;&amp;KnownAddress&gt;,</span>
+<span id="L248" class="line"><a href="#L248">248</a> ) -&gt; Option&lt;Found&gt; {</span>
+<span id="L249" class="line"><a href="#L249">249</a>     let mut ear = upnp::Announcements::open()</span>
+<span id="L250" class="line"><a href="#L250">250</a>         .inspect_err(|e| tracing::debug!(error = %e, &quot;announcements not heard&quot;))</span>
+<span id="L251" class="line"><a href="#L251">251</a>         .ok();</span>
+<span id="L252" class="line"><a href="#L252">252</a>     let mut heard: Option&lt;Location&gt; = None;</span>
+<span id="L253" class="line"><a href="#L253">253</a>     let mut rounds = 0u32;</span>
+<span id="L254" class="line"><a href="#L254">254</a>     loop {</span>
+<span id="L255" class="line"><a href="#L255">255</a>         let expected = known</span>
+<span id="L256" class="line"><a href="#L256">256</a>             .and_then(|k| k.identity.as_deref())</span>
+<span id="L257" class="line"><a href="#L257">257</a>             .filter(|_| rounds &lt; GIVE_UP);</span>
+<span id="L258" class="line"><a href="#L258">258</a>         let found = match heard.take() {</span>
+<span id="L259" class="line"><a href="#L259">259</a>             Some(at) =&gt; first_box(vec![at], expected).await,</span>
+<span id="L260" class="line"><a href="#L260">260</a>             None =&gt; None,</span>
+<span id="L261" class="line"><a href="#L261">261</a>         };</span>
+<span id="L262" class="line"><a href="#L262">262</a>         if let Some(found) = match found {</span>
+<span id="L263" class="line"><a href="#L263">263</a>             Some(found) =&gt; Some(found),</span>
+<span id="L264" class="line"><a href="#L264">264</a>             None =&gt; find(config, known, expected).await,</span>
+<span id="L265" class="line"><a href="#L265">265</a>         } {</span>
+<span id="L266" class="line"><a href="#L266">266</a>             return Some(found);</span>
+<span id="L267" class="line"><a href="#L267">267</a>         }</span>
+<span id="L268" class="line"><a href="#L268">268</a>         rounds = rounds.saturating_add(1);</span>
+<span id="L269" class="line"><a href="#L269">269</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L270" class="line"><a href="#L270">270</a>             &quot;pilotes.igd.nouvel_essai&quot;,</span>
+<span id="L271" class="line"><a href="#L271">271</a>             error = moli_i18n::tr!(&quot;pilotes.igd.aucune_passerelle&quot;)</span>
+<span id="L272" class="line"><a href="#L272">272</a>         ));</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let listening = async {</span>
+<span id="L274" class="line"><a href="#L274">274</a>             if let Some(ear) = &amp;mut ear {</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 ear.next(LISTEN, from_a_box).await.map(|a| a.at)</span>
+<span id="L276" class="line"><a href="#L276">276</a>             } else {</span>
+<span id="L277" class="line"><a href="#L277">277</a>                 tokio::time::sleep(LISTEN).await;</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 None</span>
+<span id="L279" class="line"><a href="#L279">279</a>             }</span>
+<span id="L280" class="line"><a href="#L280">280</a>         };</span>
+<span id="L281" class="line"><a href="#L281">281</a>         tokio::pin!(listening);</span>
+<span id="L282" class="line"><a href="#L282">282</a>         loop {</span>
+<span id="L283" class="line"><a href="#L283">283</a>             tokio::select! {</span>
+<span id="L284" class="line"><a href="#L284">284</a>                 at = &amp;mut listening =&gt; {</span>
+<span id="L285" class="line"><a href="#L285">285</a>                     heard = at;</span>
+<span id="L286" class="line"><a href="#L286">286</a>                     break;</span>
+<span id="L287" class="line"><a href="#L287">287</a>                 }</span>
+<span id="L288" class="line"><a href="#L288">288</a>                 command = ctx.next_command() =&gt; match command {</span>
+<span id="L289" class="line"><a href="#L289">289</a>                     Some(command) =&gt; command.reply(Err(moli_i18n::tr!(&quot;pilotes.igd.lecture_seule&quot;))),</span>
+<span id="L290" class="line"><a href="#L290">290</a>                     None =&gt; return None,</span>
+<span id="L291" class="line"><a href="#L291">291</a>                 },</span>
+<span id="L292" class="line"><a href="#L292">292</a>             }</span>
+<span id="L293" class="line"><a href="#L293">293</a>         }</span>
+<span id="L294" class="line"><a href="#L294">294</a>     }</span>
+<span id="L295" class="line"><a href="#L295">295</a> }</span>
+<span id="L296" class="line"><a href="#L296">296</a> </span>
+<span id="L297" class="line"><a href="#L297">297</a> /// Remembers where the box was found; a description that moved (the box</span>
+<span id="L298" class="line"><a href="#L298">298</a> /// restarted, the configured one is out of date) is journaled.</span>
+<span id="L299" class="line"><a href="#L299">299</a> async fn remember(</span>
+<span id="L300" class="line"><a href="#L300">300</a>     ctx: &amp;DriverCtx,</span>
+<span id="L301" class="line"><a href="#L301">301</a>     configured: &amp;str,</span>
+<span id="L302" class="line"><a href="#L302">302</a>     known: Option&lt;&amp;KnownAddress&gt;,</span>
+<span id="L303" class="line"><a href="#L303">303</a>     found: &amp;Found,</span>
+<span id="L304" class="line"><a href="#L304">304</a>     id: &amp;DeviceId,</span>
+<span id="L305" class="line"><a href="#L305">305</a> ) {</span>
+<span id="L306" class="line"><a href="#L306">306</a>     let url = found.gw.at.to_string();</span>
+<span id="L307" class="line"><a href="#L307">307</a>     let address = KnownAddress {</span>
+<span id="L308" class="line"><a href="#L308">308</a>         configured: configured.to_owned(),</span>
+<span id="L309" class="line"><a href="#L309">309</a>         host: url.clone(),</span>
+<span id="L310" class="line"><a href="#L310">310</a>         mac: None,</span>
+<span id="L311" class="line"><a href="#L311">311</a>         identity: Some(found.serial.clone()),</span>
+<span id="L312" class="line"><a href="#L312">312</a>     };</span>
+<span id="L313" class="line"><a href="#L313">313</a>     let before = known</span>
+<span id="L314" class="line"><a href="#L314">314</a>         .map(|k| k.host.as_str())</span>
+<span id="L315" class="line"><a href="#L315">315</a>         .or(Some(configured).filter(|c| !c.is_empty()));</span>
+<span id="L316" class="line"><a href="#L316">316</a>     match before {</span>
+<span id="L317" class="line"><a href="#L317">317</a>         Some(before) if before != url =&gt; {</span>
+<span id="L318" class="line"><a href="#L318">318</a>             tracing::info!(instance = %ctx.instance(), old = before, new = %url, &quot;internet box found at a new description&quot;);</span>
+<span id="L319" class="line"><a href="#L319">319</a>             ctx.moved(Some(id.clone()), before, address).await;</span>
+<span id="L320" class="line"><a href="#L320">320</a>         }</span>
+<span id="L321" class="line"><a href="#L321">321</a>         _ =&gt; ctx.remember_address(address).await,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     }</span>
+<span id="L323" class="line"><a href="#L323">323</a> }</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a> /// Consecutive failed polls before looking for the box again.</span>
+<span id="L326" class="line"><a href="#L326">326</a> const REDISCOVER_AFTER: u32 = 6;</span>
+<span id="L327" class="line"><a href="#L327">327</a> </span>
+<span id="L328" class="line"><a href="#L328">328</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L329" class="line"><a href="#L329">329</a>     let configured = config.location.clone().unwrap_or_default();</span>
+<span id="L330" class="line"><a href="#L330">330</a>     let known = ctx.known_address().filter(|k| k.configured == configured);</span>
+<span id="L331" class="line"><a href="#L331">331</a>     let Some(found) = locate(config, ctx, known.as_ref()).await else {</span>
+<span id="L332" class="line"><a href="#L332">332</a>         return Ok(());</span>
+<span id="L333" class="line"><a href="#L333">333</a>     };</span>
+<span id="L334" class="line"><a href="#L334">334</a>     let id = ctx.device_id(&amp;found.serial);</span>
+<span id="L335" class="line"><a href="#L335">335</a>     remember(ctx, &amp;configured, known.as_ref(), &amp;found, &amp;id).await;</span>
+<span id="L336" class="line"><a href="#L336">336</a>     let Found {</span>
+<span id="L337" class="line"><a href="#L337">337</a>         mut gw,</span>
+<span id="L338" class="line"><a href="#L338">338</a>         name,</span>
+<span id="L339" class="line"><a href="#L339">339</a>         serial,</span>
+<span id="L340" class="line"><a href="#L340">340</a>     } = found;</span>
+<span id="L341" class="line"><a href="#L341">341</a>     ctx.upsert_device(device(ctx, &amp;id, &amp;name));</span>
+<span id="L342" class="line"><a href="#L342">342</a>     ctx.ready();</span>
+<span id="L343" class="line"><a href="#L343">343</a>     let mut failures = 0u32;</span>
+<span id="L344" class="line"><a href="#L344">344</a>     let mut tick = tokio::time::interval(POLL);</span>
+<span id="L345" class="line"><a href="#L345">345</a>     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L346" class="line"><a href="#L346">346</a>     let mut online = None;</span>
+<span id="L347" class="line"><a href="#L347">347</a>     loop {</span>
+<span id="L348" class="line"><a href="#L348">348</a>         tokio::select! {</span>
+<span id="L349" class="line"><a href="#L349">349</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L350" class="line"><a href="#L350">350</a>                 Some(command) =&gt; command.reply(Err(moli_i18n::tr!(&quot;pilotes.igd.lecture_seule&quot;))),</span>
+<span id="L351" class="line"><a href="#L351">351</a>                 None =&gt; return Ok(()),</span>
+<span id="L352" class="line"><a href="#L352">352</a>             },</span>
+<span id="L353" class="line"><a href="#L353">353</a>             _ = tick.tick() =&gt; {</span>
+<span id="L354" class="line"><a href="#L354">354</a>                 let status = call(&amp;gw, &amp;gw.ip, &quot;GetStatusInfo&quot;).await;</span>
+<span id="L355" class="line"><a href="#L355">355</a>                 match status {</span>
+<span id="L356" class="line"><a href="#L356">356</a>                     Ok(status) =&gt; {</span>
+<span id="L357" class="line"><a href="#L357">357</a>                         failures = 0;</span>
+<span id="L358" class="line"><a href="#L358">358</a>                         if online != Some(true) {</span>
+<span id="L359" class="line"><a href="#L359">359</a>                             online = Some(true);</span>
+<span id="L360" class="line"><a href="#L360">360</a>                             ctx.set_availability(&amp;id, true);</span>
+<span id="L361" class="line"><a href="#L361">361</a>                         }</span>
+<span id="L362" class="line"><a href="#L362">362</a>                         ctx.set_state(&amp;id, &quot;connected&quot;, Value::Bool(tag(&amp;status, &quot;NewConnectionStatus&quot;) == Some(&quot;Connected&quot;)));</span>
+<span id="L363" class="line"><a href="#L363">363</a>                         if let Some(up) = tag(&amp;status, &quot;NewUptime&quot;).and_then(|u| u.parse::&lt;i64&gt;().ok()) {</span>
+<span id="L364" class="line"><a href="#L364">364</a>                             ctx.set_state(&amp;id, &quot;uptime&quot;, Value::Int(up));</span>
+<span id="L365" class="line"><a href="#L365">365</a>                         }</span>
+<span id="L366" class="line"><a href="#L366">366</a>                         if let Ok(ip) = call(&amp;gw, &amp;gw.ip, &quot;GetExternalIPAddress&quot;).await</span>
+<span id="L367" class="line"><a href="#L367">367</a>                             &amp;&amp; let Some(ip) = tag(&amp;ip, &quot;NewExternalIPAddress&quot;).filter(|ip| !ip.is_empty())</span>
+<span id="L368" class="line"><a href="#L368">368</a>                         {</span>
+<span id="L369" class="line"><a href="#L369">369</a>                             ctx.set_state(&amp;id, &quot;external_ip&quot;, Value::Text(ip.into()));</span>
+<span id="L370" class="line"><a href="#L370">370</a>                         }</span>
+<span id="L371" class="line"><a href="#L371">371</a>                         if let Some(common) = &amp;gw.common</span>
+<span id="L372" class="line"><a href="#L372">372</a>                             &amp;&amp; let Ok(link) = call(&amp;gw, common, &quot;GetCommonLinkProperties&quot;).await</span>
+<span id="L373" class="line"><a href="#L373">373</a>                         {</span>
+<span id="L374" class="line"><a href="#L374">374</a>                             ctx.set_state(&amp;id, &quot;line&quot;, Value::Bool(tag(&amp;link, &quot;NewPhysicalLinkStatus&quot;) == Some(&quot;Up&quot;)));</span>
+<span id="L375" class="line"><a href="#L375">375</a>                             // Standard names, and the Livebox&#x27;s (no « Max » downstream).</span>
+<span id="L376" class="line"><a href="#L376">376</a>                             for (fields, key) in [</span>
+<span id="L377" class="line"><a href="#L377">377</a>                                 ([&quot;NewLayer1DownstreamMaxBitRate&quot;, &quot;NewLayer1DownstreamBitRate&quot;], &quot;line_down&quot;),</span>
+<span id="L378" class="line"><a href="#L378">378</a>                                 ([&quot;NewLayer1UpstreamMaxBitRate&quot;, &quot;NewLayer1UpstreamBitRate&quot;], &quot;line_up&quot;),</span>
+<span id="L379" class="line"><a href="#L379">379</a>                             ] {</span>
+<span id="L380" class="line"><a href="#L380">380</a>                                 let bits = fields.iter().find_map(|f| tag(&amp;link, f)).and_then(|b| b.parse::&lt;u64&gt;().ok());</span>
+<span id="L381" class="line"><a href="#L381">381</a>                                 if let Some(bits) = bits {</span>
+<span id="L382" class="line"><a href="#L382">382</a>                                     ctx.set_state(&amp;id, key, Value::Float(mbps(bits)));</span>
+<span id="L383" class="line"><a href="#L383">383</a>                                 }</span>
+<span id="L384" class="line"><a href="#L384">384</a>                             }</span>
+<span id="L385" class="line"><a href="#L385">385</a>                         }</span>
+<span id="L386" class="line"><a href="#L386">386</a>                     }</span>
+<span id="L387" class="line"><a href="#L387">387</a>                     Err(e) =&gt; {</span>
+<span id="L388" class="line"><a href="#L388">388</a>                         failures += 1;</span>
+<span id="L389" class="line"><a href="#L389">389</a>                         if online != Some(false) {</span>
+<span id="L390" class="line"><a href="#L390">390</a>                             online = Some(false);</span>
+<span id="L391" class="line"><a href="#L391">391</a>                             ctx.set_availability(&amp;id, false);</span>
+<span id="L392" class="line"><a href="#L392">392</a>                             tracing::warn!(instance = %ctx.instance(), error = %format!(&quot;{:#}&quot;, e.context(&quot;box&quot;)), &quot;internet box unreachable&quot;);</span>
+<span id="L393" class="line"><a href="#L393">393</a>                         }</span>
+<span id="L394" class="line"><a href="#L394">394</a>                         if failures.is_multiple_of(REDISCOVER_AFTER) {</span>
+<span id="L395" class="line"><a href="#L395">395</a>                             // Lost a minute: elsewhere (searched), or restarting</span>
+<span id="L396" class="line"><a href="#L396">396</a>                             // (then the driver listens for its announcement).</span>
+<span id="L397" class="line"><a href="#L397">397</a>                             let known = ctx.known_address().filter(|k| k.configured == configured);</span>
+<span id="L398" class="line"><a href="#L398">398</a>                             match find(config, known.as_ref(), Some(&amp;serial)).await {</span>
+<span id="L399" class="line"><a href="#L399">399</a>                                 Some(found) if found.serial == serial =&gt; {</span>
+<span id="L400" class="line"><a href="#L400">400</a>                                     remember(ctx, &amp;configured, known.as_ref(), &amp;found, &amp;id).await;</span>
+<span id="L401" class="line"><a href="#L401">401</a>                                     gw = found.gw;</span>
+<span id="L402" class="line"><a href="#L402">402</a>                                 }</span>
+<span id="L403" class="line"><a href="#L403">403</a>                                 _ =&gt; anyhow::bail!(moli_i18n::tr!(&quot;pilotes.igd.aucune_passerelle&quot;)),</span>
+<span id="L404" class="line"><a href="#L404">404</a>                             }</span>
+<span id="L405" class="line"><a href="#L405">405</a>                         }</span>
+<span id="L406" class="line"><a href="#L406">406</a>                     }</span>
+<span id="L407" class="line"><a href="#L407">407</a>                 }</span>
+<span id="L408" class="line"><a href="#L408">408</a>             }</span>
+<span id="L409" class="line"><a href="#L409">409</a>         }</span>
+<span id="L410" class="line"><a href="#L410">410</a>     }</span>
+<span id="L411" class="line"><a href="#L411">411</a> }</span>
+<span id="L412" class="line"><a href="#L412">412</a> </span>
+<span id="L413" class="line"><a href="#L413">413</a> #[cfg(test)]</span>
+<span id="L414" class="line"><a href="#L414">414</a> mod tests {</span>
+<span id="L415" class="line"><a href="#L415">415</a>     use super::*;</span>
+<span id="L416" class="line"><a href="#L416">416</a> </span>
+<span id="L417" class="line"><a href="#L417">417</a>     #[test]</span>
+<span id="L418" class="line"><a href="#L418">418</a>     fn line_speeds_in_mbits() {</span>
+<span id="L419" class="line"><a href="#L419">419</a>         assert_eq!(mbps(1_048_576_000), 1048.6);</span>
+<span id="L420" class="line"><a href="#L420">420</a>     }</span>
+<span id="L421" class="line"><a href="#L421">421</a> </span>
+<span id="L422" class="line"><a href="#L422">422</a>     #[test]</span>
+<span id="L423" class="line"><a href="#L423">423</a>     fn a_box_is_known_by_its_serial_number_first() {</span>
+<span id="L424" class="line"><a href="#L424">424</a>         let at = Location::parse(&quot;http://192.168.0.1:60000/0a1b2c3d/gatedesc.xml&quot;).unwrap();</span>
+<span id="L425" class="line"><a href="#L425">425</a>         let description = &quot;&lt;root&gt;&lt;device&gt;&lt;UDN&gt;uuid:0a1b2c3d-0000-0000-0000-000000000001&lt;/UDN&gt;\</span>
+<span id="L426" class="line"><a href="#L426">426</a>             &lt;serialNumber&gt; AB0000000001 &lt;/serialNumber&gt;&lt;deviceList&gt;&lt;device&gt;\</span>
+<span id="L427" class="line"><a href="#L427">427</a>             &lt;serialNumber&gt;AB0000000001&lt;/serialNumber&gt;&lt;UDN&gt;uuid:other&lt;/UDN&gt;&lt;/device&gt;&lt;/deviceList&gt;&lt;/device&gt;&lt;/root&gt;&quot;;</span>
+<span id="L428" class="line"><a href="#L428">428</a>         assert_eq!(identity(description, &amp;at), &quot;AB0000000001&quot;);</span>
+<span id="L429" class="line"><a href="#L429">429</a>         let no_serial = &quot;&lt;root&gt;&lt;device&gt;&lt;UDN&gt;uuid:0a1b2c3d-0000-0000-0000-000000000001&lt;/UDN&gt;\</span>
+<span id="L430" class="line"><a href="#L430">430</a>             &lt;serialNumber&gt;&lt;/serialNumber&gt;&lt;/device&gt;&lt;/root&gt;&quot;;</span>
+<span id="L431" class="line"><a href="#L431">431</a>         assert_eq!(</span>
+<span id="L432" class="line"><a href="#L432">432</a>             identity(no_serial, &amp;at),</span>
+<span id="L433" class="line"><a href="#L433">433</a>             &quot;0a1b2c3d-0000-0000-0000-000000000001&quot;</span>
+<span id="L434" class="line"><a href="#L434">434</a>         );</span>
+<span id="L435" class="line"><a href="#L435">435</a>         assert_eq!(identity(&quot;&lt;root&gt;&lt;/root&gt;&quot;, &amp;at), &quot;192.168.0.1&quot;);</span>
+<span id="L436" class="line"><a href="#L436">436</a>     }</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a>     #[test]</span>
+<span id="L439" class="line"><a href="#L439">439</a>     fn only_a_box_s_announcements_count() {</span>
+<span id="L440" class="line"><a href="#L440">440</a>         let heard = |kind: &amp;str| upnp::Announcement {</span>
+<span id="L441" class="line"><a href="#L441">441</a>             kind: kind.into(),</span>
+<span id="L442" class="line"><a href="#L442">442</a>             at: Location::parse(&quot;http://192.168.0.1:60000/x/gatedesc.xml&quot;).unwrap(),</span>
+<span id="L443" class="line"><a href="#L443">443</a>         };</span>
+<span id="L444" class="line"><a href="#L444">444</a>         assert!(from_a_box(&amp;heard(</span>
+<span id="L445" class="line"><a href="#L445">445</a>             &quot;urn:schemas-upnp-org:device:InternetGatewayDevice:2&quot;</span>
+<span id="L446" class="line"><a href="#L446">446</a>         )));</span>
+<span id="L447" class="line"><a href="#L447">447</a>         assert!(from_a_box(&amp;heard(</span>
+<span id="L448" class="line"><a href="#L448">448</a>             &quot;urn:schemas-upnp-org:service:WANIPConnection:2&quot;</span>
+<span id="L449" class="line"><a href="#L449">449</a>         )));</span>
+<span id="L450" class="line"><a href="#L450">450</a>         assert!(!from_a_box(&amp;heard(&quot;upnp:rootdevice&quot;)));</span>
+<span id="L451" class="line"><a href="#L451">451</a>         assert!(!from_a_box(&amp;heard(</span>
+<span id="L452" class="line"><a href="#L452">452</a>             &quot;urn:schemas-wifialliance-org:device:WFADevice:1&quot;</span>
+<span id="L453" class="line"><a href="#L453">453</a>         )));</span>
+<span id="L454" class="line"><a href="#L454">454</a>     }</span>
+<span id="L455" class="line"><a href="#L455">455</a> }</span></pre></body></html>

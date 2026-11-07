@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Énumérations : conversion API → MQTT et coût mémoire · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="enumerations-api-mqtt.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#mise-à-jour-après-implémentation">Mise à jour après implémentation</a><a class="h2" href="#1-reconnaître-une-énumération-avant-de-conserver-du-texte">1. Reconnaître une énumération avant de conserver du texte</a><a class="h2" href="#2-ce-que-fait-le-code-actuel">2. Ce que fait le code actuel</a><a class="h2" href="#3-répartir-les-responsabilités">3. Répartir les responsabilités</a><a class="h2" href="#4-description-initiale-et-changements-détat">4. Description initiale et changements d’état</a><a class="h2" href="#5-inventaire-et-estimation-mémoire">5. Inventaire et estimation mémoire</a><a class="h3" href="#table-compacte-estimée-à-6-kio">Table compacte estimée à 6 Kio</a><a class="h3" href="#périmètre-de-lestimation">Périmètre de l’estimation</a><a class="h2" href="#6-catalogues-dynamiques-et-valeurs-inconnues">6. Catalogues dynamiques et valeurs inconnues</a><a class="h2" href="#7-points-à-vérifier-avant-réalisation">7. Points à vérifier avant réalisation</a><a class="h2" href="#sources">Sources</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="énumérations--conversion-api--mqtt-et-coût-mémoire">Énumérations : conversion API → MQTT et coût mémoire</h1>
+<p>Date : 27 octobre 2026. Statut : analyse initiale conservée, puis contrat compact implémenté dans le cœur et le pont du POC.</p>
+<h2 id="mise-à-jour-après-implémentation">Mise à jour après implémentation</h2>
+<p>Le <a href="analyse/v6/index.html">dossier HTML V6</a> et ses <a href="analyse/v6/mesures.json">mesures</a>
+font foi pour le résultat courant. <code>Value::EnumCode(u8)</code>, <code>Kind::EnumCode</code>, les
+tables partagées et versionnées du pont, leur cache privé et la résolution côté
+client sont implémentés et testés. L'ancien <code>Kind::Enum</code> reste compatible avec
+les pilotes historiques : tous les pilotes natifs ne sont pas migrés. Les
+commandes HA manquantes et la projection complète de la seconde source restent
+à raccorder.</p>
+<p>La mesure des 96 listes donne <strong>43 catalogues partagés et 8 014 octets
+d'allocations demandées</strong>, Arc compris, après libération des temporaires, hors
+RSS, JSON et index. Les 6 Kio ci-dessous sont l'ancienne estimation de layout.
+Les codes livrés vont de <strong>0 à 255</strong> ; l'indisponible est <code>null</code> avec qualité
+explicite, jamais un code réservé. <code>Value</code> reste à 24 octets et <code>Sample</code> à 32 sur
+la cible mesurée ; un sample complet ne coûte donc pas un seul octet.</p>
+<p>Les anciennes lettres A/B de l'inventaire provenaient du tri des fichiers.
+Alignées sur les brokers du POC, <strong>A contient 65 listes / 259 choix / 1 644
+octets UTF-8</strong> ; <strong>B contient 31 listes / 159 choix / 1 193 octets</strong>. Les totaux
+restent 96 / 418 / 2 837. Après conversion, 494 valeurs texte et 5 260 octets
+UTF-8 restent dans la projection hors ligne. Les titres médias ne constituent
+pas un catalogue enum.</p>
+<p>Les sections suivantes documentent le raisonnement <strong>avant implémentation</strong>.
+En particulier, « code actuel » ci-dessous décrit le constat initial, pas le
+code livré depuis. Les exemples JSON restent illustratifs ; le contrat livré
+est décrit dans le <a href="../../../../../tools/mqtt-live-probe/README.md#catalogues-enum-et-%C3%A9tats-cod%C3%A9s">README de la sonde</a>.</p>
+<p>Orientation demandée : les listes d’énumération et leurs libellés font partie de
+la description initiale, hors mémoire permanente des valeurs du cœur. L’état
+courant conserve un code sélectionné. La conversion dans les plugins métier
+API → MQTT est la proposition étudiée ici ; son raccordement reste à réaliser.</p>
+<h2 id="1-reconnaître-une-énumération-avant-de-conserver-du-texte">1. Reconnaître une énumération avant de conserver du texte</h2>
+<p>Une chaîne reçue par une API n’est pas nécessairement du texte libre. Si la
+source déclare un ensemble de choix, sa valeur est une sélection dans cet
+ensemble. Le schéma doit être examiné <strong>avant</strong> une conversion numérique :
+<code>"1"</code> peut désigner une option, sans être une mesure entière.</p>
+<table>
+<thead>
+<tr>
+<th>Donnée</th>
+<th>Source du domaine de choix</th>
+<th>Représentation cible</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>select</code>, <code>input_select</code> HA</td>
+<td>Attribut <code>options</code></td>
+<td>Code d’option</td>
+</tr>
+<tr>
+<td>Capteur HA de classe <code>enum</code></td>
+<td>Classe déclarée et attribut <code>options</code></td>
+<td>Code d’état</td>
+</tr>
+<tr>
+<td>Mode de chauffe-eau</td>
+<td><code>operation_list</code>, mode courant</td>
+<td>Code de mode</td>
+</tr>
+<tr>
+<td>Modes de climatisation</td>
+<td><code>hvac_modes</code>, autres listes de modes lorsqu’elles sont déclarées</td>
+<td>Code par sélection</td>
+</tr>
+<tr>
+<td>Application ou source TV</td>
+<td>Catalogue d’applications, identifiants natifs et noms ; <code>source_list</code> si disponible</td>
+<td>Code d’application ou de source</td>
+</tr>
+<tr>
+<td>Titre, message ou saisie</td>
+<td>Aucun catalogue de choix déclaré</td>
+<td>Texte borné, selon un contrat distinct</td>
+</tr>
+</tbody>
+</table>
+<p>Un petit nombre de textes observés ne prouve pas une énumération fermée.
+Inversement, une valeur indisponible ne supprime pas le type déclaré par la source.
+Les identifiants d’applications et les libellés d’affichage restent distincts.</p>
+<h2 id="2-ce-que-fait-le-code-actuel">2. Ce que fait le code actuel</h2>
+<ul>
+<li>Le <a href="../../../../../crates/moli-ariston/src/model.rs">modèle Ariston</a> définit déjà deux
+modes : <code>manuel</code> ↔ valeur native <code>1</code>, <code>programme</code> ↔ valeur native <code>5</code>.
+Le point est déclaré <code>Kind::Enum</code>.</li>
+<li>Le <a href="../../../../../tools/mqtt-live-probe/src/house.rs">pont HA du POC</a> conserve
+<code>source_list</code> dans la description sous <code>catalogue_sources</code>, mais ignore notamment
+<code>options</code>, <code>operation_list</code> et <code>hvac_modes</code>. Les sélections restent des chaînes JSON.</li>
+<li>La <a href="../../../../../tools/mqtt-live-probe/src/hub_projection.rs">projection vers le Hub</a>
+convertit les chaînes restantes en <code>Value::Text</code> et leur attribue <code>Kind::Text</code>.</li>
+<li>Dans le cœur, <a href="../../../../../crates/moli-core/src/spec.rs">Kind::Enum</a> contient une
+liste de chaînes et valide encore une sélection sous forme de <code>Value::Text</code>.
+<a href="../../../../../crates/moli-core/src/value.rs">Value</a> ne possède pas de variante dédiée
+au code enum.</li>
+</ul>
+<p>Il faut donc distinguer le typage métier déjà présent dans certains pilotes de
+la représentation compacte proposée. Déclarer <code>Kind::Enum</code> aujourd’hui ne retire
+pas automatiquement les chaînes de la mémoire du cœur.</p>
+<h2 id="3-répartir-les-responsabilités">3. Répartir les responsabilités</h2>
+<pre><code class="language-text">API native                         Plugin métier API → MQTT
+valeur « manuel » ou nombre 1  ───► conversion déterministe vers le code 1
+                                               │
+                           description initiale │ état différentiel
+                           codes et libellés    │ code sélectionné
+                                               ▼
+                                        cœur et clients
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Emplacement</th>
+<th>Données nécessaires</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plugin métier</td>
+<td>Correspondance valeur native ↔ code, catalogue pris en charge, validation des entrées</td>
+</tr>
+<tr>
+<td>Description initiale</td>
+<td>Identité du catalogue, révision, codes et libellés ; capacités de sélection déclarées</td>
+</tr>
+<tr>
+<td>Cœur</td>
+<td>Code courant, qualité et référence compacte au contrat applicable ; métadonnées nécessaires aux droits et à la validation</td>
+</tr>
+<tr>
+<td>Client d’affichage</td>
+<td>Correspondance code ↔ libellé pour les catalogues qu’il utilise</td>
+</tr>
+</tbody>
+</table>
+<p>Le plugin transforme chaque observation native en code. Dans l’autre sens, un
+ordre autorisé portant un code est traduit vers la valeur attendue par l’API.
+Cette traduction ne contourne ni le Hub, ni les droits, ni la garde. Un état
+observé ne constitue pas, à lui seul, une capacité de commande.</p>
+<p><strong>L’envoi initial n’élimine pas la table de conversion.</strong> Elle reste accessible
+au plugin pour traiter les prochaines observations et commandes. Si sa
+bibliothèque possède déjà le catalogue, réutiliser cette structure peut éviter
+une seconde copie ; ce partage doit être vérifié dans chaque intégration.</p>
+<p>Une table fixe peut être compilée dans les données en lecture seule du binaire.
+Une table dynamique, par exemple les applications installées sur une TV, demande
+un stockage actualisable. Une représentation froide peut réduire la mémoire
+permanente, au prix de lectures lors des conversions. Le coût du plugin reste à
+compter dans le budget du processus s’il tourne avec le cœur.</p>
+<h2 id="4-description-initiale-et-changements-détat">4. Description initiale et changements d’état</h2>
+<p>Exemple illustratif, <strong>pas un nouveau schéma MQTT livré</strong>. Les identifiants sont
+fictifs. Les libellés produits par Moli sont traduits ; un nom d’application
+fourni par un éditeur reste une donnée du catalogue.</p>
+<p>Description :</p>
+<pre><code class="language-json">{
+  "enum_id": "mode-chauffe-eau",
+  "revision": 1,
+  "choix": [
+    {"code": 1, "libelle": {"fr": "Manuel", "en": "Manual"}},
+    {"code": 2, "libelle": {"fr": "Programmé", "en": "Scheduled"}}
+  ]
+}
+</code></pre>
+<p>État différentiel, sans recopier les libellés :</p>
+<pre><code class="language-json">{
+  "canal": "chauffe-eau-mode",
+  "enum_id": "mode-chauffe-eau",
+  "revision": 1,
+  "valeur": 1,
+  "qualite": "observe"
+}
+</code></pre>
+<p>La référence et la révision peuvent être portées par une enveloppe commune si
+le contrat permet de les retrouver sans ambiguïté. La version exacte du protocole
+et la taille de ces références restent à fixer. Un nombre JSON tel que <code>1</code> n’est
+pas nécessairement un seul octet sur le transport ni dans une structure Rust.</p>
+<h2 id="5-inventaire-et-estimation-mémoire">5. Inventaire et estimation mémoire</h2>
+<p>Les deux instantanés HA privés analysés contiennent les listes <code>options</code>
+suivantes. Seuls des comptages et des longueurs agrégées sont publiés.</p>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th style="text-align:right">Source A</th>
+<th style="text-align:right">Source B</th>
+<th style="text-align:right">Total</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Listes <code>options</code></td>
+<td style="text-align:right">31</td>
+<td style="text-align:right">65</td>
+<td style="text-align:right">96</td>
+</tr>
+<tr>
+<td>Choix, sans déduplication entre listes</td>
+<td style="text-align:right">159</td>
+<td style="text-align:right">259</td>
+<td style="text-align:right">418</td>
+</tr>
+<tr>
+<td>Octets UTF-8 des chaînes</td>
+<td style="text-align:right">1 193</td>
+<td style="text-align:right">1 644</td>
+<td style="text-align:right">2 837</td>
+</tr>
+<tr>
+<td>Taille maximale d’une liste</td>
+<td style="text-align:right">37</td>
+<td style="text-align:right">12</td>
+<td style="text-align:right">37</td>
+</tr>
+</tbody>
+</table>
+<p>Ces 96 entités comprennent 77 <code>select</code>, 4 <code>input_select</code> et 15 capteurs de classe
+<code>enum</code>. Le <a href="analyse/inventorier-ha-memoire.py">classificateur précédent</a> les
+répartit en 41 <code>enum_candidate</code>, 15 textes, 5 entiers et 35 valeurs inconnues.
+Les 61 sélections connues appartiennent toutes à leur liste déclarée. Les 35
+inconnues gardent leur contrat enum sans devenir une option « inconnu ».</p>
+<h3 id="table-compacte-estimée-à-6-kio">Table compacte estimée à 6 Kio</h3>
+<p>Hypothèse de calcul : 8 octets par liste ; par choix, un offset <code>u16</code>, une longueur
+<code>u16</code>, les octets UTF-8 et un octet terminal ; chaque entrée est alignée sur
+4 octets. Le code découle d’un emplacement stable dans la table. Les offsets
+<code>u16</code> supposent un bloc adressé de moins de 64 Kio ; au-delà, changer de format.</p>
+<pre><code class="language-text">taille = 8 × nombre_de_listes
+       + somme(alignement_4(4 + longueur_UTF8_du_choix + 1))
+
+Source A : 2 436 octets
+Source B : 3 716 octets
+Total    : 6 152 octets = environ 6,0 Kio
+</code></pre>
+<p>C’est le coût théorique de ce rangement des chaînes natives observées, avec
+capacité exacte et stockage regroupé. Il ne comprend pas les libellés traduits
+supplémentaires, un index de recherche éventuel, l’allocateur, les buffers réseau,
+la sérialisation JSON, les copies de bibliothèques ou la mémoire des clients.
+Ce n’est ni une mesure RSS, ni une économie démontrée sur le programme actuel.</p>
+<p>À titre de comparaison, un rangement en <code>Vec&lt;Vec&lt;String&gt;&gt;</code> sur une cible 64 bits
+avec des en-têtes de 24 octets représenterait déjà <strong>15 173 octets</strong>, chaînes
+comprises, avant surcoûts d’allocation et capacités inutilisées.</p>
+<p>Les listes observées permettent un code <code>u8</code>, en réservant zéro et en attribuant
+les codes 1 à 255. Les 96 valeurs sélectionnées représenteraient donc 96 octets
+de charge utile, hors fiches, références, qualités, dates et alignement. Une
+liste dépassant 255 choix demanderait un code plus large ou un refus explicite.</p>
+<h3 id="périmètre-de-lestimation">Périmètre de l’estimation</h3>
+<p>Les 6 Kio ne couvrent que les 96 listes <code>options</code> relevées. Les catalogues TV,
+les modes de chauffe-eau, les autres listes de capacités et leurs traductions
+restent à inventorier séparément. Les exports sont expurgés et peuvent raccourcir
+certaines chaînes. Le coût final dépendra des catalogues réels et du partage
+effectif dans les plugins.</p>
+<p>Les listes sortent de la mémoire permanente <strong>des valeurs du cœur</strong> ; leur
+stockage dans le plugin, le serveur de descriptions, le broker et les clients
+ne disparaît pas. Les pics de chargement et de sérialisation restent également
+dans le budget mémoire global.</p>
+<h2 id="6-catalogues-dynamiques-et-valeurs-inconnues">6. Catalogues dynamiques et valeurs inconnues</h2>
+<p>Une application nouvellement installée peut apparaître après l’initialisation.
+Un catalogue dynamique reste une énumération à une révision donnée, avec une
+mise à jour explicite de son domaine de choix.</p>
+<ol>
+<li>Le plugin construit et valide la nouvelle table dans des bornes déclarées.</li>
+<li>Les codes existants gardent leur signification ; aucun tri par nom ne les
+réattribue. Un retrait ne permet pas de réutiliser silencieusement un code.</li>
+<li>Il publie la nouvelle description avant les états utilisant les nouveaux codes.
+Comme un client peut recevoir un état avant sa description, la référence de
+révision reste nécessaire ; l’attente côté client doit être bornée.</li>
+<li>Un code sans description connue n’est ni affiché comme une autre option, ni
+interprété comme une commande valide. Une commande fondée sur un contrat
+périmé est refusée si sa signification n’est plus garantie.</li>
+<li>Les correspondances sont conservées au redémarrage, ou un changement de
+génération invalide explicitement les anciennes références, états et ordres.</li>
+</ol>
+<p>Une valeur native non reconnue ne crée pas automatiquement un texte permanent
+dans le cœur et ne fait pas grossir le catalogue sans limite. Le plugin demande
+une actualisation si la source la permet ; entre-temps, il publie une qualité
+inconnue avec une valeur absente. Une indisponibilité de la source reste distincte
+d’une valeur hors catalogue, même si toutes deux interdisent une sélection inventée.</p>
+<h2 id="7-points-à-vérifier-avant-réalisation">7. Points à vérifier avant réalisation</h2>
+<ul>
+<li>Reconnaître les schémas enum avant les heuristiques de texte ou de nombre,
+y compris lorsque l’observation vaut <code>unknown</code> ou <code>unavailable</code>.</li>
+<li>Raccorder les listes HA au descripteur initial et introduire une représentation
+de sélection compacte jusqu’au cœur, aux règles et à l’historique.</li>
+<li>Vérifier la conversion aller-retour de chaque plugin, l’identité des applications,
+les révisions, les retraits, le redémarrage et les valeurs hors catalogue.</li>
+<li>Mesurer les allocations permanentes et transitoires, le RSS et le temps de
+conversion du chemin complet. La table de 6 Kio ne justifie pas, seule, un
+budget de mémoire ou de performance pour l’intégration entière.</li>
+</ul>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Code Moli et POC : fichiers liés dans les sections 2 et 5. Aucun pilote n’a été
+modifié et aucune commande physique n’a servi à l’inventaire.</li>
+<li><a href="https://github.com/home-assistant/core/blob/dev/homeassistant/components/water_heater/entity.py">HA : chauffe-eau</a>
+expose <code>operation_list</code> et le mode courant ; la sélection est validée contre la liste.</li>
+<li><a href="https://github.com/home-assistant/core/blob/dev/homeassistant/components/apple_tv/media_player.py">HA : Apple TV</a>
+construit une table noms ↔ identifiants d’applications et en expose les sources.</li>
+<li><a href="https://github.com/home-assistant/core/blob/dev/homeassistant/components/androidtv_remote/media_player.py">HA : Android TV Remote</a>
+rapproche l’application courante d’un catalogue, tout en acceptant un identifiant
+observé absent de celui-ci. Ce catalogue peut venir des
+<a href="https://github.com/home-assistant/core/blob/dev/homeassistant/components/androidtv_remote/entity.py">options de l’intégration</a> ;
+il ne prouve pas une découverte exhaustive des applications installées.</li>
+</ul>
+<p>Les liens HA visent la branche évolutive <code>dev</code>, consultée le 27 octobre 2026 ;
+ils décrivent le mécanisme amont, pas la version installée d’une maison.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="enumerations-api-mqtt.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

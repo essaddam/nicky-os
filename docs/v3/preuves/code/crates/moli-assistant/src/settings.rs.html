@@ -1,0 +1,406 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-assistant/src/settings.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="settings.rs">Code brut</a></p><h1>crates/moli-assistant/src/settings.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>37fee663293d455017e77bd899c5f5dfc6a6b0904cf011b089cf0f2b5b395afa</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Moli&#x27;s settings from the dashboard: the API key (tested, then filed in</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! the encrypted store, never sent back) and the voice (which one, which</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! tone), kept in `data/assistant.json` and applied at once.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::path::{Path, PathBuf};</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::PoisonError;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use moli_core::InstanceId;</span>
+<span id="L9" class="line"><a href="#L9">9</a> use serde::{Deserialize, Serialize};</span>
+<span id="L10" class="line"><a href="#L10">10</a> use serde_json::{Value as Json, json};</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use crate::{Assistant, AssistantError, CLOUD_VOICES};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> /// Tones a person can pick: id, then the catalogue keys of its label and of</span>
+<span id="L15" class="line"><a href="#L15">15</a> /// its instructions for the voice (both in the house&#x27;s language).</span>
+<span id="L16" class="line"><a href="#L16">16</a> pub(crate) const STYLES: [(&amp;str, &amp;str, &amp;str); 3] = [</span>
+<span id="L17" class="line"><a href="#L17">17</a>     (</span>
+<span id="L18" class="line"><a href="#L18">18</a>         &quot;enjoue&quot;,</span>
+<span id="L19" class="line"><a href="#L19">19</a>         &quot;assistant.voice.style.enjoue.label&quot;,</span>
+<span id="L20" class="line"><a href="#L20">20</a>         &quot;assistant.voice.style.enjoue.instructions&quot;,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     ),</span>
+<span id="L22" class="line"><a href="#L22">22</a>     (</span>
+<span id="L23" class="line"><a href="#L23">23</a>         &quot;pose&quot;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>         &quot;assistant.voice.style.pose.label&quot;,</span>
+<span id="L25" class="line"><a href="#L25">25</a>         &quot;assistant.voice.style.pose.instructions&quot;,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     ),</span>
+<span id="L27" class="line"><a href="#L27">27</a>     (</span>
+<span id="L28" class="line"><a href="#L28">28</a>         &quot;doux&quot;,</span>
+<span id="L29" class="line"><a href="#L29">29</a>         &quot;assistant.voice.style.doux.label&quot;,</span>
+<span id="L30" class="line"><a href="#L30">30</a>         &quot;assistant.voice.style.doux.instructions&quot;,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     ),</span>
+<span id="L32" class="line"><a href="#L32">32</a> ];</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> /// Paces a person can pick: id, catalogue key of its label, OpenAI&#x27;s `speed`.</span>
+<span id="L35" class="line"><a href="#L35">35</a> pub(crate) const PACES: [(&amp;str, &amp;str, f64); 3] = [</span>
+<span id="L36" class="line"><a href="#L36">36</a>     (&quot;normal&quot;, &quot;assistant.voice.pace.normal&quot;, 1.0),</span>
+<span id="L37" class="line"><a href="#L37">37</a>     (&quot;rapide&quot;, &quot;assistant.voice.pace.rapide&quot;, 1.2),</span>
+<span id="L38" class="line"><a href="#L38">38</a>     (&quot;tres_rapide&quot;, &quot;assistant.voice.pace.tres_rapide&quot;, 1.4),</span>
+<span id="L39" class="line"><a href="#L39">39</a> ];</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> /// The voice a person chose in the dashboard.</span>
+<span id="L42" class="line"><a href="#L42">42</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub(crate) struct VoicePrefs {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub voice: String,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub style: String,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     /// A pace from `PACES`; none = `speech_speed` of `moli.toml`.</span>
+<span id="L47" class="line"><a href="#L47">47</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub pace: Option&lt;String&gt;,</span>
+<span id="L49" class="line"><a href="#L49">49</a> }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> fn pace_speed(id: &amp;str) -&gt; Option&lt;f64&gt; {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     PACES</span>
+<span id="L53" class="line"><a href="#L53">53</a>         .iter()</span>
+<span id="L54" class="line"><a href="#L54">54</a>         .find(|(i, ..)| *i == id)</span>
+<span id="L55" class="line"><a href="#L55">55</a>         .map(|(.., speed)| *speed)</span>
+<span id="L56" class="line"><a href="#L56">56</a> }</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a> /// Which pace `speed` is; `perso` for a speed of `moli.toml`&#x27;s own.</span>
+<span id="L59" class="line"><a href="#L59">59</a> fn pace_id(speed: f64) -&gt; &amp;&#x27;static str {</span>
+<span id="L60" class="line"><a href="#L60">60</a>     PACES</span>
+<span id="L61" class="line"><a href="#L61">61</a>         .iter()</span>
+<span id="L62" class="line"><a href="#L62">62</a>         .find(|(.., s)| (s - speed).abs() &lt; 0.001)</span>
+<span id="L63" class="line"><a href="#L63">63</a>         .map_or(&quot;perso&quot;, |(i, ..)| *i)</span>
+<span id="L64" class="line"><a href="#L64">64</a> }</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> /// The instructions of tone `id`, in the house&#x27;s language.</span>
+<span id="L67" class="line"><a href="#L67">67</a> fn style_text(id: &amp;str) -&gt; Option&lt;String&gt; {</span>
+<span id="L68" class="line"><a href="#L68">68</a>     STYLES</span>
+<span id="L69" class="line"><a href="#L69">69</a>         .iter()</span>
+<span id="L70" class="line"><a href="#L70">70</a>         .find(|(i, ..)| *i == id)</span>
+<span id="L71" class="line"><a href="#L71">71</a>         .map(|(.., key)| moli_i18n::tr(key))</span>
+<span id="L72" class="line"><a href="#L72">72</a> }</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> /// Which tone says `text` (in the house&#x27;s language); `perso` for a text of</span>
+<span id="L75" class="line"><a href="#L75">75</a> /// the person&#x27;s own.</span>
+<span id="L76" class="line"><a href="#L76">76</a> fn style_id(text: &amp;str) -&gt; &amp;&#x27;static str {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     STYLES</span>
+<span id="L78" class="line"><a href="#L78">78</a>         .iter()</span>
+<span id="L79" class="line"><a href="#L79">79</a>         .find(|(.., key)| moli_i18n::tr(key) == text)</span>
+<span id="L80" class="line"><a href="#L80">80</a>         .map_or(&quot;perso&quot;, |(i, ..)| *i)</span>
+<span id="L81" class="line"><a href="#L81">81</a> }</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> /// The tone `moli.toml` asks for. The built-in default is the cheerful tone,</span>
+<span id="L84" class="line"><a href="#L84">84</a> /// said in the house&#x27;s language; any other text is the person&#x27;s own.</span>
+<span id="L85" class="line"><a href="#L85">85</a> fn configured_style(speech_style: &amp;str) -&gt; String {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     if speech_style == crate::default_speech_style() {</span>
+<span id="L87" class="line"><a href="#L87">87</a>         style_text(STYLES[0].0).unwrap_or_default()</span>
+<span id="L88" class="line"><a href="#L88">88</a>     } else {</span>
+<span id="L89" class="line"><a href="#L89">89</a>         speech_style.to_owned()</span>
+<span id="L90" class="line"><a href="#L90">90</a>     }</span>
+<span id="L91" class="line"><a href="#L91">91</a> }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> /// An OpenAI key, at first sight: no spaces, a sensible length.</span>
+<span id="L94" class="line"><a href="#L94">94</a> pub(crate) fn plausible_key(key: &amp;str) -&gt; bool {</span>
+<span id="L95" class="line"><a href="#L95">95</a>     (20..=300).contains(&amp;key.len()) &amp;&amp; key.chars().all(|c| c.is_ascii_graphic())</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> fn read_prefs(path: &amp;Path) -&gt; Option&lt;VoicePrefs&gt; {</span>
+<span id="L99" class="line"><a href="#L99">99</a>     let mut prefs: VoicePrefs = serde_json::from_slice(&amp;std::fs::read(path).ok()?).ok()?;</span>
+<span id="L100" class="line"><a href="#L100">100</a>     // A pace this build does not know: the configured one.</span>
+<span id="L101" class="line"><a href="#L101">101</a>     prefs.pace = prefs.pace.filter(|p| pace_speed(p).is_some());</span>
+<span id="L102" class="line"><a href="#L102">102</a>     (CLOUD_VOICES.contains(&amp;prefs.voice.as_str()) &amp;&amp; style_text(&amp;prefs.style).is_some())</span>
+<span id="L103" class="line"><a href="#L103">103</a>         .then_some(prefs)</span>
+<span id="L104" class="line"><a href="#L104">104</a> }</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> impl Assistant {</span>
+<span id="L107" class="line"><a href="#L107">107</a>     /// Reads the voice chosen in the dashboard (`data/assistant.json`);</span>
+<span id="L108" class="line"><a href="#L108">108</a>     /// without it, `moli.toml` decides.</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub fn load_voice_prefs(&amp;self, path: PathBuf) {</span>
+<span id="L110" class="line"><a href="#L110">110</a>         let prefs = read_prefs(&amp;path);</span>
+<span id="L111" class="line"><a href="#L111">111</a>         *self.0.prefs.write().unwrap_or_else(PoisonError::into_inner) = prefs;</span>
+<span id="L112" class="line"><a href="#L112">112</a>         *self</span>
+<span id="L113" class="line"><a href="#L113">113</a>             .0</span>
+<span id="L114" class="line"><a href="#L114">114</a>             .prefs_path</span>
+<span id="L115" class="line"><a href="#L115">115</a>             .write()</span>
+<span id="L116" class="line"><a href="#L116">116</a>             .unwrap_or_else(PoisonError::into_inner) = Some(path);</span>
+<span id="L117" class="line"><a href="#L117">117</a>     }</span>
+<span id="L118" class="line"><a href="#L118">118</a> </span>
+<span id="L119" class="line"><a href="#L119">119</a>     /// The cloud voice and its instructions, as chosen now.</span>
+<span id="L120" class="line"><a href="#L120">120</a>     pub(crate) fn voice_and_style(&amp;self) -&gt; (String, String) {</span>
+<span id="L121" class="line"><a href="#L121">121</a>         let c = &amp;self.0.config;</span>
+<span id="L122" class="line"><a href="#L122">122</a>         match &amp;*self.0.prefs.read().unwrap_or_else(PoisonError::into_inner) {</span>
+<span id="L123" class="line"><a href="#L123">123</a>             Some(p) =&gt; (</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 p.voice.clone(),</span>
+<span id="L125" class="line"><a href="#L125">125</a>                 style_text(&amp;p.style).unwrap_or_else(|| configured_style(&amp;c.speech_style)),</span>
+<span id="L126" class="line"><a href="#L126">126</a>             ),</span>
+<span id="L127" class="line"><a href="#L127">127</a>             None =&gt; (c.speech_voice.clone(), configured_style(&amp;c.speech_style)),</span>
+<span id="L128" class="line"><a href="#L128">128</a>         }</span>
+<span id="L129" class="line"><a href="#L129">129</a>     }</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a>     /// How fast the cloud voice speaks, as chosen now.</span>
+<span id="L132" class="line"><a href="#L132">132</a>     pub(crate) fn speed(&amp;self) -&gt; f64 {</span>
+<span id="L133" class="line"><a href="#L133">133</a>         self.0</span>
+<span id="L134" class="line"><a href="#L134">134</a>             .prefs</span>
+<span id="L135" class="line"><a href="#L135">135</a>             .read()</span>
+<span id="L136" class="line"><a href="#L136">136</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L137" class="line"><a href="#L137">137</a>             .as_ref()</span>
+<span id="L138" class="line"><a href="#L138">138</a>             .and_then(|p| p.pace.as_deref())</span>
+<span id="L139" class="line"><a href="#L139">139</a>             .and_then(pace_speed)</span>
+<span id="L140" class="line"><a href="#L140">140</a>             .unwrap_or(self.0.config.speech_speed)</span>
+<span id="L141" class="line"><a href="#L141">141</a>     }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// What the settings card shows (never the key).</span>
+<span id="L144" class="line"><a href="#L144">144</a>     pub fn settings(&amp;self) -&gt; Json {</span>
+<span id="L145" class="line"><a href="#L145">145</a>         let c = &amp;self.0.config;</span>
+<span id="L146" class="line"><a href="#L146">146</a>         let prefs = self</span>
+<span id="L147" class="line"><a href="#L147">147</a>             .0</span>
+<span id="L148" class="line"><a href="#L148">148</a>             .prefs</span>
+<span id="L149" class="line"><a href="#L149">149</a>             .read()</span>
+<span id="L150" class="line"><a href="#L150">150</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L151" class="line"><a href="#L151">151</a>             .clone();</span>
+<span id="L152" class="line"><a href="#L152">152</a>         let (voice, style) = match prefs {</span>
+<span id="L153" class="line"><a href="#L153">153</a>             Some(p) =&gt; (p.voice, p.style),</span>
+<span id="L154" class="line"><a href="#L154">154</a>             None =&gt; (</span>
+<span id="L155" class="line"><a href="#L155">155</a>                 c.speech_voice.clone(),</span>
+<span id="L156" class="line"><a href="#L156">156</a>                 style_id(&amp;configured_style(&amp;c.speech_style)).to_owned(),</span>
+<span id="L157" class="line"><a href="#L157">157</a>             ),</span>
+<span id="L158" class="line"><a href="#L158">158</a>         };</span>
+<span id="L159" class="line"><a href="#L159">159</a>         json!({</span>
+<span id="L160" class="line"><a href="#L160">160</a>             &quot;key&quot;: self.0.hub.secret(&amp;InstanceId::from(&quot;assistant&quot;), &quot;api_key&quot;).is_some(),</span>
+<span id="L161" class="line"><a href="#L161">161</a>             &quot;local_model&quot;: self.0.endpoint.is_local(),</span>
+<span id="L162" class="line"><a href="#L162">162</a>             &quot;model&quot;: c.model,</span>
+<span id="L163" class="line"><a href="#L163">163</a>             &quot;cloud_voice&quot;: !c.speech_model.is_empty(),</span>
+<span id="L164" class="line"><a href="#L164">164</a>             &quot;local_voice&quot;: crate::voice::host_port(&amp;c.local_speech).is_some(),</span>
+<span id="L165" class="line"><a href="#L165">165</a>             &quot;voice&quot;: voice,</span>
+<span id="L166" class="line"><a href="#L166">166</a>             &quot;style&quot;: style,</span>
+<span id="L167" class="line"><a href="#L167">167</a>             &quot;pace&quot;: pace_id(self.speed()),</span>
+<span id="L168" class="line"><a href="#L168">168</a>             &quot;voices&quot;: CLOUD_VOICES,</span>
+<span id="L169" class="line"><a href="#L169">169</a>             &quot;styles&quot;: STYLES.iter().map(|(id, label, _)| json!({ &quot;id&quot;: id, &quot;label&quot;: moli_i18n::tr(label) })).collect::&lt;Vec&lt;_&gt;&gt;(),</span>
+<span id="L170" class="line"><a href="#L170">170</a>             &quot;paces&quot;: PACES.iter().map(|(id, label, _)| json!({ &quot;id&quot;: id, &quot;label&quot;: moli_i18n::tr(label) })).collect::&lt;Vec&lt;_&gt;&gt;(),</span>
+<span id="L171" class="line"><a href="#L171">171</a>         })</span>
+<span id="L172" class="line"><a href="#L172">172</a>     }</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a>     /// Changes the voice, the tone and/or the pace, kept for the next start.</span>
+<span id="L175" class="line"><a href="#L175">175</a>     pub async fn set_voice_prefs(</span>
+<span id="L176" class="line"><a href="#L176">176</a>         &amp;self,</span>
+<span id="L177" class="line"><a href="#L177">177</a>         voice: Option&lt;&amp;str&gt;,</span>
+<span id="L178" class="line"><a href="#L178">178</a>         style: Option&lt;&amp;str&gt;,</span>
+<span id="L179" class="line"><a href="#L179">179</a>         pace: Option&lt;&amp;str&gt;,</span>
+<span id="L180" class="line"><a href="#L180">180</a>     ) -&gt; Result&lt;Json, AssistantError&gt; {</span>
+<span id="L181" class="line"><a href="#L181">181</a>         if voice.is_some_and(|v| !CLOUD_VOICES.contains(&amp;v)) {</span>
+<span id="L182" class="line"><a href="#L182">182</a>             return Err(AssistantError::Invalid(&quot;unknown voice&quot;.into()));</span>
+<span id="L183" class="line"><a href="#L183">183</a>         }</span>
+<span id="L184" class="line"><a href="#L184">184</a>         if style.is_some_and(|s| style_text(s).is_none()) {</span>
+<span id="L185" class="line"><a href="#L185">185</a>             return Err(AssistantError::Invalid(&quot;unknown tone&quot;.into()));</span>
+<span id="L186" class="line"><a href="#L186">186</a>         }</span>
+<span id="L187" class="line"><a href="#L187">187</a>         if pace.is_some_and(|p| pace_speed(p).is_none()) {</span>
+<span id="L188" class="line"><a href="#L188">188</a>             return Err(AssistantError::Invalid(&quot;unknown pace&quot;.into()));</span>
+<span id="L189" class="line"><a href="#L189">189</a>         }</span>
+<span id="L190" class="line"><a href="#L190">190</a>         let (current_voice, _) = self.voice_and_style();</span>
+<span id="L191" class="line"><a href="#L191">191</a>         let (current_style, current_pace) = self</span>
+<span id="L192" class="line"><a href="#L192">192</a>             .0</span>
+<span id="L193" class="line"><a href="#L193">193</a>             .prefs</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .read()</span>
+<span id="L195" class="line"><a href="#L195">195</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L196" class="line"><a href="#L196">196</a>             .as_ref()</span>
+<span id="L197" class="line"><a href="#L197">197</a>             .map_or_else(</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 || (STYLES[0].0.to_owned(), None),</span>
+<span id="L199" class="line"><a href="#L199">199</a>                 |p| (p.style.clone(), p.pace.clone()),</span>
+<span id="L200" class="line"><a href="#L200">200</a>             );</span>
+<span id="L201" class="line"><a href="#L201">201</a>         let prefs = VoicePrefs {</span>
+<span id="L202" class="line"><a href="#L202">202</a>             voice: voice.map_or(current_voice, str::to_owned),</span>
+<span id="L203" class="line"><a href="#L203">203</a>             style: style.map_or(current_style, str::to_owned),</span>
+<span id="L204" class="line"><a href="#L204">204</a>             pace: pace.map(str::to_owned).or(current_pace),</span>
+<span id="L205" class="line"><a href="#L205">205</a>         };</span>
+<span id="L206" class="line"><a href="#L206">206</a>         let path = self</span>
+<span id="L207" class="line"><a href="#L207">207</a>             .0</span>
+<span id="L208" class="line"><a href="#L208">208</a>             .prefs_path</span>
+<span id="L209" class="line"><a href="#L209">209</a>             .read()</span>
+<span id="L210" class="line"><a href="#L210">210</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L211" class="line"><a href="#L211">211</a>             .clone();</span>
+<span id="L212" class="line"><a href="#L212">212</a>         if let Some(path) = path {</span>
+<span id="L213" class="line"><a href="#L213">213</a>             let tmp = path.with_extension(&quot;json.tmp&quot;);</span>
+<span id="L214" class="line"><a href="#L214">214</a>             let body = serde_json::to_vec_pretty(&amp;prefs)</span>
+<span id="L215" class="line"><a href="#L215">215</a>                 .map_err(|e| AssistantError::Upstream(e.to_string()))?;</span>
+<span id="L216" class="line"><a href="#L216">216</a>             tokio::fs::write(&amp;tmp, body)</span>
+<span id="L217" class="line"><a href="#L217">217</a>                 .await</span>
+<span id="L218" class="line"><a href="#L218">218</a>                 .and(tokio::fs::rename(&amp;tmp, &amp;path).await)</span>
+<span id="L219" class="line"><a href="#L219">219</a>                 .map_err(|e| AssistantError::Upstream(format!(&quot;cannot save the voice: {e}&quot;)))?;</span>
+<span id="L220" class="line"><a href="#L220">220</a>         }</span>
+<span id="L221" class="line"><a href="#L221">221</a>         tracing::info!(voice = %prefs.voice, style = %prefs.style, pace = ?prefs.pace, &quot;voice chosen from the dashboard&quot;);</span>
+<span id="L222" class="line"><a href="#L222">222</a>         *self.0.prefs.write().unwrap_or_else(PoisonError::into_inner) = Some(prefs);</span>
+<span id="L223" class="line"><a href="#L223">223</a>         Ok(self.settings())</span>
+<span id="L224" class="line"><a href="#L224">224</a>     }</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a>     /// Tests a key against the provider, then files it (encrypted).</span>
+<span id="L227" class="line"><a href="#L227">227</a>     pub async fn set_key(&amp;self, key: &amp;str) -&gt; Result&lt;(), AssistantError&gt; {</span>
+<span id="L228" class="line"><a href="#L228">228</a>         let key = key.trim();</span>
+<span id="L229" class="line"><a href="#L229">229</a>         if !plausible_key(key) {</span>
+<span id="L230" class="line"><a href="#L230">230</a>             return Err(AssistantError::Invalid(moli_i18n::tr!(</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 &quot;assistant.settings.key_invalid&quot;</span>
+<span id="L232" class="line"><a href="#L232">232</a>             )));</span>
+<span id="L233" class="line"><a href="#L233">233</a>         }</span>
+<span id="L234" class="line"><a href="#L234">234</a>         // A model in plain http never sees a key: not to check it either.</span>
+<span id="L235" class="line"><a href="#L235">235</a>         if self.0.endpoint.is_local() {</span>
+<span id="L236" class="line"><a href="#L236">236</a>             return Err(AssistantError::Invalid(moli_i18n::tr!(</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 &quot;assistant.settings.key_in_clear&quot;</span>
+<span id="L238" class="line"><a href="#L238">238</a>             )));</span>
+<span id="L239" class="line"><a href="#L239">239</a>         }</span>
+<span id="L240" class="line"><a href="#L240">240</a>         let accepted = self</span>
+<span id="L241" class="line"><a href="#L241">241</a>             .0</span>
+<span id="L242" class="line"><a href="#L242">242</a>             .endpoint</span>
+<span id="L243" class="line"><a href="#L243">243</a>             .check(key)</span>
+<span id="L244" class="line"><a href="#L244">244</a>             .await</span>
+<span id="L245" class="line"><a href="#L245">245</a>             .map_err(|e| AssistantError::Upstream(e.to_string()))?;</span>
+<span id="L246" class="line"><a href="#L246">246</a>         if !accepted {</span>
+<span id="L247" class="line"><a href="#L247">247</a>             return Err(AssistantError::Invalid(moli_i18n::tr!(</span>
+<span id="L248" class="line"><a href="#L248">248</a>                 &quot;assistant.settings.key_refused&quot;</span>
+<span id="L249" class="line"><a href="#L249">249</a>             )));</span>
+<span id="L250" class="line"><a href="#L250">250</a>         }</span>
+<span id="L251" class="line"><a href="#L251">251</a>         self.0</span>
+<span id="L252" class="line"><a href="#L252">252</a>             .hub</span>
+<span id="L253" class="line"><a href="#L253">253</a>             .store_secret(&amp;InstanceId::from(&quot;assistant&quot;), &quot;api_key&quot;, key)</span>
+<span id="L254" class="line"><a href="#L254">254</a>             .await</span>
+<span id="L255" class="line"><a href="#L255">255</a>             .map_err(|e| {</span>
+<span id="L256" class="line"><a href="#L256">256</a>                 AssistantError::Upstream(moli_i18n::tr!(&quot;assistant.settings.vault&quot;, error = e))</span>
+<span id="L257" class="line"><a href="#L257">257</a>             })?;</span>
+<span id="L258" class="line"><a href="#L258">258</a>         tracing::info!(&quot;assistant API key filed from the dashboard&quot;);</span>
+<span id="L259" class="line"><a href="#L259">259</a>         Ok(())</span>
+<span id="L260" class="line"><a href="#L260">260</a>     }</span>
+<span id="L261" class="line"><a href="#L261">261</a> }</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> #[cfg(test)]</span>
+<span id="L264" class="line"><a href="#L264">264</a> mod tests {</span>
+<span id="L265" class="line"><a href="#L265">265</a>     use super::*;</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>     #[test]</span>
+<span id="L268" class="line"><a href="#L268">268</a>     fn keys_at_first_sight() {</span>
+<span id="L269" class="line"><a href="#L269">269</a>         assert!(plausible_key(&quot;sk-proj-abcdefghijklmnopqrstuvwxyz0123&quot;));</span>
+<span id="L270" class="line"><a href="#L270">270</a>         assert!(!plausible_key(&quot;sk-court&quot;));</span>
+<span id="L271" class="line"><a href="#L271">271</a>         assert!(!plausible_key(&quot;sk-proj abcdefghijklmnopqrstuvwxyz&quot;));</span>
+<span id="L272" class="line"><a href="#L272">272</a>     }</span>
+<span id="L273" class="line"><a href="#L273">273</a> </span>
+<span id="L274" class="line"><a href="#L274">274</a>     #[test]</span>
+<span id="L275" class="line"><a href="#L275">275</a>     fn prefs_are_read_only_when_valid() {</span>
+<span id="L276" class="line"><a href="#L276">276</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-prefs-{}&quot;, std::process::id()));</span>
+<span id="L277" class="line"><a href="#L277">277</a>         std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L278" class="line"><a href="#L278">278</a>         let path = dir.join(&quot;assistant.json&quot;);</span>
+<span id="L279" class="line"><a href="#L279">279</a>         std::fs::write(&amp;path, r#&quot;{&quot;voice&quot;:&quot;nova&quot;,&quot;style&quot;:&quot;doux&quot;}&quot;#).unwrap();</span>
+<span id="L280" class="line"><a href="#L280">280</a>         assert_eq!(</span>
+<span id="L281" class="line"><a href="#L281">281</a>             read_prefs(&amp;path),</span>
+<span id="L282" class="line"><a href="#L282">282</a>             Some(VoicePrefs {</span>
+<span id="L283" class="line"><a href="#L283">283</a>                 voice: &quot;nova&quot;.into(),</span>
+<span id="L284" class="line"><a href="#L284">284</a>                 style: &quot;doux&quot;.into(),</span>
+<span id="L285" class="line"><a href="#L285">285</a>                 pace: None,</span>
+<span id="L286" class="line"><a href="#L286">286</a>             })</span>
+<span id="L287" class="line"><a href="#L287">287</a>         );</span>
+<span id="L288" class="line"><a href="#L288">288</a>         // An unknown pace is dropped, the rest kept.</span>
+<span id="L289" class="line"><a href="#L289">289</a>         std::fs::write(&amp;path, r#&quot;{&quot;voice&quot;:&quot;nova&quot;,&quot;style&quot;:&quot;doux&quot;,&quot;pace&quot;:&quot;fusee&quot;}&quot;#).unwrap();</span>
+<span id="L290" class="line"><a href="#L290">290</a>         assert_eq!(read_prefs(&amp;path).unwrap().pace, None);</span>
+<span id="L291" class="line"><a href="#L291">291</a>         std::fs::write(&amp;path, r#&quot;{&quot;voice&quot;:&quot;nova&quot;,&quot;style&quot;:&quot;doux&quot;,&quot;pace&quot;:&quot;normal&quot;}&quot;#).unwrap();</span>
+<span id="L292" class="line"><a href="#L292">292</a>         assert_eq!(read_prefs(&amp;path).unwrap().pace.as_deref(), Some(&quot;normal&quot;));</span>
+<span id="L293" class="line"><a href="#L293">293</a>         std::fs::write(&amp;path, r#&quot;{&quot;voice&quot;:&quot;robot&quot;,&quot;style&quot;:&quot;doux&quot;}&quot;#).unwrap();</span>
+<span id="L294" class="line"><a href="#L294">294</a>         assert_eq!(read_prefs(&amp;path), None);</span>
+<span id="L295" class="line"><a href="#L295">295</a>         assert_eq!(read_prefs(&amp;dir.join(&quot;absent.json&quot;)), None);</span>
+<span id="L296" class="line"><a href="#L296">296</a>         std::fs::remove_dir_all(&amp;dir).unwrap();</span>
+<span id="L297" class="line"><a href="#L297">297</a>     }</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a>     #[test]</span>
+<span id="L300" class="line"><a href="#L300">300</a>     fn every_tone_has_words() {</span>
+<span id="L301" class="line"><a href="#L301">301</a>         for (id, label, text) in STYLES {</span>
+<span id="L302" class="line"><a href="#L302">302</a>             assert!(!id.is_empty() &amp;&amp; !label.is_empty() &amp;&amp; text.len() &gt; 30);</span>
+<span id="L303" class="line"><a href="#L303">303</a>         }</span>
+<span id="L304" class="line"><a href="#L304">304</a>     }</span>
+<span id="L305" class="line"><a href="#L305">305</a> </span>
+<span id="L306" class="line"><a href="#L306">306</a>     #[test]</span>
+<span id="L307" class="line"><a href="#L307">307</a>     fn the_french_tones_are_what_they_always_were() {</span>
+<span id="L308" class="line"><a href="#L308">308</a>         assert_eq!(STYLES.len(), crate::before::STYLES.len());</span>
+<span id="L309" class="line"><a href="#L309">309</a>         for ((id, label, text), (old_id, old_label, old_text)) in</span>
+<span id="L310" class="line"><a href="#L310">310</a>             STYLES.iter().zip(crate::before::STYLES)</span>
+<span id="L311" class="line"><a href="#L311">311</a>         {</span>
+<span id="L312" class="line"><a href="#L312">312</a>             assert_eq!(*id, old_id);</span>
+<span id="L313" class="line"><a href="#L313">313</a>             assert_eq!(moli_i18n::tr(label), old_label);</span>
+<span id="L314" class="line"><a href="#L314">314</a>             assert_eq!(moli_i18n::tr(text), crate::before::reworded(old_text));</span>
+<span id="L315" class="line"><a href="#L315">315</a>         }</span>
+<span id="L316" class="line"><a href="#L316">316</a>     }</span>
+<span id="L317" class="line"><a href="#L317">317</a> </span>
+<span id="L318" class="line"><a href="#L318">318</a>     #[test]</span>
+<span id="L319" class="line"><a href="#L319">319</a>     fn the_default_tone_speaks_the_houses_language() {</span>
+<span id="L320" class="line"><a href="#L320">320</a>         let cheerful = style_text(&quot;enjoue&quot;).unwrap();</span>
+<span id="L321" class="line"><a href="#L321">321</a>         // moli.toml&#x27;s built-in default is the cheerful tone, whatever the language.</span>
+<span id="L322" class="line"><a href="#L322">322</a>         assert_eq!(crate::default_speech_style(), cheerful);</span>
+<span id="L323" class="line"><a href="#L323">323</a>         assert_eq!(configured_style(&amp;crate::default_speech_style()), cheerful);</span>
+<span id="L324" class="line"><a href="#L324">324</a>         assert_eq!(configured_style(&quot;Voix de sorcière.&quot;), &quot;Voix de sorcière.&quot;);</span>
+<span id="L325" class="line"><a href="#L325">325</a>         assert_eq!(style_id(&amp;style_text(&quot;doux&quot;).unwrap()), &quot;doux&quot;);</span>
+<span id="L326" class="line"><a href="#L326">326</a>         assert_eq!(style_id(&quot;Voix de sorcière.&quot;), &quot;perso&quot;);</span>
+<span id="L327" class="line"><a href="#L327">327</a>         let en = crate::tests::english();</span>
+<span id="L328" class="line"><a href="#L328">328</a>         for (_, label, text) in STYLES {</span>
+<span id="L329" class="line"><a href="#L329">329</a>             assert!(en[label].is_ascii() &amp;&amp; en[text].is_ascii(), &quot;{label}&quot;);</span>
+<span id="L330" class="line"><a href="#L330">330</a>         }</span>
+<span id="L331" class="line"><a href="#L331">331</a>     }</span>
+<span id="L332" class="line"><a href="#L332">332</a> </span>
+<span id="L333" class="line"><a href="#L333">333</a>     #[tokio::test]</span>
+<span id="L334" class="line"><a href="#L334">334</a>     async fn the_pace_is_chosen_and_kept() {</span>
+<span id="L335" class="line"><a href="#L335">335</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L336" class="line"><a href="#L336">336</a>         let config = serde_json::from_value(json!({})).unwrap();</span>
+<span id="L337" class="line"><a href="#L337">337</a>         let moli = Assistant::new(hub, None, None, None, config).unwrap();</span>
+<span id="L338" class="line"><a href="#L338">338</a>         // Nothing chosen: moli.toml&#x27;s speed, 1.2 by default, is « rapide ».</span>
+<span id="L339" class="line"><a href="#L339">339</a>         assert_eq!(moli.settings()[&quot;pace&quot;], &quot;rapide&quot;);</span>
+<span id="L340" class="line"><a href="#L340">340</a>         assert_eq!(moli.settings()[&quot;paces&quot;].as_array().unwrap().len(), 3);</span>
+<span id="L341" class="line"><a href="#L341">341</a>         let s = moli</span>
+<span id="L342" class="line"><a href="#L342">342</a>             .set_voice_prefs(None, None, Some(&quot;normal&quot;))</span>
+<span id="L343" class="line"><a href="#L343">343</a>             .await</span>
+<span id="L344" class="line"><a href="#L344">344</a>             .unwrap();</span>
+<span id="L345" class="line"><a href="#L345">345</a>         assert_eq!(s[&quot;pace&quot;], &quot;normal&quot;);</span>
+<span id="L346" class="line"><a href="#L346">346</a>         assert!((moli.speed() - 1.0).abs() &lt; f64::EPSILON);</span>
+<span id="L347" class="line"><a href="#L347">347</a>         // Another voice keeps the pace.</span>
+<span id="L348" class="line"><a href="#L348">348</a>         let s = moli</span>
+<span id="L349" class="line"><a href="#L349">349</a>             .set_voice_prefs(Some(&quot;sage&quot;), None, None)</span>
+<span id="L350" class="line"><a href="#L350">350</a>             .await</span>
+<span id="L351" class="line"><a href="#L351">351</a>             .unwrap();</span>
+<span id="L352" class="line"><a href="#L352">352</a>         assert_eq!(</span>
+<span id="L353" class="line"><a href="#L353">353</a>             (s[&quot;voice&quot;].as_str(), s[&quot;pace&quot;].as_str()),</span>
+<span id="L354" class="line"><a href="#L354">354</a>             (Some(&quot;sage&quot;), Some(&quot;normal&quot;))</span>
+<span id="L355" class="line"><a href="#L355">355</a>         );</span>
+<span id="L356" class="line"><a href="#L356">356</a>         assert!(matches!(</span>
+<span id="L357" class="line"><a href="#L357">357</a>             moli.set_voice_prefs(None, None, Some(&quot;fusée&quot;)).await,</span>
+<span id="L358" class="line"><a href="#L358">358</a>             Err(AssistantError::Invalid(_))</span>
+<span id="L359" class="line"><a href="#L359">359</a>         ));</span>
+<span id="L360" class="line"><a href="#L360">360</a>         // A file from before the pace still loads.</span>
+<span id="L361" class="line"><a href="#L361">361</a>         let old: VoicePrefs =</span>
+<span id="L362" class="line"><a href="#L362">362</a>             serde_json::from_str(r#&quot;{&quot;voice&quot;:&quot;coral&quot;,&quot;style&quot;:&quot;enjoue&quot;}&quot;#).unwrap();</span>
+<span id="L363" class="line"><a href="#L363">363</a>         assert_eq!(old.pace, None);</span>
+<span id="L364" class="line"><a href="#L364">364</a>         assert_eq!(pace_id(1.33), &quot;perso&quot;);</span>
+<span id="L365" class="line"><a href="#L365">365</a>     }</span>
+<span id="L366" class="line"><a href="#L366">366</a> </span>
+<span id="L367" class="line"><a href="#L367">367</a>     #[tokio::test]</span>
+<span id="L368" class="line"><a href="#L368">368</a>     async fn a_refused_key_is_said_in_the_houses_words() {</span>
+<span id="L369" class="line"><a href="#L369">369</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L370" class="line"><a href="#L370">370</a>         let config = serde_json::from_value(json!({})).unwrap();</span>
+<span id="L371" class="line"><a href="#L371">371</a>         let moli = Assistant::new(hub, None, None, None, config).unwrap();</span>
+<span id="L372" class="line"><a href="#L372">372</a>         match moli.set_key(&quot;sk-court&quot;).await {</span>
+<span id="L373" class="line"><a href="#L373">373</a>             Err(AssistantError::Invalid(why)) =&gt; assert_eq!(</span>
+<span id="L374" class="line"><a href="#L374">374</a>                 why,</span>
+<span id="L375" class="line"><a href="#L375">375</a>                 &quot;ce n&#x27;est pas une clé d&#x27;API (elle commence par sk-, sans espace)&quot;</span>
+<span id="L376" class="line"><a href="#L376">376</a>             ),</span>
+<span id="L377" class="line"><a href="#L377">377</a>             other =&gt; panic!(&quot;{other:?}&quot;),</span>
+<span id="L378" class="line"><a href="#L378">378</a>         }</span>
+<span id="L379" class="line"><a href="#L379">379</a>         assert_eq!(</span>
+<span id="L380" class="line"><a href="#L380">380</a>             moli_i18n::tr!(&quot;assistant.settings.key_refused&quot;),</span>
+<span id="L381" class="line"><a href="#L381">381</a>             &quot;OpenAI refuse cette clé : vérifie-la, ou qu&#x27;elle n&#x27;a pas été supprimée&quot;</span>
+<span id="L382" class="line"><a href="#L382">382</a>         );</span>
+<span id="L383" class="line"><a href="#L383">383</a>         assert_eq!(</span>
+<span id="L384" class="line"><a href="#L384">384</a>             moli_i18n::tr!(&quot;assistant.settings.vault&quot;, error = &quot;disque plein&quot;),</span>
+<span id="L385" class="line"><a href="#L385">385</a>             &quot;coffre : disque plein&quot;</span>
+<span id="L386" class="line"><a href="#L386">386</a>         );</span>
+<span id="L387" class="line"><a href="#L387">387</a>     }</span>
+<span id="L388" class="line"><a href="#L388">388</a> </span>
+<span id="L389" class="line"><a href="#L389">389</a>     /// A model in plain http: a key given in the dashboard is refused before</span>
+<span id="L390" class="line"><a href="#L390">390</a>     /// it goes anywhere.</span>
+<span id="L391" class="line"><a href="#L391">391</a>     #[tokio::test]</span>
+<span id="L392" class="line"><a href="#L392">392</a>     async fn a_key_is_never_sent_to_a_model_in_clear() {</span>
+<span id="L393" class="line"><a href="#L393">393</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let (url, task) = crate::llm::tests::fake_http(200, br#&quot;{&quot;data&quot;:[]}&quot;#).await;</span>
+<span id="L395" class="line"><a href="#L395">395</a>         let config = serde_json::from_value(json!({ &quot;base_url&quot;: url })).unwrap();</span>
+<span id="L396" class="line"><a href="#L396">396</a>         let moli = Assistant::new(hub, None, None, None, config).unwrap();</span>
+<span id="L397" class="line"><a href="#L397">397</a>         match moli.set_key(&quot;sk-proj-abcdefghijklmnopqrstuvwxyz&quot;).await {</span>
+<span id="L398" class="line"><a href="#L398">398</a>             Err(AssistantError::Invalid(why)) =&gt; {</span>
+<span id="L399" class="line"><a href="#L399">399</a>                 assert_eq!(why, moli_i18n::tr!(&quot;assistant.settings.key_in_clear&quot;));</span>
+<span id="L400" class="line"><a href="#L400">400</a>             }</span>
+<span id="L401" class="line"><a href="#L401">401</a>             other =&gt; panic!(&quot;{other:?}&quot;),</span>
+<span id="L402" class="line"><a href="#L402">402</a>         }</span>
+<span id="L403" class="line"><a href="#L403">403</a>         assert!(!task.is_finished(), &quot;nothing was sent&quot;);</span>
+<span id="L404" class="line"><a href="#L404">404</a>         task.abort();</span>
+<span id="L405" class="line"><a href="#L405">405</a>     }</span>
+<span id="L406" class="line"><a href="#L406">406</a> }</span></pre></body></html>

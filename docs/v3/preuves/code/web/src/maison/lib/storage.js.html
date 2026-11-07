@@ -1,0 +1,62 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : web/src/maison/lib/storage.js</title><link rel="stylesheet" href="../../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../../tests/README.html">Tests et preuves</a> · <a href="storage.js">Code brut</a></p><h1>web/src/maison/lib/storage.js</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>2e69f87b74a05352d0a534aa459eb1c4355a9f7a452c8390e6b6147c479ee761</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> // The « Stockage » lines of a brick (history, energy) on the System page:</span>
+<span id="L2" class="line"><a href="#L2">2</a> // translation keys and their values, formatted by `num` and `when`. A figure</span>
+<span id="L3" class="line"><a href="#L3">3</a> // the server did not give is said unavailable, never shown as zero.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> /** [{ key, params, alert?, note? }] for `facts` of brick `id`. */</span>
+<span id="L6" class="line"><a href="#L6">6</a> export function storageLines(id, facts, { num, when }) {</span>
+<span id="L7" class="line"><a href="#L7">7</a>   const f = facts ?? {};</span>
+<span id="L8" class="line"><a href="#L8">8</a>   const lines = [];</span>
+<span id="L9" class="line"><a href="#L9">9</a>   if (f.volume_error != null) {</span>
+<span id="L10" class="line"><a href="#L10">10</a>     lines.push({ key: &#x27;systeme.stockage.indisponible&#x27;, params: { message: f.volume_error }, alert: true });</span>
+<span id="L11" class="line"><a href="#L11">11</a>   } else if (f.rows_24h != null) {</span>
+<span id="L12" class="line"><a href="#L12">12</a>     lines.push({</span>
+<span id="L13" class="line"><a href="#L13">13</a>       key: &#x27;systeme.stockage.lignes_24h&#x27;,</span>
+<span id="L14" class="line"><a href="#L14">14</a>       params: { count: f.rows_24h, n: num(f.rows_24h) },</span>
+<span id="L15" class="line"><a href="#L15">15</a>       note: f.query_ms != null ? { key: &#x27;systeme.stockage.cout&#x27;, params: { ms: num(f.query_ms, 1) } } : null,</span>
+<span id="L16" class="line"><a href="#L16">16</a>     });</span>
+<span id="L17" class="line"><a href="#L17">17</a>   }</span>
+<span id="L18" class="line"><a href="#L18">18</a>   const [ok, failed, words] = id === &#x27;history&#x27; ? [f.batches_written, f.batches_failed, &#x27;lots&#x27;] : [f.writes_ok, f.writes_failed, &#x27;releves&#x27;];</span>
+<span id="L19" class="line"><a href="#L19">19</a>   if (ok != null &amp;&amp; failed != null) lines.push({ key: `systeme.stockage.${words}`, params: { ok: num(ok), failed: num(failed) } });</span>
+<span id="L20" class="line"><a href="#L20">20</a>   if (id === &#x27;history&#x27;) {</span>
+<span id="L21" class="line"><a href="#L21">21</a>     if (f.rows_merged || f.rows_dropped) {</span>
+<span id="L22" class="line"><a href="#L22">22</a>       lines.push({ key: &#x27;systeme.stockage.sature&#x27;, params: { merged: num(f.rows_merged ?? 0), dropped: num(f.rows_dropped ?? 0) }, alert: true });</span>
+<span id="L23" class="line"><a href="#L23">23</a>     }</span>
+<span id="L24" class="line"><a href="#L24">24</a>     // `last_prune` null: none yet; absent: not known.</span>
+<span id="L25" class="line"><a href="#L25">25</a>     if (f.last_prune) lines.push({ key: &#x27;systeme.stockage.purge&#x27;, params: { date: when(f.last_prune.at), n: num(f.last_prune.rows), ms: num(f.last_prune.ms) } });</span>
+<span id="L26" class="line"><a href="#L26">26</a>     else if (f.last_prune === null) lines.push({ key: &#x27;systeme.stockage.purge_aucune&#x27; });</span>
+<span id="L27" class="line"><a href="#L27">27</a>   }</span>
+<span id="L28" class="line"><a href="#L28">28</a>   if (f.last_error) lines.push({ key: &#x27;systeme.stockage.erreur&#x27;, params: { date: when(f.last_error[0]), message: f.last_error[1] }, alert: true });</span>
+<span id="L29" class="line"><a href="#L29">29</a>   return lines;</span>
+<span id="L30" class="line"><a href="#L30">30</a> }</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> const FAMILIES = [&#x27;power&#x27;, &#x27;climate&#x27;, &#x27;energy&#x27;, &#x27;states&#x27;, &#x27;diagnostic&#x27;, &#x27;other&#x27;];</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> /** What the history keeps (`GET /api/history/retention`), as translation</span>
+<span id="L35" class="line"><a href="#L35">35</a>  *  keys: the general duration, each family&#x27;s and the point rules, the</span>
+<span id="L36" class="line"><a href="#L36">36</a>  *  points not written, and the reduction waiting for a person. */</span>
+<span id="L37" class="line"><a href="#L37">37</a> export function retentionLines(policies, { num, when }) {</span>
+<span id="L38" class="line"><a href="#L38">38</a>   const p = policies ?? {};</span>
+<span id="L39" class="line"><a href="#L39">39</a>   const c = p.configured;</span>
+<span id="L40" class="line"><a href="#L40">40</a>   if (!c) return [];</span>
+<span id="L41" class="line"><a href="#L41">41</a>   const lines = [{ key: &#x27;systeme.conservation.general&#x27;, params: { count: c.days, n: num(c.days) } }];</span>
+<span id="L42" class="line"><a href="#L42">42</a>   for (const f of FAMILIES) {</span>
+<span id="L43" class="line"><a href="#L43">43</a>     if (c.families?.[f] != null) {</span>
+<span id="L44" class="line"><a href="#L44">44</a>       lines.push({ key: &#x27;systeme.conservation.famille&#x27;, params: { family: { key: `systeme.conservation.familles.${f}` }, count: c.families[f], n: num(c.families[f]) } });</span>
+<span id="L45" class="line"><a href="#L45">45</a>     }</span>
+<span id="L46" class="line"><a href="#L46">46</a>   }</span>
+<span id="L47" class="line"><a href="#L47">47</a>   if (c.points?.length) lines.push({ key: &#x27;systeme.conservation.regles&#x27;, params: { count: c.points.length, n: num(c.points.length) } });</span>
+<span id="L48" class="line"><a href="#L48">48</a>   if (p.filter?.exclude?.length) lines.push({ key: &#x27;systeme.conservation.exclus&#x27;, params: { list: p.filter.exclude.join(&#x27;, &#x27;) } });</span>
+<span id="L49" class="line"><a href="#L49">49</a>   // Written all the same: `include` wins over `exclude`.</span>
+<span id="L50" class="line"><a href="#L50">50</a>   if (p.filter?.exclude?.length &amp;&amp; p.filter?.include?.length) lines.push({ key: &#x27;systeme.conservation.inclus&#x27;, params: { list: p.filter.include.join(&#x27;, &#x27;) } });</span>
+<span id="L51" class="line"><a href="#L51">51</a>   const r = p.reduction;</span>
+<span id="L52" class="line"><a href="#L52">52</a>   if (r) {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     // Suspended purges (a raise could not be written) resume once validated.</span>
+<span id="L54" class="line"><a href="#L54">54</a>     const [some, none] = r.resume ? [&#x27;reprise&#x27;, &#x27;reprise_vide&#x27;] : [&#x27;reduction&#x27;, &#x27;reduction_vide&#x27;];</span>
+<span id="L55" class="line"><a href="#L55">55</a>     lines.push(</span>
+<span id="L56" class="line"><a href="#L56">56</a>       r.rows</span>
+<span id="L57" class="line"><a href="#L57">57</a>         ? { key: `systeme.conservation.${some}`, params: { count: r.rows, n: num(r.rows), points: num(r.points), from: when(r.from), to: when(r.to) }, alert: true }</span>
+<span id="L58" class="line"><a href="#L58">58</a>         : { key: `systeme.conservation.${none}`, alert: true },</span>
+<span id="L59" class="line"><a href="#L59">59</a>     );</span>
+<span id="L60" class="line"><a href="#L60">60</a>   }</span>
+<span id="L61" class="line"><a href="#L61">61</a>   return lines;</span>
+<span id="L62" class="line"><a href="#L62">62</a> }</span></pre></body></html>

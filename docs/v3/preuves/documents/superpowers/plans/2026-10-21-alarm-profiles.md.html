@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Codes et profils d’alarme — plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-alarm-profiles.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes">Contraintes</a><a class="h2" href="#fichiers-et-frontières">Fichiers et frontières</a><a class="h2" href="#points-de-revue-et-tests">Points de revue et tests</a><a class="h2" href="#séquence">Séquence</a><a class="h2" href="#éléments-de-vérification">Éléments de vérification</a><a class="h2" href="#correction-de-revue-alarm3-r1-001">Correction de revue ALARM3-R1-001</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="codes-et-profils-dalarme--plan-dimplémentation">Codes et profils d’alarme — plan d’implémentation</h1>
+<blockquote>
+<p>Exécution directe par l’auteur avec superpowers:executing-plans ; tests d’abord, sans délégation supplémentaire.</p>
+</blockquote>
+<p><strong>Objectif :</strong> livrer le service privé de profils et de vérification des codes du lot 3/9, réutilisable par le pilote 4/9 et les surfaces 7/9.</p>
+<p><strong>Architecture :</strong> <code>moli-alarm</code> reste pur. Une crate <code>moli-alarm-access</code> porte profils, HMAC, coffre et verrous ; <code>Household</code> fournit les personnes et la suppression synchronisée de leurs profils. Aucun endpoint, pilote actif ou effet physique nouveau.</p>
+<p><strong>Pile :</strong> Rust, ring HMAC-SHA256, serde, Tokio, coffre existant du runtime.</p>
+<p><strong>Spécification :</strong> <code>docs/components/alarme.md</code>, § 6/12/20, validée ; disponible sur <code>integ-alarme</code> avant son intégration documentaire. Ticket <code>c6547d42</code>.</p>
+<h2 id="contraintes">Contraintes</h2>
+<ul>
+<li>Code : 4 à 8 chiffres ; aucun Serialize/Debug du contenu, aucune valeur réelle de code utilisée par l’auteur.</li>
+<li><code>alarm/code_key</code> et les HMAC restent au coffre ; profils publics sans code ni empreinte, fichier privé 0600 et écriture atomique.</li>
+<li>Propriétaire en session humaine pour toute gestion, contrôle réévalué après attente. Les routes appartiennent au lot 7/9.</li>
+<li>Désarmer toujours avec code, PIN ou non ; le moteur pur décide des commandes sans code et des sources autorisées.</li>
+<li>5 refus en 10 minutes : verrou 15 minutes, doublement jusqu’à 24 heures, par source ; état dans <code>alarm.json</code>, réponse publique uniforme.</li>
+<li>Aucun effet matériel avant H1. Tests natifs Rust 1.99.1/-j2 ; complet seulement à la fusion après revue.</li>
+</ul>
+<h2 id="fichiers-et-frontières">Fichiers et frontières</h2>
+<ul>
+<li><code>crates/moli-alarm-access/src/model.rs</code> : métadonnées, code opaque emprunté, droits, source et limites.</li>
+<li><code>crypto.rs</code> : clé et HMAC privés, vérification constante par ring et unicité.</li>
+<li><code>lockouts.rs</code> : refus/fenêtres/escalade, horloge fournie, capacités bornées.</li>
+<li><code>storage.rs</code> : JSON privé borné, temporaire/fsync/rename/fsync répertoire ; erreur après renommage fermée.</li>
+<li><code>lib.rs</code>, <code>service.rs</code>, <code>authorization.rs</code> : coffre, transactions, gestion, reçus liés à la demande interne et adaptateur <code>moli_alarm::Profiles</code> avec revalidation vivante.</li>
+<li><code>crates/moli-api/src/alarm_access.rs</code>, <code>people.rs</code> : annuaire humain/invité et garde de suppression ; pas de routes.</li>
+<li>Tests séparés : modèles/crypto, service et redémarrage, politiques du moteur, liaison réelle People.</li>
+</ul>
+<h2 id="points-de-revue-et-tests">Points de revue et tests</h2>
+<ul>
+<li>[x] Transactions coffre/profils interrompues : un HMAC orphelin ne donne aucun droit ; incertitude après renommage ferme le service.</li>
+<li>[x] Deux gestions concurrentes avec le même code : un seul profil admis ; code refusé sans echo.</li>
+<li>[x] Révocation et retrait de personne : les reçus déjà préparés deviennent invalides ; aucune création ne se glisse entre révocation et suppression.</li>
+<li>[x] Horloge reculée, addition saturée, capacité de sources : aucun contournement du verrou ni éviction d’une source verrouillée.</li>
+<li>[x] État existant corrompu ou clé absente : refus, jamais de régénération silencieuse ni remise à zéro.</li>
+</ul>
+<h2 id="séquence">Séquence</h2>
+<ol>
+<li>[x] Baseline du moteur pur ; tests rouges des codes, droits et verrous, puis implémentation minimale.</li>
+<li>[x] Tests rouges des fichiers/coffre, redémarrages et concurrence ; service transactionnel, fichiers privés et reçus vivants.</li>
+<li>[x] Tests rouges des personnes/propriétaires/suppression ; adaptateur Household et crochet atomique de retrait.</li>
+<li>[x] Tests de politique via le moteur pur : armer sans code, code fourni obligatoire à vérifier, changement/désarmement toujours codés ; preuve d’absence de code dans toutes les projections.</li>
+<li>[x] Fmt/Clippy workspace, ciblage des crates touchées, documentation et soumission à la revue Rust ; aucun complet anticipé.</li>
+</ol>
+<h2 id="éléments-de-vérification">Éléments de vérification</h2>
+<p>Les tests normaux et dégradés vivent dans <code>tests/service.rs</code>, <code>tests/degraded.rs</code>,
+<code>tests/concurrency.rs</code> et <code>tests/engine.rs</code>. Les tests de liaison réelle sont dans
+<code>moli-api/src/alarm_access.rs</code> ; la réservation du namespace est testée dans
+<code>moli-os/src/config.rs</code>.</p>
+<p>La fermeture sur erreur d’écriture est provoquée par un chemin devenu répertoire ;
+la même branche traite les erreurs de synchronisation après renommage. Cette dernière
+panne n’est pas injectée séparément. La reprise du moteur et ses sauvegardes appartiennent
+au lot 4/9 ; les routes et le branchement au journal sont le lot 7/9.</p>
+<p>Validation avant soumission : fmt et Clippy workspace stricts ; 189 tests ciblés
+(<code>moli-alarm-access</code>, <code>moli-api</code>, <code>moli-os</code>) sans exclusion ; i18n et fuites propres.
+Les 22 tests du moteur pur étaient verts avant le travail ; ses sources sont inchangées.
+Le contrôle complet et la fusion restent soumis à l’approbation indépendante.</p>
+<h2 id="correction-de-revue-alarm3-r1-001">Correction de revue ALARM3-R1-001</h2>
+<ul>
+<li>L’affichage n’appelle plus le validateur d’un nouveau brouillon. Il projette une
+intersection devenue vide sur <code>[t, t)</code> sans modifier les droits enregistrés ni
+bloquer la liste des profils, y compris les profils révoqués.</li>
+<li>La publication de l’état durable et la levée de la barrière transitoire précèdent
+la lecture du séjour pour l’affichage. Les vraies erreurs de stockage ferment
+toujours le service.</li>
+<li><code>tests/stay_changes.rs</code> couvre le témoin stable, le séjour disjoint, le profil
+révoqué, le déplacement entre les lectures pendant publication et le passage
+membre → invité sans fin définie. Les nouveaux brouillons invalides restent refusés.</li>
+<li>Régression reproduite avant correction : un témoin vert et trois échecs. Après
+correction : 163 tests ciblés accès/API sans filtre, fmt et Clippy workspace verts,
+traductions et fuites propres. Les scénarios originaux de la sonde Rust restent
+inchangés et passent en contre-épreuve auteur ; leur avis indépendant reste requis.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-alarm-profiles.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

@@ -1,0 +1,182 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/memoire-banc/src/precision.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="precision.rs">Code brut</a></p><h1>tools/memoire-banc/src/precision.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>a3672cae383577d2c1df6db45b2b48c1261904b1ec5ccf60b480aa62a1bc0780</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! La précision du temps (mémoire v2, § 10.9) : ce que coûte lire l&#x27;heure, de combien un réveil est</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! en retard (au repos et sous charge), ce que coûterait un balayage à la seconde, au dixième ou à</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! la milliseconde, et ce que coûte le moteur du temps proposé (réveil au plus proche).</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::hint::black_box;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::Arc;</span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::sync::atomic::{AtomicBool, Ordering};</span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::time::{Duration, Instant, SystemTime};</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> use crate::calendrier::{Calendrier, Evenement, Fiche, genre, soleil};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use crate::outils::{ns, poids, resultat};</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> fn centiles(mut v: Vec&lt;u64&gt;) -&gt; (u64, u64, u64) {</span>
+<span id="L14" class="line"><a href="#L14">14</a>     v.sort_unstable();</span>
+<span id="L15" class="line"><a href="#L15">15</a>     let n = v.len();</span>
+<span id="L16" class="line"><a href="#L16">16</a>     (v[n / 2], v[(n * 99 / 100).min(n - 1)], v[n - 1])</span>
+<span id="L17" class="line"><a href="#L17">17</a> }</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> /// Le retard d&#x27;un réveil : on demande `d`, on mesure ce qu&#x27;on obtient de plus (µs).</span>
+<span id="L20" class="line"><a href="#L20">20</a> fn retards(d: Duration, n: usize, tokio_rt: Option&lt;&amp;tokio::runtime::Runtime&gt;) -&gt; (u64, u64, u64) {</span>
+<span id="L21" class="line"><a href="#L21">21</a>     let v: Vec&lt;u64&gt; = (0..n)</span>
+<span id="L22" class="line"><a href="#L22">22</a>         .map(|_| {</span>
+<span id="L23" class="line"><a href="#L23">23</a>             let t0 = Instant::now();</span>
+<span id="L24" class="line"><a href="#L24">24</a>             match tokio_rt {</span>
+<span id="L25" class="line"><a href="#L25">25</a>                 Some(rt) =&gt; rt.block_on(async { tokio::time::sleep(d).await }),</span>
+<span id="L26" class="line"><a href="#L26">26</a>                 None =&gt; std::thread::sleep(d),</span>
+<span id="L27" class="line"><a href="#L27">27</a>             }</span>
+<span id="L28" class="line"><a href="#L28">28</a>             t0.elapsed().saturating_sub(d).as_micros() as u64</span>
+<span id="L29" class="line"><a href="#L29">29</a>         })</span>
+<span id="L30" class="line"><a href="#L30">30</a>         .collect();</span>
+<span id="L31" class="line"><a href="#L31">31</a>     centiles(v)</span>
+<span id="L32" class="line"><a href="#L32">32</a> }</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> /// Le balayage d&#x27;aujourd&#x27;hui (engine.rs, `on_clock`) : à chaque tour, pour chaque déclencheur</span>
+<span id="L35" class="line"><a href="#L35">35</a> /// horaire, relire l&#x27;heure en texte, calculer le soleil, comparer à la minute courante.</span>
+<span id="L36" class="line"><a href="#L36">36</a> fn balayage_aujourdhui(n: usize) -&gt; impl FnMut() -&gt; u64 {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     let tz = jiff::tz::TimeZone::get(&quot;Europe/Paris&quot;).unwrap();</span>
+<span id="L38" class="line"><a href="#L38">38</a>     let heures: Vec&lt;String&gt; = (0..n).map(|i| format!(&quot;{:02}:{:02}&quot;, (i * 7) % 24, (i * 13) % 60)).collect();</span>
+<span id="L39" class="line"><a href="#L39">39</a>     move || {</span>
+<span id="L40" class="line"><a href="#L40">40</a>         let now = jiff::Timestamp::now().to_zoned(tz.clone());</span>
+<span id="L41" class="line"><a href="#L41">41</a>         let minute = now.hour() as u32 * 60 + now.minute() as u32;</span>
+<span id="L42" class="line"><a href="#L42">42</a>         let mut x = 0u64;</span>
+<span id="L43" class="line"><a href="#L43">43</a>         for (i, at) in heures.iter().enumerate() {</span>
+<span id="L44" class="line"><a href="#L44">44</a>             let due = match i % 5 {</span>
+<span id="L45" class="line"><a href="#L45">45</a>                 // 3 sur 5 à heure fixe : l&#x27;heure relue depuis le texte.</span>
+<span id="L46" class="line"><a href="#L46">46</a>                 0..3 =&gt; crate::moteur::secondes_de(at).map(|s| s / 60) == Some(minute),</span>
+<span id="L47" class="line"><a href="#L47">47</a>                 // 1 sur 5 au soleil : le lever et le coucher recalculés.</span>
+<span id="L48" class="line"><a href="#L48">48</a>                 3 =&gt; soleil(now.date(), 48.85, 2.35).is_some_and(|(_, c)| {</span>
+<span id="L49" class="line"><a href="#L49">49</a>                     let z = jiff::Timestamp::from_millisecond(c as i64).unwrap().to_zoned(tz.clone());</span>
+<span id="L50" class="line"><a href="#L50">50</a>                     z.hour() as u32 * 60 + z.minute() as u32 == minute</span>
+<span id="L51" class="line"><a href="#L51">51</a>                 }),</span>
+<span id="L52" class="line"><a href="#L52">52</a>                 // 1 sur 5 périodique.</span>
+<span id="L53" class="line"><a href="#L53">53</a>                 _ =&gt; minute % 15 == 0,</span>
+<span id="L54" class="line"><a href="#L54">54</a>             };</span>
+<span id="L55" class="line"><a href="#L55">55</a>             x += u64::from(due);</span>
+<span id="L56" class="line"><a href="#L56">56</a>         }</span>
+<span id="L57" class="line"><a href="#L57">57</a>         black_box(x)</span>
+<span id="L58" class="line"><a href="#L58">58</a>     }</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> pub fn banc(echelle: u32) {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     let sec = &quot;precision&quot;;</span>
+<span id="L63" class="line"><a href="#L63">63</a>     // 1. Lire l&#x27;heure.</span>
+<span id="L64" class="line"><a href="#L64">64</a>     let t = ns(4_096, 31, || {</span>
+<span id="L65" class="line"><a href="#L65">65</a>         let mut x = 0u64;</span>
+<span id="L66" class="line"><a href="#L66">66</a>         for _ in 0..4_096 {</span>
+<span id="L67" class="line"><a href="#L67">67</a>             x = x.wrapping_add(Instant::now().elapsed().as_nanos() as u64);</span>
+<span id="L68" class="line"><a href="#L68">68</a>         }</span>
+<span id="L69" class="line"><a href="#L69">69</a>         x</span>
+<span id="L70" class="line"><a href="#L70">70</a>     });</span>
+<span id="L71" class="line"><a href="#L71">71</a>     resultat(sec, echelle, &quot;lire_horloge_monotone&quot;, t, &quot;ns&quot;);</span>
+<span id="L72" class="line"><a href="#L72">72</a>     let t = ns(4_096, 31, || {</span>
+<span id="L73" class="line"><a href="#L73">73</a>         let mut x = 0u64;</span>
+<span id="L74" class="line"><a href="#L74">74</a>         for _ in 0..4_096 {</span>
+<span id="L75" class="line"><a href="#L75">75</a>             x = x.wrapping_add(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64);</span>
+<span id="L76" class="line"><a href="#L76">76</a>         }</span>
+<span id="L77" class="line"><a href="#L77">77</a>         x</span>
+<span id="L78" class="line"><a href="#L78">78</a>     });</span>
+<span id="L79" class="line"><a href="#L79">79</a>     resultat(sec, echelle, &quot;lire_horloge_murale&quot;, t, &quot;ns&quot;);</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a>     // 2. Le retard d&#x27;un réveil, au repos puis avec deux fils qui occupent les deux CPU.</span>
+<span id="L82" class="line"><a href="#L82">82</a>     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();</span>
+<span id="L83" class="line"><a href="#L83">83</a>     for (charge, nom) in [(false, &quot;repos&quot;), (true, &quot;charge&quot;)] {</span>
+<span id="L84" class="line"><a href="#L84">84</a>         let stop = Arc::new(AtomicBool::new(false));</span>
+<span id="L85" class="line"><a href="#L85">85</a>         let fils: Vec&lt;_&gt; = if charge {</span>
+<span id="L86" class="line"><a href="#L86">86</a>             (0..2)</span>
+<span id="L87" class="line"><a href="#L87">87</a>                 .map(|_| {</span>
+<span id="L88" class="line"><a href="#L88">88</a>                     let stop = stop.clone();</span>
+<span id="L89" class="line"><a href="#L89">89</a>                     std::thread::spawn(move || {</span>
+<span id="L90" class="line"><a href="#L90">90</a>                         let mut x = 0u64;</span>
+<span id="L91" class="line"><a href="#L91">91</a>                         while !stop.load(Ordering::Relaxed) {</span>
+<span id="L92" class="line"><a href="#L92">92</a>                             x = black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));</span>
+<span id="L93" class="line"><a href="#L93">93</a>                         }</span>
+<span id="L94" class="line"><a href="#L94">94</a>                     })</span>
+<span id="L95" class="line"><a href="#L95">95</a>                 })</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 .collect()</span>
+<span id="L97" class="line"><a href="#L97">97</a>         } else {</span>
+<span id="L98" class="line"><a href="#L98">98</a>             Vec::new()</span>
+<span id="L99" class="line"><a href="#L99">99</a>         };</span>
+<span id="L100" class="line"><a href="#L100">100</a>         for (d_ms, n) in [(1u64, 200usize), (10, 100), (100, 30), (1_000, 5)] {</span>
+<span id="L101" class="line"><a href="#L101">101</a>             let (p50, p99, max) = retards(Duration::from_millis(d_ms), n, None);</span>
+<span id="L102" class="line"><a href="#L102">102</a>             resultat(sec, echelle, &amp;format!(&quot;retard_thread_{d_ms}ms_{nom}_p50&quot;), p50 as f64, &quot;us&quot;);</span>
+<span id="L103" class="line"><a href="#L103">103</a>             resultat(sec, echelle, &amp;format!(&quot;retard_thread_{d_ms}ms_{nom}_p99&quot;), p99 as f64, &quot;us&quot;);</span>
+<span id="L104" class="line"><a href="#L104">104</a>             resultat(sec, echelle, &amp;format!(&quot;retard_thread_{d_ms}ms_{nom}_max&quot;), max as f64, &quot;us&quot;);</span>
+<span id="L105" class="line"><a href="#L105">105</a>             let (p50, p99, max) = retards(Duration::from_millis(d_ms), n, Some(&amp;rt));</span>
+<span id="L106" class="line"><a href="#L106">106</a>             resultat(sec, echelle, &amp;format!(&quot;retard_tokio_{d_ms}ms_{nom}_p50&quot;), p50 as f64, &quot;us&quot;);</span>
+<span id="L107" class="line"><a href="#L107">107</a>             resultat(sec, echelle, &amp;format!(&quot;retard_tokio_{d_ms}ms_{nom}_p99&quot;), p99 as f64, &quot;us&quot;);</span>
+<span id="L108" class="line"><a href="#L108">108</a>             resultat(sec, echelle, &amp;format!(&quot;retard_tokio_{d_ms}ms_{nom}_max&quot;), max as f64, &quot;us&quot;);</span>
+<span id="L109" class="line"><a href="#L109">109</a>         }</span>
+<span id="L110" class="line"><a href="#L110">110</a>         stop.store(true, Ordering::Relaxed);</span>
+<span id="L111" class="line"><a href="#L111">111</a>         for f in fils {</span>
+<span id="L112" class="line"><a href="#L112">112</a>             f.join().unwrap();</span>
+<span id="L113" class="line"><a href="#L113">113</a>         }</span>
+<span id="L114" class="line"><a href="#L114">114</a>     }</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a>     // 3. Le balayage d&#x27;aujourd&#x27;hui : un tour, pour 400 × échelle déclencheurs horaires.</span>
+<span id="L117" class="line"><a href="#L117">117</a>     let n = 400 * echelle as usize;</span>
+<span id="L118" class="line"><a href="#L118">118</a>     let mut tour = balayage_aujourdhui(n);</span>
+<span id="L119" class="line"><a href="#L119">119</a>     let t = ns(1, 51, &amp;mut tour);</span>
+<span id="L120" class="line"><a href="#L120">120</a>     resultat(sec, echelle, &quot;balayage_aujourdhui_un_tour&quot;, t / 1_000.0, &quot;us&quot;);</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a>     // 4. Le moteur du temps proposé : la mémoire des fiches, le coût d&#x27;un calcul d&#x27;occurrence.</span>
+<span id="L123" class="line"><a href="#L123">123</a>     let maintenant = 1_792_778_400_000u64;</span>
+<span id="L124" class="line"><a href="#L124">124</a>     let (mut cal, o_cal) = poids(|| {</span>
+<span id="L125" class="line"><a href="#L125">125</a>         let mut c = Calendrier::new(&quot;Europe/Paris&quot;, 48.85, 2.35);</span>
+<span id="L126" class="line"><a href="#L126">126</a>         for i in 0..n {</span>
+<span id="L127" class="line"><a href="#L127">127</a>             let f = match i % 5 {</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 0..3 =&gt; Fiche { genre: genre::HEURE, a: ((i * 7) % 24 * 3_600 + (i * 13) % 60 * 60) as u32, ..Fiche::default() },</span>
+<span id="L129" class="line"><a href="#L129">129</a>                 3 =&gt; Fiche { genre: genre::SOLEIL, coucher: 1, decalage_s: -1_800, ..Fiche::default() },</span>
+<span id="L130" class="line"><a href="#L130">130</a>                 _ =&gt; Fiche { genre: genre::PERIODE, a: 900, ..Fiche::default() },</span>
+<span id="L131" class="line"><a href="#L131">131</a>             };</span>
+<span id="L132" class="line"><a href="#L132">132</a>             c.ajouter(f);</span>
+<span id="L133" class="line"><a href="#L133">133</a>         }</span>
+<span id="L134" class="line"><a href="#L134">134</a>         c</span>
+<span id="L135" class="line"><a href="#L135">135</a>     });</span>
+<span id="L136" class="line"><a href="#L136">136</a>     resultat(sec, echelle, &quot;memoire_fiches_horaires&quot;, o_cal as f64, &quot;o&quot;);</span>
+<span id="L137" class="line"><a href="#L137">137</a>     let t = ns(n, 11, || {</span>
+<span id="L138" class="line"><a href="#L138">138</a>         cal.armer_tout(maintenant, &amp;|_| None);</span>
+<span id="L139" class="line"><a href="#L139">139</a>         cal.prochain()</span>
+<span id="L140" class="line"><a href="#L140">140</a>     });</span>
+<span id="L141" class="line"><a href="#L141">141</a>     resultat(sec, echelle, &quot;calculer_une_occurrence&quot;, t, &quot;ns&quot;);</span>
+<span id="L142" class="line"><a href="#L142">142</a>     // Une journée réelle : tout ce qui part en 24 h, réveil au plus proche (sans dormir).</span>
+<span id="L143" class="line"><a href="#L143">143</a>     cal.armer_tout(maintenant, &amp;|_| None);</span>
+<span id="L144" class="line"><a href="#L144">144</a>     let debut = Instant::now();</span>
+<span id="L145" class="line"><a href="#L145">145</a>     let (mut reveils, mut parties) = (0u64, 0u64);</span>
+<span id="L146" class="line"><a href="#L146">146</a>     loop {</span>
+<span id="L147" class="line"><a href="#L147">147</a>         let t = cal.prochain();</span>
+<span id="L148" class="line"><a href="#L148">148</a>         if t &gt; maintenant + 86_400_000 {</span>
+<span id="L149" class="line"><a href="#L149">149</a>             break;</span>
+<span id="L150" class="line"><a href="#L150">150</a>         }</span>
+<span id="L151" class="line"><a href="#L151">151</a>         reveils += 1;</span>
+<span id="L152" class="line"><a href="#L152">152</a>         parties += cal.passage(t, &amp;|_| None).len() as u64;</span>
+<span id="L153" class="line"><a href="#L153">153</a>     }</span>
+<span id="L154" class="line"><a href="#L154">154</a>     let jour_us = debut.elapsed().as_secs_f64() * 1e6;</span>
+<span id="L155" class="line"><a href="#L155">155</a>     resultat(sec, echelle, &quot;journee_reveils&quot;, reveils as f64, &quot;&quot;);</span>
+<span id="L156" class="line"><a href="#L156">156</a>     resultat(sec, echelle, &quot;journee_occurrences&quot;, parties as f64, &quot;&quot;);</span>
+<span id="L157" class="line"><a href="#L157">157</a>     resultat(sec, echelle, &quot;journee_cpu_moteur_du_temps&quot;, jour_us / 1_000.0, &quot;ms&quot;);</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a>     // 5. Un agenda : la mémoire d&#x27;un événement, et relire un agenda de 7 jours (réarmer).</span>
+<span id="L160" class="line"><a href="#L160">160</a>     let evts = |k: u32| -&gt; Vec&lt;Evenement&gt; {</span>
+<span id="L161" class="line"><a href="#L161">161</a>         (0..k)</span>
+<span id="L162" class="line"><a href="#L162">162</a>             .map(|j| Evenement {</span>
+<span id="L163" class="line"><a href="#L163">163</a>                 debut_ms: maintenant + u64::from(j) * 3_600_000,</span>
+<span id="L164" class="line"><a href="#L164">164</a>                 fin_ms: maintenant + u64::from(j) * 3_600_000 + 1_800_000,</span>
+<span id="L165" class="line"><a href="#L165">165</a>                 agenda: 1,</span>
+<span id="L166" class="line"><a href="#L166">166</a>                 numero: j,</span>
+<span id="L167" class="line"><a href="#L167">167</a>             })</span>
+<span id="L168" class="line"><a href="#L168">168</a>             .collect()</span>
+<span id="L169" class="line"><a href="#L169">169</a>     };</span>
+<span id="L170" class="line"><a href="#L170">170</a>     for (k, nom) in [(20u32, &quot;jour&quot;), (150, &quot;semaine&quot;), (3_000, &quot;annee&quot;)] {</span>
+<span id="L171" class="line"><a href="#L171">171</a>         let mut c = Calendrier::new(&quot;Europe/Paris&quot;, 48.85, 2.35);</span>
+<span id="L172" class="line"><a href="#L172">172</a>         for _ in 0..10 {</span>
+<span id="L173" class="line"><a href="#L173">173</a>             c.ajouter(Fiche { genre: genre::AGENDA, a: 1, decalage_s: -600, ..Fiche::default() });</span>
+<span id="L174" class="line"><a href="#L174">174</a>         }</span>
+<span id="L175" class="line"><a href="#L175">175</a>         let (_, o) = poids(|| c.agenda(1, evts(k), maintenant));</span>
+<span id="L176" class="line"><a href="#L176">176</a>         let t = ns(1, 21, || c.agenda(1, evts(k), maintenant).len() as u64);</span>
+<span id="L177" class="line"><a href="#L177">177</a>         resultat(sec, echelle, &amp;format!(&quot;agenda_{nom}_evenements&quot;), f64::from(k), &quot;&quot;);</span>
+<span id="L178" class="line"><a href="#L178">178</a>         resultat(sec, echelle, &amp;format!(&quot;agenda_{nom}_memoire&quot;), (c.evenements.capacity() * std::mem::size_of::&lt;Evenement&gt;()) as f64, &quot;o&quot;);</span>
+<span id="L179" class="line"><a href="#L179">179</a>         resultat(sec, echelle, &amp;format!(&quot;agenda_{nom}_relire_et_rearmer_10_rappels&quot;), t / 1_000.0, &quot;us&quot;);</span>
+<span id="L180" class="line"><a href="#L180">180</a>         black_box(o);</span>
+<span id="L181" class="line"><a href="#L181">181</a>     }</span>
+<span id="L182" class="line"><a href="#L182">182</a> }</span></pre></body></html>

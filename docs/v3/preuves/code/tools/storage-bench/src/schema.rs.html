@@ -1,0 +1,224 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/storage-bench/src/schema.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="schema.rs">Code brut</a></p><h1>tools/storage-bench/src/schema.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>fec4979637e1c466a334165b025959ce0149be190d92a931286011bca92c8e70</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Schémas : la cible proposée par l&#x27;ADR D13 (Turso) et, recopiés à</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! l&#x27;identique, ceux de `crates/moli-history` et `crates/moli-energy` pour</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! les essais de compatibilité de fichier.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> /// Stockage récent de Moli sur Turso : uniquement des tables rowid (Turso</span>
+<span id="L6" class="line"><a href="#L6">6</a> /// 0.8.3 ne modifie pas les tables `WITHOUT ROWID`), un seul fichier.</span>
+<span id="L7" class="line"><a href="#L7">7</a> ///</span>
+<span id="L8" class="line"><a href="#L8">8</a> /// `samples` est rangée par point puis par instant, comme la clé primaire</span>
+<span id="L9" class="line"><a href="#L9">9</a> /// `(point_id, ts)` actuelle : son rowid vaut `point_id · 2^44 + ts` (voir</span>
+<span id="L10" class="line"><a href="#L10">10</a> /// [`key`]), si bien qu&#x27;une courbe ou une purge est une plage de rowid, sans</span>
+<span id="L11" class="line"><a href="#L11">11</a> /// index secondaire ni aller-retour index → table. `energy_hour` est rangée</span>
+<span id="L12" class="line"><a href="#L12">12</a> /// par heure puis par compteur (rowid = `heure · 1024 + compteur`, voir</span>
+<span id="L13" class="line"><a href="#L13">13</a> /// [`hour_key`]) : un graphique horaire est une plage, l&#x27;UPSERT d&#x27;une heure</span>
+<span id="L14" class="line"><a href="#L14">14</a> /// une recherche de rowid. `energy_total` tient les totaux de jour et de mois</span>
+<span id="L15" class="line"><a href="#L15">15</a> /// civils locaux dans la même transaction que l&#x27;heure.</span>
+<span id="L16" class="line"><a href="#L16">16</a> pub const TARGET: &amp;str = &quot;</span>
+<span id="L17" class="line"><a href="#L17">17</a> CREATE TABLE IF NOT EXISTS meta (</span>
+<span id="L18" class="line"><a href="#L18">18</a>     id                INTEGER PRIMARY KEY CHECK (id = 1),</span>
+<span id="L19" class="line"><a href="#L19">19</a>     schema_version    INTEGER NOT NULL,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     installation      TEXT    NOT NULL,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     next_seq          INTEGER NOT NULL,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     first_energy_hour INTEGER</span>
+<span id="L23" class="line"><a href="#L23">23</a> ) STRICT;</span>
+<span id="L24" class="line"><a href="#L24">24</a> CREATE TABLE IF NOT EXISTS catalog (</span>
+<span id="L25" class="line"><a href="#L25">25</a>     id       INTEGER PRIMARY KEY,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     point    TEXT    NOT NULL UNIQUE,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     family   TEXT    NOT NULL,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     unit     TEXT,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     hot_days INTEGER</span>
+<span id="L30" class="line"><a href="#L30">30</a> ) STRICT;</span>
+<span id="L31" class="line"><a href="#L31">31</a> CREATE TABLE IF NOT EXISTS samples (</span>
+<span id="L32" class="line"><a href="#L32">32</a>     id       INTEGER PRIMARY KEY CHECK (id = (point_id &lt;&lt; 44) + ts),</span>
+<span id="L33" class="line"><a href="#L33">33</a>     point_id INTEGER NOT NULL CHECK (point_id BETWEEN 0 AND 524287),</span>
+<span id="L34" class="line"><a href="#L34">34</a>     ts       INTEGER NOT NULL CHECK (ts BETWEEN 0 AND 17592186044415),</span>
+<span id="L35" class="line"><a href="#L35">35</a>     seq      INTEGER NOT NULL,</span>
+<span id="L36" class="line"><a href="#L36">36</a>     kind     TEXT    NOT NULL,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     num      REAL,</span>
+<span id="L38" class="line"><a href="#L38">38</a>     txt      TEXT</span>
+<span id="L39" class="line"><a href="#L39">39</a> ) STRICT;</span>
+<span id="L40" class="line"><a href="#L40">40</a> CREATE TABLE IF NOT EXISTS meter_state (</span>
+<span id="L41" class="line"><a href="#L41">41</a>     id             INTEGER PRIMARY KEY CHECK (id BETWEEN 0 AND 1023),</span>
+<span id="L42" class="line"><a href="#L42">42</a>     meter          TEXT    NOT NULL UNIQUE,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     last_kwh       REAL,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     last_ts        INTEGER,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     first_ts       INTEGER,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     imported_until INTEGER</span>
+<span id="L47" class="line"><a href="#L47">47</a> ) STRICT;</span>
+<span id="L48" class="line"><a href="#L48">48</a> CREATE TABLE IF NOT EXISTS energy_hour (</span>
+<span id="L49" class="line"><a href="#L49">49</a>     id       INTEGER PRIMARY KEY CHECK (id = (hour / 3600000) * 1024 + meter_id),</span>
+<span id="L50" class="line"><a href="#L50">50</a>     meter_id INTEGER NOT NULL,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     hour     INTEGER NOT NULL CHECK (hour % 3600000 = 0),</span>
+<span id="L52" class="line"><a href="#L52">52</a>     kwh      REAL    NOT NULL,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     cost     REAL,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     seq      INTEGER NOT NULL</span>
+<span id="L55" class="line"><a href="#L55">55</a> ) STRICT;</span>
+<span id="L56" class="line"><a href="#L56">56</a> CREATE TABLE IF NOT EXISTS energy_total (</span>
+<span id="L57" class="line"><a href="#L57">57</a>     id       INTEGER PRIMARY KEY,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     span     TEXT    NOT NULL CHECK (span IN (&#x27;day&#x27;, &#x27;month&#x27;)),</span>
+<span id="L59" class="line"><a href="#L59">59</a>     start    INTEGER NOT NULL,</span>
+<span id="L60" class="line"><a href="#L60">60</a>     meter_id INTEGER NOT NULL,</span>
+<span id="L61" class="line"><a href="#L61">61</a>     kwh      REAL    NOT NULL,</span>
+<span id="L62" class="line"><a href="#L62">62</a>     cost     REAL</span>
+<span id="L63" class="line"><a href="#L63">63</a> ) STRICT;</span>
+<span id="L64" class="line"><a href="#L64">64</a> CREATE UNIQUE INDEX IF NOT EXISTS energy_total_key ON energy_total (span, start, meter_id);</span>
+<span id="L65" class="line"><a href="#L65">65</a> CREATE TABLE IF NOT EXISTS outbox (</span>
+<span id="L66" class="line"><a href="#L66">66</a>     seq  INTEGER PRIMARY KEY,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     kind INTEGER NOT NULL,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     ref  INTEGER NOT NULL</span>
+<span id="L69" class="line"><a href="#L69">69</a> ) STRICT;</span>
+<span id="L70" class="line"><a href="#L70">70</a> CREATE TABLE IF NOT EXISTS export_journal (</span>
+<span id="L71" class="line"><a href="#L71">71</a>     seq          INTEGER PRIMARY KEY,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     payload      TEXT NOT NULL,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     published_at INTEGER</span>
+<span id="L74" class="line"><a href="#L74">74</a> ) STRICT;</span>
+<span id="L75" class="line"><a href="#L75">75</a> CREATE TABLE IF NOT EXISTS archive_ack (</span>
+<span id="L76" class="line"><a href="#L76">76</a>     id             INTEGER PRIMARY KEY CHECK (id = 1),</span>
+<span id="L77" class="line"><a href="#L77">77</a>     durable_upto   INTEGER NOT NULL,</span>
+<span id="L78" class="line"><a href="#L78">78</a>     published_upto INTEGER NOT NULL,</span>
+<span id="L79" class="line"><a href="#L79">79</a>     generation     INTEGER NOT NULL,</span>
+<span id="L80" class="line"><a href="#L80">80</a>     at             INTEGER NOT NULL,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     replay_floor   INTEGER NOT NULL DEFAULT 0 CHECK (replay_floor &gt;= 0)</span>
+<span id="L82" class="line"><a href="#L82">82</a> ) STRICT;</span>
+<span id="L83" class="line"><a href="#L83">83</a> INSERT OR IGNORE INTO meta (id, schema_version, installation, next_seq)</span>
+<span id="L84" class="line"><a href="#L84">84</a>     VALUES (1, 1, &#x27;00000000000000000000000000000000&#x27;, 1);</span>
+<span id="L85" class="line"><a href="#L85">85</a> INSERT OR IGNORE INTO archive_ack (id, durable_upto, published_upto, generation, at)</span>
+<span id="L86" class="line"><a href="#L86">86</a>     VALUES (1, 0, 0, 0, 0);</span>
+<span id="L87" class="line"><a href="#L87">87</a> &quot;;</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> /// Rowid d&#x27;un relevé : 19 bits de point (524 288 points), 44 bits de</span>
+<span id="L90" class="line"><a href="#L90">90</a> /// millisecondes depuis 1970 (jusqu&#x27;en 2527). Deux relevés d&#x27;un point à la</span>
+<span id="L91" class="line"><a href="#L91">91</a> /// même milliseconde ont la même clé : le second est ignoré</span>
+<span id="L92" class="line"><a href="#L92">92</a> /// (`ON CONFLICT (id) DO NOTHING`), comme `ON CONFLICT (point_id, ts) DO</span>
+<span id="L93" class="line"><a href="#L93">93</a> /// NOTHING` aujourd&#x27;hui.</span>
+<span id="L94" class="line"><a href="#L94">94</a> pub fn key(point: i64, ts: i64) -&gt; i64 {</span>
+<span id="L95" class="line"><a href="#L95">95</a>     (point &lt;&lt; 44) + ts</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> /// Ajout d&#x27;un relevé numérique, la clé calculée en SQL.</span>
+<span id="L99" class="line"><a href="#L99">99</a> pub const SAMPLE_INSERT: &amp;str = &quot;INSERT INTO samples (id, point_id, ts, seq, kind, num)</span>
+<span id="L100" class="line"><a href="#L100">100</a>     VALUES ((?1 &lt;&lt; 44) + ?2, ?1, ?2, ?3, &#x27;f&#x27;, ?4) ON CONFLICT (id) DO NOTHING&quot;;</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a> /// Rowid d&#x27;une heure d&#x27;énergie : les heures se suivent, les 1 024 compteurs</span>
+<span id="L103" class="line"><a href="#L103">103</a> /// possibles d&#x27;une même heure sont voisins.</span>
+<span id="L104" class="line"><a href="#L104">104</a> pub fn hour_key(meter: i64, hour: i64) -&gt; i64 {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     (hour / 3_600_000) * 1024 + meter</span>
+<span id="L106" class="line"><a href="#L106">106</a> }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a> /// L&#x27;UPSERT de `moli-energy` sur la cible (le coût inconnu ne remplace pas un</span>
+<span id="L109" class="line"><a href="#L109">109</a> /// coût connu). Sans `RETURNING` : le rowid de l&#x27;outbox est [`hour_key`],</span>
+<span id="L110" class="line"><a href="#L110">110</a> /// connu d&#x27;avance.</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub const ENERGY_UPSERT: &amp;str = &quot;INSERT INTO energy_hour (id, meter_id, hour, kwh, cost, seq)</span>
+<span id="L112" class="line"><a href="#L112">112</a>     VALUES ((?2 / 3600000) * 1024 + ?1, ?1, ?2, ?3, ?4, ?5)</span>
+<span id="L113" class="line"><a href="#L113">113</a>     ON CONFLICT (id) DO UPDATE SET kwh = kwh + excluded.kwh,</span>
+<span id="L114" class="line"><a href="#L114">114</a>         cost = CASE WHEN excluded.cost IS NULL THEN cost ELSE coalesce(cost, 0) + excluded.cost END,</span>
+<span id="L115" class="line"><a href="#L115">115</a>         seq = excluded.seq&quot;;</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> /// Le même apport ajouté au total d&#x27;un jour ou d&#x27;un mois civil local.</span>
+<span id="L118" class="line"><a href="#L118">118</a> pub const TOTAL_UPSERT: &amp;str = &quot;INSERT INTO energy_total (span, start, meter_id, kwh, cost) VALUES (?1, ?2, ?3, ?4, ?5)</span>
+<span id="L119" class="line"><a href="#L119">119</a>     ON CONFLICT (span, start, meter_id) DO UPDATE SET kwh = kwh + excluded.kwh,</span>
+<span id="L120" class="line"><a href="#L120">120</a>         cost = CASE WHEN excluded.cost IS NULL THEN cost ELSE coalesce(cost, 0) + excluded.cost END&quot;;</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a> const DAY: i64 = 86_400_000;</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a> /// Début du jour et du mois civils locaux d&#x27;une heure (ms UTC). Le banc prend</span>
+<span id="L125" class="line"><a href="#L125">125</a> /// un décalage fixe (valeurs fictives) ; Moli prend son fuseau, comme</span>
+<span id="L126" class="line"><a href="#L126">126</a> /// `Energy::summary` aujourd&#x27;hui.</span>
+<span id="L127" class="line"><a href="#L127">127</a> pub fn local_day_month(hour: i64, offset: i64) -&gt; (i64, i64) {</span>
+<span id="L128" class="line"><a href="#L128">128</a>     let days = (hour + offset).div_euclid(DAY);</span>
+<span id="L129" class="line"><a href="#L129">129</a>     // Jour du mois depuis le nombre de jours (algorithme civil de H. Hinnant).</span>
+<span id="L130" class="line"><a href="#L130">130</a>     let z = days + 719_468;</span>
+<span id="L131" class="line"><a href="#L131">131</a>     let doe = z.rem_euclid(146_097);</span>
+<span id="L132" class="line"><a href="#L132">132</a>     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;</span>
+<span id="L133" class="line"><a href="#L133">133</a>     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);</span>
+<span id="L134" class="line"><a href="#L134">134</a>     let mp = (5 * doy + 2) / 153;</span>
+<span id="L135" class="line"><a href="#L135">135</a>     let mday = doy - (153 * mp + 2) / 5 + 1;</span>
+<span id="L136" class="line"><a href="#L136">136</a>     (days * DAY - offset, (days - mday + 1) * DAY - offset)</span>
+<span id="L137" class="line"><a href="#L137">137</a> }</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a> /// Opération d&#x27;export : un échantillon ajouté.</span>
+<span id="L140" class="line"><a href="#L140">140</a> pub const OP_SAMPLE: i64 = 1;</span>
+<span id="L141" class="line"><a href="#L141">141</a> /// Opération d&#x27;export : l&#x27;état d&#x27;une heure d&#x27;énergie (la dernière version gagne).</span>
+<span id="L142" class="line"><a href="#L142">142</a> pub const OP_ENERGY_HOUR: i64 = 2;</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> /// `crates/moli-history/src/store.rs`, constante `SCHEMA`, à l&#x27;identique.</span>
+<span id="L145" class="line"><a href="#L145">145</a> pub const HISTORY_CURRENT: &amp;str = &quot;</span>
+<span id="L146" class="line"><a href="#L146">146</a> CREATE TABLE IF NOT EXISTS points (</span>
+<span id="L147" class="line"><a href="#L147">147</a>     id    INTEGER PRIMARY KEY,</span>
+<span id="L148" class="line"><a href="#L148">148</a>     point TEXT NOT NULL UNIQUE</span>
+<span id="L149" class="line"><a href="#L149">149</a> );</span>
+<span id="L150" class="line"><a href="#L150">150</a> CREATE TABLE IF NOT EXISTS samples (</span>
+<span id="L151" class="line"><a href="#L151">151</a>     point_id INTEGER NOT NULL REFERENCES points(id),</span>
+<span id="L152" class="line"><a href="#L152">152</a>     ts       INTEGER NOT NULL,           -- ms since the Unix epoch</span>
+<span id="L153" class="line"><a href="#L153">153</a>     kind     TEXT    NOT NULL,           -- b(ool) i(nt) f(loat) t(ext) z(null)</span>
+<span id="L154" class="line"><a href="#L154">154</a>     num      REAL,                       -- bool as 0/1, int, float</span>
+<span id="L155" class="line"><a href="#L155">155</a>     txt      TEXT,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     PRIMARY KEY (point_id, ts)</span>
+<span id="L157" class="line"><a href="#L157">157</a> ) WITHOUT ROWID;</span>
+<span id="L158" class="line"><a href="#L158">158</a> CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);</span>
+<span id="L159" class="line"><a href="#L159">159</a> -- What agents query: one row per recorded change.</span>
+<span id="L160" class="line"><a href="#L160">160</a> CREATE VIEW IF NOT EXISTS history AS</span>
+<span id="L161" class="line"><a href="#L161">161</a>     SELECT p.point AS point, s.ts AS ts, s.kind AS kind, s.num AS num, s.txt AS txt</span>
+<span id="L162" class="line"><a href="#L162">162</a>     FROM samples s JOIN points p ON p.id = s.point_id;</span>
+<span id="L163" class="line"><a href="#L163">163</a> &quot;;</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> /// `crates/moli-energy/src/store.rs`, constante `SCHEMA`, à l&#x27;identique.</span>
+<span id="L166" class="line"><a href="#L166">166</a> pub const ENERGY_CURRENT: &amp;str = &quot;</span>
+<span id="L167" class="line"><a href="#L167">167</a>     PRAGMA journal_mode = WAL;</span>
+<span id="L168" class="line"><a href="#L168">168</a>     PRAGMA synchronous = NORMAL;</span>
+<span id="L169" class="line"><a href="#L169">169</a>     CREATE TABLE IF NOT EXISTS meter_last (</span>
+<span id="L170" class="line"><a href="#L170">170</a>         meter TEXT PRIMARY KEY,</span>
+<span id="L171" class="line"><a href="#L171">171</a>         kwh   REAL NOT NULL,</span>
+<span id="L172" class="line"><a href="#L172">172</a>         ts    INTEGER NOT NULL</span>
+<span id="L173" class="line"><a href="#L173">173</a>     ) STRICT;</span>
+<span id="L174" class="line"><a href="#L174">174</a>     CREATE TABLE IF NOT EXISTS energy_hour (</span>
+<span id="L175" class="line"><a href="#L175">175</a>         meter TEXT NOT NULL,</span>
+<span id="L176" class="line"><a href="#L176">176</a>         hour  INTEGER NOT NULL,</span>
+<span id="L177" class="line"><a href="#L177">177</a>         kwh   REAL NOT NULL,</span>
+<span id="L178" class="line"><a href="#L178">178</a>         cost  REAL,</span>
+<span id="L179" class="line"><a href="#L179">179</a>         PRIMARY KEY (meter, hour)</span>
+<span id="L180" class="line"><a href="#L180">180</a>     ) STRICT, WITHOUT ROWID;</span>
+<span id="L181" class="line"><a href="#L181">181</a>     CREATE INDEX IF NOT EXISTS energy_hour_by_hour ON energy_hour (hour);</span>
+<span id="L182" class="line"><a href="#L182">182</a>     -- When live recording of each meter began (its first reference</span>
+<span id="L183" class="line"><a href="#L183">183</a>     -- reading): imported history stops there, so nothing counts twice.</span>
+<span id="L184" class="line"><a href="#L184">184</a>     CREATE TABLE IF NOT EXISTS meter_first (</span>
+<span id="L185" class="line"><a href="#L185">185</a>         meter TEXT PRIMARY KEY,</span>
+<span id="L186" class="line"><a href="#L186">186</a>         ts    INTEGER NOT NULL</span>
+<span id="L187" class="line"><a href="#L187">187</a>     ) STRICT;</span>
+<span id="L188" class="line"><a href="#L188">188</a>     -- Databases from before meter_first: the older of the last reading</span>
+<span id="L189" class="line"><a href="#L189">189</a>     -- and the first recorded hour.</span>
+<span id="L190" class="line"><a href="#L190">190</a>     INSERT OR IGNORE INTO meter_first (meter, ts)</span>
+<span id="L191" class="line"><a href="#L191">191</a>         SELECT l.meter, min(l.ts, coalesce(</span>
+<span id="L192" class="line"><a href="#L192">192</a>             (SELECT min(h.hour) FROM energy_hour h WHERE h.meter = l.meter), l.ts))</span>
+<span id="L193" class="line"><a href="#L193">193</a>         FROM meter_last l;</span>
+<span id="L194" class="line"><a href="#L194">194</a> &quot;;</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a> /// Requêtes d&#x27;écriture du code actuel, à l&#x27;identique (énergie, historique).</span>
+<span id="L197" class="line"><a href="#L197">197</a> pub const ENERGY_RECORD_UPSERT: &amp;str = &quot;INSERT INTO energy_hour (meter, hour, kwh, cost) VALUES (?1, ?2, ?3, ?4)</span>
+<span id="L198" class="line"><a href="#L198">198</a>                  ON CONFLICT (meter, hour) DO UPDATE SET</span>
+<span id="L199" class="line"><a href="#L199">199</a>                     kwh = kwh + excluded.kwh,</span>
+<span id="L200" class="line"><a href="#L200">200</a>                     cost = CASE WHEN excluded.cost IS NULL THEN cost</span>
+<span id="L201" class="line"><a href="#L201">201</a>                                 ELSE coalesce(cost, 0) + excluded.cost END&quot;;</span>
+<span id="L202" class="line"><a href="#L202">202</a> pub const HISTORY_POINT_UPSERT: &amp;str = &quot;INSERT INTO points(point) VALUES (?1)</span>
+<span id="L203" class="line"><a href="#L203">203</a>                  ON CONFLICT(point) DO UPDATE SET point = excluded.point RETURNING id&quot;;</span>
+<span id="L204" class="line"><a href="#L204">204</a> pub const HISTORY_SAMPLE_INSERT: &amp;str = &quot;INSERT INTO samples(point_id, ts, kind, num, txt) VALUES (?1, ?2, ?3, ?4, ?5)</span>
+<span id="L205" class="line"><a href="#L205">205</a>                  ON CONFLICT(point_id, ts) DO NOTHING&quot;;</span>
+<span id="L206" class="line"><a href="#L206">206</a> pub const HISTORY_PRUNE: &amp;str = &quot;DELETE FROM samples WHERE ts &lt; ?1</span>
+<span id="L207" class="line"><a href="#L207">207</a>              AND ts &lt; (SELECT MAX(s.ts) FROM samples s WHERE s.point_id = samples.point_id)&quot;;</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a> /// Retour arrière : reconstruit `history.db` et `energy.db` (schémas actuels)</span>
+<span id="L210" class="line"><a href="#L210">210</a> /// depuis le fichier Turso, avec SQLite seul (`sqlite3` ou rusqlite). La clé</span>
+<span id="L211" class="line"><a href="#L211">211</a> /// `(point_id, ts)` est la même des deux côtés : rien à renuméroter.</span>
+<span id="L212" class="line"><a href="#L212">212</a> pub const ROLLBACK_HISTORY: &amp;str = &quot;</span>
+<span id="L213" class="line"><a href="#L213">213</a> INSERT OR IGNORE INTO points (id, point) SELECT id, point FROM n.catalog;</span>
+<span id="L214" class="line"><a href="#L214">214</a> INSERT OR IGNORE INTO samples (point_id, ts, kind, num, txt)</span>
+<span id="L215" class="line"><a href="#L215">215</a>     SELECT point_id, ts, kind, num, txt FROM n.samples;</span>
+<span id="L216" class="line"><a href="#L216">216</a> &quot;;</span>
+<span id="L217" class="line"><a href="#L217">217</a> pub const ROLLBACK_ENERGY: &amp;str = &quot;</span>
+<span id="L218" class="line"><a href="#L218">218</a> INSERT OR REPLACE INTO energy_hour (meter, hour, kwh, cost)</span>
+<span id="L219" class="line"><a href="#L219">219</a>     SELECT m.meter, e.hour, e.kwh, e.cost FROM n.energy_hour e JOIN n.meter_state m ON m.id = e.meter_id;</span>
+<span id="L220" class="line"><a href="#L220">220</a> INSERT OR REPLACE INTO meter_last (meter, kwh, ts)</span>
+<span id="L221" class="line"><a href="#L221">221</a>     SELECT meter, last_kwh, last_ts FROM n.meter_state WHERE last_ts IS NOT NULL;</span>
+<span id="L222" class="line"><a href="#L222">222</a> INSERT OR REPLACE INTO meter_first (meter, ts)</span>
+<span id="L223" class="line"><a href="#L223">223</a>     SELECT meter, first_ts FROM n.meter_state WHERE first_ts IS NOT NULL;</span>
+<span id="L224" class="line"><a href="#L224">224</a> &quot;;</span></pre></body></html>

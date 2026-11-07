@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Écritures du stockage : série 2026-10-21T114647Z · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="mesure-ecritures-2026-10-21T114647Z.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#série">Série</a><a class="h2" href="#charge-rejouée">Charge rejouée</a><a class="h2" href="#méthode">Méthode</a><a class="h2" href="#1-chemin-décriture-complet-de-lhistorique">1. Chemin d&#x27;écriture complet de l&#x27;historique</a><a class="h2" href="#2-samples-rangé-par-point-seul">2. samples rangé par point, seul</a><a class="h2" href="#3-état-courant">3. État courant</a><a class="h2" href="#4-lectures">4. Lectures</a><a class="h2" href="#contrôles">Contrôles</a><a class="h2" href="#limites">Limites</a><a class="h2" href="#données-brutes">Données brutes</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="écritures-du-stockage--série-2026-10-21t114647z">Écritures du stockage : série 2026-10-21T114647Z</h1>
+<blockquote>
+<p>Rapport généré par <a href="../../../../../tools/storage-writes/measure.py"><code>tools/storage-writes/measure.py</code></a> : ne pas
+le modifier à la main, relancer l'outil. Ses chiffres fondent les § 13.7 à 13.9 de la proposition
+<a href="../proposition/valeurs-appareils-stockage.md.html#137-double-%C3%A9criture--l%C3%A9tat-courant-complet-dans-maisondb">Valeurs, appareils et stockage</a> et la section « Double écriture et nuit » de sa
+<a href="../proposition/valeurs-appareils-stockage.html#double-ecriture">page HTML</a>. Contexte :
+<a href="inventaire-persistance-2026-10-20T060728Z.md.html">inventaire de la persistance</a>,
+<a href="../../../tests/stockage-d13.html">annexe D13</a>.</p>
+</blockquote>
+<h2 id="série">Série</h2>
+<table>
+<thead>
+<tr>
+<th>Champ</th>
+<th>Valeur</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Série</td>
+<td><code>2026-10-21T114647Z</code> : instant UTC de la mesure</td>
+</tr>
+<tr>
+<td>Dépôt</td>
+<td><code>d0ce806</code> ; outil modifié ou non committé</td>
+</tr>
+<tr>
+<td>Outil</td>
+<td><code>tools/storage-writes/measure.py</code>, SHA-256 <code>41e65082d52a34c397df6f9fd623fc080352f01d6fc660ad6ba736a1fccc3c75</code></td>
+</tr>
+<tr>
+<td>Entrée</td>
+<td><code>dashboard-workload-shape.json</code> de l'étude privée, hors dépôt : SHA-256 <code>ad7d65a0171c9ed5a1851ec31f7c594d0ad7b5a5f579de678cb62ff10a8abb85</code>, 872 933 octets</td>
+</tr>
+<tr>
+<td>Environnement</td>
+<td>Python 3.14.5, SQLite 3.53.4, Darwin 27.2.0 arm64, Apple M4</td>
+</tr>
+<tr>
+<td>Durée</td>
+<td>132 s</td>
+</tr>
+<tr>
+<td>Commande</td>
+<td><code>python3 -I tools/storage-writes/measure.py &lt;dashboard-workload-shape.json&gt;</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="charge-rejouée">Charge rejouée</h2>
+<ul>
+<li>1 512 séries anonymisées, comptes horaires réels sur 168 heures : 1 161 366 relevés
+en sept jours, soit 1,92 par seconde en moyenne (charge ×1 du banc D13). Les
+10 séries les plus bavardes font 42 % des relevés, les 50 premières 86 %.</li>
+<li>Jours 1 à 5 pré-remplis (827 038 relevés), jour 6 rejoué : 164 126 relevés,
+1 440 minutes sur 1 440 avec au moins un rapport.</li>
+<li>Dans une heure, les relevés d'une série sont régulièrement espacés, avec une phase tirée par série
+(graine 42). Les valeurs sont fictives : des entiers de 2 octets, comme un décimal mis à l'échelle.</li>
+<li>Données utiles du jour : ≈ 3,4 Mo, à ≈ 21 octets par relevé amaigri (<em>estimation</em>
+du § 14.1).</li>
+</ul>
+<h2 id="méthode">Méthode</h2>
+<ul>
+<li>SQLite en WAL, pages de 4 Kio, <code>synchronous = OFF</code> : on compte des octets, pas des fsync. En
+<code>FULL</code>, comme dans D13, chaque validation ajoute un fsync.</li>
+<li>Point de contrôle automatique coupé ; <code>TRUNCATE</code> manuel quand le WAL dépasse 64 Mo.</li>
+<li>Écrit par jour = octets ajoutés au WAL + pages distinctes que chaque point de contrôle recopie dans
+la base. Le pré-remplissage n'est pas compté.</li>
+<li>Schémas : ceux du banc D13 (<code>tools/storage-bench/src/schema.rs</code>) et ceux du § 14 de la proposition.</li>
+</ul>
+<h2 id="1-chemin-décriture-complet-de-lhistorique">1. Chemin d'écriture complet de l'historique</h2>
+<table>
+<thead>
+<tr>
+<th>Scénario</th>
+<th>Validations par jour</th>
+<th>WAL (Mo)</th>
+<th>Points de contrôle (Mo)</th>
+<th>Écrit par jour (Mo)</th>
+<th>Pages par validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D13 tel que décidé : relevé + outbox + journal NDJSON + <code>meta</code>, lots ≤ 100 ms</td>
+<td>150 311</td>
+<td>2 948,9</td>
+<td>149,4</td>
+<td>3 098,3</td>
+<td>4,76</td>
+</tr>
+<tr>
+<td>D13 avec des lots de 2 s</td>
+<td>42 638</td>
+<td>1 635,5</td>
+<td>115,6</td>
+<td>1 751,1</td>
+<td>9,31</td>
+</tr>
+<tr>
+<td>Proposé : opération compacte en ajout, lots ≤ 100 ms, rangée la nuit</td>
+<td>150 313</td>
+<td>641,2</td>
+<td>17,3</td>
+<td>658,6</td>
+<td>1,04</td>
+</tr>
+<tr>
+<td>Proposé : opération compacte en ajout, lots de 2 s, rangée à l'heure close</td>
+<td>42 663</td>
+<td>234,6</td>
+<td>23,1</td>
+<td>257,7</td>
+<td>1,33</td>
+</tr>
+<tr>
+<td>Proposé : lots de 2 s, rangée la nuit</td>
+<td>42 640</td>
+<td>200,3</td>
+<td>17,2</td>
+<td>217,5</td>
+<td>1,14</td>
+</tr>
+<tr>
+<td>Proposé : lots de 10 s, rangée la nuit</td>
+<td>8 723</td>
+<td>61,5</td>
+<td>17,1</td>
+<td>78,6</td>
+<td>1,71</td>
+</tr>
+</tbody>
+</table>
+<h2 id="2-samples-rangé-par-point-seul">2. <code>samples</code> rangé par point, seul</h2>
+<p>Le rangement de D13 sans l'export : chaque point présent dans un lot réécrit sa propre page.</p>
+<table>
+<thead>
+<tr>
+<th>Scénario</th>
+<th>Validations par jour</th>
+<th>WAL (Mo)</th>
+<th>Points de contrôle (Mo)</th>
+<th>Écrit par jour (Mo)</th>
+<th>Pages par validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>samples</code> rangé par point, lots de 2 s</td>
+<td>42 557</td>
+<td>853,7</td>
+<td>26,9</td>
+<td>880,5</td>
+<td>4,87</td>
+</tr>
+<tr>
+<td><code>samples</code> rangé par point, lots de 10 s</td>
+<td>8 640</td>
+<td>815,9</td>
+<td>26,5</td>
+<td>842,4</td>
+<td>22,92</td>
+</tr>
+<tr>
+<td><code>samples</code> rangé par point, lots de 60 s</td>
+<td>1 440</td>
+<td>482,8</td>
+<td>19,1</td>
+<td>501,9</td>
+<td>81,38</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-état-courant">3. État courant</h2>
+<table>
+<thead>
+<tr>
+<th>Scénario</th>
+<th>Validations par jour</th>
+<th>WAL (Mo)</th>
+<th>Points de contrôle (Mo)</th>
+<th>Écrit par jour (Mo)</th>
+<th>Pages par validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>point_state</code>, lots de 2 s</td>
+<td>42 557</td>
+<td>493,9</td>
+<td>0,6</td>
+<td>494,6</td>
+<td>2,82</td>
+</tr>
+<tr>
+<td><code>point_state</code>, lots de 60 s</td>
+<td>1 440</td>
+<td>64,8</td>
+<td>0,1</td>
+<td>64,9</td>
+<td>10,92</td>
+</tr>
+<tr>
+<td><code>point_state</code>, lots de 15 min</td>
+<td>96</td>
+<td>5,8</td>
+<td>0,1</td>
+<td>5,9</td>
+<td>14,61</td>
+</tr>
+</tbody>
+</table>
+<p><code>state.json</code> aujourd'hui (<em>estimation</em>) : un fichier de même forme pour 1 512 points pèse
+81 411 octets. Réécrit à chaque minute qui a reçu un rapport (1 440 par jour), il
+écrit ≈ 117,2 Mo par jour, avec deux fsync par réécriture (fichier et dossier).</p>
+<h2 id="4-lectures">4. Lectures</h2>
+<p>Courbe des dernières 24 h du point le plus bavard, médiane de 31 lectures sur la machine de mesure :</p>
+<table>
+<thead>
+<tr>
+<th>Lecture</th>
+<th>Lignes rendues</th>
+<th>Médiane (ms)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>plage de <code>samples</code> rangé par point</td>
+<td>14 136</td>
+<td>9,77</td>
+</tr>
+<tr>
+<td>balayage du journal du jour entier</td>
+<td>14 136</td>
+<td>19,48</td>
+</tr>
+<tr>
+<td>balayage du journal d'une heure</td>
+<td>454</td>
+<td>0,46</td>
+</tr>
+</tbody>
+</table>
+<h2 id="contrôles">Contrôles</h2>
+<ul>
+<li>Chaque scénario de l'historique retrouve tous ses relevés après la journée : pré-remplissage +
+jour dans <code>samples</code>, sans doublon.</li>
+<li>Relancer l'outil réécrit un rapport identique pour les octets et les validations (graines fixes,
+même version de SQLite) ; les lectures varient d'une série à l'autre.</li>
+</ul>
+<h2 id="limites">Limites</h2>
+<ul>
+<li>SQLite remplace Turso : même format de pages, mais Turso peut différer sur le point de contrôle.
+À confirmer avec <code>tools/storage-bench</code>, puis sur le Pi Zero 2 W de D10 et sa carte microSD.</li>
+<li>La charge est celle d'une maison entièrement passée de Home Assistant à Moli, sans bande morte
+ni intervalle minimal ; les horodatages sont réguliers dans l'heure.</li>
+<li>La machine de mesure n'est pas un Pi : comparer les lignes entre elles.</li>
+</ul>
+<h2 id="données-brutes">Données brutes</h2>
+<pre><code class="language-json">{
+ "serie": "2026-10-21T114647Z",
+ "meta": {
+  "commit": "d0ce806",
+  "outil_etat": "modifié ou non committé",
+  "outil_sha256": "41e65082d52a34c397df6f9fd623fc080352f01d6fc660ad6ba736a1fccc3c75",
+  "entree": "dashboard-workload-shape.json",
+  "entree_sha256": "ad7d65a0171c9ed5a1851ec31f7c594d0ad7b5a5f579de678cb62ff10a8abb85",
+  "entree_octets": 872933,
+  "env": {
+   "python": "3.14.5",
+   "sqlite": "3.53.4",
+   "systeme": "Darwin 27.2.0 arm64",
+   "processeur": "Apple M4"
+  },
+  "duree_s": 132
+ },
+ "charge": {
+  "series": 1512,
+  "heures": 168,
+  "releves_7j": 1161366,
+  "releves_par_s": 1.92,
+  "part_10": 0.425,
+  "part_50": 0.865,
+  "prerempli": 827038,
+  "jour": 164126,
+  "minutes_avec_rapport": 1440
+ },
+ "resultats": {
+  "chemin": {
+   "d13-100ms": {
+    "validations": 150311,
+    "wal_mo": 2948.9,
+    "checkpoint_mo": 149.4,
+    "total_mo": 3098.3,
+    "pages_par_validation": 4.76
+   },
+   "d13-2s": {
+    "validations": 42638,
+    "wal_mo": 1635.5,
+    "checkpoint_mo": 115.6,
+    "total_mo": 1751.1,
+    "pages_par_validation": 9.31
+   },
+   "prop-100ms-nuit": {
+    "validations": 150313,
+    "wal_mo": 641.2,
+    "checkpoint_mo": 17.3,
+    "total_mo": 658.6,
+    "pages_par_validation": 1.04
+   },
+   "prop-2s-heure": {
+    "validations": 42663,
+    "wal_mo": 234.6,
+    "checkpoint_mo": 23.1,
+    "total_mo": 257.7,
+    "pages_par_validation": 1.33
+   },
+   "prop-2s-nuit": {
+    "validations": 42640,
+    "wal_mo": 200.3,
+    "checkpoint_mo": 17.2,
+    "total_mo": 217.5,
+    "pages_par_validation": 1.14
+   },
+   "prop-10s-nuit": {
+    "validations": 8723,
+    "wal_mo": 61.5,
+    "checkpoint_mo": 17.1,
+    "total_mo": 78.6,
+    "pages_par_validation": 1.71
+   }
+  },
+  "rangement_par_point": {
+   "point-2 s": {
+    "validations": 42557,
+    "wal_mo": 853.7,
+    "checkpoint_mo": 26.9,
+    "total_mo": 880.5,
+    "pages_par_validation": 4.87
+   },
+   "point-10 s": {
+    "validations": 8640,
+    "wal_mo": 815.9,
+    "checkpoint_mo": 26.5,
+    "total_mo": 842.4,
+    "pages_par_validation": 22.92
+   },
+   "point-60 s": {
+    "validations": 1440,
+    "wal_mo": 482.8,
+    "checkpoint_mo": 19.1,
+    "total_mo": 501.9,
+    "pages_par_validation": 81.38
+   }
+  },
+  "etat": {
+   "point_state-2 s": {
+    "validations": 42557,
+    "wal_mo": 493.9,
+    "checkpoint_mo": 0.6,
+    "total_mo": 494.6,
+    "pages_par_validation": 2.82
+   },
+   "point_state-60 s": {
+    "validations": 1440,
+    "wal_mo": 64.8,
+    "checkpoint_mo": 0.1,
+    "total_mo": 64.9,
+    "pages_par_validation": 10.92
+   },
+   "point_state-15 min": {
+    "validations": 96,
+    "wal_mo": 5.8,
+    "checkpoint_mo": 0.1,
+    "total_mo": 5.9,
+    "pages_par_validation": 14.61
+   },
+   "state_json": {
+    "points": 1512,
+    "octets": 81411,
+    "reecritures": 1440,
+    "mo_par_jour": 117.2
+   }
+  },
+  "lecture": {
+   "plage_samples": [
+    9.77,
+    14136
+   ],
+   "journal_du_jour": [
+    19.48,
+    14136
+   ],
+   "journal_d_une_heure": [
+    0.46,
+    454
+   ]
+  }
+ }
+}
+</code></pre>
+<footer>Édition V3 · Sources et preuves datées · <a href="mesure-ecritures-2026-10-21T114647Z.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

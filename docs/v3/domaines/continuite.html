@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Continuer sans créer deux maisons qui commandent · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="continuite.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#architecture">Architecture</a><a class="h2" href="#fonctionnement">Fonctionnement</a><a class="h2" href="#parcours">Parcours</a><a class="h2" href="#exemple">Exemple</a><a class="h2" href="#le-fonctionnement-prévu-quand-un-appareil-ou-un-bus-répond-mal">Le fonctionnement prévu quand un appareil ou un bus répond mal</a><a class="h3" href="#un-thread-par-module-avec-les-horloges-du-hub-sur-le-cœur">Un thread par module, avec les horloges du hub sur le cœur</a><a class="h3" href="#une-voie-naît-quand-un-appareil-reçoit-un-ordre">Une voie naît quand un appareil reçoit un ordre</a><a class="h3" href="#une-api-partagée-distribue-ses-places-entre-appareils">Une API partagée distribue ses places entre appareils</a><a class="h3" href="#refuser-vite-un-bus-mort-stabiliser-un-bus-intermittent">Refuser vite un bus mort, stabiliser un bus intermittent</a><a class="h3" href="#fusionner-les-mesures-remplaçables-conserver-les-transitions-significatives">Fusionner les mesures remplaçables, conserver les transitions significatives</a><a class="h3" href="#rattraper-un-retard-demande-plus-quun-nouvel-instantané">Rattraper un retard demande plus qu’un nouvel instantané</a><a class="h2" href="#redémarrer-le-cœur-tout-en-gardant-un-relais-et-des-modules-vivants">Redémarrer le cœur tout en gardant un relais et des modules vivants</a><a class="h3" href="#le-redémarrage-actuel-reconstruit-depuis-les-fichiers">Le redémarrage actuel reconstruit depuis les fichiers</a><a class="h3" href="#un-gardien-garde-les-portes-et-un-état-encodé-pas-lancien-tas">Un gardien garde les portes et un état encodé, pas l’ancien tas</a><a class="h3" href="#le-module-isolé-garde-jusquà-laccusé-puis-rejoue-sans-doublon">Le module isolé garde jusqu’à l’accusé, puis rejoue sans doublon</a><a class="h3" href="#un-arrêt-prévu-passe-par-un-point-de-gel-vérifiable">Un arrêt prévu passe par un point de gel vérifiable</a><a class="h3" href="#le-relais-survit-au-cœur-pas-à-la-perte-de-toute-la-machine">Le relais survit au cœur, pas à la perte de toute la machine</a><a class="h2" href="#copie-conforme-et-haute-disponibilité">Copie conforme et haute disponibilité</a><a class="h3" href="#trois-classes-et-deux-flux-indépendants">Trois classes et deux flux indépendants</a><a class="h3" href="#copier-les-sorties-jamais-retraiter-les-entrées">Copier les sorties, jamais retraiter les entrées</a><a class="h3" href="#pont-maison--file-puis-état-complet">Pont maison : file puis état complet</a><a class="h3" href="#battement-ordre-global-et-contrôle-dempreinte">Battement, ordre global et contrôle d’empreinte</a><a class="h3" href="#six-modes-une-seule-porte-vers-lactif">Six modes, une seule porte vers l’actif</a><a class="h3" href="#copier-les-opérations-historiques-avec-leur-seq">Copier les opérations historiques avec leur seq</a><a class="h3" href="#reprendre-dabord-la-mémoire-la-plus-avancée">Reprendre d’abord la mémoire la plus avancée</a><a class="h2" href="#époques-radios-secrets-et-arrêt">Époques, radios, secrets et arrêt</a><a class="h3" href="#clôturer-les-anciens-actifs-et-rendre-lincertain-visible">Clôturer les anciens actifs et rendre l’incertain visible</a><a class="h3" href="#thread-redondant-zigbee-et-matter-à-écrivain-unique">Thread redondant, Zigbee et Matter à écrivain unique</a><a class="h3" href="#un-seul-client-actif-par-intégration">Un seul client actif par intégration</a><a class="h3" href="#renouveler-un-jeton--coffre-puis-copie-puis-usage">Renouveler un jeton : coffre puis copie puis usage</a><a class="h3" href="#un-coffre-scellé-selon-le-destinataire">Un coffre scellé selon le destinataire</a><a class="h3" href="#le-distant-copie-alerte-et-reprend-le-cloud-sur-geste">Le distant copie, alerte et reprend le cloud sur geste</a><a class="h3" href="#arrêt-figé-versionné-puis-reprise-des-données">Arrêt figé versionné, puis reprise des données</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="continuer-sans-créer-deux-maisons-qui-commandent">Continuer sans créer deux maisons qui commandent</h1>
+<p>La continuité couvre plusieurs pannes différentes : un appareil lent, un cœur arrêté ou une machine perdue. La cible annonce pour chaque reprise le support qui a réellement conservé l’état.</p>
+<blockquote>
+<p>Conception consolidée du 24 octobre, reprise en V3. Les statuts historiques ne constituent pas une nouvelle qualification. Les livraisons ultérieures et les limites courantes figurent dans la <a href="../synthese.html">synthèse</a> et les <a href="../tests/README.html">tests</a>.</p>
+</blockquote>
+<h2 id="architecture">Architecture</h2>
+<p>Les cloisons projetées isolent les pilotes sur leurs threads, répartissent les ordres par voies et limitent les passerelles partagées. Le gardien conserve en mémoire un relais cohérent et son suffixe critique ; les pairs recopient les sorties de l’actif avec leurs instants d’origine. Un instantané complète cette protection, sans journal de réplication disque.</p>
+<p>Le témoin attribue une époque et un bail à l’autorité active. Chaque module contrôle ce droit juste avant émission ; une copie à jour reste passive. Secrets, sessions et radios suivent leurs propres règles de reprise. Le secours distant ne prend que les rôles cloud sur geste humain. Ces mécanismes restent une cible à intégrer et à qualifier.</p>
+<h2 id="fonctionnement">Fonctionnement</h2>
+<p>Un appareil muet ouvre sa voie ou son disjoncteur sans immobiliser ses voisins. Si le cœur tombe, le gardien et les pairs permettent une reprise depuis le rang conservé. L’ancien actif consulte les copies avant de reprendre ; il ne leur impose pas un état ancien.</p>
+<p>Sans pair survivant, une perte électrique peut ramener au dernier instantané : l’âge et les intervalles inconnus sont affichés. Les engagements automatiques exigeant l’accusé du pair attendent son retour. Une nouvelle image Docker remplace aussi le gardien et demande un arrêt figé puis une reprise à froid ; les connexions ne sont jamais restaurées comme des données métier.</p>
+<h2 id="parcours">Parcours</h2>
+<ol>
+<li>Contenir la panne dans sa voie</li>
+<li>Conserver sorties et relais cohérents</li>
+<li>Reprendre puis obtenir le droit actif</li>
+<li>Réconcilier les effets incertains</li>
+</ol>
+<h2 id="exemple">Exemple</h2>
+<p>Les appareils dépendants deviennent indisponibles et les tentatives sont bornées. Les fonctions locales indépendantes continuent ; une consigne possiblement envoyée n’est pas répétée pour masquer la panne.</p>
+<h2 id="le-fonctionnement-prévu-quand-un-appareil-ou-un-bus-répond-mal">Le fonctionnement prévu quand un appareil ou un bus répond mal</h2>
+<p>La cible sépare le temps d’un appareil du temps des autres : thread par pilote, voies paresseuses, passerelle commune et disjoncteurs. La maison décide sur son état vif ; les files partagent un plafond global de 2 Mio, et chaque refus explique ce qui n’a pas pu partir. Les tentatives ne franchissent jamais une frontière d’émission ambiguë.</p>
+<p><a id="runtime-thread"></a></p>
+<h3 id="un-thread-par-module-avec-les-horloges-du-hub-sur-le-cœur">Un thread par module, avec les horloges du hub sur le cœur</h3>
+<p><strong>Repère <code>runtime-thread</code> · Cible proposée.</strong></p>
+<p>Couche recommandée depuis V2, avec contrat esquissé en V7.</p>
+<p>Le pilote garde sa propre boucle, mais l’exécute sur un thread et un runtime dédiés. Les tâches communes du hub doivent être lancées sur un Handle du cœur explicitement retenu, sinon elles suivraient par erreur le runtime du pilote appelant.</p>
+<p>Le superviseur crée le thread, construit le runtime local puis y exécute le pilote ; les pannes ordinaires gardent les mêmes statuts et le même backoff.</p>
+<p>Lorsqu’un pilote active un calcul ou une durée, le hub envoie son horloge sur son propre runtime. Un blocage du pilote des aides ne doit pas figer les aides de toute la maison.</p>
+<p>Le thread protège les autres du calcul long ; il ne rend pas rapide le module bloqué et ne le tue pas de manière préemptive.</p>
+<p><strong>Suite et conséquences.</strong> V2 K1 découvre le risque des horloges lancées par l’appelant ; V3 le rend constitutif du pattern et V7 le conserve.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>19 Kio est une mesure de thread minimal sous Linux musl, pas le coût de chaque pilote complet.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v2.md.html#L204">docs/proposition/isolation-reactivite-runtime-v2.md:204</a> Deux précautions : Handle du cœur et protection des inondations.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3433">docs/proposition/isolation-reactivite-runtime-v7.md:3433</a> Contrat spawn_driver_isole.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L426">crates/moli-runtime/src/hub.rs:426</a> Un observateur peut encore être lancé sur le runtime courant.</li>
+</ul>
+<p><a id="runtime-voies"></a></p>
+<h3 id="une-voie-naît-quand-un-appareil-reçoit-un-ordre">Une voie naît quand un appareil reçoit un ordre</h3>
+<p><strong>Repère <code>runtime-voies</code> · Cible proposée.</strong></p>
+<p>Prototype V4 mesuré hors dépôt ; kit commun à implémenter.</p>
+<p>Une voie ne réserve pas une tâche permanente pour chaque appareil. Un répartiteur crée sa petite file quand un ordre attend, n’autorise qu’un envoi en vol et détruit la file vide, ce qui évite qu’un appareil muet monopolise tout son pilote.</p>
+<p>L’ordre arrive dans la voie choisie par le module : appareil, compte cloud, box ou station selon la contrainte réelle du transport.</p>
+<p>Avant chaque émission, la voie revérifie l’appelant et le délai. Deux consignes consécutives du même point peuvent fusionner ; un appui reste ordonné et ne peut être écrasé.</p>
+<p>La voie remplacée ou pleine rend une issue explicite. Le banc V4 obtient 237 succès sur 237 pour les appareils sains, avec moins de 0,6 Mio de pic pour le processus du harnais.</p>
+<p><strong>Suite et conséquences.</strong> V2 prouve l’isolation avec tâches permanentes ; V3 chiffre le gaspillage de 7,3 Kio par appareil ; V4 écrit les voies paresseuses ; le crible V7 ajoute la distinction consigne/appui et la clé libre.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Le résultat de prototype ne garantit pas le comportement de tous les ponts et comptes cloud réels.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3457">docs/proposition/isolation-reactivite-runtime-v7.md:3457</a> Contrat de voie et garde-fous.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v4.md.html#L267">docs/proposition/isolation-reactivite-runtime-v4.md:267</a> Voies paresseuses et résultats sous charge.</li>
+</ul>
+<p><a id="runtime-passerelle"></a></p>
+<h3 id="une-api-partagée-distribue-ses-places-entre-appareils">Une API partagée distribue ses places entre appareils</h3>
+<p><strong>Repère <code>runtime-passerelle</code> · Cible proposée.</strong></p>
+<p>Passerelle commune recommandée, avec priorité et débit bornés.</p>
+<p>Une tâche par ordre ne suffit pas si toutes les requêtes arrivent sur les quatre mêmes places d’une API de pont. La passerelle combine plafond de concurrence, équité entre appareils et priorité des commandes sur les lectures périodiques.</p>
+<p>Chaque voie ne présente qu’un ordre actif ; la passerelle distribue les places disponibles au lieu de les laisser toutes prendre par un appareil lent.</p>
+<p>Un budget de requêtes et les reculs imposés par le fournisseur évitent qu’une reprise de connexion devienne une rafale contre le cloud.</p>
+<p>Si le pont est globalement indisponible, le disjoncteur de bus s’ouvre pour toutes les voies. Un appareil muet seul ne doit pas condamner ses voisins.</p>
+<p><strong>Suite et conséquences.</strong> V2 C3 passe d’environ 1,43 s à 32 ms pour les ordres sains sous API à quatre places ; V7 conserve la passerelle et laisse la clé de voie au module.</p>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v2.md.html#L244">docs/proposition/isolation-reactivite-runtime-v2.md:244</a> Comparaison tâche par ordre et voies avec API à quatre places.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3503">docs/proposition/isolation-reactivite-runtime-v7.md:3503</a> Contrat Passerelle.</li>
+</ul>
+<p><a id="runtime-disjoncteur"></a></p>
+<h3 id="refuser-vite-un-bus-mort-stabiliser-un-bus-intermittent">Refuser vite un bus mort, stabiliser un bus intermittent</h3>
+<p><strong>Repère <code>runtime-disjoncteur</code> · Cible proposée.</strong></p>
+<p>Cible arrêtée : hystérésis, admission prédictive et sondes de lecture ; aucune réémission après émission possible.</p>
+<p>Un bus lent peut coûter plus d’attente qu’un bus franchement mort. La V4 propose de suivre les échecs consécutifs et la latence récente, puis de refuser immédiatement un ordre dont la file dépasserait déjà l’échéance.</p>
+<p>Trois échecs consécutifs ou une déconnexion du transport ouvrent le bus. L’ouverture dure 5 s ; les sondes de lecture sont espacées de 1, 2, 4, 8, 16 puis 30 s au plafond. Trois succès consécutifs ferment le défaut ; un ConnAck clôt le défaut de liaison, sans prétendre confirmer les appareils.</p>
+<p>Au-delà d’une médiane de 1,5 s, l’admission estime le temps de file ; un ordre voué à expirer rend non_envoye plutôt que consommer plusieurs secondes.</p>
+<p>Les simulations Q1–Q3 comparent bus lent, intermittent et partiel ; le signal ConnAck peut fermer une panne du transport sans multiplier les tentatives physiques.</p>
+<p>Résolution de synthèse : les tentatives adaptatives s’arrêtent à toute émission potentielle ; si la livraison est ambiguë, lire le statut et rendre incertain plutôt que renvoyer, même pour une consigne.</p>
+<p><strong>Suite et conséquences.</strong> Le disjoncteur simple de V3 basculait trop souvent ; V4 ajoute hystérésis, prévision et délai adaptatif, repris dans V7.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les seuils retenus proviennent des simulations V4 ; le portage doit vérifier qu’ils limitent l’attente et les appels sur le matériel et les services réels.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v4.md.html#L143">docs/proposition/isolation-reactivite-runtime-v4.md:143</a> Les quatre protections comparées sur bus capricieux.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3519">docs/proposition/isolation-reactivite-runtime-v7.md:3519</a> Contrat avec hystérésis et latence.</li>
+</ul>
+<p><a id="runtime-coalescence"></a></p>
+<h3 id="fusionner-les-mesures-remplaçables-conserver-les-transitions-significatives">Fusionner les mesures remplaçables, conserver les transitions significatives</h3>
+<p><strong>Repère <code>runtime-coalescence</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Cible arrêtée : fusion des seules mesures remplaçables ; transitions critiques conservées sous plafonds en comptes et octets, saturation visible.</p>
+<p>La cible de synthèse fusionne seulement les mesures déclarées remplaçables et les projections continues. Les changements d’état significatifs, occurrences et issues conservent leur ordre et leur identité ; une saturation devient une perte visible, jamais une garantie fictive de continuité.</p>
+<p>L’ingestion classe les mesures remplaçables, les projections continues, les transitions d’état significatives et les occurrences. Seules les deux premières catégories peuvent remplacer une entrée du même point ; les autres reçoivent une identité et gardent leur place.</p>
+<p>Au vidage, les dernières mesures sont validées et publiées en lot ; les transitions critiques restent séquencées. Le banc historique P2 rapporte zéro déclencheur de sonde perdu avec une rafale de 5 000, pour 6 à 15 ms sous Linux ; il ne prouve pas le nouveau classement complet.</p>
+<p>Un aller-retour ouvert puis fermé dans la fenêtre doit rester deux transitions. Le simple tampon final de l’étude est donc insuffisant pour cette classe ; la synthèse le remplace par le flux critique conservé et borné.</p>
+<p>Résolution de synthèse : une transition de porte n’est pas une mesure coalescible. Les plafonds coappliqués sont 2 Mio pour toutes les files transitoires de publications et de rattrapage, tous modules réunis, 4 096 changements critiques par instance et 1 024 occurrences par module. Ce sont des plafonds simultanés, jamais des réservations : le premier atteint bloque l’admission concernée. Chaque entrée est comptée à son coût réel, charge et métadonnées comprises ; les octets priment sur le nombre. Une saturation marque la perte, dégrade les consommateurs dépendants et exige leur réconciliation sans inventer un événement ni rejouer un effet supposé.</p>
+<p><strong>Suite et conséquences.</strong> V2 introduit le budget d’entrée ; V3 P2 en mesure le principe ; V4 rejoue sous Linux ; V7 le place sur in/.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les microbancs antérieurs ne qualifient pas encore le coût de ce classement ni les limites globales ; le portage doit mesurer les tailles variables et la saturation.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1469">docs/proposition/isolation-reactivite-runtime-v7.md:1469</a> Tampon d’entrée et exemption des occurrences.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3531">docs/proposition/isolation-reactivite-runtime-v7.md:3531</a> Contrat du tampon d’entrée.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v4.md.html#L117">docs/proposition/isolation-reactivite-runtime-v4.md:117</a> Mesure des inondations et limite des rafales.</li>
+</ul>
+<p><a id="runtime-rattrapage"></a></p>
+<h3 id="rattraper-un-retard-demande-plus-quun-nouvel-instantané">Rattraper un retard demande plus qu’un nouvel instantané</h3>
+<p><strong>Repère <code>runtime-rattrapage</code> · Raccordement partiel.</strong></p>
+<p>Correctif F1 prouvé sur copie, non reporté dans le moteur actuel observé.</p>
+<p>Aujourd’hui, le moteur relit le présent après un Lagged et remplace sa mémoire précédente. Le correctif V4 compare d’abord le présent à cette mémoire pour rejouer une transition nette ; V7 veut aller plus loin avec un flux numéroté et une queue de changements.</p>
+<p>Le correctif conserve ce que le moteur savait, calcule les points dont la valeur finale diffère et passe chaque différence dans le chemin normal on_state. Les événements déjà rattrapés deviennent égaux et ne déclenchent pas deux fois.</p>
+<p>F1 rapporte zéro sonde perdue sur sa copie modifiée ; l’action après rafale reste retardée d’environ 109 ms : la correction ne supprime pas la charge.</p>
+<p>Pour reconstituer toutes les transitions, y compris aller-retour, le consommateur doit relire le tronçon numéroté tant qu’il existe. Un instantané final ne suffit jamais à retrouver un passage bref.</p>
+<p><strong>Suite et conséquences.</strong> V1 découvre le défaut ; V2 le quantifie ; V4 prouve un correctif minimal sur copie ; V7 généralise le rang s et le rattrapage.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Même V7 revient à un instantané au-delà de la queue récente ; l’exhaustivité historique demande un autre stockage disponible.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2852">docs/proposition/isolation-reactivite-runtime-v7.md:2852</a> Correctif prouvé hors dépôt.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1626">docs/proposition/isolation-reactivite-runtime-v7.md:1626</a> Rattrapage selon le consommateur et queue récente.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-automation/src/engine.rs.html#L84">crates/moli-automation/src/engine.rs:84</a> Lagged appelle encore refresh_live puis remember_all, sans replay des différences.</li>
+</ul>
+<h2 id="redémarrer-le-cœur-tout-en-gardant-un-relais-et-des-modules-vivants">Redémarrer le cœur tout en gardant un relais et des modules vivants</h2>
+<p>Un gardien conserve écouteurs, relais versionné et modules isolés pendant le remplacement du cœur. Dossiers et exécutions se reprennent par file/relais et pairs, sans journal disque ; l’instantané est horaire avec un pair à jour, toutes les quinze minutes sinon. La reprise conserve la distinction entre arrêt prévu, crash du cœur, mort du gardien et remplacement d’image Docker ; ce mécanisme reste à porter et qualifier.</p>
+<p><a id="runtime-froid"></a></p>
+<h3 id="le-redémarrage-actuel-reconstruit-depuis-les-fichiers">Le redémarrage actuel reconstruit depuis les fichiers</h3>
+<p><strong>Repère <code>runtime-froid</code> · Raccordement partiel.</strong></p>
+<p>Cache d’état et vidage de fin livrés ; reprise complète des exécutions absente.</p>
+<p>Le service annule les tâches, attend l’historique et l’énergie puis écrit son cache d’état final. Les connexions et les exécutions sont interrompues ; les demandes d’approbation du hub restent uniquement en mémoire.</p>
+<p>SIGTERM ou Ctrl-C déclenchent l’annulation globale ; les pilotes sont attendus, puis les derniers lots métier et le cache sont traités.</p>
+<p>Au départ suivant, l’API refait un bind et les pilotes reconnectent leurs appareils. Les écrans ouvrent un nouveau flux et reçoivent un instantané.</p>
+<p>La garde conserve au plus 50 demandes pendant dix minutes, sans section de persistance observée ; conserver les dernières valeurs ne signifie donc pas conserver la mémoire complète d’exécution.</p>
+<p><strong>Suite et conséquences.</strong> V2 prépare instantané et secours ; V7 garde les baux comme cible ; le document restart inventorie précisément les pertes du comportement actuel.</p>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L172">docs/proposition/redemarrage-a-chaud.md:172</a> Inventaire du redémarrage actuel.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L488">crates/moli-os/src/main.rs:488</a> Séquence arrêt et persist_state final.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L173">crates/moli-runtime/src/hub.rs:173</a> Durée des demandes et plafond.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L243">crates/moli-runtime/src/hub.rs:243</a> Demandes retenues dans une map en mémoire.</li>
+<li><a href="../preuves/code/crates/moli-automation/src/engine.rs.html#L104">crates/moli-automation/src/engine.rs:104</a> Annulation des exécutions à l’arrêt.</li>
+</ul>
+<p><a id="runtime-gardien"></a></p>
+<h3 id="un-gardien-garde-les-portes-et-un-état-encodé-pas-lancien-tas">Un gardien garde les portes et un état encodé, pas l’ancien tas</h3>
+<p><strong>Repère <code>runtime-gardien</code> · Cible proposée.</strong></p>
+<p>Architecture proposée le 23 octobre ; commande gardien non livrée.</p>
+<p>Un nouveau processus Rust ne peut pas reprendre les pointeurs du tas précédent. Le cœur encoderait donc ses données champ par champ dans un relais versionné et scellé, gardé par un processus minimal qui possède aussi les écouteurs et les modules isolés.</p>
+<p>Le gardien ouvre les portes une fois, lance le cœur et lui transmet les descripteurs. Pendant la coupure, le noyau peut garder les nouvelles connexions en attente ; les anciennes connexions TCP et TLS sont fermées.</p>
+<p>Le relais memfd contient rang, époque, horloges, valeurs, exécutions, ordres en vol, demandes de garde et courbes. La zone de produits est bornée à 1 Mio, 64 dossiers et 16 Kio par dossier, plafonds coappliqués avec contenu et métadonnées compris. Aucun secret n’entre dans le relais ; le nouveau cœur relit le coffre.</p>
+<p>Les pages du relais sont shmem : elles restent dans le plafond total du conteneur même si elles ne sont pas comptées dans anon. Le gardien ne doit ni choisir pour la maison ni renouveler son bail à sa place.</p>
+<p><strong>Suite et conséquences.</strong> V7 faisait lancer les processus par le cœur ; monitoring puis restart les confient au gardien pour qu’ils survivent à sa mort.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>L’écouteur conservé ne préserve ni les connexions établies ni une file d’attente infinie.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L208">docs/proposition/redemarrage-a-chaud.md:208</a> Pourquoi sérialiser le contenu plutôt que copier la RAM.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L316">docs/proposition/redemarrage-a-chaud.md:316</a> Gardien minimal et responsabilités.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L362">docs/proposition/redemarrage-a-chaud.md:362</a> Sections du relais, scellement et comptabilité shmem.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/Dockerfile.html#L28">Dockerfile:28</a> L’image actuelle lance directement moli-os serve.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L448">crates/moli-os/src/main.rs:448</a> Bind direct actuel, sans écouteur hérité.</li>
+</ul>
+<p><a id="runtime-publications-survivantes"></a></p>
+<h3 id="le-module-isolé-garde-jusquà-laccusé-puis-rejoue-sans-doublon">Le module isolé garde jusqu’à l’accusé, puis rejoue sans doublon</h3>
+<p><strong>Repère <code>runtime-publications-survivantes</code> · Cible proposée.</strong></p>
+<p>Protocole k/accusé et tampons bornés à implémenter.</p>
+<p>Les modules enfants du gardien conserveraient leur connexion à l’appareil pendant le redémarrage du cœur. Ils garderaient les publications non accusées, puis les renverraient avec leur numéro propre pour que le hub reconnaisse les doublons.</p>
+<p>Le tampon garde les dernières mesures remplaçables par point et les transitions/occurrences dans l’ordre ; les issues restent jusqu’à leur accusé. Les plafonds coappliqués sont 2 Mio pour toutes les files transitoires de publications et de rattrapage, tous modules réunis, 4 096 changements critiques par instance et 1 024 occurrences par module. Ce sont des plafonds simultanés, jamais des réservations : le premier atteint bloque l’admission concernée. Chaque entrée est comptée à son coût réel, charge et métadonnées comprises ; les octets priment sur le nombre.</p>
+<p>Le hub accuse un numéro k seulement après l’avoir rangé dans le relais ou dans la file survivante. Au retour, le module renvoie ce qui dépasse cet accusé et republie sa disponibilité.</p>
+<p>Une commande déjà émise par le module va à son terme ; son issue retrouve l’ordre dans la table transmise au nouveau cœur. Une reconnexion au courtier ne doit jamais autoriser une commande au-delà de son échéance.</p>
+<p>Les compteurs contigus sont distincts pour mesures remplaçables, transitions/occurrences et issues : une mesure fusionnée ne crée pas un faux trou critique. L’accusé de catégorie avance seulement après conservation dans le relais ou la file survivante. En saturation, aucun accusé ne couvre une entrée critique absente ; le module émet un intervalle perdu explicite et les consommateurs concernés deviennent inconnus.</p>
+<p><strong>Suite et conséquences.</strong> V7 fournit les rangs in/ et val/ ; restart ajoute l’accusé de conservation durable au crash du cœur.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les numéros k et accusés décrits par la proposition doivent être précisés par catégorie ; le contrôle final du code doit rejouer pertes, doublons et débordements.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L420">docs/proposition/redemarrage-a-chaud.md:420</a> Tampons des modules et protocole de reprise avec accusé.</li>
+</ul>
+<p><a id="runtime-passage-main"></a></p>
+<h3 id="un-arrêt-prévu-passe-par-un-point-de-gel-vérifiable">Un arrêt prévu passe par un point de gel vérifiable</h3>
+<p><strong>Repère <code>runtime-passage-main</code> · Cible proposée.</strong></p>
+<p>Objectifs de coupure proposés, non résultats mesurés sur le cœur.</p>
+<p>Le nouveau cœur se préparerait sans pilote ni accès exclusif pendant que l’ancien sert encore. Puis l’ancien se figerait au rang N, confierait le relais et céderait verrou, base et portes ; le nouveau comparerait l’empreinte avant de reprendre.</p>
+<p>Le gardien précharge le nouveau binaire ; le mode reprise charge configuration, catalogue et plans sans agir. Après « prêt », l’ancien annonce son arrêt et cesse d’accepter.</p>
+<p>Les ordres isolés continuent ; ceux des modules du cœur ont une seconde pour finir. Le hub vide son entrée, fige la mémoire, écrit le dernier lot et sort ; alors seulement le nouveau devient actif.</p>
+<p>Le même boot_id permet de conserver l’origine monotone et les échéances. Le gardien garde le binaire précédent pour revenir en arrière après trente secondes sans santé ; formats incompatibles exigent conversion ou repli à froid explicite.</p>
+<p><strong>Suite et conséquences.</strong> La reconstruction partielle V4 n’était pas ce protocole complet ; restart ajoute état complet HA v2, portes héritées, versions et horloge commune.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les 132/272 µs viennent du banc d’état complet HA v2, pas du gardien entier ; 1 s en production et 2 s sur Pi sont des objectifs R1.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L463">docs/proposition/redemarrage-a-chaud.md:463</a> Pas à pas du redémarrage prévu et critères de preuve.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L448">docs/proposition/redemarrage-a-chaud.md:448</a> Horloge monotone et boot_id.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L571">docs/proposition/redemarrage-a-chaud.md:571</a> Compatibilité des sections et retour arrière.</li>
+</ul>
+<p><a id="runtime-crash-et-support"></a></p>
+<h3 id="le-relais-survit-au-cœur-pas-à-la-perte-de-toute-la-machine">Le relais survit au cœur, pas à la perte de toute la machine</h3>
+<p><strong>Repère <code>runtime-crash-et-support</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Choix de conception retenu par cette consolidation, avec les sources antérieures et les preuves d’existant citées séparément.</p>
+<p>Après crash, le cœur lirait le dernier relais puis la file de sorties critiques gardée en memfd. Cette protection demeure volatile : sans pair ni disque récent, une coupure de courant peut perdre ce qui n’a jamais atteint un support survivant.</p>
+<p>La file du gardien conserve jusqu’à 10 000 sorties, sous le plafond commun de 2 Mio de toutes les files transitoires, sans réservation de 0,45 Mio : charges et métadonnées variables sont comptées avant admission. Les changements ordinaires sont groupés par lots de 10 ms ; un engagement externe doit être inscrit avant émission et accusé par un pair à jour avant tout effet automatique irréversible ou vers un tiers.</p>
+<p>Les dossiers et exécutions n’ont aucun journal disque. Avec pair à jour, l’instantané complet est horaire ; sans pair à jour, il est pris toutes les quinze minutes, ainsi qu’à l’arrêt et avant mise à jour. Sans pair, les engagements automatiques irréversibles ou vers des tiers sont suspendus ; une action humaine explicite reste possible avec avertissement de l’incertitude, sans promesse exactement une fois.</p>
+<p>Une clé reconnue renvoie le reçu antérieur sans refaire l’effet ; elle ne prouve pas l’idempotence d’un service externe. Après émission ambiguë, aucun rejeu automatique : lire le statut s’il existe, sinon conserver incertain. Audit et export D13 restent des flux durables distincts du mécanisme de reprise.</p>
+<p>Sous systemd, le gardien et ses descripteurs subsistent pendant le remplacement du cœur. Une nouvelle image Docker remplace aussi le gardien : arrêt figé, instantané puis reprise à froid avec modules reconnectés. Les événements externes manqués pendant cette coupure constituent un intervalle inconnu, jamais une continuité supposée.</p>
+<p>La perte électrique ou la mort du gardien sans pair survivant ramène au dernier instantané. La reprise annonce son âge et les intervalles inconnus ; elle ne réactive pas les engagements dont l’issue ne peut être établie. Si le contrôle de sécurité, droits, coffre ou identité active échoue, seul le diagnostic authentifié démarre.</p>
+<p>Invariant de reprise locale : le gardien possède un relais scellé au rang C et un suffixe critique contigu C+1 à S. Avant d’évincer une sortie non intégrée, le cœur construit un relais plus récent, le gardien l’admet atomiquement puis seulement libère le préfixe. Si cette opération ne tient plus dans les budgets, suspendre l’admission et les accusés ; aucune éviction silencieuse d’un état déjà acquitté.</p>
+<p>Le profil compact borne un état complet encodé à 4 Mio. Le pic ancien relais plus nouveau relais, les zones de travail, les dossiers endormis et les files sont comptés dans le budget réel du processus/cgroup. La limite de 4 Mio et les plafonds par objet s’appliquent ensemble : refuser une nouvelle admission qui rendrait impossible la constitution du prochain relais.</p>
+<p><strong>Suite et conséquences.</strong> V7 conserve journal local et instantanés ; la proposition HA v2 citée puis restart remplacent ce journal de reprise par relais/file et pairs, sans livraison démontrée ni modification des documents antérieurs.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Crash du gardien, renouvellement du bail, accusés perdus, évolution des formats et panne totale demandent les scénarios R1–R14 ; aucun n’est rejoué ici.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L527">docs/proposition/redemarrage-a-chaud.md:527</a> Crash, replay et limites avant la file memfd.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L548">docs/proposition/redemarrage-a-chaud.md:548</a> Étages de durée et écriture avant engagement.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L591">docs/proposition/redemarrage-a-chaud.md:591</a> Différences Docker/systemd.</li>
+<li><a href="../preuves/code/docs/proposition/redemarrage-a-chaud.md.html#L674">docs/proposition/redemarrage-a-chaud.md:674</a> Décisions à trancher et modifications conditionnelles des autres études.</li>
+</ul>
+<h2 id="copie-conforme-et-haute-disponibilité">Copie conforme et haute disponibilité</h2>
+<p>La cible retenue suit HA v2 : aucun journal de réplication sur disque, une file en mémoire et une reprise depuis les pairs ou l’état complet. Le rang critique s reste distinct de la séquence historique D13 seq. Les scènes de banc expliquent les mécanismes, tandis que promotion, radios, autorisations et reprise réelle restent à qualifier dans le produit.</p>
+<p><a id="donnees-classes"></a></p>
+<h3 id="trois-classes-et-deux-flux-indépendants">Trois classes et deux flux indépendants</h3>
+<p><strong>Repère <code>donnees-classes</code> · Cible proposée.</strong></p>
+<p>HA v2 retenue pour la cible ; mécanisme encore proposé dans le dépôt.</p>
+<p>L’état qui permet de décider est critique ; les courbes et l’audit sont historiques ; les gros octets ont un chemin propre. Un retard d’historique ne bloque pas la copie du présent.</p>
+<p>Critique : valeurs/instants/santé/annuaire/occurrences/workflows/métier/coffre/époque dans un rang s unique.</p>
+<p>Historique : relevés, heures énergie, journal d’exécution et audit dans le seq de la base active ; au mieux en direct, comblé ensuite.</p>
+<p>Vidéo/audio/fichiers/Parquet ne transitent pas comme gros corps MQTT : référence, taille et empreinte dans le message, octets par HTTP ou stockage adapté.</p>
+<p><strong>Suite et conséquences.</strong> HA v1 utilisait un journal et un rang j pour une partie du critique ; v2 les retire.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>« Exacte à tout instant » signifie exacte au rang appliqué, avec retard réseau mesuré ; aucune réplication instantanée sans latence.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L172">docs/proposition/haute-disponibilite-v2.md:172</a> Trois classes, garanties et chemins</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/flux.rs.html#L1">tools/haute-dispo-banc/src/flux.rs:1</a> Flux critique du prototype</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/stockage.rs.html#L1">tools/haute-dispo-banc/src/stockage.rs:1</a> Séquence historique séparée</li>
+</ul>
+<p><a id="donnees-sorties"></a></p>
+<h3 id="copier-les-sorties-jamais-retraiter-les-entrées">Copier les sorties, jamais retraiter les entrées</h3>
+<p><strong>Repère <code>donnees-sorties</code> · Qualification restante.</strong></p>
+<p>Invariant retenu et mesuré ; pas de second hub actif traitant les entrées.</p>
+<p>Le secours reprend les valeurs et instants tels que le hub actif les publie. Rejouer les entrées sur sa propre horloge changerait les dates changé et casserait les attentes.</p>
+<p>Le séquenceur actif donne s à chaque sortie critique, rapport identique compris via vu/.</p>
+<p>Le secours applique sans recalculer observé/reçu/changé ; tout instant qui quitte une machine est mural, les échéances monotones se reconstruisent localement.</p>
+<p>Le banc compare une heure : copie par sorties,86 attentes revérifiées sur86 ; copie par entrées,0 sur86 et1 480 fiches différentes.</p>
+<p><strong>Suite et conséquences.</strong> Invariant v1 conservé par v2 ; le numéro i voyage en plus du nom selon mémoire v2.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Une réplication d’entrées apparemment identiques ne prouve pas l’identité des causes et attentes.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L269">docs/proposition/haute-disponibilite-v2.md:269</a> Contre-épreuve entrées/sorties</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L279">docs/proposition/haute-disponibilite-v2.md:279</a> Séquenceur critique unique</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/copie.rs.html#L1">tools/haute-dispo-banc/src/copie.rs:1</a> Comparaison des deux stratégies</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/flux.rs.html#L1">tools/haute-dispo-banc/src/flux.rs:1</a> Sorties et application par les répliques</li>
+</ul>
+<p><a id="donnees-pont"></a></p>
+<h3 id="pont-maison--file-puis-état-complet">Pont maison : file puis état complet</h3>
+<p><strong>Repère <code>donnees-pont</code> · Qualification restante.</strong></p>
+<p>Pont fait maison et absence de journal décidés par le propriétaire ; file10 000 retenue comme valeur de cible.</p>
+<p>Chaque machine porte le bout actif et le bout secours du pont. Les courtiers transportent et le pont répare les pertes par les séquences.</p>
+<p>Actif : conserver10 000 sorties binaires, répondre aux demandes de tronçons ou « hors file », construire l’état complet au rang s0.</p>
+<p>Secours : remettre l’ordre après une grâce200ms ; trou court → fenêtres32×64 sorties ; trou long → état complet découpé≤4Kio, puis appliquer les sorties reçues après s0.</p>
+<p>À la promotion, conserver la file reçue et continuer s sans rupture ; l’ancien actif revient en secours et se recopie depuis le nouveau.</p>
+<p>Le banc présente zéro perte sur coupures5s/10s et sur60s dépassant la file ; il compare aussi l’abonné local du secours à l’actif.</p>
+<p><strong>Suite et conséquences.</strong> Remplace le journal disque7j et le rejeu intégral de HA v1.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>La file de0,45Mio ne remplace pas une sauvegarde durable.</li>
+<li>L’état complet du banc ne couvre pas encore toutes les sections du vrai système.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L292">docs/proposition/haute-disponibilite-v2.md:292</a> Deux bouts et sujets</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L337">docs/proposition/haute-disponibilite-v2.md:337</a> File ou état complet</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L881">docs/proposition/haute-disponibilite-v2.md:881</a> Décisions du propriétaire</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/pont.rs.html#L1">tools/haute-dispo-banc/src/pont.rs:1</a> Deux courtiers et pont expérimental</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/README.md.html#L104">tools/haute-dispo-banc/README.md:104</a> Banc explicitement distinct du produit</li>
+</ul>
+<p><a id="donnees-battement-ordre"></a></p>
+<h3 id="battement-ordre-global-et-contrôle-dempreinte">Battement, ordre global et contrôle d’empreinte</h3>
+<p><strong>Repère <code>donnees-battement-ordre</code> · Cible proposée.</strong></p>
+<p>Mécanismes retenus pour détecter trous et divergences ; temps de grâce et battement pris dans HA v2.</p>
+<p>La perte de la dernière sortie reste invisible si aucune sortie ne suit. Le battement annonce donc le dernier rang même dans une maison calme, puis une empreinte vérifie le contenu au même rang.</p>
+<p>Toutes les500ms, repl/bout annonce s ; accusé de secours au même rythme. Si bout dépasse le rang local, demander après la grâce200ms.</p>
+<p>Entre filtres MQTT, reconstituer l’ordre s plutôt que supposer l’ordre de réception ; répondre aux pauses Unschedule par wake et ne pas interrompre la boucle de reconnexion.</p>
+<p>Chaque minute : CRC32 par bloc de256points, santé et exécutions ; comparer au même rang et recopier le bloc divergent. Exclure les échéances monotones propres à la machine.</p>
+<p><strong>Suite et conséquences.</strong> V1 avait l’empreinte et la remise en ordre ; v2 ajoute le battement après une perte finale trouvée au banc.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Rang égal ne prouve pas mémoire égale ; CRC détecte une divergence sans être une preuve cryptographique d’authenticité.</li>
+<li>Les tampons doivent avoir des limites en octets aussi pour les objets métier variables.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L357">docs/proposition/haute-disponibilite-v2.md:357</a> Perte finale et battement</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L421">docs/proposition/haute-disponibilite-v2.md:421</a> Leçons de courtier</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L435">docs/proposition/haute-disponibilite-v2.md:435</a> Empreinte par blocs</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/pont.rs.html#L1">tools/haute-dispo-banc/src/pont.rs:1</a> Battements et reprise des abonnés du banc</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/flux.rs.html#L1">tools/haute-dispo-banc/src/flux.rs:1</a> Empreintes des répliques</li>
+</ul>
+<p><a id="donnees-modes"></a></p>
+<h3 id="six-modes-une-seule-porte-vers-lactif">Six modes, une seule porte vers l’actif</h3>
+<p><strong>Repère <code>donnees-modes</code> · Cible proposée.</strong></p>
+<p>Mode passif et verrou retenus comme première étape ; code courant démarre encore directement ses pilotes.</p>
+<p>Une machine commence en reprise et devient à jour avant de prétendre agir. Seule l’époque autorise les effets ; isolé signifie conserver et alerter, sans promotion autonome.</p>
+<p>Reprise : aucun pilote actif, aucune commande physique et aucun accès d’écriture métier ; le diagnostic authentifié reste disponible. Rattrapage : appliquer l’état du pair. À jour : lecture autorisée selon les droits, aucun réveil qui agit.</p>
+<p>Un secours sans battement pendant deux secondes passe isolé et cherche son pair. L’actif suit son bail du témoin : il poursuit seulement ses effets autorisés tant que ce droit reste valide, puis cesse toute émission dès expiration. Les engagements automatiques exigeant le pair sont suspendus dès que son accusé manque.</p>
+<p>Actif : rôle unique des pilotes, du moteur et des rédacteurs ; arrêt figé : refuser les nouvelles admissions, conclure les ordres pris, vider les entrées et transmettre le relais. Un flock interdit deux instances du même hôte ; l’époque et le bail ferment l’autorité entre machines. Les identifiants MQTT fixes ne constituent jamais ce verrou.</p>
+<p><strong>Suite et conséquences.</strong> HA v1 distinguait actif/passif ; v2 explicite les six modes et transitions.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Un second processus échouant à ouvrir le port peut déjà avoir lancé des pilotes ; le port seul ne protège pas la maison.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L198">docs/proposition/haute-disponibilite-v2.md:198</a> Table des modes et transitions</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L242">docs/proposition/haute-disponibilite-v2.md:242</a> Composants du passif</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L440">crates/moli-os/src/main.rs:440</a> Pilotes lancés avant écoute API</li>
+<li><a href="../preuves/code/crates/moli-archive/src/receipt.rs.html#L1">crates/moli-archive/src/receipt.rs:1</a> Verrou déjà utilisé pour le service d’archive, précédent limité</li>
+</ul>
+<p><a id="donnees-hist-replique"></a></p>
+<h3 id="copier-les-opérations-historiques-avec-leur-seq">Copier les opérations historiques avec leur seq</h3>
+<p><strong>Repère <code>donnees-hist-replique</code> · Cible proposée.</strong></p>
+<p>Copie de reprise retenue ; une copie dérivée reste seulement une copie de lecture.</p>
+<p>Deux bases qui reconstruisent chacune leur historique depuis val ne créent pas forcément les mêmes opérations. Une seule base active numérote ; la copie apte à exporter applique exactement ses lots.</p>
+<p>run/ porte le journal d’exécution en direct pour les écrans ; la base active le range puis publie hist/ops après validation.</p>
+<p>hist/ops conserve mêmes opérations et seq ; trou → hist/demande vers journal D13 de l’actif, à débit borné et sans bloquer s.</p>
+<p>À la bascule, seule une copie qui a ce même journal et les mêmes octets peut continuer l’export. Une base dérivée de val ne doit jamais exporter.</p>
+<p>Le banc montre3 827contre3 777opérations et une divergence dès1 974 pour une base dérivée ; le journal D13 reste donc nécessaire malgré l’abandon du journal critique disque.</p>
+<p>Extension retenue pour les runs : opération execution_event versionnée, récepteur d’archive mis à jour avant producteur ; le protocole D13 actuel reste limité à ses deux types existants.</p>
+<p><strong>Suite et conséquences.</strong> Contre-exemple découvert en HA v1 ; v2 remplace son transport par MQTT, pas son invariant.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Extension du journal D13 aux runs à formaliser : protocole actuel n’accepte que sample et energy_hour.</li>
+<li>Reprise historique au-delà du plancher de rejeu ne peut être promise sans un autre contrat.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L467">docs/proposition/haute-disponibilite-v2.md:467</a> run puis hist</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L513">docs/proposition/haute-disponibilite-v2.md:513</a> Copie de reprise et piège de dérivation</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/stockage.rs.html#L1">tools/haute-dispo-banc/src/stockage.rs:1</a> Modèle des rangs d’export</li>
+<li><a href="../preuves/code/crates/moli-archive/src/protocol.rs.html#L1">crates/moli-archive/src/protocol.rs:1</a> Récepteur attend séquences contiguës</li>
+</ul>
+<p><a id="donnees-reprise-pairs"></a></p>
+<h3 id="reprendre-dabord-la-mémoire-la-plus-avancée">Reprendre d’abord la mémoire la plus avancée</h3>
+<p><strong>Repère <code>donnees-reprise-pairs</code> · Cible proposée.</strong></p>
+<p>Règle de reprise HA v2 retenue ; refus d’état plus vieux à implémenter et qualifier.</p>
+<p>Un ancien actif ne redémarre jamais vide en imposant son état aux copies. Il consulte les pairs et reprend le couple époque/rang le plus avancé avant toute demande d’époque.</p>
+<p>Lire instantané(E,s), chercher les pairs jusqu’à10s ; si un actif possède une époque vivante, devenir son secours et recevoir l’état complet.</p>
+<p>Sinon comparer les états, choisir le plus avancé accessible, puis demander E+1 au témoin après expiration du bail. Un distant ne prend pas l’époque maison.</p>
+<p>Avec pair à jour, la perte se limite au retard de transport ; sans aucun pair ni onduleur, le dernier instantané borne les attentes et exécutions perdues.</p>
+<p>Retenir instantané1h avec secours à jour et15min sans secours ; créer une seule alerte explicite pour la période non récupérée.</p>
+<p><strong>Suite et conséquences.</strong> Remplace instantané+journal de v1 par pair puis instantané ; conserve la distinction d’époque de restauration de l’archive.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les tests de promotion à froid, coupure des deux locaux et retour d’ancien actif sont marqués à écrire.</li>
+<li>La mémoire distante peut être en retard ou inaccessible ; cela ne constitue pas un RPO nul.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L567">docs/proposition/haute-disponibilite-v2.md:567</a> Pertes et reprise</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L890">docs/proposition/haute-disponibilite-v2.md:890</a> Périodes recommandées</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/instantane.rs.html#L187">tools/haute-dispo-banc/src/instantane.rs:187</a> Relecture avec refus de format</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/README.md.html#L104">tools/haute-dispo-banc/README.md:104</a> Banc distinct du produit ; les scénarios d’élection, radios et arrêt complet restent des limites documentées, pas des fonctions livrées.</li>
+</ul>
+<h2 id="époques-radios-secrets-et-arrêt">Époques, radios, secrets et arrêt</h2>
+<p>La réplication prépare le secours, mais elle ne lui donne pas le droit d’agir. La cible conserve un actif par intégration, des ordres clôturés par époque et un secours distant limité au cloud sur geste humain. L’arrêt fige des données métier versionnées ; il ne tente pas de restaurer des connexions réseau devenues invalides.</p>
+<p><a id="donnees-epoque"></a></p>
+<h3 id="clôturer-les-anciens-actifs-et-rendre-lincertain-visible">Clôturer les anciens actifs et rendre l’incertain visible</h3>
+<p><strong>Repère <code>donnees-epoque</code> · Cible proposée.</strong></p>
+<p>Choix de conception retenu par cette consolidation, avec les sources antérieures et les preuves d’existant citées séparément.</p>
+<p>Un témoin attribue l’époque active après expiration du bail précédent. Chaque module contrôle lui-même l’époque et la fin du bail immédiatement avant l’émission ; un cœur bloqué ne peut pas prolonger seul son autorité.</p>
+<p>Le bail est renouvelé chaque seconde ; l’actif cesse d’agir après deux secondes sans droit renouvelé et une nouvelle époque ne peut être accordée avant trois secondes. Le permis d’émission porte époque et expiration ; le module les vérifie à begin_send avec son horloge sûre, indépendamment de la boucle du cœur. Un bail absent, expiré ou non vérifiable interdit l’envoi.</p>
+<p>Maison et cloud ont des domaines d’autorité distincts. Le secours local prend leurs rôles selon sa clôture ; le distant ne prend que le cloud sur geste humain. Le témoin réside hors des deux mêmes domaines de panne et ne se résume pas à un identifiant de client MQTT.</p>
+<p>Une intégration n’est promue que si l’ancien écrivain est réellement exclu : permis locaux expirés, session révoquée, ancien processus arrêté ou clôture du matériel vérifiable. Un appareil qui ne sait pas reconnaître l’époque ne reçoit aucune promesse de fencing natif ; si cette exclusion n’est pas établie, cette intégration reste indisponible au lieu de créer deux propriétaires.</p>
+<p>Une émission admise avant expiration peut avoir un effet encore en cours : la nouvelle autorité réconcilie son statut et ne la rejoue pas. Les occurrences entre la dernière sortie copiée et la fin du bail sont marquées peut-être déjà parties ; aucune alerte de continuité ne devient une action supposée.</p>
+<p>La perte du pair suspend les engagements automatiques qui exigent son accusé. Elle ne retire pas à elle seule un bail encore valide du témoin : les réflexes locaux autorisés continuent jusqu’à expiration du droit, en affichant leur garantie de reprise dégradée.</p>
+<p><strong>Suite et conséquences.</strong> Règles v1 conservées par v2 ; abandon du journal ne retire ni clôture ni fenêtre d’incertitude.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>La copie conforme n’empêche pas le split-brain sans témoin et clôture effectivement raccordés.</li>
+<li>Sélection du témoin doit être faite sur l’installation, sans publier d’identifiant de maison.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L761">docs/proposition/haute-disponibilite-v2.md:761</a> Bascule et cas incertains</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L898">docs/proposition/haute-disponibilite-v2.md:898</a> Choix du témoin recommandé</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/README.md.html#L104">tools/haute-dispo-banc/README.md:104</a> Pont mesuré, produit distinct</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/README.md.html#L104">tools/haute-dispo-banc/README.md:104</a> Banc distinct du produit ; les scénarios d’élection, radios et arrêt complet restent des limites documentées, pas des fonctions livrées.</li>
+</ul>
+<p><a id="donnees-radios"></a></p>
+<h3 id="thread-redondant-zigbee-et-matter-à-écrivain-unique">Thread redondant, Zigbee et Matter à écrivain unique</h3>
+<p><strong>Repère <code>donnees-radios</code> · Cible proposée.</strong></p>
+<p>Règle radio héritée et retenue ; pas de bascule matérielle prouvée par ce banc.</p>
+<p>Thread peut garder plusieurs routeurs de bordure actifs sur le même jeu de données. Le coordinateur Zigbee et le contrôleur Matter restent liés à l’époque et à la clôture de l’ancien actif.</p>
+<p>Préparer les boîtiers radio et données opérationnelles sans inventer deux coordinateurs écrivains pour un réseau Zigbee.</p>
+<p>Au basculement, arrêter/clôturer l’ancien propriétaire avant d’autoriser le nouveau chemin de commande. Les radios ne deviennent jamais la responsabilité du distant.</p>
+<p>Le secours conserve déjà les valeurs et instants pendant le redémarrage radio ou la relecture des appareils ; les appareils silencieux bénéficient de la grâce de démarrage.</p>
+<p><strong>Suite et conséquences.</strong> HA v1 corrige l’idée Thread actif/passif ; HA v2 conserve le fonctionnement redondant natif.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Tests matériels de partition, clôture et reprise requis avant promotion automatique locale.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite.md.html#L507">docs/proposition/haute-disponibilite.md:507</a> Rôles des radios</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L627">docs/proposition/haute-disponibilite-v2.md:627</a> Règles héritées</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/README.md.html#L104">tools/haute-dispo-banc/README.md:104</a> Banc distinct du produit ; les scénarios d’élection, radios et arrêt complet restent des limites documentées, pas des fonctions livrées.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L440">crates/moli-os/src/main.rs:440</a> Démarrage courant sans sélection actif/passif</li>
+</ul>
+<p><a id="donnees-familles-integrations"></a></p>
+<h3 id="un-seul-client-actif-par-intégration">Un seul client actif par intégration</h3>
+<p><strong>Repère <code>donnees-familles-integrations</code> · Cible proposée.</strong></p>
+<p>Invariant retenu ; classification du code à valider fournisseur par fournisseur pour les limites externes.</p>
+<p>Le secours reçoit déjà les valeurs, il n’a donc pas à solliciter une seconde fois les appareils. Il prépare configuration, secrets et session sans appel avant l’époque.</p>
+<p>Jeton tournant : seul l’actif renouvelle ; session par identifiant : connexion après bascule ; clé/appairage/empreinte fixe : répliquer le coffre pour éviter réappairage et nouvel épinglage silencieux.</p>
+<p>Identifiant MQTT fixe : aucun client passif connecté ; Telegram, notifications et Toggle : un seul émetteur pour éviter les effets doubles.</p>
+<p>Adresses liées à la machine : adresse virtuelle de l’actif quand approprié, sinon réglage par machine ; services sans état restent inutiles en double.</p>
+<p>Quand le fournisseur accepte une autorisation propre à chaque machine sans limite gênante, elle supprime la copie de refresh token ; ne pas en déduire automatiquement les règles de tous les fournisseurs.</p>
+<p><strong>Suite et conséquences.</strong> Sept familles détaillées dans v1, résumées et conservées en v2.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les comportements réels de révocation, quotas, sessions et autorisations nécessitent un compte fournisseur ; les modèles ne les prouvent pas.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite.md.html#L516">docs/proposition/haute-disponibilite.md:516</a> Familles et conséquences</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L643">docs/proposition/haute-disponibilite-v2.md:643</a> Table v2</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/secrets.rs.html#L134">crates/moli-runtime/src/secrets.rs:134</a> Lecture de secrets depuis mémoire</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L440">crates/moli-os/src/main.rs:440</a> Pilotes actuellement démarrés sans passif</li>
+</ul>
+<p><a id="donnees-rotation"></a></p>
+<h3 id="renouveler-un-jeton--coffre-puis-copie-puis-usage">Renouveler un jeton : coffre puis copie puis usage</h3>
+<p><strong>Repère <code>donnees-rotation</code> · Cible proposée.</strong></p>
+<p>Coffre+copie directe décidés par le propriétaire ; renouveleur unique retenu.</p>
+<p>Deux renouvellements concurrents du même refresh token peuvent invalider une session. La nouvelle version doit être durable localement puis transmise au secours avant d’être utilisée.</p>
+<p>Réponse fournisseur version n+1 → écriture chiffrée atomique avec sync → message scellé par destinataire dans rang s → usage par le pilote.</p>
+<p>Le secours applique la version dans son coffre en mémoire puis sur disque ; modifier son seul fichier serait insuffisant car SecretStore charge une fois puis sert sa mémoire.</p>
+<p>Modèle RFC9700 publié : deux renouveleurs échouent1 000/1 000 ; un seul et copie locale0/10 000 ; distant absent1h/j environ4,3% d’échecs, d’où retard visible et autorisation indépendante si possible.</p>
+<p><strong>Suite et conséquences.</strong> Ordre déjà appliqué localement par Netatmo selon l’étude ; HA v2 change le transport, pas l’ordre de sécurité.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Pas de garantie zéro échec fournisseur réel ; coupure pendant copie/rotation reste un scénario produit à écrire.</li>
+<li>Ne pas journaliser le corps des secrets pour observer la réplication.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L653">docs/proposition/haute-disponibilite-v2.md:653</a> Rotation et ordre des écritures</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/secrets.rs.html#L117">crates/moli-runtime/src/secrets.rs:117</a> Chargement unique du coffre</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/jetons.rs.html#L1">tools/haute-dispo-banc/src/jetons.rs:1</a> Fournisseur simulé et scénarios</li>
+</ul>
+<p><a id="donnees-coffre-destinataires"></a></p>
+<h3 id="un-coffre-scellé-selon-le-destinataire">Un coffre scellé selon le destinataire</h3>
+<p><strong>Repère <code>donnees-coffre-destinataires</code> · Cible proposée.</strong></p>
+<p>Décision propriétaire : coffre par défaut, mémoire seule au cas par cas ; clé maître locale conservée.</p>
+<p>Le secours local reçoit ce dont il a besoin pour reprendre la maison. Le distant reçoit seulement les secrets cloud scellés avec sa propre clé.</p>
+<p>Chaque mutation du coffre produit un message de version pour les destinataires autorisés ; trous comblés par file ou état complet avec section coffre scellée pour le demandeur.</p>
+<p>Clé maître de la maison installée au pairage local, jamais envoyée au distant ; ses propres clés restent séparées. Le PIN s’installe avec la politique d’identité.</p>
+<p>Mémoire seule : secret copié directement, absent du disque et des instantanés ; survives bascule, perdu si toutes ses copies mémoire s’arrêtent.</p>
+<p>Rapatrier les secrets aujourd’hui externes au coffre lorsqu’ils doivent suivre la reprise : jeton Telegram, clé Hue, mot de passe Zigbee2MQTT, cloud Tuya et archive ; préserver les frontières opérateur.</p>
+<p><strong>Suite et conséquences.</strong> Coffre scellé de v1 conservé ; repl/coffre dans s remplace le journal de réplication de v1.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>L’état complet réseau peut porter une section scellée ; l’instantané d’état écrit sur disque reste sans secrets, le coffre est son artefact séparé.</li>
+<li>Suppression d’intégration doit traiter aussi copies, sauvegardes et secrets devenus inutiles.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L677">docs/proposition/haute-disponibilite-v2.md:677</a> Scellement et domaines</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite.md.html#L659">docs/proposition/haute-disponibilite.md:659</a> Secrets externes au coffre</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/secrets.rs.html#L142">crates/moli-runtime/src/secrets.rs:142</a> set sérialisé et commit</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/secrets.rs.html#L149">crates/moli-runtime/src/secrets.rs:149</a> Suppression de secret déjà disponible</li>
+</ul>
+<p><a id="donnees-distant"></a></p>
+<h3 id="le-distant-copie-alerte-et-reprend-le-cloud-sur-geste">Le distant copie, alerte et reprend le cloud sur geste</h3>
+<p><strong>Repère <code>donnees-distant</code> · Cible proposée.</strong></p>
+<p>Périmètre et geste humain décidés par le propriétaire ; NetBird retenu dans la conception.</p>
+<p>Le distant protège surtout la mémoire hors site et les intégrations cloud. Il ne prend ni radios ni commandes du réseau local.</p>
+<p>Même pont vers l’actif via lien NetBird, avec TLS applicatif ; file pour coupure courte et état complet pour absence longue. Le banc simule40±20ms,1Mbit/s et coupures régulières.</p>
+<p>Deux veilles : silence du pont et battement HTTPS direct ; une seule panne de chemin ne vaut pas panne de maison. Promotion cloud exige les deux silences puis un geste humain.</p>
+<p>Maison de retour : lire l’époque cloud distante avant de relancer ses intégrations ; rendre la main reste un geste. Le distant peut héberger l’archive avec son contrat propre.</p>
+<p>Données historiques manquées se comblent ensuite ; resynchroniser le présent ne signifie pas avoir déjà récupéré toutes les courbes.</p>
+<p><strong>Suite et conséquences.</strong> Décision v1 conservée ; v2 accélère absence longue par état complet au lieu du rejeu.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>NetBird, relais443 et reprise fournisseur réelle n’ont pas été qualifiés par cette lecture.</li>
+<li>Le compte distant peut manquer le dernier jeton malgré une mémoire récemment copiée.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L692">docs/proposition/haute-disponibilite-v2.md:692</a> Lien et responsabilités du distant</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L751">docs/proposition/haute-disponibilite-v2.md:751</a> Deux veilles et retour cloud</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/relais.rs.html#L1">tools/haute-dispo-banc/src/relais.rs:1</a> Lien simulé du banc</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/pont.rs.html#L1">tools/haute-dispo-banc/src/pont.rs:1</a> Scénarios distant et resynchronisation</li>
+</ul>
+<p><a id="donnees-arret-fige"></a></p>
+<h3 id="arrêt-figé-versionné-puis-reprise-des-données">Arrêt figé versionné, puis reprise des données</h3>
+<p><strong>Repère <code>donnees-arret-fige</code> · Cible proposée.</strong></p>
+<p>Arrêt figé et instantané retenus ; objectif2s et SIGTERM complet encore à qualifier.</p>
+<p>L’arrêt refuse les nouveaux ordres et fige un rang cohérent. L’instantané restaure la logique de la maison, jamais les connexions du processus.</p>
+<p>Publier arrêt → refuser nouveaux ordres → donner1s aux ordres en vol puis les marquer incertains → arrêter pilotes en ordre inverse → vider entrées → figer rang N.</p>
+<p>Écrire voisin temporaire, sync fichier, renommage, sync dossier ; instantané versionné avec CRC et sections annuaire/valeurs/santé/échéances murales/exécutions/attentes/horaires/agendas/aides, sans secret en clair.</p>
+<p>Si un secours confirme N et même empreinte, le témoin lui donne E+1 ; sinon fin et reprise ultérieure depuis pair ou instantané.</p>
+<p>Le lecteur refuse corruption, troncature et version future ; version récente lit les anciennes. CRIU écarté car ses connexions et son binaire exact ne survivent pas comme contrat métier.</p>
+<p><strong>Suite et conséquences.</strong> Format v1 conservé ; HA v2 retire le marqueur de journal et utilise le même format pour état complet et instantané, avec politique coffre distincte.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>132µs pour figer et3ms pour fsync au banc ne prouvent pas les2s de tous les pilotes ni la carte SD.</li>
+<li>Les commentaires résiduels du prototype évoquent encore le journal v1 ; le contrat cible v2 prime.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L786">docs/proposition/haute-disponibilite-v2.md:786</a> Procédure et format</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L815">docs/proposition/haute-disponibilite-v2.md:815</a> Mesures d’instantané</li>
+<li><a href="../preuves/code/docs/proposition/haute-disponibilite-v2.md.html#L851">docs/proposition/haute-disponibilite-v2.md:851</a> SIGTERM complet encore à écrire</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/instantane.rs.html#L113">tools/haute-dispo-banc/src/instantane.rs:113</a> Construction du format</li>
+<li><a href="../preuves/code/tools/haute-dispo-banc/src/instantane.rs.html#L258">tools/haute-dispo-banc/src/instantane.rs:258</a> Écriture synchronisée du prototype</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="continuite.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

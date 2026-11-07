@@ -1,0 +1,147 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/labels.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="labels.rs">Code brut</a></p><h1>crates/moli-runtime/src/labels.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>1d45b925f5d8d9fc198d09c85d3b03b1cf41284a9b2476ad17249758b19dcae3</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Label persistence: one human-editable TOML file, written atomically.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use std::collections::BTreeMap;</span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::io;</span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::path::Path;</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> use tokio::io::AsyncWriteExt as _;</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use moli_core::{DeviceId, Label};</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> pub(crate) fn load(path: &amp;Path) -&gt; io::Result&lt;BTreeMap&lt;DeviceId, Label&gt;&gt; {</span>
+<span id="L12" class="line"><a href="#L12">12</a>     match std::fs::read_to_string(path) {</span>
+<span id="L13" class="line"><a href="#L13">13</a>         Ok(text) =&gt; {</span>
+<span id="L14" class="line"><a href="#L14">14</a>             toml::from_str(&amp;text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))</span>
+<span id="L15" class="line"><a href="#L15">15</a>         }</span>
+<span id="L16" class="line"><a href="#L16">16</a>         Err(e) if e.kind() == io::ErrorKind::NotFound =&gt; Ok(BTreeMap::new()),</span>
+<span id="L17" class="line"><a href="#L17">17</a>         Err(e) =&gt; Err(e),</span>
+<span id="L18" class="line"><a href="#L18">18</a>     }</span>
+<span id="L19" class="line"><a href="#L19">19</a> }</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> pub(crate) async fn save(path: &amp;Path, labels: &amp;BTreeMap&lt;DeviceId, Label&gt;) -&gt; io::Result&lt;()&gt; {</span>
+<span id="L22" class="line"><a href="#L22">22</a>     let text = toml::to_string_pretty(labels).map_err(io::Error::other)?;</span>
+<span id="L23" class="line"><a href="#L23">23</a>     write_atomic(path, text.as_bytes()).await</span>
+<span id="L24" class="line"><a href="#L24">24</a> }</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> /// Sync the complete temporary file before rename, then sync its directory.</span>
+<span id="L27" class="line"><a href="#L27">27</a> /// An error (including directory sync after rename) must prevent activation.</span>
+<span id="L28" class="line"><a href="#L28">28</a> pub(crate) async fn write_atomic(path: &amp;Path, bytes: &amp;[u8]) -&gt; io::Result&lt;()&gt; {</span>
+<span id="L29" class="line"><a href="#L29">29</a>     let mut tmp = path.as_os_str().to_owned();</span>
+<span id="L30" class="line"><a href="#L30">30</a>     tmp.push(&quot;.tmp&quot;);</span>
+<span id="L31" class="line"><a href="#L31">31</a>     let dir = path</span>
+<span id="L32" class="line"><a href="#L32">32</a>         .parent()</span>
+<span id="L33" class="line"><a href="#L33">33</a>         .filter(|dir| !dir.as_os_str().is_empty())</span>
+<span id="L34" class="line"><a href="#L34">34</a>         .unwrap_or_else(|| Path::new(&quot;.&quot;));</span>
+<span id="L35" class="line"><a href="#L35">35</a>     tokio::fs::create_dir_all(dir).await?;</span>
+<span id="L36" class="line"><a href="#L36">36</a>     let mut file = tokio::fs::File::create(&amp;tmp).await?;</span>
+<span id="L37" class="line"><a href="#L37">37</a>     file.write_all(bytes).await?;</span>
+<span id="L38" class="line"><a href="#L38">38</a>     file.flush().await?;</span>
+<span id="L39" class="line"><a href="#L39">39</a>     #[cfg(test)]</span>
+<span id="L40" class="line"><a href="#L40">40</a>     fail_sync(path, SyncPoint::File)?;</span>
+<span id="L41" class="line"><a href="#L41">41</a>     file.sync_all().await?;</span>
+<span id="L42" class="line"><a href="#L42">42</a>     drop(file);</span>
+<span id="L43" class="line"><a href="#L43">43</a>     tokio::fs::rename(&amp;tmp, path).await?;</span>
+<span id="L44" class="line"><a href="#L44">44</a>     let directory = tokio::fs::File::open(dir).await?;</span>
+<span id="L45" class="line"><a href="#L45">45</a>     #[cfg(test)]</span>
+<span id="L46" class="line"><a href="#L46">46</a>     fail_sync(path, SyncPoint::Directory)?;</span>
+<span id="L47" class="line"><a href="#L47">47</a>     directory.sync_all().await</span>
+<span id="L48" class="line"><a href="#L48">48</a> }</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> #[cfg(test)]</span>
+<span id="L51" class="line"><a href="#L51">51</a> #[derive(Clone, Copy, PartialEq, Eq)]</span>
+<span id="L52" class="line"><a href="#L52">52</a> enum SyncPoint {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     File,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     Directory,</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> #[cfg(test)]</span>
+<span id="L58" class="line"><a href="#L58">58</a> thread_local! {</span>
+<span id="L59" class="line"><a href="#L59">59</a>     static SYNC_FAILURE: std::cell::RefCell&lt;Option&lt;(std::path::PathBuf, SyncPoint)&gt;&gt; = const {</span>
+<span id="L60" class="line"><a href="#L60">60</a>         std::cell::RefCell::new(None)</span>
+<span id="L61" class="line"><a href="#L61">61</a>     };</span>
+<span id="L62" class="line"><a href="#L62">62</a> }</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> #[cfg(test)]</span>
+<span id="L65" class="line"><a href="#L65">65</a> fn fail_sync(path: &amp;Path, point: SyncPoint) -&gt; io::Result&lt;()&gt; {</span>
+<span id="L66" class="line"><a href="#L66">66</a>     SYNC_FAILURE.with_borrow(|failure| {</span>
+<span id="L67" class="line"><a href="#L67">67</a>         if failure</span>
+<span id="L68" class="line"><a href="#L68">68</a>             .as_ref()</span>
+<span id="L69" class="line"><a href="#L69">69</a>             .is_some_and(|(target, at)| target == path &amp;&amp; *at == point)</span>
+<span id="L70" class="line"><a href="#L70">70</a>         {</span>
+<span id="L71" class="line"><a href="#L71">71</a>             Err(io::Error::other(&quot;injected sync failure&quot;))</span>
+<span id="L72" class="line"><a href="#L72">72</a>         } else {</span>
+<span id="L73" class="line"><a href="#L73">73</a>             Ok(())</span>
+<span id="L74" class="line"><a href="#L74">74</a>         }</span>
+<span id="L75" class="line"><a href="#L75">75</a>     })</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> #[cfg(test)]</span>
+<span id="L79" class="line"><a href="#L79">79</a> mod tests {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     use super::*;</span>
+<span id="L81" class="line"><a href="#L81">81</a>     use crate::secrets::{MasterKey, SecretStore, master_key_bytes};</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a>     struct Vault(std::path::PathBuf);</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a>     impl Drop for Vault {</span>
+<span id="L86" class="line"><a href="#L86">86</a>         fn drop(&amp;mut self) {</span>
+<span id="L87" class="line"><a href="#L87">87</a>             SYNC_FAILURE.with_borrow_mut(|failure| *failure = None);</span>
+<span id="L88" class="line"><a href="#L88">88</a>             let _ = std::fs::remove_dir_all(&amp;self.0);</span>
+<span id="L89" class="line"><a href="#L89">89</a>         }</span>
+<span id="L90" class="line"><a href="#L90">90</a>     }</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a>     // A failed assertion must never print the generated credential values.</span>
+<span id="L93" class="line"><a href="#L93">93</a>     fn stored_is(store: &amp;SecretStore, expected: &amp;MasterKey) -&gt; bool {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         store.get(&quot;weather/tokens&quot;).as_deref() == Some(expected.expose_for_file())</span>
+<span id="L95" class="line"><a href="#L95">95</a>     }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a>     async fn rejected_sync_does_not_activate(point: SyncPoint) {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         let key = MasterKey::generate().unwrap();</span>
+<span id="L99" class="line"><a href="#L99">99</a>         let nonce = std::time::SystemTime::now()</span>
+<span id="L100" class="line"><a href="#L100">100</a>             .duration_since(std::time::UNIX_EPOCH)</span>
+<span id="L101" class="line"><a href="#L101">101</a>             .unwrap()</span>
+<span id="L102" class="line"><a href="#L102">102</a>             .as_nanos();</span>
+<span id="L103" class="line"><a href="#L103">103</a>         let vault =</span>
+<span id="L104" class="line"><a href="#L104">104</a>             Vault(std::env::temp_dir().join(format!(&quot;moli-sync-{}-{nonce}&quot;, std::process::id())));</span>
+<span id="L105" class="line"><a href="#L105">105</a>         let path = vault.0.join(&quot;secrets.enc&quot;);</span>
+<span id="L106" class="line"><a href="#L106">106</a>         let store = SecretStore::open(path.clone(), &amp;master_key_bytes(&amp;key).unwrap()).unwrap();</span>
+<span id="L107" class="line"><a href="#L107">107</a>         let old = MasterKey::generate().unwrap();</span>
+<span id="L108" class="line"><a href="#L108">108</a>         let new = MasterKey::generate().unwrap();</span>
+<span id="L109" class="line"><a href="#L109">109</a>         store</span>
+<span id="L110" class="line"><a href="#L110">110</a>             .set(&quot;weather/tokens&quot;, old.expose_for_file())</span>
+<span id="L111" class="line"><a href="#L111">111</a>             .await</span>
+<span id="L112" class="line"><a href="#L112">112</a>             .unwrap();</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a>         SYNC_FAILURE.with_borrow_mut(|failure| *failure = Some((path.clone(), point)));</span>
+<span id="L115" class="line"><a href="#L115">115</a>         assert!(</span>
+<span id="L116" class="line"><a href="#L116">116</a>             store</span>
+<span id="L117" class="line"><a href="#L117">117</a>                 .set(&quot;weather/tokens&quot;, new.expose_for_file())</span>
+<span id="L118" class="line"><a href="#L118">118</a>                 .await</span>
+<span id="L119" class="line"><a href="#L119">119</a>                 .is_err()</span>
+<span id="L120" class="line"><a href="#L120">120</a>         );</span>
+<span id="L121" class="line"><a href="#L121">121</a>         assert!(stored_is(&amp;store, &amp;old));</span>
+<span id="L122" class="line"><a href="#L122">122</a>         if point == SyncPoint::File {</span>
+<span id="L123" class="line"><a href="#L123">123</a>             let reopened =</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 SecretStore::open(path.clone(), &amp;master_key_bytes(&amp;key).unwrap()).unwrap();</span>
+<span id="L125" class="line"><a href="#L125">125</a>             assert!(stored_is(&amp;reopened, &amp;old));</span>
+<span id="L126" class="line"><a href="#L126">126</a>         }</span>
+<span id="L127" class="line"><a href="#L127">127</a>         // After rename, a failed directory sync leaves disk durability unknown.</span>
+<span id="L128" class="line"><a href="#L128">128</a>         // The error must still prevent activating the new value in this owner.</span>
+<span id="L129" class="line"><a href="#L129">129</a>         SYNC_FAILURE.with_borrow_mut(|failure| *failure = None);</span>
+<span id="L130" class="line"><a href="#L130">130</a>         store</span>
+<span id="L131" class="line"><a href="#L131">131</a>             .set(&quot;weather/tokens&quot;, new.expose_for_file())</span>
+<span id="L132" class="line"><a href="#L132">132</a>             .await</span>
+<span id="L133" class="line"><a href="#L133">133</a>             .unwrap();</span>
+<span id="L134" class="line"><a href="#L134">134</a>         let reopened = SecretStore::open(path, &amp;master_key_bytes(&amp;key).unwrap()).unwrap();</span>
+<span id="L135" class="line"><a href="#L135">135</a>         assert!(stored_is(&amp;reopened, &amp;new));</span>
+<span id="L136" class="line"><a href="#L136">136</a>     }</span>
+<span id="L137" class="line"><a href="#L137">137</a> </span>
+<span id="L138" class="line"><a href="#L138">138</a>     #[tokio::test]</span>
+<span id="L139" class="line"><a href="#L139">139</a>     async fn file_sync_failure_does_not_activate_secret() {</span>
+<span id="L140" class="line"><a href="#L140">140</a>         rejected_sync_does_not_activate(SyncPoint::File).await;</span>
+<span id="L141" class="line"><a href="#L141">141</a>     }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a>     #[tokio::test]</span>
+<span id="L144" class="line"><a href="#L144">144</a>     async fn directory_sync_failure_does_not_activate_secret() {</span>
+<span id="L145" class="line"><a href="#L145">145</a>         rejected_sync_does_not_activate(SyncPoint::Directory).await;</span>
+<span id="L146" class="line"><a href="#L146">146</a>     }</span>
+<span id="L147" class="line"><a href="#L147">147</a> }</span></pre></body></html>

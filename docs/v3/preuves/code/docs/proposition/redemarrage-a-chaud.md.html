@@ -1,0 +1,743 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/redemarrage-a-chaud.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="redemarrage-a-chaud.md">Code brut</a></p><h1>docs/proposition/redemarrage-a-chaud.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>7e6128cefc4d4771955fb2fadfd3c5f8845bbbf5559fd52e9e20c77b8f75ad18</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Redémarrage à chaud — Sarah Home : redémarrer le moteur sans rien perdre</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Date : 23 octobre 2026. Statut : **proposition, aucune modification du code**. Base analysée : `main` au</span>
+<span id="L4" class="line"><a href="#L4">4</a> commit `a835893`, et les sources de `rustix` 1.1.5 pour ce qui se fait sans `unsafe`.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> Proposition à part, née du [monitoring](monitoring.md). Elle s&#x27;appuie sur l&#x27;[étude de haute disponibilité</span>
+<span id="L7" class="line"><a href="#L7">7</a> v2](haute-disponibilite-v2.md) (l&#x27;état complet, l&#x27;arrêt figé, les modes, le pont maison), l&#x27;[analyse</span>
+<span id="L8" class="line"><a href="#L8">8</a> V7](isolation-reactivite-runtime-v7.md) (les modules isolés, le courtier, le bail), l&#x27;[étude mémoire</span>
+<span id="L9" class="line"><a href="#L9">9</a> v2](memoire-v2.md) (les deux horloges) et la [critique des workflows](critique-workflow.md) (les clés des</span>
+<span id="L10" class="line"><a href="#L10">10</a> engagements).</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> Ta demande : **« si on démarre un module en mode isolé, il faut arriver à redémarrer le moteur sans ne</span>
+<span id="L13" class="line"><a href="#L13">13</a> rien perdre ; à chaud, tout en conservant la mémoire. »**</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> Ce que j&#x27;entends par **le moteur** : le processus du cœur de Sarah Home (`moli-os serve`), c&#x27;est-à-dire</span>
+<span id="L16" class="line"><a href="#L16">16</a> le hub, le courtier, le moteur des workflows, l&#x27;API, et les modules qui tournent dans le cœur. Le moteur</span>
+<span id="L17" class="line"><a href="#L17">17</a> des workflows seul n&#x27;a pas besoin de redémarrer quand un automatisme change : il recharge déjà ses</span>
+<span id="L18" class="line"><a href="#L18">18</a> définitions (`refresh_live`, `moli-automation/src/lib.rs:782-790`). Ce qui impose un</span>
+<span id="L19" class="line"><a href="#L19">19</a> redémarrage du cœur :</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> - une nouvelle version ;</span>
+<span id="L22" class="line"><a href="#L22">22</a> - un plantage, par exemple une panique du routeur du courtier (V7 § 9.4.3) ;</span>
+<span id="L23" class="line"><a href="#L23">23</a> - un réglage qui ne se recharge pas : aujourd&#x27;hui, ranger un secret au coffre se termine par</span>
+<span id="L24" class="line"><a href="#L24">24</a>   « puis redémarrer » (exploitation.md) ;</span>
+<span id="L25" class="line"><a href="#L25">25</a> - passer au binaire de mesure du [monitoring](monitoring.md) (§ 6).</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> Les questions, reformulées (« comment pourrait-on… ») :</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> | # | Comment pourrait-on… | § |</span>
+<span id="L30" class="line"><a href="#L30">30</a> |---|---|---|</span>
+<span id="L31" class="line"><a href="#L31">31</a> | 1 | redémarrer le cœur **sans qu&#x27;un module isolé ne perde ses connexions**, ses appareils, ni ce qu&#x27;il voit pendant la coupure ? | 7.4 |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | 2 | faire passer **la mémoire du cœur** (valeurs, exécutions, zone de travail, demandes en attente, courbes) à l&#x27;instance suivante, **sans repasser par la carte SD** ? | 7.2 |</span>
+<span id="L33" class="line"><a href="#L33">33</a> | 3 | qu&#x27;**aucun client ne voie une porte fermée** pendant la coupure : ni un écran, ni un module, ni la machine de secours ? | 7.3, 7.6 |</span>
+<span id="L34" class="line"><a href="#L34">34</a> | 4 | **ne rien perdre même quand le cœur plante**, sans écrire de journal sur le disque ? | 7.7, 7.8 |</span>
+<span id="L35" class="line"><a href="#L35">35</a> | 5 | faire la même chose quand **le nouveau binaire est une autre version**, et revenir en arrière ? | 7.9 |</span>
+<span id="L36" class="line"><a href="#L36">36</a> | 6 | **prouver**, après coup, que rien n&#x27;a été perdu ? | 7.6, 10 |</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> Méthode, et techniques employées, nommées au fil du texte :</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> - **lecture du code** : ce que fait un redémarrage aujourd&#x27;hui (§ 2, annexe B) ;</span>
+<span id="L41" class="line"><a href="#L41">41</a> - **premiers principes** : qu&#x27;est-ce qui doit survivre, au juste ? (§ 3) ;</span>
+<span id="L42" class="line"><a href="#L42">42</a> - **analogies** : nginx, HAProxy, Envoy, le dépôt de descripteurs de systemd, Erlang, `shellflip` de</span>
+<span id="L43" class="line"><a href="#L43">43</a>   Cloudflare, Home Assistant, CRIU (§ 4) ;</span>
+<span id="L44" class="line"><a href="#L44">44</a> - **pré-mortem** : « le redémarrage a mal tourné : qu&#x27;a-t-on perdu, et pourquoi ? » ; vingt réponses,</span>
+<span id="L45" class="line"><a href="#L45">45</a>   vingt parades (§ 5) ;</span>
+<span id="L46" class="line"><a href="#L46">46</a> - **analyse morphologique** : où garder la mémoire, qui garde les portes, qui lance les modules, options</span>
+<span id="L47" class="line"><a href="#L47">47</a>   côte à côte (§ 6) ;</span>
+<span id="L48" class="line"><a href="#L48">48</a> - **convergence à critères visibles** (§ 6, § 12).</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> Vocabulaire :</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> - un **redémarrage à froid** est ce qui se passe aujourd&#x27;hui : tout s&#x27;arrête, on repart des fichiers ;</span>
+<span id="L53" class="line"><a href="#L53">53</a> - un **redémarrage à chaud** : le cœur s&#x27;arrête et repart ; ce qui doit survivre ne passe ni par le</span>
+<span id="L54" class="line"><a href="#L54">54</a>   disque, ni par l&#x27;arrêt des modules isolés ;</span>
+<span id="L55" class="line"><a href="#L55">55</a> - le **gardien** est un petit processus, le même binaire (`moli-os gardien`). Il lance le cœur et les</span>
+<span id="L56" class="line"><a href="#L56">56</a>   modules isolés, garde les portes et le relais, et ne fait rien d&#x27;autre ;</span>
+<span id="L57" class="line"><a href="#L57">57</a> - les **portes** sont les sockets d&#x27;écoute : l&#x27;API et les écrans (8790), les écouteurs du courtier ;</span>
+<span id="L58" class="line"><a href="#L58">58</a> - le **relais** est la mémoire du cœur, écrite en octets, confiée au gardien dans un `memfd` scellé. Son</span>
+<span id="L59" class="line"><a href="#L59">59</a>   format est l&#x27;**état complet** de l&#x27;étude HA v2 (§ 16.2) : ce qui voyage par MQTT s&#x27;appelle l&#x27;état</span>
+<span id="L60" class="line"><a href="#L60">60</a>   complet, ce qui s&#x27;écrit sur le disque s&#x27;appelle l&#x27;**instantané**, ce que garde le gardien s&#x27;appelle le</span>
+<span id="L61" class="line"><a href="#L61">61</a>   relais ;</span>
+<span id="L62" class="line"><a href="#L62">62</a> - la **file** est celle du pont maison (HA v2 § 6.4) : les 10 000 dernières sorties critiques, chacune</span>
+<span id="L63" class="line"><a href="#L63">63</a>   avec son rang `s` ;</span>
+<span id="L64" class="line"><a href="#L64">64</a> - un **accusé** dit à un module isolé que tout ce qu&#x27;il a donné jusqu&#x27;à son numéro `k` est rangé dans le</span>
+<span id="L65" class="line"><a href="#L65">65</a>   relais ou dans la file : il peut l&#x27;oublier ;</span>
+<span id="L66" class="line"><a href="#L66">66</a> - l&#x27;**époque** `E` et le **bail** sont ceux de la V7 (§ 18.1.7) : la seule machine autorisée à agir, et le</span>
+<span id="L67" class="line"><a href="#L67">67</a>   droit qu&#x27;elle renouvelle auprès du témoin.</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> ## 1. Le verdict en bref</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> - **Oui, à une condition : qu&#x27;un petit processus reste quand le cœur s&#x27;arrête.** C&#x27;est le gardien. Il</span>
+<span id="L72" class="line"><a href="#L72">72</a>   garde trois choses pendant le redémarrage :</span>
+<span id="L73" class="line"><a href="#L73">73</a>   - **les portes** : un client qui se connecte attend dans la file du noyau, il n&#x27;est pas refusé ;</span>
+<span id="L74" class="line"><a href="#L74">74</a>   - **la mémoire du cœur** : le relais, dans un `memfd` scellé ;</span>
+<span id="L75" class="line"><a href="#L75">75</a>   - **les modules isolés** : ce sont ses enfants, pas ceux du cœur.</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a>   Sous systemd, sur le Pi (D10), le dépôt de descripteurs de systemd peut en plus garder ceux du gardien</span>
+<span id="L78" class="line"><a href="#L78">78</a>   lui-même.</span>
+<span id="L79" class="line"><a href="#L79">79</a> - **On conserve le contenu de la mémoire, pas la mémoire.** Un nouveau binaire ne peut pas reprendre</span>
+<span id="L80" class="line"><a href="#L80">80</a>   l&#x27;ancien tas :</span>
+<span id="L81" class="line"><a href="#L81">81</a>   - les adresses changent à chaque lancement ;</span>
+<span id="L82" class="line"><a href="#L82">82</a>   - Rust ne promet pas la disposition d&#x27;une structure d&#x27;une compilation à l&#x27;autre ;</span>
+<span id="L83" class="line"><a href="#L83">83</a>   - chaque `Vec` ou `HashMap` pointe dans l&#x27;ancien processus.</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a>   Ce qui passe, c&#x27;est l&#x27;état complet de l&#x27;étude HA v2 : 233 Kio à ×1. Il se construit en 132 µs et se</span>
+<span id="L86" class="line"><a href="#L86">86</a>   relit en 272 µs (banc HA v2). Le passage de la mémoire coûte donc moins d&#x27;une milliseconde à ×1, et</span>
+<span id="L87" class="line"><a href="#L87">87</a>   quelques millisecondes à ×10.</span>
+<span id="L88" class="line"><a href="#L88">88</a> - **Le gain n&#x27;est pas la vitesse : le disque ne coûte que 3 ms** (l&#x27;instantané avec `fsync`, HA v2).</span>
+<span id="L89" class="line"><a href="#L89">89</a>   Le gain est ailleurs :</span>
+<span id="L90" class="line"><a href="#L90">90</a>   - **ce que le disque n&#x27;a jamais pu garder** : les portes ouvertes et les modules vivants ;</span>
+<span id="L91" class="line"><a href="#L91">91</a>   - **le plantage** : un relais rafraîchi et la file du pont tenue par le gardien font qu&#x27;un plantage du</span>
+<span id="L92" class="line"><a href="#L92">92</a>     cœur ne perd plus que le dernier lot de 10 ms. Avec l&#x27;instantané seul, il perdrait jusqu&#x27;à sa</span>
+<span id="L93" class="line"><a href="#L93">93</a>     période, de 15 min à 1 h ;</span>
+<span id="L94" class="line"><a href="#L94">94</a>   - **la carte SD** : aucune écriture de plus.</span>
+<span id="L95" class="line"><a href="#L95">95</a> - **Les modules isolés ne redémarrent pas.**</span>
+<span id="L96" class="line"><a href="#L96">96</a>   - Ils gardent leurs connexions aux appareils et aux clouds ; seul leur lien avec le courtier se coupe.</span>
+<span id="L97" class="line"><a href="#L97">97</a>   - Ce qu&#x27;ils publient attend dans leur tampon jusqu&#x27;à l&#x27;accusé.</span>
+<span id="L98" class="line"><a href="#L98">98</a>   - Ils se reconnectent à une porte qui n&#x27;a jamais fermé.</span>
+<span id="L99" class="line"><a href="#L99">99</a>   - C&#x27;est ta remarque, et elle donne une troisième raison d&#x27;isoler, après « contenir » et « mesurer » :</span>
+<span id="L100" class="line"><a href="#L100">100</a>     **isoler pour durer**.</span>
+<span id="L101" class="line"><a href="#L101">101</a> - **Les modules du cœur redémarrent avec lui.** Ce que cela leur coûte dépend de leur façon de parler à</span>
+<span id="L102" class="line"><a href="#L102">102</a>   l&#x27;appareil (§ 8) :</span>
+<span id="L103" class="line"><a href="#L103">103</a>   - rien, pour un sondage ;</span>
+<span id="L104" class="line"><a href="#L104">104</a>   - les événements de la coupure, pour un flux comme celui de Hue ;</span>
+<span id="L105" class="line"><a href="#L105">105</a>   - une connexion de plus au cloud du fabricant, pour Landroid.</span>
+<span id="L106" class="line"><a href="#L106">106</a> - **Un redémarrage prévu ne perd rien, par construction.**</span>
+<span id="L107" class="line"><a href="#L107">107</a>   - Le nouveau cœur s&#x27;initialise **avant** que l&#x27;ancien s&#x27;arrête, comme Envoy, dans le mode « reprise »</span>
+<span id="L108" class="line"><a href="#L108">108</a>     de l&#x27;étude HA v2.</span>
+<span id="L109" class="line"><a href="#L109">109</a>   - L&#x27;ancien se fige au rang `N` et confie son état. Le nouveau le relit, compare l&#x27;empreinte et reprend</span>
+<span id="L110" class="line"><a href="#L110">110</a>     au rang `N`.</span>
+<span id="L111" class="line"><a href="#L111">111</a>   - Coupure visée : une seconde au plus sur la machine de production, deux sur un Pi Zero 2 W. C&#x27;est</span>
+<span id="L112" class="line"><a href="#L112">112</a>     sous les 2 s au bout desquelles l&#x27;actif se rétrograde (V7 § 18.1.7) : la secours ne bascule pas.</span>
+<span id="L113" class="line"><a href="#L113">113</a> - **Un plantage ne perd presque rien.**</span>
+<span id="L114" class="line"><a href="#L114">114</a>   - Les modules isolés renvoient tout ce qui n&#x27;a pas d&#x27;accusé.</span>
+<span id="L115" class="line"><a href="#L115">115</a>   - Le nouveau cœur reprend le dernier relais, puis rejoue la file jusqu&#x27;au dernier lot.</span>
+<span id="L116" class="line"><a href="#L116">116</a>   - Ce qui avait été fait est refait **sous les mêmes clés** (critique § 3.11) : un module ou un service</span>
+<span id="L117" class="line"><a href="#L117">117</a>     qui reconnaît la clé ne le refait pas.</span>
+<span id="L118" class="line"><a href="#L118">118</a>   - Un doublon reste possible pour un ordre non idempotent d&#x27;un module du cœur, s&#x27;il n&#x27;a pas été écrit</span>
+<span id="L119" class="line"><a href="#L119">119</a>     avant au relais. D&#x27;où la règle : **un engagement s&#x27;écrit avant, au moins au relais**.</span>
+<span id="L120" class="line"><a href="#L120">120</a> - **Trois étages de durée de vie** :</span>
+<span id="L121" class="line"><a href="#L121">121</a>   - la mémoire du cœur meurt avec le processus ;</span>
+<span id="L122" class="line"><a href="#L122">122</a>   - le relais et la file survivent au redémarrage et au plantage du cœur, pas à une coupure de courant ;</span>
+<span id="L123" class="line"><a href="#L123">123</a>   - le disque et les pairs survivent à une coupure de courant (HA v2).</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a>   Chaque donnée choisit son étage.</span>
+<span id="L126" class="line"><a href="#L126">126</a> - **Le temps continue.** Sur le même allumage (`boot_id`), l&#x27;horloge monotone ne repart pas : les</span>
+<span id="L127" class="line"><a href="#L127">127</a>   échéances restent monotones et aucune grâce n&#x27;est nécessaire. Sur un autre allumage, c&#x27;est la règle de</span>
+<span id="L128" class="line"><a href="#L128">128</a>   la mémoire v2 : l&#x27;heure murale, puis la grâce.</span>
+<span id="L129" class="line"><a href="#L129">129</a> - **Une autre version.**</span>
+<span id="L130" class="line"><a href="#L130">130</a>   - Les sections du relais sont typées et versionnées. Une version lit les anciennes, jamais l&#x27;inverse,</span>
+<span id="L131" class="line"><a href="#L131">131</a>     et un relais illisible est refusé. On repart alors des pairs, puis de l&#x27;instantané, **jamais à</span>
+<span id="L132" class="line"><a href="#L132">132</a>     vide** (HA v2 § 11.3).</span>
+<span id="L133" class="line"><a href="#L133">133</a>   - Si le nouveau binaire n&#x27;est pas sain en 30 s, le gardien relance l&#x27;ancien avec le même relais, comme</span>
+<span id="L134" class="line"><a href="#L134">134</a>     le vieux maître de nginx.</span>
+<span id="L135" class="line"><a href="#L135">135</a> - **Docker et systemd** :</span>
+<span id="L136" class="line"><a href="#L136">136</a>   - sous systemd (le Pi, D10), tout est à chaud, mise à jour du binaire comprise ;</span>
+<span id="L137" class="line"><a href="#L137">137</a>   - sous Docker, tout est à chaud sauf une nouvelle image. Celle-ci recrée le conteneur : la mise à jour</span>
+<span id="L138" class="line"><a href="#L138">138</a>     est alors **à froid, mais sans perte**, par l&#x27;arrêt figé de l&#x27;étude HA v2.</span>
+<span id="L139" class="line"><a href="#L139">139</a> </span>
+<span id="L140" class="line"><a href="#L140">140</a> ## 2. Ce que fait un redémarrage aujourd&#x27;hui</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> | Ce qui est en jeu | Aujourd&#x27;hui | Preuve |</span>
+<span id="L143" class="line"><a href="#L143">143</a> |---|---|---|</span>
+<span id="L144" class="line"><a href="#L144">144</a> | Le signal | SIGTERM ou Ctrl-C : `wait_for_signal`, puis l&#x27;annulation de toutes les tâches | `moli-os/src/main.rs:488-491`, `:1640-1652` |</span>
+<span id="L145" class="line"><a href="#L145">145</a> | Les pilotes | annulés d&#x27;un coup ; au départ suivant, chacun refait sa connexion depuis zéro | `main.rs:494-496` |</span>
+<span id="L146" class="line"><a href="#L146">146</a> | L&#x27;historique, l&#x27;énergie | leur dernier lot est écrit | `main.rs:499-504` |</span>
+<span id="L147" class="line"><a href="#L147">147</a> | Les dernières valeurs | `state.json` réécrit à l&#x27;arrêt, et chaque minute si une valeur a changé, avec `fsync` | `main.rs:505`, `:710-712`, `:950-955` |</span>
+<span id="L148" class="line"><a href="#L148">148</a> | Les automatismes en cours | annulés : ils ne reprennent jamais | HA v2 § 2.4 (`moli-automation/src/engine.rs:99-113`) |</span>
+<span id="L149" class="line"><a href="#L149">149</a> | Les demandes retenues par la garde, en attente d&#x27;un humain | **en mémoire seulement** (50 au plus, 10 min chacune) : perdues | `moli-runtime/src/hub.rs:173`, `:176`, `:245` |</span>
+<span id="L150" class="line"><a href="#L150">150</a> | Les écrans | leur flux se coupe ; ils se reconnectent et reçoivent un instantané | `moli-api/src/sse.rs` |</span>
+<span id="L151" class="line"><a href="#L151">151</a> | Les portes | fermées pendant tout l&#x27;arrêt ; rouvertes par `TcpListener::bind` au départ suivant | `main.rs:448` |</span>
+<span id="L152" class="line"><a href="#L152">152</a> | La mise à jour | reconstruire l&#x27;image, puis `docker compose up -d --force-recreate` ; Docker attend 10 s (`stop_grace_period`) avant de tuer | exploitation.md |</span>
+<span id="L153" class="line"><a href="#L153">153</a> | Le processus principal du conteneur | le binaire lui-même : `ENTRYPOINT [&quot;/moli-os&quot;]`, `CMD [&quot;serve&quot;]` | `Dockerfile` |</span>
+<span id="L154" class="line"><a href="#L154">154</a> | Le démarrage | budget : 2 s jusqu&#x27;à « sain » | PERFORMANCE.md |</span>
+<span id="L155" class="line"><a href="#L155">155</a> </span>
+<span id="L156" class="line"><a href="#L156">156</a> Aujourd&#x27;hui, un redémarrage perd :</span>
+<span id="L157" class="line"><a href="#L157">157</a> - les exécutions et leurs attentes ;</span>
+<span id="L158" class="line"><a href="#L158">158</a> - les demandes retenues par la garde ;</span>
+<span id="L159" class="line"><a href="#L159">159</a> - les courbes du monitoring, quand elles existeront ;</span>
+<span id="L160" class="line"><a href="#L160">160</a> - ce que les appareils ont dit pendant la coupure.</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a> Les portes se ferment, et les appareils passent par « hors ligne ». L&#x27;étude HA v2 corrige déjà la mémoire</span>
+<span id="L163" class="line"><a href="#L163">163</a> par l&#x27;arrêt figé (§ 16). Ce document y ajoute ce qu&#x27;un disque ne garde pas.</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> ## 3. Premiers principes : qu&#x27;est-ce qui doit survivre ?</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> Cinq choses, et pas une de plus :</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> 1. **Le contenu de la mémoire**, pas la mémoire elle-même. Quatre raisons empêchent de reprendre le tas</span>
+<span id="L170" class="line"><a href="#L170">170</a>    de l&#x27;ancien processus :</span>
+<span id="L171" class="line"><a href="#L171">171</a>    - **les dispositions** : Rust ne promet pas la disposition d&#x27;une structure ordinaire (`repr(Rust)`)</span>
+<span id="L172" class="line"><a href="#L172">172</a>      d&#x27;une compilation à l&#x27;autre ; un champ ajouté, un compilateur plus récent, et les octets ne veulent</span>
+<span id="L173" class="line"><a href="#L173">173</a>      plus dire la même chose ;</span>
+<span id="L174" class="line"><a href="#L174">174</a>    - **les adresses** changent à chaque lancement (ASLR) ; chaque `Vec`, `String`, `HashMap` ou `Arc`</span>
+<span id="L175" class="line"><a href="#L175">175</a>      pointe dans l&#x27;ancien processus ;</span>
+<span id="L176" class="line"><a href="#L176">176</a>    - **les octets de remplissage** : même une structure `#[repr(C)]` a des trous dont le contenu n&#x27;est</span>
+<span id="L177" class="line"><a href="#L177">177</a>      pas défini ; les copier tels quels n&#x27;a pas de sens ;</span>
+<span id="L178" class="line"><a href="#L178">178</a>    - **le code** : Rust ne charge pas du code neuf dans un processus qui tourne sans une ABI stable</span>
+<span id="L179" class="line"><a href="#L179">179</a>      (`abi_stable`) ou sans WASM, que D2 a écarté. Erlang le fait (§ 4) ; Rust remplace le processus.</span>
+<span id="L180" class="line"><a href="#L180">180</a> </span>
+<span id="L181" class="line"><a href="#L181">181</a>    Donc : le contenu, **encodé champ par champ**, comme l&#x27;instantané de l&#x27;étude HA v2.</span>
+<span id="L182" class="line"><a href="#L182">182</a> 2. **Les portes.** Une socket d&#x27;écoute qui reste ouverte garde les connexions entrantes dans la file du</span>
+<span id="L183" class="line"><a href="#L183">183</a>    noyau. Le client attend au lieu d&#x27;être refusé.</span>
+<span id="L184" class="line"><a href="#L184">184</a> 3. **Les processus qui n&#x27;ont pas à mourir** : les modules isolés, avec leurs connexions.</span>
+<span id="L185" class="line"><a href="#L185">185</a> 4. **Le temps** : l&#x27;horloge monotone de la machine continue tant que la machine ne redémarre pas.</span>
+<span id="L186" class="line"><a href="#L186">186</a> 5. **La parole donnée** :</span>
+<span id="L187" class="line"><a href="#L187">187</a>    - l&#x27;époque et le bail ;</span>
+<span id="L188" class="line"><a href="#L188">188</a>    - les échéances des ordres ;</span>
+<span id="L189" class="line"><a href="#L189">189</a>    - les clés des engagements ;</span>
+<span id="L190" class="line"><a href="#L190">190</a>    - les issues attendues.</span>
+<span id="L191" class="line"><a href="#L191">191</a> </span>
+<span id="L192" class="line"><a href="#L192">192</a> Ce qui ne peut pas survivre, et ne doit pas faire semblant :</span>
+<span id="L193" class="line"><a href="#L193">193</a> </span>
+<span id="L194" class="line"><a href="#L194">194</a> - les connexions TCP que tient le cœur : les flux des écrans, les liens MQTT des modules ;</span>
+<span id="L195" class="line"><a href="#L195">195</a> - les requêtes HTTP en vol des modules du cœur vers un cloud ;</span>
+<span id="L196" class="line"><a href="#L196">196</a> - les sessions TLS.</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> On les ferme proprement, on les rouvre. Rien d&#x27;important ne repose sur elles seules : un écran reçoit un</span>
+<span id="L199" class="line"><a href="#L199">199</a> instantané, un module renvoie ce qui n&#x27;a pas d&#x27;accusé.</span>
+<span id="L200" class="line"><a href="#L200">200</a> </span>
+<span id="L201" class="line"><a href="#L201">201</a> ## 4. Ce qu&#x27;on fait ailleurs</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a> **Analogies**, vérifiées dans la documentation de chacun (annexe A) :</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a> | Système | Ce qui survit | Comment | Ce qu&#x27;on en garde |</span>
+<span id="L206" class="line"><a href="#L206">206</a> |---|---|---|---|</span>
+<span id="L207" class="line"><a href="#L207">207</a> | **nginx** | les sockets d&#x27;écoute | `USR2` : l&#x27;ancien maître lance le nouveau binaire ; `WINCH` puis `QUIT` à l&#x27;ancien ; pour revenir en arrière, `HUP` à l&#x27;ancien maître, qui « ne ferme pas ses sockets d&#x27;écoute » | garder l&#x27;ancien prêt à repartir tant que le nouveau n&#x27;a pas fait ses preuves |</span>
+<span id="L208" class="line"><a href="#L208">208</a> | **HAProxy** | les sockets d&#x27;écoute | `expose-fd listeners` sur la socket d&#x27;administration, puis `-x` au rechargement ; en maître-ouvrier, le maître passe les sockets par sa paire de sockets interne | passer les descripteurs par une socket Unix |</span>
+<span id="L209" class="line"><a href="#L209">209</a> | **Envoy** | les sockets, les compteurs | le nouveau processus s&#x27;initialise entièrement, puis demande des copies des sockets d&#x27;écoute à l&#x27;ancien, puis lui dit de vider ; les compteurs passent par la socket Unix ; « les connexions existantes ne sont pas transférées » | **s&#x27;initialiser avant de prendre la main** ; les compteurs passent, les connexions non |</span>
+<span id="L210" class="line"><a href="#L210">210</a> | **systemd**, le dépôt de descripteurs | des descripteurs, dont un `memfd` | `FDSTORE=1` et `FDNAME=` par `sd_notify` ; rendus au redémarrage par `LISTEN_FDS` et `LISTEN_FDNAMES` ; `FileDescriptorStoreMax=` vaut 0 par défaut (éteint) ; un redémarrage garde le dépôt, un arrêt puis un départ séparés « probablement pas » ; un `memfd` « peut servir à y sérialiser l&#x27;état du service » | **le modèle du relais** ; et ce dépôt est « généralement recommandé » plutôt que de garder l&#x27;ancien processus en vie |</span>
+<span id="L211" class="line"><a href="#L211">211</a> | **Erlang** | le code et l&#x27;état | deux versions d&#x27;un module à la fois, `current` et `old` ; en charger une troisième purge la plus ancienne et tue les processus restés dedans ; un processus passe au nouveau code par un appel qualifié ; `code_change` transforme l&#x27;état | **versionner l&#x27;état, et le transformer à la reprise** |</span>
+<span id="L212" class="line"><a href="#L212">212</a> | **`shellflip`** de Cloudflare (Rust), et `ecdysis` | les sockets et un petit état | un `fork`, un peu d&#x27;état passé de l&#x27;ancien au nouveau, une grâce pour s&#x27;initialiser ; « crashing during initialisation is OK » | l&#x27;ancien garde la main si le nouveau échoue |</span>
+<span id="L213" class="line"><a href="#L213">213</a> | **Home Assistant** | les dernières valeurs | `core.restore_state`, écrit toutes les 15 min (`STATE_DUMP_INTERVAL`) et à l&#x27;arrêt | ce que fait déjà `state.json` : un redémarrage à froid |</span>
+<span id="L214" class="line"><a href="#L214">214</a> | **CRIU** | tout le processus | figé, puis repris | écarté par l&#x27;étude HA v2 (§ 16.2) : connexions mortes, droits `root`, image liée au binaire exact |</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a> Deux leçons en sortent :</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> - **Envoy et nginx** gardent les portes ouvertes et ne lâchent l&#x27;ancien qu&#x27;une fois le nouveau prêt.</span>
+<span id="L219" class="line"><a href="#L219">219</a> - **systemd et Erlang** passent un état versionné, et non un processus.</span>
+<span id="L220" class="line"><a href="#L220">220</a> </span>
+<span id="L221" class="line"><a href="#L221">221</a> Aucun ne transfère les connexions vivantes. Personne ne sait le faire proprement, et Sarah Home n&#x27;en a</span>
+<span id="L222" class="line"><a href="#L222">222</a> pas besoin.</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> ## 5. Pré-mortem : le redémarrage a mal tourné, qu&#x27;a-t-on perdu ?</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a> **Inversion** : on suppose l&#x27;échec, et l&#x27;on cherche ce qui l&#x27;a causé. Chaque cause devient une parade.</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a> | # | Ce qu&#x27;on a perdu | Comment | La parade |</span>
+<span id="L229" class="line"><a href="#L229">229</a> |---|---|---|---|</span>
+<span id="L230" class="line"><a href="#L230">230</a> | P1 | un appui sur un bouton pendant la coupure | le module était dans le cœur, et il est mort avec lui | les modules d&#x27;appuis et de capteurs importants sont isolés, ou leurs appareils redisent leur état (§ 8) ; un module isolé garde ses occurrences, dans l&#x27;ordre, jusqu&#x27;à l&#x27;accusé (§ 7.4) |</span>
+<span id="L231" class="line"><a href="#L231">231</a> | P2 | l&#x27;issue d&#x27;un ordre | l&#x27;ancien cœur l&#x27;a donné, le module l&#x27;a exécuté, l&#x27;issue arrive au nouveau cœur qui ne connaît pas l&#x27;ordre | la table des ordres en vol (point, clé, échéance) voyage dans le relais |</span>
+<span id="L232" class="line"><a href="#L232">232</a> | P3 | rien, mais l&#x27;ordre a été exécuté deux fois | le nouveau cœur a refait une étape déjà faite | la clé de l&#x27;engagement (critique § 3.11) : le module reconnaît une clé déjà vue et rend la même issue ; jamais d&#x27;envoi après l&#x27;échéance |</span>
+<span id="L233" class="line"><a href="#L233">233</a> | P4 | une attente | son échéance est tombée pendant la coupure | l&#x27;horloge monotone continue (§ 7.5) : l&#x27;échéance part au redémarrage, avec le retard de la coupure, et la règle des 2 min de la mémoire v2 ne joue pas |</span>
+<span id="L234" class="line"><a href="#L234">234</a> | P5 | tout : deux cœurs ont tourné ensemble | le nouveau a démarré avant que l&#x27;ancien ne lâche | le nouveau reste en reprise, sans pilote ni porte ni base en écriture, jusqu&#x27;à ce que l&#x27;ancien sorte ; le verrou d&#x27;instance (`flock`, HA v2 § 5) ; Turso refuse de toute façon un second écrivain (D13) |</span>
+<span id="L235" class="line"><a href="#L235">235</a> | P6 | l&#x27;époque : la secours a pris la main pendant le redémarrage | la coupure a dépassé le bail | une coupure sous 2 s, ou annoncée par `sys/arret` avec son retour attendu (§ 7.6) ; le gardien ne renouvelle jamais le bail à la place du cœur : ce serait mentir |</span>
+<span id="L236" class="line"><a href="#L236">236</a> | P7 | un clic sur un écran | la porte était fermée | la porte reste ouverte : la connexion attend dans la file du noyau, et le nouveau cœur la sert ; au-delà de la patience du client, le clic échoue visiblement, jamais en silence |</span>
+<span id="L237" class="line"><a href="#L237">237</a> | P8 | la mémoire : le nouveau binaire ne sait pas lire le relais | un format d&#x27;une version future | refusé ; on repart des pairs, puis de l&#x27;instantané ; jamais à vide (HA v2 § 11.3) |</span>
+<span id="L238" class="line"><a href="#L238">238</a> | P9 | la maison : le nouveau binaire plante au démarrage | un défaut de la version | le gardien relance le binaire précédent avec le même relais, qu&#x27;il sait lire (§ 7.9) |</span>
+<span id="L239" class="line"><a href="#L239">239</a> | P10 | le relais | le gardien est mort, ou le conteneur a été recréé | l&#x27;instantané sur disque, que l&#x27;arrêt figé écrit avant une nouvelle version (HA v2 § 16) ; le redémarrage est alors à froid, sans perte |</span>
+<span id="L240" class="line"><a href="#L240">240</a> | P11 | une réponse de Sarah | elle arrivait pendant la coupure | Sarah isolée garde sa réponse jusqu&#x27;à l&#x27;accusé (critique § 3.11) ; dans le cœur, l&#x27;appel est refait : c&#x27;est une lecture, sans effet, qui coûte des jetons |</span>
+<span id="L241" class="line"><a href="#L241">241</a> | P12 | les courbes du monitoring | elles vivaient en mémoire | une section « mesures » du relais |</span>
+<span id="L242" class="line"><a href="#L242">242</a> | P13 | une demande retenue par la garde | elle n&#x27;existe qu&#x27;en mémoire (`hub.rs:245`) | une section « garde » du relais ; l&#x27;instantané devrait la porter aussi |</span>
+<span id="L243" class="line"><a href="#L243">243</a> | P14 | un lot d&#x27;historique | il était en vol | le dernier lot est écrit à l&#x27;arrêt (`main.rs:499-501`), en 100 ms au plus (D13) |</span>
+<span id="L244" class="line"><a href="#L244">244</a> | P15 | des déclencheurs, dans la rafale du retour | les modules et Zigbee2MQTT renvoient tout d&#x27;un coup | le tampon d&#x27;entrée du hub (V7 § 20.5) : 0 perdu sur une rafale de 5 000 (V7 § 17.1.1) |</span>
+<span id="L245" class="line"><a href="#L245">245</a> | P16 | des occurrences, au-delà du tampon d&#x27;un module | la coupure a duré trop longtemps | des tampons bornés (§ 7.4) ; leur débordement est **signalé**, jamais muet |</span>
+<span id="L246" class="line"><a href="#L246">246</a> | P17 | tout ce qui était en mémoire | le gardien lui-même est mort | tout repart à froid, par Docker ou systemd, et l&#x27;on suit l&#x27;étude HA v2 ; le gardien est petit et sans logique métier, et sous systemd le dépôt de descripteurs garde ses portes et son relais |</span>
+<span id="L247" class="line"><a href="#L247">247</a> | P18 | l&#x27;instantané | la carte est pleine | le relais ne passe pas par la carte ; une alerte (monitoring § 10) |</span>
+<span id="L248" class="line"><a href="#L248">248</a> | P19 | des échéances | l&#x27;heure murale a sauté pendant le redémarrage (NTP) | les échéances sont monotones ; l&#x27;heure murale ne sert qu&#x27;à afficher (mémoire v2 § 6.5) |</span>
+<span id="L249" class="line"><a href="#L249">249</a> | P20 | un ordre d&#x27;un cœur qui n&#x27;avait plus le droit | un ancien cœur, revenu, a parlé à un module | l&#x27;époque dans chaque ordre ; un module refuse un ordre d&#x27;une époque ancienne (HA v2, test 46) |</span>
+<span id="L250" class="line"><a href="#L250">250</a> </span>
+<span id="L251" class="line"><a href="#L251">251</a> ## 6. Les choix, à critères visibles</span>
+<span id="L252" class="line"><a href="#L252">252</a> </span>
+<span id="L253" class="line"><a href="#L253">253</a> **Analyse morphologique**, trois axes.</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a> **Où garder la mémoire pendant le redémarrage :**</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a> | Option | Survit au redémarrage | au plantage du cœur | à une coupure de courant | Écritures sur la carte | Retenue |</span>
+<span id="L258" class="line"><a href="#L258">258</a> |---|---|---|---|---|---|</span>
+<span id="L259" class="line"><a href="#L259">259</a> | Rien, sauf `state.json` (aujourd&#x27;hui) | les valeurs seules | les valeurs seules | les valeurs seules | 2 880 `fsync` et 236 Mo par jour (HA v2 § 10) | non |</span>
+<span id="L260" class="line"><a href="#L260">260</a> | L&#x27;instantané sur disque (HA v2) | oui | jusqu&#x27;au dernier instantané (15 min à 1 h) | oui | 3 ms et 233 Kio par instantané | **oui, à l&#x27;heure, à l&#x27;arrêt, avant une nouvelle version** |</span>
+<span id="L261" class="line"><a href="#L261">261</a> | **Le relais et la file, gardés par le gardien** | oui | **oui, au dernier lot de 10 ms près** | non | 0 | **oui** |</span>
+<span id="L262" class="line"><a href="#L262">262</a> | Le dépôt de descripteurs de systemd | oui | oui, un redémarrage demandé par systemd garde le dépôt | non | 0 | **en plus, sous systemd** : il garde aussi ceux du gardien |</span>
+<span id="L263" class="line"><a href="#L263">263</a> | Un fichier sur un tmpfs de l&#x27;hôte, monté dans le conteneur | oui, même un conteneur recréé | oui | non | 0 | **pour une nouvelle image Docker** |</span>
+<span id="L264" class="line"><a href="#L264">264</a> | La mémoire d&#x27;un pair : le secours (HA v2 § 11.2) | oui | oui | oui, s&#x27;il vit | 0 | **oui, quand il existe** |</span>
+<span id="L265" class="line"><a href="#L265">265</a> | CRIU | oui | non | non | le processus entier | non |</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a> **Qui garde les portes :**</span>
+<span id="L268" class="line"><a href="#L268">268</a> - personne (aujourd&#x27;hui) ;</span>
+<span id="L269" class="line"><a href="#L269">269</a> - les unités de sockets de systemd ;</span>
+<span id="L270" class="line"><a href="#L270">270</a> - **le gardien** ;</span>
+<span id="L271" class="line"><a href="#L271">271</a> - deux cœurs qui écoutent ensemble (`SO_REUSEPORT`).</span>
+<span id="L272" class="line"><a href="#L272">272</a> </span>
+<span id="L273" class="line"><a href="#L273">273</a> Retenu : le gardien, partout. Sous systemd, il peut recevoir les siennes d&#x27;une unité de sockets. Deux</span>
+<span id="L274" class="line"><a href="#L274">274</a> cœurs ensemble seraient deux écrivains : non.</span>
+<span id="L275" class="line"><a href="#L275">275</a> </span>
+<span id="L276" class="line"><a href="#L276">276</a> **Qui lance les modules isolés :**</span>
+<span id="L277" class="line"><a href="#L277">277</a> - le cœur : non, ils mourraient avec lui ;</span>
+<span id="L278" class="line"><a href="#L278">278</a> - une unité systemd par module : sur le Pi seulement, et il faudrait piloter systemd depuis le cœur ;</span>
+<span id="L279" class="line"><a href="#L279">279</a> - **le gardien**.</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a> Retenu : le gardien, sous Docker comme sous systemd. Sous systemd, il reçoit un sous-arbre de cgroups</span>
+<span id="L282" class="line"><a href="#L282">282</a> (`Delegate=yes`) pour donner à chaque module isolé sa limite.</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a> **Un seul mécanisme, deux hôtes.** Le gardien fait la même chose sous Docker et sous systemd. systemd</span>
+<span id="L285" class="line"><a href="#L285">285</a> n&#x27;y ajoute qu&#x27;une chose : garder les descripteurs du gardien lui-même.</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a> ## 7. La conception</span>
+<span id="L288" class="line"><a href="#L288">288</a> </span>
+<span id="L289" class="line"><a href="#L289">289</a> ### 7.1 Le gardien</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a> &lt;!-- FIGURE:gardien --&gt;</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> Le gardien est le même binaire, lancé par `moli-os gardien`. L&#x27;image ne grossit pas. Ce qu&#x27;il fait :</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a> 1. **ouvrir les portes, une fois**, à son démarrage : l&#x27;API et les écrans (8790), les écouteurs du</span>
+<span id="L296" class="line"><a href="#L296">296</a>    courtier (local 1883 ; réseau 8883, quand il est activé) ;</span>
+<span id="L297" class="line"><a href="#L297">297</a> 2. **lancer le cœur**, lui passer les portes et le dernier relais, et le relancer s&#x27;il sort ;</span>
+<span id="L298" class="line"><a href="#L298">298</a> 3. **lancer les modules isolés**, à la demande du cœur (monitoring § 11.5), avec leur jeton de lancement</span>
+<span id="L299" class="line"><a href="#L299">299</a>    par un tube hérité, et les relancer, de 1 s à 60 s ;</span>
+<span id="L300" class="line"><a href="#L300">300</a> 4. **garder le relais et la file** que le cœur lui confie ;</span>
+<span id="L301" class="line"><a href="#L301">301</a> 5. **relayer les signaux** : SIGTERM vers l&#x27;arrêt figé du cœur et vers les modules. Dans le conteneur, en</span>
+<span id="L302" class="line"><a href="#L302">302</a>    processus principal, il récolte aussi les processus terminés ;</span>
+<span id="L303" class="line"><a href="#L303">303</a> 6. **garder le dernier souffle** : les 64 dernières lignes de la sortie d&#x27;erreur du cœur, et le signal</span>
+<span id="L304" class="line"><a href="#L304">304</a>    qui l&#x27;a arrêté (monitoring § 11.2) ;</span>
+<span id="L305" class="line"><a href="#L305">305</a> 7. **garder le binaire précédent** et y revenir si le nouveau n&#x27;est pas sain en 30 s (§ 7.9).</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> Ce qu&#x27;il ne fait jamais :</span>
+<span id="L308" class="line"><a href="#L308">308</a> - parler MQTT ;</span>
+<span id="L309" class="line"><a href="#L309">309</a> - tenir un secret : le relais n&#x27;en contient aucun, comme l&#x27;instantané de l&#x27;étude HA v2 ;</span>
+<span id="L310" class="line"><a href="#L310">310</a> - décider quoi que ce soit pour la maison ;</span>
+<span id="L311" class="line"><a href="#L311">311</a> - renouveler le bail à la place du cœur.</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a> Bloc technique — ce que tient le gardien (esquisse) :</span>
+<span id="L314" class="line"><a href="#L314">314</a> </span>
+<span id="L315" class="line"><a href="#L315">315</a> ```rust</span>
+<span id="L316" class="line"><a href="#L316">316</a> /// `moli-os gardien` : le même binaire. Ce qu&#x27;il tient, et rien d&#x27;autre.</span>
+<span id="L317" class="line"><a href="#L317">317</a> struct Gardien {</span>
+<span id="L318" class="line"><a href="#L318">318</a>     portes: Vec&lt;(&amp;&#x27;static str, OwnedFd)&gt;,  // (&quot;http&quot;, 8790), (&quot;mqtt-local&quot;, 1883)… ouvertes une fois</span>
+<span id="L319" class="line"><a href="#L319">319</a>     relais: Option&lt;OwnedFd&gt;,               // le dernier état complet confié par le cœur : un memfd scellé</span>
+<span id="L320" class="line"><a href="#L320">320</a>     file: Option&lt;OwnedFd&gt;,                 // la file du pont maison, que le cœur écrit au fil de l&#x27;eau</span>
+<span id="L321" class="line"><a href="#L321">321</a>     coeur: Option&lt;Child&gt;,                  // le cœur qui tourne</span>
+<span id="L322" class="line"><a href="#L322">322</a>     precedent: PathBuf,                    // le binaire d&#x27;avant, pour revenir en arrière</span>
+<span id="L323" class="line"><a href="#L323">323</a>     modules: Vec&lt;(String, Child)&gt;,         // les modules isolés : ses enfants, pas ceux du cœur</span>
+<span id="L324" class="line"><a href="#L324">324</a>     souffle: VecDeque&lt;String&gt;,             // les 64 dernières lignes d&#x27;erreur du cœur</span>
+<span id="L325" class="line"><a href="#L325">325</a> }</span>
+<span id="L326" class="line"><a href="#L326">326</a> ```</span>
+<span id="L327" class="line"><a href="#L327">327</a> </span>
+<span id="L328" class="line"><a href="#L328">328</a> ### 7.2 Le relais : la mémoire du cœur, en octets</span>
+<span id="L329" class="line"><a href="#L329">329</a> </span>
+<span id="L330" class="line"><a href="#L330">330</a> **Le format est celui de l&#x27;étude HA v2** (§ 16.2) : un en-tête (`SHI1`, version, raison, rang, époque,</span>
+<span id="L331" class="line"><a href="#L331">331</a> instant mural, version du programme, empreinte de l&#x27;annuaire, CRC), puis des sections. Les sections de</span>
+<span id="L332" class="line"><a href="#L332">332</a> l&#x27;étude HA v2 sont l&#x27;annuaire, les valeurs, la santé, les échéances, les exécutions, les attentes, les</span>
+<span id="L333" class="line"><a href="#L333">333</a> horaires, les minuteries, les agendas et les aides. Le redémarrage à chaud en ajoute :</span>
+<span id="L334" class="line"><a href="#L334">334</a> </span>
+<span id="L335" class="line"><a href="#L335">335</a> | Section | Ce qu&#x27;elle porte | Pourquoi à chaud | Taille |</span>
+<span id="L336" class="line"><a href="#L336">336</a> |---|---|---|---|</span>
+<span id="L337" class="line"><a href="#L337">337</a> | Ordres en vol | point, clé, échéance, origine de chaque ordre donné et sans issue | une issue qui arrive au nouveau cœur retrouve son ordre (P2) | quelques dizaines d&#x27;octets par ordre |</span>
+<span id="L338" class="line"><a href="#L338">338</a> | Garde | les demandes retenues, en attente d&#x27;un humain | aujourd&#x27;hui perdues à chaque redémarrage (P13) | 50 au plus (`hub.rs:176`) |</span>
+<span id="L339" class="line"><a href="#L339">339</a> | Zone de travail | les dossiers des démarches en cours (critique § 3.8) | ce que Sarah ou un service a déjà rapporté | bornée par le plafond de la zone |</span>
+<span id="L340" class="line"><a href="#L340">340</a> | Temps | l&#x27;origine de l&#x27;horloge monotone du cœur, et le `boot_id` | § 7.5 | 24 o |</span>
+<span id="L341" class="line"><a href="#L341">341</a> | Accusés | pour chaque module isolé, le dernier numéro `k` rangé | § 7.4 | 8 o par module |</span>
+<span id="L342" class="line"><a href="#L342">342</a> | Mesures | les courbes et les compteurs du monitoring | P12 ; les compteurs continuent au lieu de repartir de zéro, comme chez Envoy | ≈ 342 Kio (monitoring § 8) |</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> Le relais est **écrit dans un `memfd`, puis scellé** (`F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_WRITE`) :</span>
+<span id="L345" class="line"><a href="#L345">345</a> une fois confié, personne ne peut plus le modifier, le gardien compris. **Aucun secret** n&#x27;y entre : le</span>
+<span id="L346" class="line"><a href="#L346">346</a> nouveau cœur relit le coffre, avec la clé maître que lui donne l&#x27;environnement, comme aujourd&#x27;hui.</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a> **Où comptent ses pages.** Les pages d&#x27;un `memfd` sont de la mémoire partagée (`shmem`) dans le cgroup,</span>
+<span id="L349" class="line"><a href="#L349">349</a> pas de la mémoire anonyme. Elles ne prennent rien au budget de 32 Mio de PERFORMANCE.md, mais elles</span>
+<span id="L350" class="line"><a href="#L350">350</a> comptent dans le plafond de 128 Mio du conteneur.</span>
+<span id="L351" class="line"><a href="#L351">351</a> </span>
+<span id="L352" class="line"><a href="#L352">352</a> **Quand il s&#x27;écrit :**</span>
+<span id="L353" class="line"><a href="#L353">353</a> - **à l&#x27;arrêt prévu**, une fois, au rang `N` du gel ;</span>
+<span id="L354" class="line"><a href="#L354">354</a> - **en marche**, quand la moitié de la file a été écrite depuis le dernier relais, ou toutes les 15 min,</span>
+<span id="L355" class="line"><a href="#L355">355</a>   et **seulement si quelque chose a changé**. Au rythme moyen des maisons (1,9 changement par seconde),</span>
+<span id="L356" class="line"><a href="#L356">356</a>   cela fait un relais toutes les 45 min environ ; à la pointe de 200 par seconde, toutes les 25 s. Le</span>
+<span id="L357" class="line"><a href="#L357">357</a>   coût est de 132 µs à ×1 et 1,2 ms à ×10 par relais (banc HA v2), et nul au repos.</span>
+<span id="L358" class="line"><a href="#L358">358</a> </span>
+<span id="L359" class="line"><a href="#L359">359</a> Bloc technique — l&#x27;en-tête du relais (proposé ; encodé champ par champ, petit-boutiste, jamais une copie de la RAM) :</span>
+<span id="L360" class="line"><a href="#L360">360</a> </span>
+<span id="L361" class="line"><a href="#L361">361</a> ```rust</span>
+<span id="L362" class="line"><a href="#L362">362</a> /// L&#x27;en-tête de l&#x27;instantané de l&#x27;étude HA v2 (`SHI1`), plus ce qu&#x27;un redémarrage à chaud ajoute.</span>
+<span id="L363" class="line"><a href="#L363">363</a> struct EnTeteRelais {</span>
+<span id="L364" class="line"><a href="#L364">364</a>     magie: [u8; 4],          // b&quot;SHI1&quot;</span>
+<span id="L365" class="line"><a href="#L365">365</a>     version: u16,            // du format ; une version plus récente lit les anciennes, jamais l&#x27;inverse</span>
+<span id="L366" class="line"><a href="#L366">366</a>     raison: u8,              // arrêt prévu, rafraîchissement, avant un engagement</span>
+<span id="L367" class="line"><a href="#L367">367</a>     rang: u64,               // s : la mémoire est figée à ce rang</span>
+<span id="L368" class="line"><a href="#L368">368</a>     epoque: u64,             // E</span>
+<span id="L369" class="line"><a href="#L369">369</a>     mur_ms: u64,             // l&#x27;heure murale du gel</span>
+<span id="L370" class="line"><a href="#L370">370</a>     mono_origine_ns: u64,    // l&#x27;origine de l&#x27;horloge monotone de ce cœur (CLOCK_MONOTONIC)</span>
+<span id="L371" class="line"><a href="#L371">371</a>     boot_id: [u8; 16],       // /proc/sys/kernel/random/boot_id : même allumage, même horloge monotone</span>
+<span id="L372" class="line"><a href="#L372">372</a>     programme: [u8; 32],     // l&#x27;empreinte du binaire qui l&#x27;a écrit</span>
+<span id="L373" class="line"><a href="#L373">373</a>     empreinte: [u8; 32],     // l&#x27;empreinte de la mémoire critique, comparée à la reprise</span>
+<span id="L374" class="line"><a href="#L374">374</a>     crc: u32,</span>
+<span id="L375" class="line"><a href="#L375">375</a> }</span>
+<span id="L376" class="line"><a href="#L376">376</a> // Puis les sections : (type, version, obligatoire ou non, longueur, CRC) et leurs octets.</span>
+<span id="L377" class="line"><a href="#L377">377</a> ```</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a> Bloc technique — le cœur confie son relais au gardien, sans `unsafe` (`rustix` 1.1.5, fonctions `fs` et `net`) :</span>
+<span id="L380" class="line"><a href="#L380">380</a> </span>
+<span id="L381" class="line"><a href="#L381">381</a> ```rust</span>
+<span id="L382" class="line"><a href="#L382">382</a> fn confier(etat: &amp;[u8], gardien: &amp;UnixStream) -&gt; std::io::Result&lt;()&gt; {</span>
+<span id="L383" class="line"><a href="#L383">383</a>     let fd = memfd_create(&quot;sarah-relais&quot;, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;</span>
+<span id="L384" class="line"><a href="#L384">384</a>     let mut f = std::fs::File::from(fd);</span>
+<span id="L385" class="line"><a href="#L385">385</a>     f.write_all(etat)?;                                  // en-tête, sections, CRC</span>
+<span id="L386" class="line"><a href="#L386">386</a>     fcntl_add_seals(&amp;f, SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE)?;</span>
+<span id="L387" class="line"><a href="#L387">387</a>     let fds = [f.as_fd()];</span>
+<span id="L388" class="line"><a href="#L388">388</a>     let mut place = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];</span>
+<span id="L389" class="line"><a href="#L389">389</a>     let mut annexe = SendAncillaryBuffer::new(&amp;mut place);</span>
+<span id="L390" class="line"><a href="#L390">390</a>     annexe.push(SendAncillaryMessage::ScmRights(&amp;fds));  // le descripteur voyage avec le message</span>
+<span id="L391" class="line"><a href="#L391">391</a>     sendmsg(gardien, &amp;[IoSlice::new(b&quot;relais&quot;)], &amp;mut annexe, SendFlags::empty())?;</span>
+<span id="L392" class="line"><a href="#L392">392</a>     Ok(())</span>
+<span id="L393" class="line"><a href="#L393">393</a> }</span>
+<span id="L394" class="line"><a href="#L394">394</a> ```</span>
+<span id="L395" class="line"><a href="#L395">395</a> </span>
+<span id="L396" class="line"><a href="#L396">396</a> `memfd_create`, `fcntl_add_seals`, `sendmsg` et `recvmsg` sont des fonctions sûres de `rustix` 1.1.5</span>
+<span id="L397" class="line"><a href="#L397">397</a> (`fs/memfd_create.rs:20`, `fs/fcntl.rs:73`, `net/send_recv/msg.rs:712`, `:789`). Le dépôt n&#x27;active</span>
+<span id="L398" class="line"><a href="#L398">398</a> aujourd&#x27;hui que les fonctions `fs` et `std` de `rustix` (`Cargo.toml:86`) : il faut y ajouter `net`. La</span>
+<span id="L399" class="line"><a href="#L399">399</a> règle `unsafe_code = &quot;forbid&quot;` tient.</span>
+<span id="L400" class="line"><a href="#L400">400</a> </span>
+<span id="L401" class="line"><a href="#L401">401</a> ### 7.3 Les portes</span>
+<span id="L402" class="line"><a href="#L402">402</a> </span>
+<span id="L403" class="line"><a href="#L403">403</a> - **Le gardien ouvre les portes et les passe à chaque cœur** qu&#x27;il lance, en suivant le protocole de</span>
+<span id="L404" class="line"><a href="#L404">404</a>   systemd (`LISTEN_FDS`, `LISTEN_FDNAMES`). Le cœur les lit de la même façon, qu&#x27;il soit lancé par systemd</span>
+<span id="L405" class="line"><a href="#L405">405</a>   ou par le gardien ; la crate `listenfd` (1.0.2, `take_tcp_listener`) le fait déjà.</span>
+<span id="L406" class="line"><a href="#L406">406</a> - **Ce que cela change dans le code** :</span>
+<span id="L407" class="line"><a href="#L407">407</a>   - `TcpListener::bind` (`main.rs:448`) devient « prendre la porte héritée, sinon l&#x27;ouvrir », et `axum`</span>
+<span id="L408" class="line"><a href="#L408">408</a>     la sert telle quelle ;</span>
+<span id="L409" class="line"><a href="#L409">409</a>   - le courtier doit accepter un écouteur déjà ouvert. `rumqttd` 0.20 ouvre lui-même le sien</span>
+<span id="L410" class="line"><a href="#L410">410</a>     (`TcpListener::bind(&amp;self.config.listen)`, `server/broker.rs:383`) : un changement de plus dans</span>
+<span id="L411" class="line"><a href="#L411">411</a>     `moli-courtier`.</span>
+<span id="L412" class="line"><a href="#L412">412</a> - **Pendant la coupure, personne n&#x27;appelle `accept`.** Un client qui se connecte attend dans la file du</span>
+<span id="L413" class="line"><a href="#L413">413</a>   noyau, à concurrence de sa taille, et le nouveau cœur le sert.</span>
+<span id="L414" class="line"><a href="#L414">414</a> - **Les connexions longues des écrans** (le flux SSE, demain le WebSocket) sont fermées par l&#x27;ancien cœur</span>
+<span id="L415" class="line"><a href="#L415">415</a>   avec un avis « redémarrage ». Les écrans se reconnectent et reçoivent un instantané, ce que `sse.rs`</span>
+<span id="L416" class="line"><a href="#L416">416</a>   fait déjà pour un abonné en retard (V7 § 4.2).</span>
+<span id="L417" class="line"><a href="#L417">417</a> </span>
+<span id="L418" class="line"><a href="#L418">418</a> ### 7.4 Les modules isolés</span>
+<span id="L419" class="line"><a href="#L419">419</a> </span>
+<span id="L420" class="line"><a href="#L420">420</a> - **Ce sont les enfants du gardien**, pas ceux du cœur (monitoring § 11.5).</span>
+<span id="L421" class="line"><a href="#L421">421</a> - **Pendant la coupure**, ils gardent leurs connexions aux appareils et aux clouds ; seul leur lien avec</span>
+<span id="L422" class="line"><a href="#L422">422</a>   le courtier se coupe. Le kit garde :</span>
+<span id="L423" class="line"><a href="#L423">423</a>   - **la dernière valeur de chaque point**, la dernière gagnant, comme le tampon d&#x27;entrée du hub : un</span>
+<span id="L424" class="line"><a href="#L424">424</a>     tampon borné par le nombre de points du module ;</span>
+<span id="L425" class="line"><a href="#L425">425</a>   - **les occurrences** (appuis, sonnette, passages), dans l&#x27;ordre, jamais fusionnées, 1 024 au plus ;</span>
+<span id="L426" class="line"><a href="#L426">426</a>     au-delà, une perte **signalée** ;</span>
+<span id="L427" class="line"><a href="#L427">427</a>   - **les issues des ordres**, jusqu&#x27;à ce que le hub les accuse.</span>
+<span id="L428" class="line"><a href="#L428">428</a> - **Chaque publication d&#x27;un module porte son numéro `k`**, propre au module et croissant.</span>
+<span id="L429" class="line"><a href="#L429">429</a>   - Le hub garde, pour chaque module, le dernier `k` qu&#x27;il a rangé dans le relais ou dans la file ; cette</span>
+<span id="L430" class="line"><a href="#L430">430</a>     table voyage dans le relais.</span>
+<span id="L431" class="line"><a href="#L431">431</a>   - Le hub publie `sys/accuse/&lt;module&gt; {k}` : le module oublie tout ce qui est en deçà.</span>
+<span id="L432" class="line"><a href="#L432">432</a>   - C&#x27;est la règle du pont de la critique des workflows : celui qui envoie garde jusqu&#x27;à l&#x27;accusé, celui</span>
+<span id="L433" class="line"><a href="#L433">433</a>     qui reçoit reconnaît ce qu&#x27;il a déjà vu.</span>
+<span id="L434" class="line"><a href="#L434">434</a> - **Au retour**, le module se reconnecte à la même porte, qui n&#x27;a jamais fermé, lit son dernier accusé,</span>
+<span id="L435" class="line"><a href="#L435">435</a>   renvoie ce qui le dépasse, et republie `$vu`. Le hub écarte un doublon par son numéro.</span>
+<span id="L436" class="line"><a href="#L436">436</a> - **La rafale du retour** est absorbée par le tampon d&#x27;entrée du hub (V7 § 20.5).</span>
+<span id="L437" class="line"><a href="#L437">437</a> - **Un ordre en cours d&#x27;exécution** dans un module isolé quand le cœur s&#x27;arrête va à son terme. Son issue</span>
+<span id="L438" class="line"><a href="#L438">438</a>   attend dans le tampon du module. Le nouveau cœur la rattache à son ordre par la table des ordres en vol.</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> ### 7.5 Le temps</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> - **`CLOCK_MONOTONIC` compte depuis l&#x27;allumage de la machine**, pas depuis le lancement du processus.</span>
+<span id="L443" class="line"><a href="#L443">443</a>   Le même allumage se reconnaît à `/proc/sys/kernel/random/boot_id`, un identifiant tiré à chaque</span>
+<span id="L444" class="line"><a href="#L444">444</a>   allumage. On le lit dans un conteneur ordinaire : vérifié.</span>
+<span id="L445" class="line"><a href="#L445">445</a> - **Le relais porte l&#x27;origine monotone de l&#x27;ancien cœur et son `boot_id`.** Sur le même allumage, le</span>
+<span id="L446" class="line"><a href="#L446">446</a>   nouveau cœur garde la même origine. La mémoire v2 compte en secondes depuis le démarrage, dans un</span>
+<span id="L447" class="line"><a href="#L447">447</a>   entier de 32 bits : ce compteur continue, au lieu de repartir de zéro. Les échéances restent monotones :</span>
+<span id="L448" class="line"><a href="#L448">448</a>   rien n&#x27;est converti, et aucune grâce n&#x27;est nécessaire, car rien n&#x27;a cessé d&#x27;écouter les modules isolés.</span>
+<span id="L449" class="line"><a href="#L449">449</a> - **Sur un autre allumage, ou sur une autre machine** (la secours), c&#x27;est la règle de la mémoire v2</span>
+<span id="L450" class="line"><a href="#L450">450</a>   (§ 6.5) : l&#x27;heure murale dans l&#x27;instantané, la conversion, puis la grâce.</span>
+<span id="L451" class="line"><a href="#L451">451</a> - `std::time::Instant` ne se sérialise pas. `rustix::time::clock_gettime(ClockId::Monotonic)` donne</span>
+<span id="L452" class="line"><a href="#L452">452</a>   l&#x27;instant brut, sans `unsafe`.</span>
+<span id="L453" class="line"><a href="#L453">453</a> </span>
+<span id="L454" class="line"><a href="#L454">454</a> ### 7.6 Pas à pas : un redémarrage prévu</span>
+<span id="L455" class="line"><a href="#L455">455</a> </span>
+<span id="L456" class="line"><a href="#L456">456</a> &lt;!-- FIGURE:redemarrage --&gt;</span>
+<span id="L457" class="line"><a href="#L457">457</a> </span>
+<span id="L458" class="line"><a href="#L458">458</a> **La leçon d&#x27;Envoy : le nouveau s&#x27;initialise avant que l&#x27;ancien ne lâche.** Le nouveau cœur démarre dans</span>
+<span id="L459" class="line"><a href="#L459">459</a> le mode « reprise » de l&#x27;étude HA v2 (§ 4) : pilotes arrêtés, moteur chargé sans rien faire partir, API</span>
+<span id="L460" class="line"><a href="#L460">460</a> fermée. Il fait tout ce qui ne demande rien d&#x27;exclusif :</span>
+<span id="L461" class="line"><a href="#L461">461</a> - lire la configuration ;</span>
+<span id="L462" class="line"><a href="#L462">462</a> - compiler les automatismes ;</span>
+<span id="L463" class="line"><a href="#L463">463</a> - charger le catalogue.</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a> La coupure ne contient plus que le passage de la main.</span>
+<span id="L466" class="line"><a href="#L466">466</a> </span>
+<span id="L467" class="line"><a href="#L467">467</a> Bloc technique — un redémarrage prévu, pas à pas (proposé) :</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a> ```text</span>
+<span id="L470" class="line"><a href="#L470">470</a> avant la coupure : l&#x27;ancien cœur sert toujours</span>
+<span id="L471" class="line"><a href="#L471">471</a>  0. le nouveau binaire est en place et vérifié (check-config, empreinte) ; le gardien le lit une fois,</span>
+<span id="L472" class="line"><a href="#L472">472</a>     pour que ses pages soient en cache : sur un Pi, un binaire neuf se lit sinon sur la carte au départ</span>
+<span id="L473" class="line"><a href="#L473">473</a>  1. le gardien lance le nouveau cœur en reprise : configuration, automatismes compilés, catalogue ;</span>
+<span id="L474" class="line"><a href="#L474">474</a>     ni pilote, ni porte, ni base en écriture</span>
+<span id="L475" class="line"><a href="#L475">475</a>  2. le nouveau cœur dit « prêt » ; l&#x27;ancien publie sys/arret {raison: redemarrage, retour_attendu_ms}</span>
+<span id="L476" class="line"><a href="#L476">476</a> la coupure</span>
+<span id="L477" class="line"><a href="#L477">477</a>  3. l&#x27;ancien cesse d&#x27;accepter : les nouvelles connexions attendent dans la file du noyau</span>
+<span id="L478" class="line"><a href="#L478">478</a>  4. ordres en vol : ceux des modules isolés continuent, leur issue ira au nouveau cœur ;</span>
+<span id="L479" class="line"><a href="#L479">479</a>     ceux des modules du cœur ont 1 s, sinon leur issue est « incertaine » (V7 § 20.7)</span>
+<span id="L480" class="line"><a href="#L480">480</a>  5. les modules du cœur s&#x27;arrêtent, dans l&#x27;ordre inverse du démarrage (HA v2 § 16.1)</span>
+<span id="L481" class="line"><a href="#L481">481</a>  6. le hub vide in/ ; la mémoire se fige au rang N ; l&#x27;état complet est construit et confié au gardien</span>
+<span id="L482" class="line"><a href="#L482">482</a>  7. le dernier lot de l&#x27;historique est écrit ; la base, le verrou d&#x27;instance et les portes sont rendus</span>
+<span id="L483" class="line"><a href="#L483">483</a>  8. l&#x27;ancien sort ; le gardien passe le relais et les portes au nouveau</span>
+<span id="L484" class="line"><a href="#L484">484</a>  9. le nouveau prend le verrou et la base, lit le relais, compare l&#x27;empreinte, reprend au rang N à</span>
+<span id="L485" class="line"><a href="#L485">485</a>     l&#x27;époque E : le bail court encore, il n&#x27;attend pas ses pairs ; il ouvre les portes</span>
+<span id="L486" class="line"><a href="#L486">486</a> après la coupure</span>
+<span id="L487" class="line"><a href="#L487">487</a> 10. les clients en attente sont servis ; les modules isolés se reconnectent et renvoient ce qui dépasse</span>
+<span id="L488" class="line"><a href="#L488">488</a>     leur dernier accusé ; les modules du cœur repartent et retrouvent leurs appareils</span>
+<span id="L489" class="line"><a href="#L489">489</a> 11. sys/etat : le secours continue au rang N + 1, sans état complet à recopier</span>
+<span id="L490" class="line"><a href="#L490">490</a> 12. le journal reçoit une ligne : « redémarrage à chaud, rang N, empreinte …, coupure de … ms »</span>
+<span id="L491" class="line"><a href="#L491">491</a> ```</span>
+<span id="L492" class="line"><a href="#L492">492</a> </span>
+<span id="L493" class="line"><a href="#L493">493</a> | Étape | Durée | Nature |</span>
+<span id="L494" class="line"><a href="#L494">494</a> |---|---|---|</span>
+<span id="L495" class="line"><a href="#L495">495</a> | Construire l&#x27;état complet (6) | 132 µs à ×1, 1,2 ms à ×10 | mesuré (banc HA v2) |</span>
+<span id="L496" class="line"><a href="#L496">496</a> | Relire, vérifier, reprendre (9) | 272 µs à ×1, 2,5 ms à ×10 | mesuré (banc HA v2) |</span>
+<span id="L497" class="line"><a href="#L497">497</a> | Écrire le relais dans un `memfd` (6) | une copie en mémoire de 233 Kio à 2,3 Mio | estimé : sous la milliseconde |</span>
+<span id="L498" class="line"><a href="#L498">498</a> | Le dernier lot de l&#x27;historique (7) | 100 ms au plus | la borne de D13 |</span>
+<span id="L499" class="line"><a href="#L499">499</a> | Les ordres en vol d&#x27;un module du cœur (4) | 1 s au plus | la borne de HA v2 § 16.1 |</span>
+<span id="L500" class="line"><a href="#L500">500</a> | Rendre et reprendre la base, sortir, passer la main (7 à 9) | à mesurer | exp. R1 |</span>
+<span id="L501" class="line"><a href="#L501">501</a> | **La coupure, de l&#x27;étape 3 à l&#x27;étape 9** | **visée : 1 s au plus sur la machine de production, 2 s sur un Pi Zero 2 W** | à mesurer (R1) |</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a> **La secours ne bascule pas.** L&#x27;actif renouvelle son bail toutes les secondes et se rétrograde au bout de</span>
+<span id="L504" class="line"><a href="#L504">504</a> 2 s sans réponse ; le bail dure 3 s (V7 § 18.1.7). Une coupure sous 2 s passe sans rien changer. Si elle</span>
+<span id="L505" class="line"><a href="#L505">505</a> doit durer plus, l&#x27;annonce `sys/arret` porte son retour attendu, et la secours attend ce délai avant de</span>
+<span id="L506" class="line"><a href="#L506">506</a> demander l&#x27;époque suivante. Si le cœur ne revient pas dans ce délai, la bascule normale reprend.</span>
+<span id="L507" class="line"><a href="#L507">507</a> </span>
+<span id="L508" class="line"><a href="#L508">508</a> **La preuve.** L&#x27;empreinte de la mémoire critique, calculée au gel puis à la reprise, doit être la même.</span>
+<span id="L509" class="line"><a href="#L509">509</a> Une ligne au journal la garde, avec le rang et la durée de la coupure.</span>
+<span id="L510" class="line"><a href="#L510">510</a> </span>
+<span id="L511" class="line"><a href="#L511">511</a> ### 7.7 Le plantage du cœur</span>
+<span id="L512" class="line"><a href="#L512">512</a> </span>
+<span id="L513" class="line"><a href="#L513">513</a> Pas de gel, pas d&#x27;adieu. Ce que fait le nouveau cœur :</span>
+<span id="L514" class="line"><a href="#L514">514</a> </span>
+<span id="L515" class="line"><a href="#L515">515</a> 1. il prend **le dernier relais** que le gardien a reçu, au rang `N0` ;</span>
+<span id="L516" class="line"><a href="#L516">516</a> 2. il **rejoue la file**, de `N0 + 1` jusqu&#x27;au dernier lot écrit (§ 7.8). La file du pont maison est</span>
+<span id="L517" class="line"><a href="#L517">517</a>    justement faite pour cela : la secours applique les sorties dans l&#x27;ordre de `s`, et sa mémoire finit</span>
+<span id="L518" class="line"><a href="#L518">518</a>    identique à celle de l&#x27;actif, « exécutions comprises » (HA v2 § 1) ;</span>
+<span id="L519" class="line"><a href="#L519">519</a> 3. les **modules isolés** renvoient ce qui dépasse leur dernier accusé : rien de ce qu&#x27;ils ont vu n&#x27;est</span>
+<span id="L520" class="line"><a href="#L520">520</a>    perdu ;</span>
+<span id="L521" class="line"><a href="#L521">521</a> 4. **ce qui avait été fait depuis le dernier lot** (au plus 10 ms) est refait, sous les mêmes clés. Un</span>
+<span id="L522" class="line"><a href="#L522">522</a>    module isolé, ou un service qui garde la clé (l&#x27;identifiant d&#x27;un rendez-vous), reconnaît un</span>
+<span id="L523" class="line"><a href="#L523">523</a>    engagement déjà fait et rend la même issue ;</span>
+<span id="L524" class="line"><a href="#L524">524</a> 5. **une alerte** part à l&#x27;astreinte, avec le dernier souffle (monitoring § 11.2).</span>
+<span id="L525" class="line"><a href="#L525">525</a> </span>
+<span id="L526" class="line"><a href="#L526">526</a> Ce qui peut encore se perdre :</span>
+<span id="L527" class="line"><a href="#L527">527</a> - ce qu&#x27;un module du cœur avait reçu de son appareil sans l&#x27;avoir encore remis au hub ;</span>
+<span id="L528" class="line"><a href="#L528">528</a> - un ordre non idempotent (un appui, un message) envoyé par un module du cœur dans le dernier lot, s&#x27;il</span>
+<span id="L529" class="line"><a href="#L529">529</a>   n&#x27;a pas été écrit avant (§ 7.8).</span>
+<span id="L530" class="line"><a href="#L530">530</a> </span>
+<span id="L531" class="line"><a href="#L531">531</a> **Avant la file dans un `memfd`** (marche 7 du plan, qui attend le séquenceur de l&#x27;étude HA v2), le</span>
+<span id="L532" class="line"><a href="#L532">532</a> nouveau cœur n&#x27;a que le dernier relais. Un plantage perd alors ce qui a changé depuis ce relais, soit au</span>
+<span id="L533" class="line"><a href="#L533">533</a> plus 15 min. C&#x27;est déjà la période que l&#x27;étude HA v2 recommande pour l&#x27;instantané sans secours, mais</span>
+<span id="L534" class="line"><a href="#L534">534</a> sans écriture sur la carte. Les modules isolés, eux, ne perdent rien dès la marche 4.</span>
+<span id="L535" class="line"><a href="#L535">535</a> </span>
+<span id="L536" class="line"><a href="#L536">536</a> ### 7.8 Trois étages de durée, et ce qui doit s&#x27;écrire avant</span>
+<span id="L537" class="line"><a href="#L537">537</a> </span>
+<span id="L538" class="line"><a href="#L538">538</a> &lt;!-- FIGURE:durees --&gt;</span>
+<span id="L539" class="line"><a href="#L539">539</a> </span>
+<span id="L540" class="line"><a href="#L540">540</a> | Étage | Survit à | Ne survit pas à | Coût d&#x27;une écriture | Ce qu&#x27;on y met |</span>
+<span id="L541" class="line"><a href="#L541">541</a> |---|---|---|---|---|</span>
+<span id="L542" class="line"><a href="#L542">542</a> | **La mémoire du cœur** | rien | à son arrêt | aucun | tout, d&#x27;abord |</span>
+<span id="L543" class="line"><a href="#L543">543</a> | **Le relais et la file**, gardés par le gardien | un redémarrage, un plantage du cœur | une coupure de courant, la mort du gardien, un conteneur recréé | un `pwrite` par lot de 10 ms pour la file ; 132 µs à ×1 pour un relais | chaque sortie critique, par lots de 10 ms ; le relais quand la file s&#x27;est à moitié remplie |</span>
+<span id="L544" class="line"><a href="#L544">544</a> | **Le disque et les pairs** | une coupure de courant (le disque) ; la perte de la machine (le pair) | une panne de tout, sans onduleur ni pair distant (HA v2 § 11.1) | 3 ms avec `fsync` pour l&#x27;instantané ; le délai du pont, 36 ms au 99e centile, pour le pair (HA v2) | l&#x27;instantané à l&#x27;heure, à l&#x27;arrêt et avant une nouvelle version ; la copie en direct vers les secours |</span>
+<span id="L545" class="line"><a href="#L545">545</a> </span>
+<span id="L546" class="line"><a href="#L546">546</a> **La file dans un `memfd`.** Le pont maison garde déjà la file des 10 000 dernières sorties critiques, à</span>
+<span id="L547" class="line"><a href="#L547">547</a> 46 o chacune, soit 0,45 Mio (HA v2 § 6.5). Si cette mémoire est un `memfd` dont le gardien garde un</span>
+<span id="L548" class="line"><a href="#L548">548</a> double, elle survit au cœur. Le cœur y écrit avec un `pwrite` par lot de 10 ms qui contient des sorties.</span>
+<span id="L549" class="line"><a href="#L549">549</a> Il n&#x27;y a pas de projection en mémoire, qui demanderait `unsafe` : c&#x27;est un appel système par lot. Au repos,</span>
+<span id="L550" class="line"><a href="#L550">550</a> rien. Il faut pour cela le séquenceur de l&#x27;étude HA v2, qui donne le rang `s` à chaque sortie : c&#x27;est</span>
+<span id="L551" class="line"><a href="#L551">551</a> l&#x27;étape 4 de son plan.</span>
+<span id="L552" class="line"><a href="#L552">552</a> </span>
+<span id="L553" class="line"><a href="#L553">553</a> **Ce qui doit s&#x27;écrire avant.** La critique des workflows demandait d&#x27;écrire sur le disque avant chaque</span>
+<span id="L554" class="line"><a href="#L554">554</a> engagement (un message, un rendez-vous, une question). L&#x27;étude HA v2, plus récente, retire tout journal</span>
+<span id="L555" class="line"><a href="#L555">555</a> sur le disque, et la durabilité vient des autres machines. Les deux se réconcilient ainsi :</span>
+<span id="L556" class="line"><a href="#L556">556</a> - **un engagement s&#x27;écrit avant, au moins dans la file du gardien.** C&#x27;est un `pwrite` immédiat, de</span>
+<span id="L557" class="line"><a href="#L557">557</a>   l&#x27;ordre de la microseconde, au lieu d&#x27;attendre la fin du lot. Il survit à un plantage du cœur ;</span>
+<span id="L558" class="line"><a href="#L558">558</a> - **et chez le pair, quand il existe** (HA v2), pour survivre à la perte de la machine ;</span>
+<span id="L559" class="line"><a href="#L559">559</a> - **le disque ne sert qu&#x27;à l&#x27;instantané.**</span>
+<span id="L560" class="line"><a href="#L560">560</a> </span>
+<span id="L561" class="line"><a href="#L561">561</a> ### 7.9 Une autre version</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a> - **Les sections sont typées et versionnées** ; chacune dit si elle est obligatoire. Un lecteur saute une</span>
+<span id="L564" class="line"><a href="#L564">564</a>   section facultative qu&#x27;il ne connaît pas, et refuse une section obligatoire inconnue. C&#x27;est la règle de</span>
+<span id="L565" class="line"><a href="#L565">565</a>   l&#x27;étude HA v2 : une version plus récente lit les anciennes, jamais l&#x27;inverse ; un relais abîmé ou</span>
+<span id="L566" class="line"><a href="#L566">566</a>   tronqué est refusé (CRC).</span>
+<span id="L567" class="line"><a href="#L567">567</a> - **Un changement additif** passe dans les deux sens : une section facultative de plus, ou un champ</span>
+<span id="L568" class="line"><a href="#L568">568</a>   ajouté à la fin d&#x27;un enregistrement qui porte sa longueur. Une version plus ancienne l&#x27;ignore, et le</span>
+<span id="L569" class="line"><a href="#L569">569</a>   retour arrière reste possible.</span>
+<span id="L570" class="line"><a href="#L570">570</a> - **Un changement qui casse** passe par une conversion à la reprise, comme `code_change` en Erlang. Pour</span>
+<span id="L571" class="line"><a href="#L571">571</a>   le retour arrière, la nouvelle version écrit aussi l&#x27;ancienne forme de la section, le temps d&#x27;une</span>
+<span id="L572" class="line"><a href="#L572">572</a>   version, ou bien elle se déclare **sans retour**. Dans ce cas, revenir en arrière est un redémarrage à</span>
+<span id="L573" class="line"><a href="#L573">573</a>   froid, depuis l&#x27;instantané écrit avant la mise à jour (HA v2 § 16).</span>
+<span id="L574" class="line"><a href="#L574">574</a> - **Le retour arrière est automatique.** Le gardien garde le binaire précédent. Si le nouveau cœur n&#x27;est</span>
+<span id="L575" class="line"><a href="#L575">575</a>   pas « sain » en 30 s, ou s&#x27;il meurt au démarrage, le gardien relance le précédent, avec le relais de</span>
+<span id="L576" class="line"><a href="#L576">576</a>   l&#x27;ancienne version, qu&#x27;il sait lire. C&#x27;est ce que fait le vieux maître de nginx, qui garde ses sockets</span>
+<span id="L577" class="line"><a href="#L577">577</a>   et repart sur `HUP`, et ce que `shellflip` appelle « crashing during initialisation is OK ».</span>
+<span id="L578" class="line"><a href="#L578">578</a> - **Un module isolé peut avoir une autre version que le cœur**, tant que le contrat `moli/v1/` tient : le</span>
+<span id="L579" class="line"><a href="#L579">579</a>   numéro de version est dans les sujets. On essaie ainsi la version neuve d&#x27;un module, isolée, avant de</span>
+<span id="L580" class="line"><a href="#L580">580</a>   mettre à jour le cœur (monitoring § 11.3).</span>
+<span id="L581" class="line"><a href="#L581">581</a> </span>
+<span id="L582" class="line"><a href="#L582">582</a> ### 7.10 Sous Docker, sous systemd</span>
+<span id="L583" class="line"><a href="#L583">583</a> </span>
+<span id="L584" class="line"><a href="#L584">584</a> | | Sous systemd (le Pi, D10 : le binaire seul) | Sous Docker (aujourd&#x27;hui) |</span>
+<span id="L585" class="line"><a href="#L585">585</a> |---|---|---|</span>
+<span id="L586" class="line"><a href="#L586">586</a> | Le gardien | `moli-os gardien`, un service, avec `Delegate=yes` pour les cgroups des modules isolés | `moli-os gardien` en processus principal du conteneur (`CMD [&quot;gardien&quot;]` au lieu de `[&quot;serve&quot;]`) : il relaie SIGTERM et récolte les processus terminés |</span>
+<span id="L587" class="line"><a href="#L587">587</a> | Redémarrer le cœur sans changer de binaire (plantage, réglage, geste) | à chaud | à chaud |</span>
+<span id="L588" class="line"><a href="#L588">588</a> | Mettre à jour le binaire | remplacer le fichier (un renommage atomique), puis « passe la main » : **à chaud** | une nouvelle image recrée le conteneur, et le gardien meurt avec lui : **à froid, sans perte**. L&#x27;arrêt figé écrit l&#x27;instantané (HA v2 § 16), sur le disque ou sur un tmpfs de l&#x27;hôte monté dans le conteneur (`/dev/shm/moli-os/`, comme la clé maître) ; les modules isolés repartent ; les portes se ferment le temps du départ |</span>
+<span id="L589" class="line"><a href="#L589">589</a> | Le gardien lui-même peut redémarrer | oui : le dépôt de descripteurs de systemd garde ses portes et son relais (`FileDescriptorStoreMax=`) | non : sa mort recrée tout, à froid |</span>
+<span id="L590" class="line"><a href="#L590">590</a> | Limites et comptes par module isolé | un cgroup par module, délégué | `setrlimit` et `/proc` : les cgroups sont en lecture seule dans le conteneur (vérifié, monitoring § 4.2) |</span>
+<span id="L591" class="line"><a href="#L591">591</a> | Mettre le binaire dans le volume de données, pour mettre à jour sans recréer | — | **écarté** : l&#x27;image ne serait plus ce qui tourne |</span>
+<span id="L592" class="line"><a href="#L592">592</a> </span>
+<span id="L593" class="line"><a href="#L593">593</a> **Recommandation.** Sur le Pi (D10), systemd et le gardien : tout est à chaud. Sous Docker, le gardien</span>
+<span id="L594" class="line"><a href="#L594">594</a> donne le redémarrage à chaud sans nouvelle image, et la mise à jour d&#x27;image devient un redémarrage à</span>
+<span id="L595" class="line"><a href="#L595">595</a> froid sans perte.</span>
+<span id="L596" class="line"><a href="#L596">596</a> </span>
+<span id="L597" class="line"><a href="#L597">597</a> ## 8. Ce qu&#x27;un redémarrage coûte à un module du cœur</span>
+<span id="L598" class="line"><a href="#L598">598</a> </span>
+<span id="L599" class="line"><a href="#L599">599</a> **Isoler pour durer.** Un module isolé ne voit pas le redémarrage du cœur. Un module du cœur redémarre</span>
+<span id="L600" class="line"><a href="#L600">600</a> avec lui, et ce que cela lui coûte dépend de sa façon de parler à l&#x27;appareil. Ce sont des exemples lus</span>
+<span id="L601" class="line"><a href="#L601">601</a> dans le code ; le crible pilote par pilote reste à faire (exp. R13).</span>
+<span id="L602" class="line"><a href="#L602">602</a> </span>
+<span id="L603" class="line"><a href="#L603">603</a> | Façon de parler | Exemples dans le code | Dans le cœur, un redémarrage lui coûte… | Isolé |</span>
+<span id="L604" class="line"><a href="#L604">604</a> |---|---|---|---|</span>
+<span id="L605" class="line"><a href="#L605">605</a> | Un sondage | Sonos, toutes les 2 s (`moli-sonos/src/lib.rs:19`) ; Roborock, 30 s au repos et 5 s en activité (`moli-roborock/src/lib.rs:33-34`) ; `moli-host`, 15 s | un sondage décalé ; rien de perdu, sauf un changement bref entre deux sondages | rien |</span>
+<span id="L606" class="line"><a href="#L606">606</a> | Un flux d&#x27;événements | Hue : `GET /eventstream/clip/v2`, en `text/event-stream` (`moli-hue/src/bridge.rs:85-86`) | les événements de la coupure ; l&#x27;état se relit au retour, mais un appui bref sur un interrupteur Hue peut manquer | rien |</span>
+<span id="L607" class="line"><a href="#L607">607</a> | Un écouteur enregistré chez la box | TaHoma : `/events/register`, puis `/events/{listener}/fetch` (`moli-overkiz/src/lib.rs:399`, `:405`) ; un écouteur qui expire se réenregistre (`:452`) | un nouvel écouteur : ce que la box gardait pour l&#x27;ancien est perdu. Si l&#x27;identifiant de l&#x27;écouteur passe dans l&#x27;état du module (monitoring § 11.4), la reprise relit ce que la box a gardé, tant qu&#x27;il n&#x27;a pas expiré | rien |</span>
+<span id="L608" class="line"><a href="#L608">608</a> | Le MQTT d&#x27;un cloud | Landroid : MQTT 3.1.1 vers le courtier du fabricant (`moli-landroid/src/mqtt.rs:1-3`) | une connexion de plus au cloud à chaque redémarrage ; un fabricant peut limiter leur nombre (monitoring § 4.4) | rien |</span>
+<span id="L609" class="line"><a href="#L609">609</a> | Un client extérieur de notre courtier | Zigbee2MQTT (`moli-z2m`) | il se reconnecte de lui-même ; ce qu&#x27;il publie pendant la coupure dépend de son client MQTT : à mesurer (R6) | — |</span>
+<span id="L610" class="line"><a href="#L610">610</a> | Un envoi seul | Telegram (`moli-telegram`) : la Bot API, en envoi | un message en cours d&#x27;envoi peut partir deux fois ou pas du tout : « non confirmé » (critique § 3.11) | sa réponse reste au module jusqu&#x27;à l&#x27;accusé |</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a> ## 9. Ce que ça coûte</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> | Poste | Coût | Nature |</span>
+<span id="L615" class="line"><a href="#L615">615</a> |---|---|---|</span>
+<span id="L616" class="line"><a href="#L616">616</a> | Le gardien | un processus minimal : 577 Kio sous Linux musl (V3) ; il ne fait rien au repos, il attend | le processus minimal est mesuré ; le gardien est à mesurer (R7) |</span>
+<span id="L617" class="line"><a href="#L617">617</a> | Le relais | l&#x27;état complet : 233 Kio à ×1, 2,3 Mio à ×10 (HA v2), plus les mesures (≈ 342 Kio) | pages `shmem` : hors du budget anonyme de 32 Mio, dans le plafond de 128 Mio |</span>
+<span id="L618" class="line"><a href="#L618">618</a> | La file | 0,45 Mio, déjà comptés par le pont maison (HA v2 § 6.5) | elle change de place, pas de taille |</span>
+<span id="L619" class="line"><a href="#L619">619</a> | Pendant un redémarrage prévu | deux cœurs, le temps que le nouveau s&#x27;initialise | à mesurer (R1) ; il ne tient ni pilote ni état vif |</span>
+<span id="L620" class="line"><a href="#L620">620</a> | Rafraîchir le relais | 132 µs à ×1, 1,2 ms à ×10 (HA v2), quand la moitié de la file a été écrite, ou toutes les 15 min, si quelque chose a changé | 0 au repos |</span>
+<span id="L621" class="line"><a href="#L621">621</a> | Écrire la file | un `pwrite` par lot de 10 ms qui contient des sorties | 0 au repos |</span>
+<span id="L622" class="line"><a href="#L622">622</a> | La carte SD | rien de plus : l&#x27;instantané de l&#x27;étude HA v2 reste à l&#x27;heure, à l&#x27;arrêt et avant une nouvelle version | — |</span>
+<span id="L623" class="line"><a href="#L623">623</a> </span>
+<span id="L624" class="line"><a href="#L624">624</a> ## 10. Les tests</span>
+<span id="L625" class="line"><a href="#L625">625</a> </span>
+<span id="L626" class="line"><a href="#L626">626</a> | # | Scénario | Réussi si |</span>
+<span id="L627" class="line"><a href="#L627">627</a> |---|---|---|</span>
+<span id="L628" class="line"><a href="#L628">628</a> | R1 | Redémarrage prévu sous la charge des maisons, avec rafales, sur la machine de production et sur un Pi Zero 2 W | coupure mesurée sous le budget (1 s, 2 s) ; aucune valeur, occurrence ni issue perdue ; aucun ordre rejoué ; même empreinte au gel et à la reprise |</span>
+<span id="L629" class="line"><a href="#L629">629</a> | R2 | 100 redémarrages prévus à la suite, sous charge | aucune perte, aucun doublon, aucune fuite (la mémoire du gardien ne monte pas) |</span>
+<span id="L630" class="line"><a href="#L630">630</a> | R3 | `kill -9` du cœur pendant une rafale | toutes les occurrences des modules isolés arrivent ; la mémoire reprise (relais, puis file) égale celle d&#x27;un jumeau qui n&#x27;a pas planté, au dernier lot près |</span>
+<span id="L631" class="line"><a href="#L631">631</a> | R4 | Un ordre non idempotent d&#x27;un module du cœur, juste avant un `kill -9` | écrit avant : jamais refait ; sans l&#x27;écriture avant : refait (le test sait échouer) |</span>
+<span id="L632" class="line"><a href="#L632">632</a> | R5 | Un écran qui se connecte pendant la coupure | servi par le nouveau cœur, aucune connexion refusée |</span>
+<span id="L633" class="line"><a href="#L633">633</a> | R6 | Zigbee2MQTT publie pendant un redémarrage | compter ce qui arrive après la reconnexion, et décider s&#x27;il faut isoler davantage |</span>
+<span id="L634" class="line"><a href="#L634">634</a> | R7 | Le gardien au repos, une journée | sa mémoire et son CPU mesurés ; zéro réveil inutile |</span>
+<span id="L635" class="line"><a href="#L635">635</a> | R8 | Un relais d&#x27;une version future, ou abîmé | refusé ; reprise par les pairs, sinon par l&#x27;instantané ; jamais actif à vide |</span>
+<span id="L636" class="line"><a href="#L636">636</a> | R9 | Un nouveau binaire qui plante au démarrage | le gardien relance le précédent avec le même relais ; rien de perdu |</span>
+<span id="L637" class="line"><a href="#L637">637</a> | R10 | La secours présente : un redémarrage de 1,5 s ; un de 5 s annoncé ; un qui ne revient pas | pas de bascule ; pas de bascule ; bascule après le bail |</span>
+<span id="L638" class="line"><a href="#L638">638</a> | R11 | Un redémarrage à travers un redémarrage de la machine | autre `boot_id` : conversion par l&#x27;heure murale et grâce (mémoire v2) ; même `boot_id` : échéances inchangées |</span>
+<span id="L639" class="line"><a href="#L639">639</a> | R12 | Une nouvelle image Docker | mise à jour à froid, sans perte ; durée mesurée ; modules isolés relancés |</span>
+<span id="L640" class="line"><a href="#L640">640</a> | R13 | Le crible : chaque pilote, redémarré dans le cœur | pour chacun, ce qu&#x27;il perd (§ 8), et la place recommandée |</span>
+<span id="L641" class="line"><a href="#L641">641</a> | R14 | Un module isolé, coupé du courtier une minute pendant une rafale | sa dernière valeur par point arrive ; ses occurrences arrivent dans l&#x27;ordre ; au-delà de 1 024, une perte signalée |</span>
+<span id="L642" class="line"><a href="#L642">642</a> </span>
+<span id="L643" class="line"><a href="#L643">643</a> ## 11. Le plan</span>
+<span id="L644" class="line"><a href="#L644">644</a> </span>
+<span id="L645" class="line"><a href="#L645">645</a> Chaque marche est utile seule, dans l&#x27;ordre :</span>
+<span id="L646" class="line"><a href="#L646">646</a> </span>
+<span id="L647" class="line"><a href="#L647">647</a> 1. **L&#x27;arrêt figé dans un relais** : l&#x27;instantané de l&#x27;étude HA v2 (étape 2 de son plan), écrit aussi</span>
+<span id="L648" class="line"><a href="#L648">648</a>    dans un `memfd` et confié au gardien, avec ses sections « ordres en vol » et « garde ».</span>
+<span id="L649" class="line"><a href="#L649">649</a> 2. **Le gardien** : `moli-os gardien` en processus principal de l&#x27;image ; il ouvre les portes, lance et</span>
+<span id="L650" class="line"><a href="#L650">650</a>    relance le cœur, garde le relais et le binaire précédent.</span>
+<span id="L651" class="line"><a href="#L651">651</a> 3. **Les portes héritées** : `axum` d&#x27;abord, puis le courtier dans `moli-courtier`.</span>
+<span id="L652" class="line"><a href="#L652">652</a> 4. **Les modules isolés, lancés par le gardien**, avec leurs tampons, leurs numéros `k` et les accusés</span>
+<span id="L653" class="line"><a href="#L653">653</a>    (monitoring § 11).</span>
+<span id="L654" class="line"><a href="#L654">654</a> 5. **Le temps** : le `boot_id` et l&#x27;origine monotone dans le relais.</span>
+<span id="L655" class="line"><a href="#L655">655</a> 6. **La reprise prévue à la façon d&#x27;Envoy** : le nouveau cœur s&#x27;initialise en reprise, puis prend la main.</span>
+<span id="L656" class="line"><a href="#L656">656</a> 7. **Le plantage** : la file du pont dans un `memfd`, après le séquenceur de l&#x27;étude HA v2 ; l&#x27;écriture</span>
+<span id="L657" class="line"><a href="#L657">657</a>    avant de chaque engagement.</span>
+<span id="L658" class="line"><a href="#L658">658</a> 8. **Les versions** : les règles des sections, le retour arrière automatique.</span>
+<span id="L659" class="line"><a href="#L659">659</a> 9. **Le Pi sous systemd** : le service du gardien, `Delegate=yes`, le dépôt de descripteurs.</span>
+<span id="L660" class="line"><a href="#L660">660</a> </span>
+<span id="L661" class="line"><a href="#L661">661</a> ## 12. Décidé ici, et à trancher</span>
+<span id="L662" class="line"><a href="#L662">662</a> </span>
+<span id="L663" class="line"><a href="#L663">663</a> Décidé ici, parce que ta demande, le code ou une étude antérieure le tranche :</span>
+<span id="L664" class="line"><a href="#L664">664</a> </span>
+<span id="L665" class="line"><a href="#L665">665</a> | Sujet | Décision | Pourquoi |</span>
+<span id="L666" class="line"><a href="#L666">666</a> |---|---|---|</span>
+<span id="L667" class="line"><a href="#L667">667</a> | Ce qui survit | le contenu de la mémoire, les portes, les modules isolés, le temps, la parole donnée | § 3 |</span>
+<span id="L668" class="line"><a href="#L668">668</a> | La mémoire | l&#x27;état complet de l&#x27;étude HA v2, encodé champ par champ ; jamais une copie de la RAM | § 3, § 7.2 |</span>
+<span id="L669" class="line"><a href="#L669">669</a> | Le mécanisme | un seul gardien, sous Docker et sous systemd | § 6 |</span>
+<span id="L670" class="line"><a href="#L670">670</a> | Deux cœurs | jamais actifs ensemble : le nouveau attend en reprise | P5 |</span>
+<span id="L671" class="line"><a href="#L671">671</a> | Le relais | un `memfd` scellé, sans secret, sans `unsafe` | § 7.2 |</span>
+<span id="L672" class="line"><a href="#L672">672</a> | Le temps | même allumage : l&#x27;origine monotone passe ; sinon, la règle de la mémoire v2 | § 7.5 |</span>
+<span id="L673" class="line"><a href="#L673">673</a> | Le retour arrière | automatique, après 30 s sans « sain » | § 7.9 |</span>
+<span id="L674" class="line"><a href="#L674">674</a> </span>
+<span id="L675" class="line"><a href="#L675">675</a> À trancher :</span>
+<span id="L676" class="line"><a href="#L676">676</a> </span>
+<span id="L677" class="line"><a href="#L677">677</a> | Question | Ma recommandation |</span>
+<span id="L678" class="line"><a href="#L678">678</a> |---|---|</span>
+<span id="L679" class="line"><a href="#L679">679</a> | Le gardien en processus principal de l&#x27;image Docker (`CMD [&quot;gardien&quot;]`) ? | oui : c&#x27;est la condition de tout le reste sous Docker |</span>
+<span id="L680" class="line"><a href="#L680">680</a> | Sur le Pi : systemd et le gardien, `Delegate=yes`, le dépôt de descripteurs ? | oui, comme le prévoit D10 (le binaire seul) |</span>
+<span id="L681" class="line"><a href="#L681">681</a> | Le budget de coupure | 1 s sur la machine de production, 2 s sur un Pi Zero 2 W ; à confirmer par R1 |</span>
+<span id="L682" class="line"><a href="#L682">682</a> | La file du pont dans un `memfd`, pour ne rien perdre au plantage | oui, dès que le séquenceur de l&#x27;étude HA v2 existe |</span>
+<span id="L683" class="line"><a href="#L683">683</a> | Écrire avant, dans la file, chaque engagement | oui : cela remplace « sur le disque » de la critique des workflows |</span>
+<span id="L684" class="line"><a href="#L684">684</a> | Sous Docker, un tmpfs de l&#x27;hôte pour l&#x27;instantané d&#x27;une mise à jour d&#x27;image | oui : `/dev/shm/moli-os/`, déjà monté pour les secrets |</span>
+<span id="L685" class="line"><a href="#L685">685</a> | Les modules à isoler d&#x27;abord, pour durer | Sarah, et les modules d&#x27;appuis et de flux (Hue) que R13 désignera |</span>
+<span id="L686" class="line"><a href="#L686">686</a> </span>
+<span id="L687" class="line"><a href="#L687">687</a> ## 13. Ce que cela changerait dans les autres études</span>
+<span id="L688" class="line"><a href="#L688">688</a> </span>
+<span id="L689" class="line"><a href="#L689">689</a> Si elle est retenue ; rien n&#x27;est modifié dans ces documents aujourd&#x27;hui.</span>
+<span id="L690" class="line"><a href="#L690">690</a> </span>
+<span id="L691" class="line"><a href="#L691">691</a> | Document, section | Changement |</span>
+<span id="L692" class="line"><a href="#L692">692</a> |---|---|</span>
+<span id="L693" class="line"><a href="#L693">693</a> | HA v2 § 16 (l&#x27;arrêt figé) | l&#x27;étape 5 écrit l&#x27;état complet dans le relais du gardien ; sur le disque, à l&#x27;heure, avant une nouvelle version, et au signal de l&#x27;onduleur |</span>
+<span id="L694" class="line"><a href="#L694">694</a> | HA v2 § 11.2 (redémarrer) | une étape 0 : le relais du gardien, s&#x27;il porte le même `boot_id` et l&#x27;époque courante |</span>
+<span id="L695" class="line"><a href="#L695">695</a> | HA v2 § 6.4 (le pont maison) | la file dans un `memfd` dont le gardien garde un double |</span>
+<span id="L696" class="line"><a href="#L696">696</a> | HA v2 § 4 (les modes) | le mode « reprise » sert aussi au nouveau cœur d&#x27;un redémarrage prévu |</span>
+<span id="L697" class="line"><a href="#L697">697</a> | V7 § 9.4.3 (si le courtier plante) | une panique du routeur ne redémarre plus Sarah Home à froid : le gardien relance le cœur à chaud |</span>
+<span id="L698" class="line"><a href="#L698">698</a> | V7 § 9.4.2 (les modules à part) | les modules isolés sont lancés par le gardien |</span>
+<span id="L699" class="line"><a href="#L699">699</a> | Mémoire v2 § 6.5 et § 11 | sur le même allumage, l&#x27;origine monotone passe ; sinon, la règle actuelle |</span>
+<span id="L700" class="line"><a href="#L700">700</a> | Critique des workflows § 3.8 et § 3.11 | « ce qui engage s&#x27;écrit avant » : dans la file du gardien (plantage) et chez le pair (machine) |</span>
+<span id="L701" class="line"><a href="#L701">701</a> | Monitoring § 8 | les courbes et les compteurs passent par le relais |</span>
+<span id="L702" class="line"><a href="#L702">702</a> </span>
+<span id="L703" class="line"><a href="#L703">703</a> ## Annexe A — Sources</span>
+<span id="L704" class="line"><a href="#L704">704</a> </span>
+<span id="L705" class="line"><a href="#L705">705</a> - systemd, le dépôt de descripteurs : &lt;https://systemd.io/FILE_DESCRIPTOR_STORE/&gt; (« Storing file descriptors in the</span>
+<span id="L706" class="line"><a href="#L706">706</a>   manager makes it easier to restart services without dropping connections or losing state » ; un `memfd` « may</span>
+<span id="L707" class="line"><a href="#L707">707</a>   conveniently be used to serialize service state into » ; `FileDescriptorStoreMax=` « defaults to zero » ;</span>
+<span id="L708" class="line"><a href="#L708">708</a>   `FileDescriptorStorePreserve=` ; `FDSTORE=1`, `FDNAME=`, `FDSTOREREMOVE=1` ; `LISTEN_FDS`, `LISTEN_FDNAMES`)</span>
+<span id="L709" class="line"><a href="#L709">709</a> - Envoy, le redémarrage à chaud : &lt;https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/operations/hot_restart&gt;</span>
+<span id="L710" class="line"><a href="#L710">710</a>   (le nouveau processus s&#x27;initialise avant de demander les sockets ; les compteurs passent par la socket Unix ;</span>
+<span id="L711" class="line"><a href="#L711">711</a>   « does not transfer existing connections »)</span>
+<span id="L712" class="line"><a href="#L712">712</a> - nginx, changer d&#x27;exécutable à la volée : &lt;https://nginx.org/en/docs/control.html&gt;</span>
+<span id="L713" class="line"><a href="#L713">713</a> - HAProxy, les rechargements sans coupure : &lt;https://www.haproxy.com/blog/hitless-reloads-with-haproxy-howto&gt;, et le</span>
+<span id="L714" class="line"><a href="#L714">714</a>   passage par la paire de sockets du maître :</span>
+<span id="L715" class="line"><a href="#L715">715</a>   &lt;https://git01.mediatek.com/plugins/gitiles/haproxy/+/2be557f7cb566e4fa8e3ea5a332e69698adc36c4%5E%21&gt;</span>
+<span id="L716" class="line"><a href="#L716">716</a> - Erlang, le remplacement du code : &lt;https://www.erlang.org/doc/system/code_loading.html&gt;</span>
+<span id="L717" class="line"><a href="#L717">717</a> - `shellflip` (Cloudflare) : &lt;https://docs.rs/crate/shellflip/latest&gt; ; `ecdysis` : &lt;https://docs.rs/ecdysis&gt;</span>
+<span id="L718" class="line"><a href="#L718">718</a> - Home Assistant, `restore_state.py` (`STATE_DUMP_INTERVAL = timedelta(minutes=15)`) :</span>
+<span id="L719" class="line"><a href="#L719">719</a>   &lt;https://github.com/home-assistant/core/blob/dev/homeassistant/helpers/restore_state.py&gt;</span>
+<span id="L720" class="line"><a href="#L720">720</a> - `listenfd` 1.0.2 : &lt;https://docs.rs/listenfd/latest/listenfd/struct.ListenFd.html&gt;</span>
+<span id="L721" class="line"><a href="#L721">721</a> - `sd-notify` 0.5.0 (le protocole de notification ; le dépôt de descripteurs n&#x27;y figure pas dans la documentation</span>
+<span id="L722" class="line"><a href="#L722">722</a>   publiée : un datagramme sur `$NOTIFY_SOCKET` avec `sendmsg` suffit) : &lt;https://docs.rs/sd-notify/latest/sd_notify/&gt;</span>
+<span id="L723" class="line"><a href="#L723">723</a> </span>
+<span id="L724" class="line"><a href="#L724">724</a> ## Annexe B — Preuves dans le code</span>
+<span id="L725" class="line"><a href="#L725">725</a> </span>
+<span id="L726" class="line"><a href="#L726">726</a> | Fait | Où |</span>
+<span id="L727" class="line"><a href="#L727">727</a> |---|---|</span>
+<span id="L728" class="line"><a href="#L728">728</a> | Le moteur recharge ses définitions sans redémarrage | `crates/moli-automation/src/lib.rs:782-790` |</span>
+<span id="L729" class="line"><a href="#L729">729</a> | L&#x27;arrêt : signal, annulation, tâches attendues, lots écrits, `state.json` | `crates/moli-os/src/main.rs:488-507`, `:1640-1652` |</span>
+<span id="L730" class="line"><a href="#L730">730</a> | `rumqttd` 0.20.0 ouvre lui-même son écouteur | `src/server/broker.rs:383` |</span>
+<span id="L731" class="line"><a href="#L731">731</a> | `state.json` toutes les minutes si une valeur a changé | `crates/moli-os/src/main.rs:710-712`, `:950-955` |</span>
+<span id="L732" class="line"><a href="#L732">732</a> | Les portes ouvertes par `bind` au départ | `crates/moli-os/src/main.rs:448` |</span>
+<span id="L733" class="line"><a href="#L733">733</a> | Les demandes retenues par la garde : en mémoire, 10 min, 50 au plus | `crates/moli-runtime/src/hub.rs:173`, `:176`, `:245` |</span>
+<span id="L734" class="line"><a href="#L734">734</a> | Un pilote relancé : file vidée, appareils hors ligne | `crates/moli-runtime/src/supervisor.rs:50-51` |</span>
+<span id="L735" class="line"><a href="#L735">735</a> | L&#x27;image : le binaire en processus principal | `Dockerfile` (`ENTRYPOINT [&quot;/moli-os&quot;]`, `CMD [&quot;serve&quot;]`) |</span>
+<span id="L736" class="line"><a href="#L736">736</a> | `rustix` : fonctions `fs` et `std` seulement aujourd&#x27;hui | `Cargo.toml:86` |</span>
+<span id="L737" class="line"><a href="#L737">737</a> | `unsafe` interdit dans l&#x27;espace de travail | `Cargo.toml:110` |</span>
+<span id="L738" class="line"><a href="#L738">738</a> | Sonos interrogé toutes les 2 s | `crates/moli-sonos/src/lib.rs:19` |</span>
+<span id="L739" class="line"><a href="#L739">739</a> | Roborock : 30 s au repos, 5 s en activité | `crates/moli-roborock/src/lib.rs:33-34` |</span>
+<span id="L740" class="line"><a href="#L740">740</a> | Hue : le flux d&#x27;événements du pont | `crates/moli-hue/src/bridge.rs:85-86` |</span>
+<span id="L741" class="line"><a href="#L741">741</a> | TaHoma : l&#x27;écouteur, sa lecture, son expiration | `crates/moli-overkiz/src/lib.rs:399`, `:405`, `:452` |</span>
+<span id="L742" class="line"><a href="#L742">742</a> | Landroid : MQTT 3.1.1 vers le courtier du fabricant | `crates/moli-landroid/src/mqtt.rs:1-3` |</span>
+<span id="L743" class="line"><a href="#L743">743</a> | `rustix` 1.1.5 : `memfd_create`, `fcntl_add_seals`, `sendmsg`, `recvmsg`, sans `unsafe` | `src/fs/memfd_create.rs:20`, `src/fs/fcntl.rs:73`, `src/net/send_recv/msg.rs:712`, `:789` |</span></pre></body></html>

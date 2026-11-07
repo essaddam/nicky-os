@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>AUTO-K1 — Points calculés : plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-auto-k1-calculs.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes-et-décisions">Contraintes et décisions</a><a class="h2" href="#points-de-revue">Points de revue</a><a class="h2" href="#1-domaine-pur-et-contrats-numériques">1. Domaine pur et contrats numériques</a><a class="h2" href="#2-réutilisation-des-versions-et-propriétaire-de-projection">2. Réutilisation des versions et propriétaire de projection</a><a class="h2" href="#3-tranche-de-configuration-et-surfaces">3. Tranche de configuration et surfaces</a><a class="h2" href="#4-vérification-et-livraison">4. Vérification et livraison</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="auto-k1--points-calculés--plan-dimplémentation">AUTO-K1 — Points calculés : plan d’implémentation</h1>
+<blockquote>
+<p><strong>Exécution :</strong> <code>superpowers:executing-plans</code>, directement dans la session ; revue finale Database. Les corrections de revue AUTO-H5 passent avant ce lot.</p>
+</blockquote>
+<p><strong>Objectif :</strong> publier min, max et moyenne de sources numériques fraîches, avec des définitions déclaratives validées et une propagation déterministe bornée.</p>
+<p><strong>Architecture :</strong> étendre les définitions typées et le propriétaire <code>dependencies.json</code> d’AUTO-H5. Réutiliser sans duplication <code>VersionedDefinition&lt;T&gt;</code>, éditions CAS, aperçu des consommateurs, verrou de publication et session PIN. Un index de calculs et un seul ordonnanceur de calcul suivent les sources et leurs expirations ; aucun calcul dans un agent.</p>
+<p><strong>Technologies :</strong> Rust, Serde, Tokio et Svelte, sans nouvelle dépendance.</p>
+<p><strong>Spécification :</strong> <code>docs/components/automatismes-primitives.md</code>, AUTO-K1 et contrats rectifiés ; <code>docs/components/plannings.md</code> pour le socle H5.</p>
+<h2 id="contraintes-et-décisions">Contraintes et décisions</h2>
+<ul>
+<li>Branche du ticket <code>auto-c1-agregats</code>, base H5 corrigée <code>5406d8f</code>, worktree séparé. Le code canonique est AUTO-K1. Aucun merge, push, contrôle complet ni appareil réel.</li>
+<li>Une définition <code>AggregateSpec</code> déclare opération <code>min|max|mean</code>, sources triées sans doublons, unité de sortie et fraîcheur en secondes (1..604800).</li>
+<li>32 sources par calcul ; 128 définitions au total dans le propriétaire partagé, 4 Mio de fichier, profondeur de calcul 16 au plus. Chaque propagation visite au plus 128 calculs et 8192 arêtes/lectures.</li>
+<li>Ne considérer que des points numériques lisibles, des échantillons finis, non futurs, strictement antérieurs à leur expiration et provenant de sources en ligne. Vérifier les unités à la publication puis à chaque lecture ; les conversions connues énergie, tension et durée utilisent des rapports explicites, les autres exigent l’égalité.</li>
+<li>Ensemble vide : <code>null</code>, jamais zéro. Moyenne à échelle bornée pour ne pas déborder avec des valeurs finies extrêmes. Horodatage de sortie : plus ancien des échantillons valides utilisés, sans renouveler la date des sources.</li>
+<li>Valeurs dérivées hors cache métier : recomputation à partir des échantillons du hub, dont les horodatages restaurés restent inchangés. Les observations vivantes gardent leur âge monotone ; un saut d’horloge ne renouvelle ni ne ressuscite une observation. Les versions seules sont durables dans le fichier existant.</li>
+<li>Ordre topologique stable ; cycles directs/indirects et profondeur excessive refusés avant activation. Le brouillon reste inerte, même s’il propose une nouvelle topologie.</li>
+<li>L’aperçu lie aussi les versions courantes des sources exécutables et les calculs/graphes concernés en aval. Une modification de ce contexte exige un nouvel aperçu.</li>
+<li>Signal interne ciblé pour tout rafraîchissement de source, même si sa valeur n’a pas changé ; ne pas fabriquer un événement de changement d’état. Traiter aussi disponibilité et changement/disparition de description.</li>
+<li>Coalescer les états dans une file bornée de calculs sales ; calculer une propagation depuis une vue cohérente, puis publier les valeurs modifiées. Aucun balayage global à chaque événement ordinaire et aucune tâche par source.</li>
+<li>Expiration sans événement avec l’ordonnanceur de calcul ; recul/avance d’horloge provoquent une relecture bornée. Une brique sans calcul courant n’entretient aucune minuterie de calcul.</li>
+</ul>
+<h2 id="points-de-revue">Points de revue</h2>
+<ul>
+<li>Retour d’une source après expiration avec exactement la même valeur : elle redevient utilisable.</li>
+<li>Source restaurée ancienne : la lecture du cache ne la rajeunit pas.</li>
+<li>Publication changeant une unité ou fermant un cycle : aucun courant invalide ne devient visible.</li>
+<li>Changement d’une source calculée entre aperçu et confirmation : conflit, même si le graphe conserve son identité.</li>
+<li>Propagation en chaîne : pas de fraîcheur inventée par un calcul intermédiaire ni de doublon pour une valeur égale.</li>
+</ul>
+<h2 id="1-domaine-pur-et-contrats-numériques">1. Domaine pur et contrats numériques</h2>
+<p>Fichiers : <code>moli-core/src/aggregate.rs</code>, exports, <code>Kind::Computed</code>, identité de dépendance et tests.</p>
+<ul>
+<li>[x] Tests rouges : filtrage des absences/nuls/non-finis/hors ligne/périmés/futurs, frontière exacte, moyenne extrême et conversions d’unités.</li>
+<li>[x] Définition normalisée bornée, résultats horodatés et fonction pure d’agrégation.</li>
+<li>[x] Graphe pur : ordre stable, cycles, profondeur et bornes ; tests fan-out/chaîne.</li>
+</ul>
+<h2 id="2-réutilisation-des-versions-et-propriétaire-de-projection">2. Réutilisation des versions et propriétaire de projection</h2>
+<p>Fichiers : <code>moli-runtime/src/dependencies/</code>, hub et nouveau module <code>computed</code>.</p>
+<ul>
+<li>[x] Étendre le type de définition et le schéma compatible H5 ; aucune seconde enveloppe de versions.</li>
+<li>[x] Prévalidation de la topologie et des unités avant publication durable ; aperçu des sources versionnées et consommateurs transitifs.</li>
+<li>[x] Initialisation des calculs depuis le courant restauré, projections <code>value</code> en lecture seule et métadonnées d’unité atomiques.</li>
+<li>[x] Index inverse, file sale bornée et propagation stable ; branchement sur rafraîchissements de sources et disponibilité.</li>
+<li>[x] Échéances de fraîcheur dans un ordonnanceur global indépendant des écritures ; tests de retour identique, disparition, expiration et restauration.</li>
+</ul>
+<h2 id="3-tranche-de-configuration-et-surfaces">3. Tranche de configuration et surfaces</h2>
+<p>Fichiers : <code>moli-helpers</code>, REST/MCP/CLI, éditeur web, locales fr/en et documentation.</p>
+<ul>
+<li>[x] Configuration <code>kind=computed</code> initialisant toujours un brouillon ; autres aides compatibles.</li>
+<li>[x] Routes communes de dépendances avec identité <code>computed</code>, MCP et CLI compatibles H5 ; aucune validation déclarative de confiance.</li>
+<li>[x] Éditeur utile des sources, opération, unité et fraîcheur, affichant courant/brouillon et portée avant PIN ; réutilisation des appels de versions et contrôle d’aperçu affiché.</li>
+<li>[x] Documentation automatismes et schéma OpenAPI à jour ; comportement de reprise et limites explicites.</li>
+</ul>
+<h2 id="4-vérification-et-livraison">4. Vérification et livraison</h2>
+<ul>
+<li>[x] fmt, Clippy workspace/all-targets stricts ; tests Rust ciblés -j2, H5 inclus. Historique intégral avec TMPDIR isolé ; tout nouvel échec instable relève d’un ticket distinct.</li>
+<li>[x] npm ci/test/build, i18n, catalogue et fuites ; mesure simulée des bornes sans extrapolation physique.</li>
+<li>[ ] Sources figées, empreintes et journaux des phases ; commit en français sur la branche du ticket puis soumission à Database. Contrôle complet au tour d’intégration après approbation.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-auto-k1-calculs.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

@@ -1,0 +1,231 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/sse.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="sse.rs">Code brut</a></p><h1>crates/moli-api/src/sse.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6b394eae3b7e34828bb190d8c8495f4c7aca64cbe3007945312dbe46618e2e05</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Live stream: one `snapshot` on connect, then one `event` per change.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! A subscriber too slow to keep up gets a fresh `snapshot` instead of</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! blocking anyone. A guest follows its rooms only: their devices and the</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! orders held for them, never the journal nor the house&#x27;s notices.</span>
+<span id="L5" class="line"><a href="#L5">5</a> //!</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! Live streams (this one and the automations&#x27;) are counted: each holds a</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! connection and a seat on the bus, so a caller holds a few at most, and</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! the house a bounded number ([`Streams`]).</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::collections::{HashMap, HashSet};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::convert::Infallible;</span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use axum::extract::State;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use axum::http::StatusCode;</span>
+<span id="L16" class="line"><a href="#L16">16</a> use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use axum::response::{IntoResponse, Response};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use axum::{Extension, Json};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use futures::stream::{self, StreamExt};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use moli_core::{DeviceId, Event};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use moli_runtime::Hub;</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde_json::json;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use tokio::sync::broadcast::error::RecvError;</span>
+<span id="L24" class="line"><a href="#L24">24</a> use tokio_util::sync::CancellationToken;</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> use crate::caller::Caller;</span>
+<span id="L27" class="line"><a href="#L27">27</a> use crate::people::{People, PersonRef};</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> /// Live streams one caller may hold at once (a few tabs, a wall tablet).</span>
+<span id="L30" class="line"><a href="#L30">30</a> const PER_CALLER: usize = 8;</span>
+<span id="L31" class="line"><a href="#L31">31</a> /// Live streams in all.</span>
+<span id="L32" class="line"><a href="#L32">32</a> const IN_ALL: usize = 64;</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> /// The live streams open, by caller.</span>
+<span id="L35" class="line"><a href="#L35">35</a> #[derive(Clone, Debug, Default)]</span>
+<span id="L36" class="line"><a href="#L36">36</a> pub(crate) struct Streams(Arc&lt;Mutex&lt;HashMap&lt;String, usize&gt;&gt;&gt;);</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> /// One open stream&#x27;s seat, given back when the stream ends.</span>
+<span id="L39" class="line"><a href="#L39">39</a> #[derive(Debug)]</span>
+<span id="L40" class="line"><a href="#L40">40</a> pub(crate) struct Seat {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     streams: Streams,</span>
+<span id="L42" class="line"><a href="#L42">42</a>     key: String,</span>
+<span id="L43" class="line"><a href="#L43">43</a> }</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> impl Streams {</span>
+<span id="L46" class="line"><a href="#L46">46</a>     /// A seat for one more stream from `key`, if one is left.</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub(crate) fn take(&amp;self, key: &amp;str) -&gt; Option&lt;Seat&gt; {</span>
+<span id="L48" class="line"><a href="#L48">48</a>         let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L49" class="line"><a href="#L49">49</a>         if open.values().sum::&lt;usize&gt;() &gt;= IN_ALL || open.get(key).is_some_and(|n| *n &gt;= PER_CALLER)</span>
+<span id="L50" class="line"><a href="#L50">50</a>         {</span>
+<span id="L51" class="line"><a href="#L51">51</a>             return None;</span>
+<span id="L52" class="line"><a href="#L52">52</a>         }</span>
+<span id="L53" class="line"><a href="#L53">53</a>         *open.entry(key.to_owned()).or_default() += 1;</span>
+<span id="L54" class="line"><a href="#L54">54</a>         Some(Seat {</span>
+<span id="L55" class="line"><a href="#L55">55</a>             streams: self.clone(),</span>
+<span id="L56" class="line"><a href="#L56">56</a>             key: key.to_owned(),</span>
+<span id="L57" class="line"><a href="#L57">57</a>         })</span>
+<span id="L58" class="line"><a href="#L58">58</a>     }</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> impl Drop for Seat {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     fn drop(&amp;mut self) {</span>
+<span id="L63" class="line"><a href="#L63">63</a>         let mut open = self</span>
+<span id="L64" class="line"><a href="#L64">64</a>             .streams</span>
+<span id="L65" class="line"><a href="#L65">65</a>             .0</span>
+<span id="L66" class="line"><a href="#L66">66</a>             .lock()</span>
+<span id="L67" class="line"><a href="#L67">67</a>             .unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L68" class="line"><a href="#L68">68</a>         if let Some(n) = open.get_mut(&amp;self.key) {</span>
+<span id="L69" class="line"><a href="#L69">69</a>             *n -= 1;</span>
+<span id="L70" class="line"><a href="#L70">70</a>             if *n == 0 {</span>
+<span id="L71" class="line"><a href="#L71">71</a>                 open.remove(&amp;self.key);</span>
+<span id="L72" class="line"><a href="#L72">72</a>             }</span>
+<span id="L73" class="line"><a href="#L73">73</a>         }</span>
+<span id="L74" class="line"><a href="#L74">74</a>     }</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> /// No seat left: 503.</span>
+<span id="L78" class="line"><a href="#L78">78</a> pub(crate) fn full(key: &amp;str) -&gt; Response {</span>
+<span id="L79" class="line"><a href="#L79">79</a>     tracing::warn!(client = key, &quot;too many live streams&quot;);</span>
+<span id="L80" class="line"><a href="#L80">80</a>     (</span>
+<span id="L81" class="line"><a href="#L81">81</a>         StatusCode::SERVICE_UNAVAILABLE,</span>
+<span id="L82" class="line"><a href="#L82">82</a>         Json(json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.limite.trop_de_flux&quot;) })),</span>
+<span id="L83" class="line"><a href="#L83">83</a>     )</span>
+<span id="L84" class="line"><a href="#L84">84</a>         .into_response()</span>
+<span id="L85" class="line"><a href="#L85">85</a> }</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> pub(crate) async fn events(</span>
+<span id="L88" class="line"><a href="#L88">88</a>     State(hub): State&lt;Hub&gt;,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     Extension(shutdown): Extension&lt;CancellationToken&gt;,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     Extension(streams): Extension&lt;Streams&gt;,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     Extension(persons): Extension&lt;Arc&lt;People&gt;&gt;,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     caller: Caller,</span>
+<span id="L93" class="line"><a href="#L93">93</a> ) -&gt; Response {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     let Some(seat) = streams.take(&amp;caller.key) else {</span>
+<span id="L95" class="line"><a href="#L95">95</a>         return full(&amp;caller.key);</span>
+<span id="L96" class="line"><a href="#L96">96</a>     };</span>
+<span id="L97" class="line"><a href="#L97">97</a>     let view = View {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         guest: caller.person.filter(PersonRef::is_guest),</span>
+<span id="L99" class="line"><a href="#L99">99</a>         sight: HashSet::new(),</span>
+<span id="L100" class="line"><a href="#L100">100</a>     };</span>
+<span id="L101" class="line"><a href="#L101">101</a>     // Authorization is checked when polled, including the first snapshot.</span>
+<span id="L102" class="line"><a href="#L102">102</a>     let rx = hub.subscribe();</span>
+<span id="L103" class="line"><a href="#L103">103</a>     let state = (hub, rx, view, seat, persons, true);</span>
+<span id="L104" class="line"><a href="#L104">104</a>     let stream = stream::unfold(state, |(hub, mut rx, mut view, seat, persons, first)| async move {</span>
+<span id="L105" class="line"><a href="#L105">105</a>         let event = loop {</span>
+<span id="L106" class="line"><a href="#L106">106</a>             if let Some(guest) = &amp;view.guest {</span>
+<span id="L107" class="line"><a href="#L107">107</a>                 let current = persons.get(&amp;guest.id).filter(PersonRef::is_guest)?;</span>
+<span id="L108" class="line"><a href="#L108">108</a>                 let changed = current != *guest;</span>
+<span id="L109" class="line"><a href="#L109">109</a>                 view.guest = Some(current);</span>
+<span id="L110" class="line"><a href="#L110">110</a>                 if changed &amp;&amp; !first { break view.snapshot(&amp;hub); }</span>
+<span id="L111" class="line"><a href="#L111">111</a>             }</span>
+<span id="L112" class="line"><a href="#L112">112</a>             if first { break view.snapshot(&amp;hub); }</span>
+<span id="L113" class="line"><a href="#L113">113</a>             let received = tokio::select! {</span>
+<span id="L114" class="line"><a href="#L114">114</a>                 event = rx.recv() =&gt; event,</span>
+<span id="L115" class="line"><a href="#L115">115</a>                 () = tokio::time::sleep(std::time::Duration::from_secs(1)), if view.guest.is_some() =&gt; continue,</span>
+<span id="L116" class="line"><a href="#L116">116</a>             };</span>
+<span id="L117" class="line"><a href="#L117">117</a>             // A window may have ended while waiting for a bus event.</span>
+<span id="L118" class="line"><a href="#L118">118</a>             if let Some(guest) = &amp;view.guest {</span>
+<span id="L119" class="line"><a href="#L119">119</a>                 let current = persons.get(&amp;guest.id).filter(PersonRef::is_guest)?;</span>
+<span id="L120" class="line"><a href="#L120">120</a>                 if current != *guest { view.guest = Some(current); break view.snapshot(&amp;hub); }</span>
+<span id="L121" class="line"><a href="#L121">121</a>             }</span>
+<span id="L122" class="line"><a href="#L122">122</a>             match received {</span>
+<span id="L123" class="line"><a href="#L123">123</a>                 Ok(event) =&gt; match view.pass(&amp;hub, &amp;event) {</span>
+<span id="L124" class="line"><a href="#L124">124</a>                     Pass::Event =&gt; break SseEvent::default().event(&quot;event&quot;).json_data(&amp;event).ok()?,</span>
+<span id="L125" class="line"><a href="#L125">125</a>                     Pass::Snapshot =&gt; break view.snapshot(&amp;hub),</span>
+<span id="L126" class="line"><a href="#L126">126</a>                     Pass::Drop =&gt; {}</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 },</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 Err(RecvError::Lagged(missed)) =&gt; {</span>
+<span id="L129" class="line"><a href="#L129">129</a>                     tracing::debug!(missed, &quot;sse subscriber lagged, resending snapshot&quot;);</span>
+<span id="L130" class="line"><a href="#L130">130</a>                     break view.snapshot(&amp;hub);</span>
+<span id="L131" class="line"><a href="#L131">131</a>                 }</span>
+<span id="L132" class="line"><a href="#L132">132</a>                 Err(RecvError::Closed) =&gt; return None,</span>
+<span id="L133" class="line"><a href="#L133">133</a>             }</span>
+<span id="L134" class="line"><a href="#L134">134</a>         };</span>
+<span id="L135" class="line"><a href="#L135">135</a>         Some((Ok::&lt;_, Infallible&gt;(event), (hub, rx, view, seat, persons, false)))</span>
+<span id="L136" class="line"><a href="#L136">136</a>     }).take_until(shutdown.cancelled_owned());</span>
+<span id="L137" class="line"><a href="#L137">137</a>     Sse::new(stream)</span>
+<span id="L138" class="line"><a href="#L138">138</a>         .keep_alive(KeepAlive::default())</span>
+<span id="L139" class="line"><a href="#L139">139</a>         .into_response()</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> /// What one subscriber may see: the whole house, or a guest&#x27;s rooms.</span>
+<span id="L143" class="line"><a href="#L143">143</a> struct View {</span>
+<span id="L144" class="line"><a href="#L144">144</a>     guest: Option&lt;PersonRef&gt;,</span>
+<span id="L145" class="line"><a href="#L145">145</a>     /// The devices the guest saw in its last snapshot.</span>
+<span id="L146" class="line"><a href="#L146">146</a>     sight: HashSet&lt;DeviceId&gt;,</span>
+<span id="L147" class="line"><a href="#L147">147</a> }</span>
+<span id="L148" class="line"><a href="#L148">148</a> </span>
+<span id="L149" class="line"><a href="#L149">149</a> enum Pass {</span>
+<span id="L150" class="line"><a href="#L150">150</a>     Event,</span>
+<span id="L151" class="line"><a href="#L151">151</a>     /// What the guest sees changed: a fresh snapshot instead.</span>
+<span id="L152" class="line"><a href="#L152">152</a>     Snapshot,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     Drop,</span>
+<span id="L154" class="line"><a href="#L154">154</a> }</span>
+<span id="L155" class="line"><a href="#L155">155</a> </span>
+<span id="L156" class="line"><a href="#L156">156</a> impl View {</span>
+<span id="L157" class="line"><a href="#L157">157</a>     fn snapshot(&amp;mut self, hub: &amp;Hub) -&gt; SseEvent {</span>
+<span id="L158" class="line"><a href="#L158">158</a>         let snapshot = match &amp;self.guest {</span>
+<span id="L159" class="line"><a href="#L159">159</a>             Some(guest) =&gt; {</span>
+<span id="L160" class="line"><a href="#L160">160</a>                 let (snapshot, sight) = guest.guest_view(hub);</span>
+<span id="L161" class="line"><a href="#L161">161</a>                 self.sight = sight;</span>
+<span id="L162" class="line"><a href="#L162">162</a>                 snapshot</span>
+<span id="L163" class="line"><a href="#L163">163</a>             }</span>
+<span id="L164" class="line"><a href="#L164">164</a>             None =&gt; hub.snapshot(),</span>
+<span id="L165" class="line"><a href="#L165">165</a>         };</span>
+<span id="L166" class="line"><a href="#L166">166</a>         SseEvent::default()</span>
+<span id="L167" class="line"><a href="#L167">167</a>             .event(&quot;snapshot&quot;)</span>
+<span id="L168" class="line"><a href="#L168">168</a>             .json_data(snapshot)</span>
+<span id="L169" class="line"><a href="#L169">169</a>             .unwrap_or_else(|_| SseEvent::default().event(&quot;error&quot;))</span>
+<span id="L170" class="line"><a href="#L170">170</a>     }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a>     /// Whether `event` goes to this subscriber.</span>
+<span id="L173" class="line"><a href="#L173">173</a>     fn pass(&amp;self, hub: &amp;Hub, event: &amp;Event) -&gt; Pass {</span>
+<span id="L174" class="line"><a href="#L174">174</a>         let Some(guest) = &amp;self.guest else {</span>
+<span id="L175" class="line"><a href="#L175">175</a>             return Pass::Event;</span>
+<span id="L176" class="line"><a href="#L176">176</a>         };</span>
+<span id="L177" class="line"><a href="#L177">177</a>         let (device, moved) = match event {</span>
+<span id="L178" class="line"><a href="#L178">178</a>             Event::State { point, .. } =&gt; (point.split().map(|(id, _)| id), false),</span>
+<span id="L179" class="line"><a href="#L179">179</a>             Event::Occurrence { occurrence } =&gt; (occurrence.point.split().map(|(id, _)| id), false),</span>
+<span id="L180" class="line"><a href="#L180">180</a>             Event::Availability { device, .. } =&gt; (Some(device.clone()), false),</span>
+<span id="L181" class="line"><a href="#L181">181</a>             Event::ApprovalRequested { request } =&gt; {</span>
+<span id="L182" class="line"><a href="#L182">182</a>                 (request.point.split().map(|(id, _)| id), false)</span>
+<span id="L183" class="line"><a href="#L183">183</a>             }</span>
+<span id="L184" class="line"><a href="#L184">184</a>             Event::DeviceUpserted { device } =&gt; (Some(device.id.clone()), true),</span>
+<span id="L185" class="line"><a href="#L185">185</a>             Event::DeviceRemoved { device } | Event::LabelChanged { device, .. } =&gt; {</span>
+<span id="L186" class="line"><a href="#L186">186</a>                 (Some(device.clone()), true)</span>
+<span id="L187" class="line"><a href="#L187">187</a>             }</span>
+<span id="L188" class="line"><a href="#L188">188</a>             // A driver&#x27;s state, a decision on a request: no room in them.</span>
+<span id="L189" class="line"><a href="#L189">189</a>             Event::DriverStatus { .. } | Event::ApprovalResolved { .. } =&gt; return Pass::Event,</span>
+<span id="L190" class="line"><a href="#L190">190</a>             // The house&#x27;s journal and notices are the household&#x27;s.</span>
+<span id="L191" class="line"><a href="#L191">191</a>             Event::DependencyChanged { .. } | Event::Journal { .. } | Event::Notice { .. } =&gt; {</span>
+<span id="L192" class="line"><a href="#L192">192</a>                 return Pass::Drop;</span>
+<span id="L193" class="line"><a href="#L193">193</a>             }</span>
+<span id="L194" class="line"><a href="#L194">194</a>         };</span>
+<span id="L195" class="line"><a href="#L195">195</a>         // Described anew, moved, gone: what the guest sees may have changed.</span>
+<span id="L196" class="line"><a href="#L196">196</a>         if moved &amp;&amp; guest.guest_devices(hub, &amp;hub.snapshot()) != self.sight {</span>
+<span id="L197" class="line"><a href="#L197">197</a>             return Pass::Snapshot;</span>
+<span id="L198" class="line"><a href="#L198">198</a>         }</span>
+<span id="L199" class="line"><a href="#L199">199</a>         match device {</span>
+<span id="L200" class="line"><a href="#L200">200</a>             Some(id) if self.sight.contains(&amp;id) =&gt; Pass::Event,</span>
+<span id="L201" class="line"><a href="#L201">201</a>             _ =&gt; Pass::Drop,</span>
+<span id="L202" class="line"><a href="#L202">202</a>         }</span>
+<span id="L203" class="line"><a href="#L203">203</a>     }</span>
+<span id="L204" class="line"><a href="#L204">204</a> }</span>
+<span id="L205" class="line"><a href="#L205">205</a> </span>
+<span id="L206" class="line"><a href="#L206">206</a> #[cfg(test)]</span>
+<span id="L207" class="line"><a href="#L207">207</a> mod tests {</span>
+<span id="L208" class="line"><a href="#L208">208</a>     use super::*;</span>
+<span id="L209" class="line"><a href="#L209">209</a> </span>
+<span id="L210" class="line"><a href="#L210">210</a>     #[test]</span>
+<span id="L211" class="line"><a href="#L211">211</a>     fn streams_are_counted_per_caller_and_in_all() {</span>
+<span id="L212" class="line"><a href="#L212">212</a>         let streams = Streams::default();</span>
+<span id="L213" class="line"><a href="#L213">213</a>         let mine: Vec&lt;Seat&gt; = (0..PER_CALLER)</span>
+<span id="L214" class="line"><a href="#L214">214</a>             .map(|_| streams.take(&quot;192.168.0.20&quot;).unwrap())</span>
+<span id="L215" class="line"><a href="#L215">215</a>             .collect();</span>
+<span id="L216" class="line"><a href="#L216">216</a>         assert!(streams.take(&quot;192.168.0.20&quot;).is_none(), &quot;one too many&quot;);</span>
+<span id="L217" class="line"><a href="#L217">217</a>         let other = streams.take(&quot;192.168.0.21&quot;);</span>
+<span id="L218" class="line"><a href="#L218">218</a>         assert!(other.is_some(), &quot;another caller still has seats&quot;);</span>
+<span id="L219" class="line"><a href="#L219">219</a>         drop(mine);</span>
+<span id="L220" class="line"><a href="#L220">220</a>         assert!(</span>
+<span id="L221" class="line"><a href="#L221">221</a>             streams.take(&quot;192.168.0.20&quot;).is_some(),</span>
+<span id="L222" class="line"><a href="#L222">222</a>             &quot;a stream that ends gives its seat back&quot;</span>
+<span id="L223" class="line"><a href="#L223">223</a>         );</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let many: Vec&lt;Seat&gt; = (0..IN_ALL)</span>
+<span id="L225" class="line"><a href="#L225">225</a>             .filter_map(|i| streams.take(&amp;format!(&quot;fd00::{i:x}&quot;)))</span>
+<span id="L226" class="line"><a href="#L226">226</a>             .collect();</span>
+<span id="L227" class="line"><a href="#L227">227</a>         assert_eq!(many.len(), IN_ALL - 1, &quot;the house holds {IN_ALL} at most&quot;);</span>
+<span id="L228" class="line"><a href="#L228">228</a>         drop((other, many));</span>
+<span id="L229" class="line"><a href="#L229">229</a>         assert!(streams.0.lock().unwrap().is_empty());</span>
+<span id="L230" class="line"><a href="#L230">230</a>     }</span>
+<span id="L231" class="line"><a href="#L231">231</a> }</span></pre></body></html>

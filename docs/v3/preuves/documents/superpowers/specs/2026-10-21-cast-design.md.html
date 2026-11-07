@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Cast générique — conception · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-cast-design.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#périmètre">Périmètre</a><a class="h2" href="#découverte-et-identité">Découverte et identité</a><a class="h2" href="#activation-et-propriété">Activation et propriété</a><a class="h2" href="#ordres">Ordres</a><a class="h2" href="#livraison-et-validation">Livraison et validation</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="cast-générique--conception">Cast générique — conception</h1>
+<p>Décision propriétaire du 21 octobre : activation
+explicite de chaque appareil découvert, sans publication automatique ni arbitrage
+automatique entre lecteurs. Mandat : finaliser la conception et implémenter.</p>
+<h2 id="périmètre">Périmètre</h2>
+<p>Pilote natif <code>cast</code>, une instance par récepteur vidéo/écran. La musique vers les
+enceintes reste à Music Assistant ; une télé déjà couverte garde son pilote.
+Commandes : lecture/pause/arrêt, volume récepteur 0–100 et sourdine ; métadonnées
+Cast réellement observées. Aucun chargement d’URL libre ou recherche de contenu.
+Les interfaces publiques legacy Philips et Android TV restent compatibles.</p>
+<h2 id="découverte-et-identité">Découverte et identité</h2>
+<p>Option <code>host</code> : IPv4 privée explicite, proposée sans connexion au démarrage.
+Sinon <code>interface</code> IPv4 privée et <code>prefix</code> 16–30 fixent le sous-réseau mDNS.
+Recherche <code>_googlecast._tcp.local</code> uniquement sur demande humaine, trois secondes,
+256 datagrammes maximum, 9 000 octets par paquet, 128 records, 64 candidats.
+Réponses privées du même sous-réseau ; adresse A annoncée égale à l’émetteur,
+port Cast 8009, records PTR/SRV/TXT/A cohérents. Compression DNS bornée et boucles
+refusées. ID TXT stable de 32 chiffres hexadécimaux ; noms contrôlés et bornés.
+Les enceintes/groupes audio seuls ne sont pas activables par ce pilote vidéo.
+Pas de balayage réseau et aucune connexion TLS vers un appareil non validé.</p>
+<p>Une instance ne valide qu’un récepteur à la fois ; ID natif issu du TXT, ou
+<code>receiver</code> constant pour l’adresse manuelle explicitement configurée. Il ne
+dérive ni d’un nom affiché ni de l’adresse. Une nouvelle sélection impose une
+validation ; révoquer n’efface jamais silencieusement une empreinte changée.</p>
+<h2 id="activation-et-propriété">Activation et propriété</h2>
+<p>Passerelle partagée avec l’API. État/candidats publics au foyer non invité,
+mutations PIN humain, interdites en démo. POST découverte, PUT validation de
+<code>{generation, candidate, exclusive:true}</code>, DELETE révocation. Aucun hôte libre
+dans le corps : la sélection désigne le candidat exact de cette génération.
+Maximum 1 Kio, JSON fermé, aucune empreinte/secret publiée.</p>
+<p>Les candidats restent hors du hub tant que la validation et sa persistance
+n’ont pas réussi. Une réservation explicite par identité/adresse empêche deux
+instances Cast de publier le même récepteur. Les hôtes/identités réservés aux
+pilotes TV ou déclarés externes sont exclus, sans réattribution automatique.
+L’onboarding demande de laisser Music Assistant et les pilotes TV propriétaires
+lorsqu’ils couvrent déjà l’usage ; les réservations externes préparent ce contrat.</p>
+<p>Activation durable et pin TOFU chiffrés dans une seule entrée. Après validation,
+TLS apprend le premier pin et le persiste avant toute observation/commande.
+Un pin différent bloque. Les écritures acceptées survivent au moniteur ; les
+reprises attendent leur fin, comme pour Android TV. La révocation ferme la liaison
+et invalide génération/file avant de retirer la publication.</p>
+<h2 id="ordres">Ordres</h2>
+<p>FIFO de quatre ordres, actif compris. Boucle hub sans attente réseau, travail
+possédé en arrière-plan. Délais absolus et abandon suivis jusqu’au premier octet ;
+après émission acquisition bornée du résultat, sans rejeu. Les commandes attendues
+portent la génération d’activation et de connexion ; reconnexion ne les réactive
+pas. Sans session média, lecture/pause/arrêt refusés ; volume récepteur indépendant.</p>
+<p>SET_VOLUME du récepteur utilise le namespace receiver et son requestId ; la
+réponse doit provenir de receiver-0 et porter le même id et la valeur observée.
+Le contrôle ne synthétise pas l’état. Silence/perte après émission incertain ;
+refus corrélé explicite distinct. Les métadonnées disparaissent sur perte.</p>
+<h2 id="livraison-et-validation">Livraison et validation</h2>
+<p>Crate <code>moli-cast</code>, module mDNS pur/testable, passerelle et transport injectables,
+API/carte Système, paquet integrations/cast, traductions fr/en. Tests du vrai hub,
+trames simulées et TLS local seulement ; aucun appareil réel avant H1.
+Tests ciblés natifs Rust 1.99.1, deux jobs, fmt et Clippy workspace avant revue
+Database. Complet unique au tour de fusion, FF local après approbation, aucun push.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-cast-design.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Points calculés : min, max, moyenne (AUTO-K1) · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="calculs.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#données-utilisables">Données utilisables</a><a class="h2" href="#temps-rafraîchissement-et-reprise">Temps, rafraîchissement et reprise</a><a class="h2" href="#propagation-et-bornes">Propagation et bornes</a><a class="h2" href="#validation-et-consommateurs-transitifs">Validation et consommateurs transitifs</a><a class="h2" href="#surfaces">Surfaces</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="points-calculés--min-max-moyenne-auto-k1">Points calculés : min, max, moyenne (AUTO-K1)</h1>
+<p>Une aide <code>computed</code> expose <code>instance:id/value</code>, numérique en lecture seule. Sa
+valeur vient de la version <strong>courante validée</strong> d’une définition <code>aggregate</code> ;
+enregistrer prépare seulement un brouillon. Le lot réutilise l’enveloppe de versions,
+le propriétaire <code>dependencies.json</code>, les écritures CAS, l’aperçu et la session PIN
+<a href="../../../reference/plannings.html">d’AUTO-H5</a>. Il n’ajoute ni base de données ni LLM d’exécution.</p>
+<pre><code class="language-toml">[[driver.options.helper]]
+id = "average"
+name = "Moyenne"
+kind = "computed"
+aggregate = { operation = "mean", sources = ["sensors:a/temperature", "sensors:b/temperature"], unit = "°C", max_age_s = 300 }
+</code></pre>
+<p><code>operation</code> vaut <code>min</code>, <code>max</code> ou <code>mean</code>. Les sources sont des identités de points,
+triées sans doublons (32 au plus). Une liste vide est admise mais produit une valeur
+indisponible. <code>max_age_s</code> est un entier de 1 à 604800 secondes. L’unité de sortie est
+facultative : son absence signifie sans unité, sans inférence automatique.
+Les champs <code>initial</code>, <code>options</code>, <code>min</code>, <code>max</code>, <code>step</code> et <code>weekly</code> sont refusés pour
+cette aide ; <code>aggregate</code> est refusé sur les autres aides. La configuration initialise
+un brouillon à la première création et ne remplace pas le courant restauré.</p>
+<h2 id="données-utilisables">Données utilisables</h2>
+<p>La publication vérifie que les descriptions des sources existent, sont numériques
+et lisibles, avec des unités compatibles. Elles peuvent être hors ligne ou sans
+mesure. Une source calculée doit posséder un courant validé. Après publication,
+chaque lecture vérifie encore description, type et unité : une source supprimée ou
+devenue incompatible est exclue. Un changement d’unité ne réinterprète pas une ancienne
+observation, même avec des unités convertibles : une nouvelle observation dans la
+nouvelle unité est nécessaire. L’invalidation est faite sous le verrou du modèle du
+hub dès le changement de description, avant même le premier calcul ou l’ajout de
+cette source à un calcul existant. L’ancien échantillon devient indisponible, garde
+son horodatage d’origine et ne peut pas renaître si l’unité revient ensuite à sa
+valeur précédente. Les abonnés reçoivent cette indisponibilité ; une modification
+de nom à unité inchangée ne retire pas une mesure valide.</p>
+<p>Sont ignorés les points absents, les échantillons absents/nuls/non numériques/non
+finis, les sources explicitement hors ligne et les observations arrivées à leur
+échéance de fraîcheur. Un état dont la disponibilité n’a pas été déclarée peut
+contribuer s’il possède une observation numérique fraîche. La fenêtre est
+<code>[observation, observation + fraîcheur)</code> : à l’égalité de fin, la donnée est périmée.
+La moyenne porte uniquement sur les données utilisables ; un ensemble vide donne
+<code>null</code>, jamais zéro. Les opérations utilisent des <code>f64</code>, avec une moyenne mise à
+l’échelle pour éviter le débordement de valeurs finies extrêmes.</p>
+<p>Les unités égales sont compatibles. Des rapports explicites sont également admis
+entre Wh/kWh, mV/V et s/min/h ; le calcul convertit vers l’unité déclarée. Les autres
+symboles, y compris les unités personnalisées, exigent une égalité exacte. Une
+conversion qui déborde est exclue comme une valeur non finie. Il n’existe pas de
+conversion implicite de dimension ni de transformation inventée par un agent.</p>
+<h2 id="temps-rafraîchissement-et-reprise">Temps, rafraîchissement et reprise</h2>
+<p>Un rafraîchissement réel de source renouvelle son âge même si sa valeur n’a pas changé.
+Le hub en informe l’index interne sans fabriquer de changement d’état sur le bus : un
+capteur revenu avec exactement la même valeur redevient utilisable. Une simple
+métadonnée, une remise en ligne ou un recalcul ne renouvelle pas l’observation.</p>
+<p>En processus, l’âge suit une horloge monotone. Un saut de l’horloge civile ne rajeunit
+pas une observation et ne ressuscite pas une donnée déjà expirée. Au chargement d’un
+cache, l’âge initial vient de son horodatage absolu conservé ; un horodatage futur
+est ignoré jusqu’à son instant. À la reprise, aucune valeur calculée n’est restaurée
+comme une observation neuve : les projections sont recomputées depuis les sources.
+Leurs valeurs sont exclues du cache périodique ; leurs définitions et validations
+restent dans le fichier métier commun, inclus dans la sauvegarde.</p>
+<p>L’échantillon projeté conserve le plus ancien horodatage des sources utilisées. La
+provenance monotone traverse aussi les chaînes : un calcul intermédiaire ne renouvelle
+pas l’âge de ses entrées. Le bus distingue l’heure de publication (<code>ts</code>) de celle des
+sources (<code>source_ts</code>, facultative), de sorte qu’un changement de définition ne
+rétrodate pas une nouvelle valeur dans l’historique ou l’énergie. Le modèle courant
+et le dashboard conservent l’horodatage source pour afficher l’âge réel.</p>
+<p>Un ordonnanceur global de calcul, indépendant du rédacteur durable, traite les échéances même sans
+nouvel événement. Un brouillon suspendu en écriture ne bloque ni les projections
+courantes ni leur péremption. Il n’existe aucune tâche par source ni calcul. Sans courant calculé,
+aucune échéance de calcul n’est entretenue. L’attente est plafonnée pour détecter les
+sauts d’horloge des données futures ; elle ne renouvelle pas les observations vivantes.</p>
+<h2 id="propagation-et-bornes">Propagation et bornes</h2>
+<p>Le registre partagé reste limité à 128 définitions, deux têtes par définition et
+4 Mio. Un calcul possède au plus 32 sources ; une chaîne est limitée à 16 niveaux.
+Cycles directs/indirects, unités incompatibles entre calculs et dépassements sont
+refusés avant activation durable. Un brouillon peut proposer une topologie à corriger,
+mais ne change aucun index d’exécution courant.</p>
+<p>L’index inverse connaît les seuls calculs affectés par un point ou un appareil. Une
+file de racines sales coalesce les <strong>états</strong>, pas des occurrences. Les calculs touchés
+sont ordonnés par un rang topologique stable, avec l’identité comme départage. Une
+propagation consulte au plus 128 calculs et 8192 arêtes/lectures ; elle applique les
+projections depuis une vue cohérente du modèle avant de publier leurs événements.
+Elle ne parcourt pas toutes les définitions à chaque observation ordinaire. Des files
+ordonnées d’échéances évitent aussi de balayer tous les calculs non échus.</p>
+<p>La file sale contient au plus 128 identités ; les index et observations contiennent
+au plus 4096 références de sources. Une même valeur ne réémet pas de changement
+numérique ; une mise à jour d’horodatage alimente néanmoins les descendants.
+Les changements de valeur entrent au journal <code>Action::Computed</code> avec version,
+unité, horodatage source et nombre de sources valides. Les changements de définition
+et leurs erreurs suivent le journal commun des dépendances.</p>
+<h2 id="validation-et-consommateurs-transitifs">Validation et consommateurs transitifs</h2>
+<p>L’aperçu commun inclut les graphes concernés directement <strong>et via des calculs en aval</strong>.
+Il vérifie la validité du brouillon avant la confirmation humaine. Il lie également
+les versions courantes des sources exécutables du brouillon, et les
+versions brouillon/courant des calculs concernés. Une publication ou un changement de
+portée entre aperçu et confirmation donne 409 : il faut examiner à nouveau.
+Les consommateurs sont relus en un seul instantané auprès du propriétaire des graphes,
+sous le verrou commun ; la validation ne dépend pas du retard du bus.</p>
+<p>La session PIN existante reste obligatoire. Ni un en-tête UI, ni un argument MCP/CLI,
+ni un champ déclaré humain ne valide une définition. Une mise à jour courante ne
+modifie pas l’empreinte d’identité des graphes : elle est autorisée explicitement en
+montrant leurs consommateurs. Les graphes et calculs restés en brouillon restent inactifs.
+Les valeurs des autres aides restent sans version de définition.</p>
+<h2 id="surfaces">Surfaces</h2>
+<p>REST utilise les routes communes avec <code>kind=computed</code> :
+<code>GET /api/dependencies/computed/{id}</code>, <code>PUT</code> avec <code>expected</code> et <code>definition</code>, puis
+<code>GET /preview</code> et <code>POST /approve</code>. La définition est
+<code>{"type":"aggregate","value":{"operation":"mean","sources":[],"unit":null,"max_age_s":60}}</code>.
+Voir <a href="../api/dependencies.openapi.yaml">OpenAPI</a>. Le corps de confirmation est borné
+à 512 Kio pour les consommateurs transitifs ; les éditions restent bornées à 256 Kio.</p>
+<p>MCP réutilise <code>list_dependencies</code>, <code>get_dependency</code> et <code>save_dependency_draft</code>, avec
+<code>kind: "computed"</code> (défaut compatible : <code>schedule</code>). CLI :</p>
+<pre><code>moli-os dependency get helpers:average --kind computed
+moli-os dependency preview helpers:average --kind computed
+moli-os dependency draft helpers:average 1 definition.json --kind computed
+</code></pre>
+<p>MCP et CLI préparent seulement un brouillon. L’éditeur du point affiche sources,
+opération, unité, fraîcheur, courant/brouillon et portée avant confirmation PIN.
+Textes et erreurs existent en français et en anglais. Les invités n’accèdent pas aux
+métadonnées du registre ; les mutations sont interdites en démonstration.</p>
+<p><a href="../../../reference/durees.html">AUTO-K3</a> utilise désormais ce socle pour le temps dans un état, avec
+couverture connue/inconnue et checkpoints durables.</p>
+<p>Ce lot fournit les identités de projection, le suivi des dépendances et la validation
+que pourront réutiliser les compteurs périodiques ; les autres
+algorithmes, les modèles d’estimation et les reprises de configurations restent dans
+leurs tickets respectifs.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="calculs.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

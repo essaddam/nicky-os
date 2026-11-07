@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Annexe D13 : les chiffres du stockage sur Turso · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="stockage-d13.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#rejouer">Rejouer</a><a class="h2" href="#essais-fonctionnels">Essais fonctionnels</a><a class="h2" href="#tailles-linuxarm64-musl-octets">Tailles (linux/arm64, musl, octets)</a><a class="h2" href="#charge-2">Charge ×2</a><a class="h2" href="#lectures-du-tableau-de-bord-p95-ms--min--médiane--max-sur-les-tours">Lectures du tableau de bord (p95, ms : min / médiane / max sur les tours)</a><a class="h2" href="#écritures-concurrentes-réouverture-purge">Écritures concurrentes, réouverture, purge</a><a class="h2" href="#mesures-exploratoires-hors-commande-unique">Mesures exploratoires (hors commande unique)</a><a class="h2" href="#ce-qui-nest-pas-mesuré">Ce qui n&#x27;est pas mesuré</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="annexe-d13--les-chiffres-du-stockage-sur-turso">Annexe D13 : les chiffres du stockage sur Turso</h1>
+<blockquote>
+<p>Mesures et protocole datés ; respecter l’environnement et le périmètre annoncés.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Preuves de <a href="../decisions/historique-adr.html#d13--stockage--le-r%C3%A9cent-sur-turso-le-long-terme-dans-un-service-darchive-17-octobre-2026">l'ADR D13</a>.
+Aucune donnée de production : le banc rejoue la <strong>forme</strong> de la charge ×2 de l'étude de
+dimensionnement (nombre de relevés par point anonymisé et par heure sur sept jours, deux
+répliques, 114 compteurs, bornes de calendrier) avec des valeurs fictives. Le fichier de forme
+reste hors du dépôt ; il est monté en lecture seule.</p>
+<p><strong>Série retenue : <code>20261018T100333Z</code>, avec journal immuable et reprise bornée.</strong></p>
+<h2 id="rejouer">Rejouer</h2>
+<pre><code>MOLI_IMAGE=1 sh tests/benchmarks/storage-bench/run.sh &lt;chemin&gt;/dashboard-workload-shape.json 3
+</code></pre>
+<p>Docker et Python 3 (bibliothèque standard) ; <code>results/&lt;date&gt;/summary.txt</code> rassemble ce qui suit. Détail des étapes :
+<a href="../../../tests/benchmarks/storage-bench/README.md"><code>tests/benchmarks/storage-bench/README.md</code></a>.</p>
+<p><strong>Environnement de la série citée</strong> : Turso 0.8.3, Rust 1.99.1 (image <code>rust:1-alpine</code>),
+binaires statiques musl linux/arm64 au profil de release de Moli ; essais dans l'image
+<code>FROM scratch</code> du banc, profil seccomp par défaut, <code>--cpus 1 --memory 128m</code>, base sur un
+volume Docker ext4 ; Docker 29.2.1 dans une VM colima (Linux 6.8, 4 vCPU, 8 Gio) sur un
+portable Apple M4. D'autres conteneurs tournaient dans la même VM : sa charge au début de
+chaque tour est notée plus bas. Trois tours ; « min / médiane / max » porte sur ces tours.</p>
+<h2 id="essais-fonctionnels">Essais fonctionnels</h2>
+<p>Série <code>20261018T100333Z</code>, Turso 0.8.3 : <strong>18 essais de compatibilité, aucun échec</strong>.
+Les observations MVCC et SQL libre sont informatives ; les règles de D13
+restent un rédacteur, des lecteurs séparés et des outils structurés.</p>
+<table>
+<thead>
+<tr>
+<th>Besoin</th>
+<th>Preuve exécutée et résultat</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DML rowid et index</td>
+<td><code>UPDATE</code>, <code>DELETE</code>, UPSERT additif, <code>RETURNING</code>, <code>CHECK</code>, <code>STRICT</code>, doublon d'instant et clé calculée : conformes</td>
+</tr>
+<tr>
+<td>Équivalence SQLite</td>
+<td>20 000 opérations, 400 transactions dont 57 annulées ; 3 157 lignes comparées sans divergence ; fichiers intègres</td>
+</tr>
+<tr>
+<td>Transactions</td>
+<td>validation, annulation, <code>SAVEPOINT</code>, instruction rejetée sans validation de la transaction</td>
+</tr>
+<tr>
+<td>Dossier temporaire</td>
+<td><code>temp_store = MEMORY</code> pour le rédacteur ; <code>TURSO_TMPDIR</code> sur le volume requis aussi pour <code>VACUUM INTO</code></td>
+</tr>
+<tr>
+<td>Lecteurs concurrents</td>
+<td>2 000 lignes non validées invisibles, instantané conservé jusqu'à la fin du lecteur</td>
+</tr>
+<tr>
+<td>Durabilité</td>
+<td>WAL, <code>FULL</code> par défaut et checkpoint <code>TRUNCATE</code> ; 214 / 14 / 14 fsync pour 200 validations en FULL / NORMAL / OFF, création comprise</td>
+</tr>
+<tr>
+<td>Anciens fichiers <code>WITHOUT ROWID</code></td>
+<td>écritures refusées et plages mal lues ; migration par copie obligatoire</td>
+</tr>
+<tr>
+<td>Fichier dans les deux sens</td>
+<td>Turso lu et modifié par SQLite, puis relu et réécrit par Turso ; intégrité correcte</td>
+</tr>
+<tr>
+<td>Migration et retour arrière</td>
+<td>100 200 opérations, séquences et journaux compris : 9,33 s ; retour inverse 0,13 s ; données identiques</td>
+</tr>
+<tr>
+<td>Frontières de migration</td>
+<td>10 cas : 0, 1, 4 999, 5 000, 5 001 relevés, avec 0 ou 1 heure ; opérations, journal et séquence vérifiés</td>
+</tr>
+<tr>
+<td>Séquence persistante</td>
+<td>le rowid ordinaire se réutilise ; le compteur transactionnel donne <code>1, 2, 3</code> après purge et réouverture</td>
+</tr>
+<tr>
+<td>SQL des agents</td>
+<td>autorisateur absent ; les PRAGMA, transactions, instructions multiples et allocations non bornées justifient l'outil structuré</td>
+</tr>
+<tr>
+<td>Second processus</td>
+<td>écrivain refusé ; lecteur Turso possible ; SQLite concurrent obtient <code>database is locked</code></td>
+</tr>
+<tr>
+<td>Sauvegarde</td>
+<td><code>VACUUM INTO</code> : 2 000 lignes, copie vérifiée intègre par SQLite</td>
+</tr>
+<tr>
+<td>Seccomp par défaut</td>
+<td><code>io_uring_setup</code> refusé, 1 000 écritures réussies avec le backend par défaut dans <code>scratch</code></td>
+</tr>
+<tr>
+<td>Réessai immuable</td>
+<td>seq1 garde kWh=1 et coût inconnu après seq2/kWh=2 et réouverture ; octets du lot seq1 identiques</td>
+</tr>
+<tr>
+<td>Restauration</td>
+<td>seq1..3 rejouées à l'identique après vidage de l'outbox, purge des tables et restauration ; import ancien préservé ; nouvelle fenêtre après republication ; restauration expirée refusée</td>
+</tr>
+<tr>
+<td>Rust minimum annoncé</td>
+<td><code>cargo check --release --locked</code> réussi en 1.88</td>
+</tr>
+</tbody>
+</table>
+<p><strong>31 <code>kill -9</code></strong> pendant des transactions multi-tables et checkpoints : aucun
+invariant violé. Dernier arrêt : 47 034 opérations annoncées validées,
+47 034 relues ; journal immuable et outbox contiennent chacun cette
+séquence contiguë. Heures, totaux et état des compteurs restent cohérents.
+SQLite récupère d'abord le dernier fichier, puis Turso le rouvre correctement.
+Réouverture après crash : p95 1,92 ms,
+maximum 2,01 ms sur 30 reprises.</p>
+<p>Le lanceur exécute aussi <strong>5 tests Rust</strong> et <strong>8 tests Python</strong>. Les régressions
+ont été observées en échec avant correction. Un verdict obligatoire faux, un
+échec MSRV, une intégrité incorrecte, un ancrage faux, une rétention incorrecte
+ou une série incomplète produisent un code non nul ; le résumé est validé avant
+publication et aucun tube vers <code>tee</code> ne masque son statut.
+Un lancement sur <code>/proc</code>, volontairement non inscriptible, produit 18 verdicts
+faux et le code <strong>1</strong> ; ce même défaut était masqué par le code 0 avant correction.</p>
+<h2 id="tailles-linuxarm64-musl-octets">Tailles (linux/arm64, musl, octets)</h2>
+<table>
+<thead>
+<tr>
+<th>Sonde</th>
+<th style="text-align:right">Symboles conservés (<code>strip=debuginfo</code>)</th>
+<th style="text-align:right">Strip complet</th>
+<th style="text-align:right">Strip complet + gzip -9</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sans moteur</td>
+<td style="text-align:right">530 384</td>
+<td style="text-align:right">397 480</td>
+<td style="text-align:right">188 538</td>
+</tr>
+<tr>
+<td>SQLite</td>
+<td style="text-align:right">1 876 200</td>
+<td style="text-align:right">1 526 792</td>
+<td style="text-align:right">796 386</td>
+</tr>
+<tr>
+<td>Turso</td>
+<td style="text-align:right">13 249 464</td>
+<td style="text-align:right">10 373 824</td>
+<td style="text-align:right">4 822 656</td>
+</tr>
+<tr>
+<td>SQLite + Turso</td>
+<td style="text-align:right">14 514 720</td>
+<td style="text-align:right">11 437 584</td>
+<td style="text-align:right">5 418 214</td>
+</tr>
+<tr>
+<td><code>turso_core</code> minimal</td>
+<td style="text-align:right">12 178 200</td>
+<td style="text-align:right">9 706 088</td>
+<td style="text-align:right">4 580 213</td>
+</tr>
+<tr>
+<td>Moli actuel</td>
+<td style="text-align:right">23 053 336</td>
+<td style="text-align:right">17 723 296</td>
+<td style="text-align:right">7 989 296</td>
+</tr>
+</tbody>
+</table>
+<p>Turso à la place de SQLite : <strong>+11,37 Mo</strong>.
+Projection additive depuis Moli actuel : <strong>34,43 Mo</strong>,
+<strong>35,69 Mo</strong> avec les deux moteurs pendant le retour arrière.
+C1 doit mesurer son image réelle ; le budget propriétaire reste <strong>40 Mo</strong>,
+symboles conservés. <code>docker image inspect</code> rapporte 6 557 108 octets pour
+l'image <code>scratch</code> du <strong>banc</strong>, qui est distincte de l'image future du cœur.</p>
+<h2 id="charge-2">Charge ×2</h2>
+<p>2 322 732 relevés sur 3 024 points, puis 127 452 heures
+pour 114 compteurs. Chaque opération écrit sa donnée, l'outbox et le contenu
+immuable du journal dans la transaction durable (<code>FULL</code>). La durée de la
+transaction inclut ses écritures et sa validation.</p>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th style="text-align:right">Min / médiane / max</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Chargement des relevés (s)</td>
+<td style="text-align:right">213,38 / 245,40 / 251,49</td>
+</tr>
+<tr>
+<td>Débit de chargement (op/s)</td>
+<td style="text-align:right">9235,72 / 9465,06 / 10885,19</td>
+</tr>
+<tr>
+<td>Transaction de 500 opérations, p95 (ms)</td>
+<td style="text-align:right">90,82 / 110,69 / 112,31</td>
+</tr>
+<tr>
+<td>Fenêtre d’énergie chargée (s)</td>
+<td style="text-align:right">9,26 / 10,06 / 10,49</td>
+</tr>
+<tr>
+<td>Pic RSS à la fin du chargement (Mio)</td>
+<td style="text-align:right">19,23 / 19,23 / 19,29</td>
+</tr>
+<tr>
+<td>Fichier après checkpoint (Mo)</td>
+<td style="text-align:right">465,14 / 465,14 / 465,14</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Coût du journal immuable</strong> sur ce jeu : le fichier passe de 151,74 Mo
+(ancienne série <code>20261018T080709Z</code>, sans ce journal) à 465,14 Mo,
+soit <strong>+313,40 Mo</strong>. Le chargement précédent prenait
+141,80–161,20 s ; cette série prend 213,38–251,49 s.
+Ces octets supplémentaires rendent les réessais et la restauration possibles,
+même après remplacement ou purge des données métier. Le journal reste sept
+jours après publication ; il se purge ensuite par préfixes contigus.</p>
+<p>Avant lancement : plus de cinq minutes de relevés hôte sous 6, sans contrôle
+Moli concurrent. Charges (moyennes <strong>1 / 5 / 15 minutes</strong>) relevées aux bornes
+ci-dessous ; les autres services de la VM restent présents.</p>
+<table>
+<thead>
+<tr>
+<th>Moment</th>
+<th>VM Docker</th>
+<th>Hôte</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>tour 1</td>
+<td>1,47 / 1,08 / 0,85</td>
+<td>3,30 / 3,78 / 3,73</td>
+</tr>
+<tr>
+<td>tour 2</td>
+<td>1,76 / 1,52 / 1,11</td>
+<td>2,66 / 3,08 / 3,41</td>
+</tr>
+<tr>
+<td>tour 3</td>
+<td>2,05 / 1,79 / 1,33</td>
+<td>5,22 / 3,57 / 3,45</td>
+</tr>
+<tr>
+<td>fin</td>
+<td>1,60 / 1,63 / 1,38</td>
+<td>2,94 / 3,64 / 3,56</td>
+</tr>
+</tbody>
+</table>
+<p>Les séries antérieures interrompues ou surchargées sont exclues de la dispersion.</p>
+<h2 id="lectures-du-tableau-de-bord-p95-ms--min--médiane--max-sur-les-tours">Lectures du tableau de bord (p95, ms : min / médiane / max sur les tours)</h2>
+<p>P95 sur 30 à 100 répétitions par tour (20 par famille d'export), après une
+première exécution séparée, production du JSON comprise ; aucun HTTP ni rendu.
+Pour l'export, les contenus préencodés sont concaténés depuis le journal.
+« Lignes » désigne les lignes parcourues, avant réduction en points.</p>
+<table>
+<thead>
+<tr>
+<th>Parcours</th>
+<th style="text-align:right">P95 min / médiane / max (ms)</th>
+<th style="text-align:right">Lignes</th>
+<th style="text-align:right">JSON (octets)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fiche prise stable, 24 h</td>
+<td style="text-align:right">0,15 / 0,19 / 0,28</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">158</td>
+</tr>
+<tr>
+<td>Fiche prise médiane, 24 h</td>
+<td style="text-align:right">0,13 / 0,13 / 0,18</td>
+<td style="text-align:right">6</td>
+<td style="text-align:right">329</td>
+</tr>
+<tr>
+<td>Fiche prise active, 24 h</td>
+<td style="text-align:right">1,51 / 1,88 / 2,08</td>
+<td style="text-align:right">2 991</td>
+<td style="text-align:right">24 513</td>
+</tr>
+<tr>
+<td>Fiche prise active, 7 j</td>
+<td style="text-align:right">9,35 / 9,71 / 10,77</td>
+<td style="text-align:right">21 657</td>
+<td style="text-align:right">162 225</td>
+</tr>
+<tr>
+<td>Point le plus bavard, 24 h</td>
+<td style="text-align:right">5,05 / 5,33 / 8,23</td>
+<td style="text-align:right">14 817</td>
+<td style="text-align:right">24 862</td>
+</tr>
+<tr>
+<td>Sécurité, requête sur 720 h</td>
+<td style="text-align:right">5,22 / 5,67 / 5,76</td>
+<td style="text-align:right">43 211</td>
+<td style="text-align:right">160 197</td>
+</tr>
+<tr>
+<td>20 petites courbes, 24 h</td>
+<td style="text-align:right">6,78 / 6,84 / 6,91</td>
+<td style="text-align:right">7 754</td>
+<td style="text-align:right">44 203</td>
+</tr>
+<tr>
+<td>Énergie 24 h, heures</td>
+<td style="text-align:right">4,37 / 4,92 / 4,95</td>
+<td style="text-align:right">2 736</td>
+<td style="text-align:right">121 778</td>
+</tr>
+<tr>
+<td>Énergie 7 j, heures</td>
+<td style="text-align:right">30,37 / 31,31 / 31,83</td>
+<td style="text-align:right">19 152</td>
+<td style="text-align:right">764 132</td>
+</tr>
+<tr>
+<td>Énergie 30 j, recalcul depuis les heures</td>
+<td style="text-align:right">28,23 / 29,93 / 30,83</td>
+<td style="text-align:right">80 940</td>
+<td style="text-align:right">148 201</td>
+</tr>
+<tr>
+<td>Énergie 30 j, totaux journaliers retenus</td>
+<td style="text-align:right">6,38 / 6,73 / 7,12</td>
+<td style="text-align:right">3 420</td>
+<td style="text-align:right">148 201</td>
+</tr>
+<tr>
+<td>Énergie 12 mois, totaux mensuels retenus</td>
+<td style="text-align:right">2,64 / 2,93 / 3,21</td>
+<td style="text-align:right">1 368</td>
+<td style="text-align:right">69 827</td>
+</tr>
+<tr>
+<td>Résumé, option deux mois d’heures écartée</td>
+<td style="text-align:right">49,30 / 53,25 / 53,31</td>
+<td style="text-align:right">127 452</td>
+<td style="text-align:right">22 086</td>
+</tr>
+<tr>
+<td>Résumé, accumulateurs retenus</td>
+<td style="text-align:right">0,48 / 0,49 / 0,52</td>
+<td style="text-align:right">456</td>
+<td style="text-align:right">22 086</td>
+</tr>
+<tr>
+<td>Export, 5 000 relevés</td>
+<td style="text-align:right">3,97 / 4,76 / 5,85</td>
+<td style="text-align:right">5 000</td>
+<td style="text-align:right">575 432</td>
+</tr>
+<tr>
+<td>Export, 5 000 heures</td>
+<td style="text-align:right">2,71 / 3,19 / 3,43</td>
+<td style="text-align:right">5 000</td>
+<td style="text-align:right">581 623</td>
+</tr>
+<tr>
+<td>Export, 2 500 relevés + 2 500 heures</td>
+<td style="text-align:right">2,34 / 2,72 / 3,33</td>
+<td style="text-align:right">5 000</td>
+<td style="text-align:right">578 206</td>
+</tr>
+</tbody>
+</table>
+<p>Égalité du résumé heures / totaux : <strong>3/3</strong>. Couverture de l'export : <strong>3/3</strong>
+pour chacun des lots, respectivement 5 000 / 0, 0 / 5 000 et 2 500 / 2 500
+relevés / heures. Les lots sont lus dans le journal immuable, dans l'ordre des
+séquences, sans jointure aux tables métier.</p>
+<p>Pic RSS du processus de comparaison : <strong>53,21 / 53,33 / 54,32 Mio</strong>, options écartées
+comprises. Le budget du cœur porte sur <strong>32 Mio anonymes du cgroup</strong> : C1 doit
+le mesurer sur les seuls chemins retenus et le cœur intégré avant bascule.</p>
+<p><strong>Réserve de performance : énergie 7 jours</strong>, à <strong>30,37–31,83 ms</strong> au p95,
+avant HTTP. Le repère de 25 ms reste à prouver en C1/C2. Le résumé retenu lit
+456 lignes à 0,48–0,52 ms, contre 127 452 heures pour l'option écartée.</p>
+<p>Référence <strong>redb de l'étude existante</strong>, sans nouveau passage : fiche active
+24 h 0,31 ms, 7 j 1,97 ms, 20 petites courbes 0,87 ms ; énergie 24 h 0,65 ms,
+7 j 3,66 ms, 30 j depuis les jours 1,70 ms, 12 mois depuis les mois 1,18 ms.
+Les pipelines et le JSON diffèrent ; cette comparaison situe le coût observé.</p>
+<h2 id="écritures-concurrentes-réouverture-purge">Écritures concurrentes, réouverture, purge</h2>
+<p>Cinq lecteurs (100 lectures de la fiche active 24 h chacun, pause de 50 ms),
+un rédacteur durable ; une opération d'énergie sur dix tient aussi les totaux
+et l'état du compteur. Toutes les opérations capturent leur contenu immuable.</p>
+<table>
+<thead>
+<tr>
+<th>Mesure (min / médiane / max)</th>
+<th style="text-align:right">4 op/s visées</th>
+<th style="text-align:right">974 op/s visées</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Débit observé (op/s)</td>
+<td style="text-align:right">3,97 / 3,98 / 3,99</td>
+<td style="text-align:right">949,24 / 963,75 / 965,17</td>
+</tr>
+<tr>
+<td>Lecture p95 (ms)</td>
+<td style="text-align:right">8,15 / 12,56 / 14,94</td>
+<td style="text-align:right">9,00 / 9,13 / 11,90</td>
+</tr>
+<tr>
+<td>Lecture p99 (ms)</td>
+<td style="text-align:right">9,88 / 14,82 / 16,51</td>
+<td style="text-align:right">9,93 / 10,97 / 13,94</td>
+</tr>
+<tr>
+<td>Transaction p95 (ms)</td>
+<td style="text-align:right">7,52 / 8,73 / 9,46</td>
+<td style="text-align:right">26,05 / 34,90 / 85,83</td>
+</tr>
+<tr>
+<td>Pic RSS (Mio)</td>
+<td style="text-align:right">18,10 / 18,15 / 20,13</td>
+<td style="text-align:right">20,34 / 21,92 / 22,38</td>
+</tr>
+</tbody>
+</table>
+<p>La rafale atteint <strong>97,46–99,09 %</strong> du débit visé ;
+la tenue intégrale et durable de 974 op/s reste à établir dans le cœur intégré.</p>
+<table>
+<thead>
+<tr>
+<th>Réouverture et purge (min / médiane / max)</th>
+<th style="text-align:right">Mesure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ouverture (ms)</td>
+<td style="text-align:right">1,40 / 1,84 / 2,95</td>
+</tr>
+<tr>
+<td>Ouverture + première courbe (ms)</td>
+<td style="text-align:right">3,17 / 3,68 / 4,60</td>
+</tr>
+<tr>
+<td>Vérification complète d’intégrité (s)</td>
+<td style="text-align:right">1,84 / 2,48 / 2,73</td>
+</tr>
+<tr>
+<td>Purge des relevés (s)</td>
+<td style="text-align:right">1,84 / 2,01 / 2,17</td>
+</tr>
+<tr>
+<td>Transaction par point, p95 (ms)</td>
+<td style="text-align:right">1,12 / 1,20 / 1,26</td>
+</tr>
+<tr>
+<td>Transaction par point, maximum (ms)</td>
+<td style="text-align:right">85,29 / 102,76 / 103,58</td>
+</tr>
+<tr>
+<td>Accusés + vidage de l’outbox (s)</td>
+<td style="text-align:right">7,64 / 9,06 / 9,73</td>
+</tr>
+<tr>
+<td>Journal après expiration des 7 jours (s)</td>
+<td style="text-align:right">6,63 / 6,77 / 6,89</td>
+</tr>
+</tbody>
+</table>
+<p>316 636 relevés purgés ; une ancre conservée pour les 2 870 points concernés,
+<strong>3/3</strong>. Après publication, aucune entrée d'outbox en attente et aucune ligne
+du journal supprimée avant sa fenêtre. Après expiration simulée, le journal
+est purgé et <code>replay_floor</code> atteint la dernière séquence, <strong>3/3</strong>. Intégrité
+correcte après chaque réouverture. Le fichier conserve sa taille après purge :
+les pages sont réutilisables ; la purge ne compacte pas le fichier.</p>
+<h2 id="mesures-exploratoires-hors-commande-unique">Mesures exploratoires (hors commande unique)</h2>
+<p>Faites pendant la conception sur la machine de développement (macOS, Apple Silicon, base
+sur le disque interne), même binaire et même charge ×2, pour choisir entre deux formes ; à
+comparer entre elles seulement.</p>
+<table>
+<thead>
+<tr>
+<th>Lecture (p95, ms)</th>
+<th>rowid ordinaire + index <code>(point_id, ts)</code></th>
+<th>rowid = <code>point_id · 2^44 + ts</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>fiche prise 24 h, point actif (2 991 lignes)</td>
+<td>12,46</td>
+<td>2,66</td>
+</tr>
+<tr>
+<td>fiche prise 7 jours, point actif (21 657 lignes)</td>
+<td>108,99</td>
+<td>18,07</td>
+</tr>
+<tr>
+<td>point le plus bavard 24 h (14 817 lignes)</td>
+<td>26,05</td>
+<td>9,46</td>
+</tr>
+<tr>
+<td>20 petites courbes</td>
+<td>35,05</td>
+<td>11,68</td>
+</tr>
+</tbody>
+</table>
+<p>L'exécuteur des futures Turso compte aussi : céder la main au système à chaque entrée /
+sortie en attente (<code>yield</code>) coûtait trois fois plus que repolluer aussitôt (fiche 7 jours :
+307 → 86 ms au p50 avant le changement de clé). Le banc repolle aussitôt, comme tokio après un
+réveil, et ne cède la main qu'après 64 attentes de suite.</p>
+<h2 id="ce-qui-nest-pas-mesuré">Ce qui n'est pas mesuré</h2>
+<ul>
+<li>Le matériel cible (D10) : la VM de mesure tourne sur un hôte ARM de bureau. Une première
+mesure sur Pi est un critère d'invalidation de l'ADR, pas une formalité.</li>
+<li>Le budget complet du cœur (32 Mio anonymes, API à 25 ms) et son image après
+intégration : le banc mesure le stockage et son RSS. Les réserves chiffrées
+ci-dessus doivent être levées en C1/C2 avant la bascule.</li>
+<li>Sécurité sur 30 jours pleins : la requête porte bien sur 720 h, mais le jeu
+de forme ne contient que sept jours de relevés ; sa rétention est fixée à
+31 jours dans l'ADR, son coût sur 30 jours reste à mesurer.</li>
+<li>La coupure de courant : <code>kill -9</code> tue le processus, pas la machine ; la durabilité tient aux
+fsync comptés plus haut.</li>
+<li>Le service d'archive (C3) : ni HTTP, ni Parquet ici ; seul le coût côté cœur d'un lot
+d'export est mesuré.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="stockage-d13.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Les profils déclaratifs · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="profils.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#le-format">Le format</a><a class="h3" href="#profile">[profile]</a><a class="h3" href="#supervision-sur-une-cible-fixe-options-explicites">Supervision sur une cible fixe (options explicites)</a><a class="h3" href="#request">[[request]]</a><a class="h3" href="#point">[[point]]</a><a class="h3" href="#chemins-dans-les-réponses">Chemins dans les réponses</a><a class="h3" href="#lecture-dune-valeur">Lecture d&#x27;une valeur</a><a class="h3" href="#write">[[write]]</a><a class="h3" href="#les-lectures-ne-changent-rien">Les lectures ne changent rien</a><a class="h3" href="#substitutions-secret-et-var">Substitutions {secret} et {var}</a><a class="h2" href="#exécution">Exécution</a><a class="h3" href="#une-adresse-qui-change">Une adresse qui change</a><a class="h3" href="#une-commande">Une commande</a><a class="h2" href="#confiance">Confiance</a><a class="h2" href="#déclarer-une-instance">Déclarer une instance</a><a class="h2" href="#moli-os-profile-list-profile-check-et-profile-trust">moli-os profile list, profile check et profile trust</a><a class="h2" href="#le-catalogue-dintégrations">Le catalogue d&#x27;intégrations</a><a class="h3" href="#integrationtoml">integration.toml</a><a class="h3" href="#moli-os-catalogue-check-dossier">moli-os catalogue check [dossier]</a><a class="h3" href="#profils-intégrés-builtin">Profils intégrés (BUILTIN)</a><a class="h3" href="#les-profils-du-catalogue">Les profils du catalogue</a><a class="h2" href="#comment-écrire-un-nouveau-profil">Comment écrire un nouveau profil</a><a class="h2" href="#tests">Tests</a><a class="h3" href="#profil-smlight-public">Profil SMLIGHT public</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="les-profils-déclaratifs">Les profils déclaratifs</h1>
+<p>Un profil décrit en TOML un appareil (ou une API web) parlant HTTP : quelles requêtes
+faire, à quel rythme, dans quel format, et comment chaque réponse devient des points typés.
+Un seul pilote générique (<code>kind = "profile"</code>, <code>crates/moli-profile</code>) exécute n'importe quel
+profil. Ajouter une marque = ajouter un fichier, qu'un agent peut écrire, que
+<code>moli-os profile check</code> valide et qu'un humain approuve (<code>moli-os profile trust</code>) avant usage.</p>
+<ul>
+<li>Format et validation : <code>crates/moli-profile/src/profile.rs</code> (pur, sans entrée/sortie).</li>
+<li>Exécution : <code>crates/moli-profile/src/lib.rs</code>.</li>
+<li>Approbations : <code>crates/moli-profile/src/trust.rs</code>.</li>
+<li>Profils intégrés au binaire : <code>integrations/*/profile.toml</code> (liste <code>BUILTIN</code>), chacun dans
+son paquet du catalogue (voir « Le catalogue d'intégrations »).</li>
+</ul>
+<p><strong>Un profil ne change un appareil que par ses <code>[[write]]</code> déclarés</strong>, et chacun est une
+commande : il passe par le hub (garde, journal) comme celles de tout pilote. Un point sans
+<code>[[write]]</code> est en lecture seule, toute commande dessus est refusée. Les lectures ne peuvent
+pas cacher une écriture (voir « Les lectures ne changent rien »).</p>
+<h2 id="le-format">Le format</h2>
+<p>Quatre sections : <code>[profile]</code>, au moins une <code>[[request]]</code>, au moins un <code>[[point]]</code>, et des
+<code>[[write]]</code> facultatifs. Toute clé inconnue est refusée.</p>
+<h3 id="profile"><code>[profile]</code></h3>
+<table>
+<thead>
+<tr>
+<th>Clé</th>
+<th>Obligatoire</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>oui</td>
+<td>identifiant du profil, non vide, sans <code>/</code> ni <code>:</code></td>
+</tr>
+<tr>
+<td><code>name</code></td>
+<td>oui</td>
+<td>nom lisible ; nom de l'appareil par défaut et sa description</td>
+</tr>
+<tr>
+<td><code>name_key</code></td>
+<td>non</td>
+<td>clé i18n explicite pour le nom, traduite à la publication ; sans elle, <code>name</code> reste littéral, y compris un préfixe <code>@</code></td>
+</tr>
+<tr>
+<td><code>manufacturer</code>, <code>model</code></td>
+<td>non</td>
+<td>affichés sur l'appareil</td>
+</tr>
+<tr>
+<td><code>https</code></td>
+<td>non (<code>false</code>)</td>
+<td>HTTPS avec certificat <strong>public</strong> (API web, liste Mozilla embarquée)</td>
+</tr>
+<tr>
+<td><code>host</code></td>
+<td>non</td>
+<td>hôte par défaut (API web) ; un appareil du LAN reçoit le sien dans la config</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td>non</td>
+<td>port par défaut ; sinon 443 avec <code>https</code>, 80 sans</td>
+</tr>
+<tr>
+<td><code>identity</code></td>
+<td>non</td>
+<td><code>&lt;requête&gt;.&lt;chemin&gt;</code> d'une valeur qui identifie l'appareil pour de bon (MAC, numéro de série). Sans elle : <code>host:port</code></td>
+</tr>
+<tr>
+<td><code>mac</code></td>
+<td>non</td>
+<td><code>&lt;requête&gt;.&lt;chemin&gt;</code> de l'adresse MAC de l'appareil, pour le retrouver si son adresse change (voir « Une adresse qui change ») ; quand c'est aussi <code>identity</code>, l'appareil est retrouvable avant même d'avoir répondu une fois</td>
+</tr>
+<tr>
+<td><code>name_from</code></td>
+<td>non</td>
+<td><code>&lt;requête&gt;.&lt;chemin&gt;</code> du nom que l'appareil se donne</td>
+</tr>
+<tr>
+<td><code>secret</code></td>
+<td>non</td>
+<td>nom du secret (par instance, dans le coffre chiffré) dont le profil a besoin. Un profil <strong>fichier</strong> qui en déclare un doit aussi déclarer <code>host</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="supervision-sur-une-cible-fixe-options-explicites">Supervision sur une cible fixe (options explicites)</h3>
+<p><code>fixed_target = true</code> (défautfalse) exige une identité déclarée : aucun suivi LAN,
+ARP/relocalisation ou réemploi d'adresse apprise. Une seule identité est admise,
+y compris depuis étiquettes/cache ; chaque réponse fraîche d'identité est validée
+avant publication. Si <code>mac</code> désigne aussi <code>identity</code>, la chaîne MAC est strictement
+validée et normalisée (12hex ou 6octets avec séparateurs réguliers <code>:</code>/<code>-</code> ; ni zéro
+ni broadcast). Sans cette option, le comportement des profils existants est inchangé.</p>
+<p>Pour cette supervision fixe, toutes les lectures initiales doivent réussir. Une erreur
+ultérieure invalide l'exécution ; arrêt/échec remet les points à Null/hors ligne, même
+si le superviseur abandonne la future. Le backoff ne tente que les lectures déclarées.</p>
+<p><code>min_request_interval_ms</code> (défaut0, entier0..5000) impose un intervalle minimal entre
+les départs des lectures. La première lecture attend cet intervalle aussi ; les créneaux
+réservés sont partagés entre exécutions du même pilote et résistent à une annulation.
+Recréer un pilote attend de nouveau avant son premier départ. Une valeur0 préserve
+le rythme antérieur. Les périodes restent calculées après achèvement, sans rattrapage.
+L'intervalle est aussi conservé après la fin d'un échange : une connexion lente ne
+peut comprimer l'espacement vu par l'appareil. Espacement et échanges sont annulables ;
+aucune commande en lecture seule n'est envoyée.</p>
+<h3 id="request"><code>[[request]]</code></h3>
+<table>
+<thead>
+<tr>
+<th>Clé</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>identifiant unique dans le profil, référencé par les points</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td>chemin (<code>/v1/x/{lat}</code>) : commence par un seul <code>/</code>, ASCII imprimable (encoder espaces et accents), URI valide. Une query (<code>?a=b</code>) seulement sur un point d'accès listé comme sûr (voir « Les lectures ne changent rien »)</td>
+</tr>
+<tr>
+<td><code>format</code></td>
+<td><code>json</code> ou <code>kv</code> (<code>clé=valeur,clé=valeur</code>, valeurs décodées des <code>%XX</code>, à la Daikin)</td>
+</tr>
+<tr>
+<td><code>every</code></td>
+<td>rythme : <code>30s</code>, <code>5m</code>, <code>1h</code> ; borné entre <strong>5 s et 1 jour</strong></td>
+</tr>
+<tr>
+<td><code>transport</code></td>
+<td><code>get</code> (défaut) ou <code>meross</code> (message JSON signé posté, API locale Meross)</td>
+</tr>
+<tr>
+<td><code>namespace</code></td>
+<td>Meross uniquement : <code>Appliance.System.All</code>… (lettres, chiffres, points)</td>
+</tr>
+<tr>
+<td><code>payload</code></td>
+<td>Meross uniquement : objet JSON en texte (défaut <code>"{}"</code>)</td>
+</tr>
+<tr>
+<td><code>headers</code></td>
+<td>en-têtes ajoutés : <code>{ "x-api-key" = "{secret}" }</code>. Noms : lettres, chiffres, <code>-</code> ; valeurs ASCII imprimable. Interdits : ceux que pose le moteur (<code>host</code>, <code>cookie</code>, <code>content-length</code>, <code>content-type</code>, <code>transfer-encoding</code>, <code>connection</code>, <code>accept</code>) et les changements de méthode (<code>x-http-method-override</code>, <code>x-http-method</code>, <code>x-method-override</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>Il n'y a pas de transport « https » séparé : HTTP ou HTTPS dépend de <code>[profile] https</code>.</p>
+<h3 id="point"><code>[[point]]</code></h3>
+<table>
+<thead>
+<tr>
+<th>Clé</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>key</code></td>
+<td>clé du point, unique, non vide, sans <code>/</code></td>
+</tr>
+<tr>
+<td><code>label</code></td>
+<td>libellé non vide, littéral par défaut</td>
+</tr>
+<tr>
+<td><code>label_key</code></td>
+<td>clé i18n explicite, résolue dans la langue active lors de la déclaration ; anciens libellés littéraux inchangés</td>
+</tr>
+<tr>
+<td><code>missing</code></td>
+<td><code>keep</code> (défaut historique) ou <code>null</code> : champ absent d’une réponse valide → mesure inconnue ; ce dernier choix efface aussi les anciennes valeurs du cache à la première déclaration</td>
+</tr>
+<tr>
+<td><code>from</code></td>
+<td><code>&lt;requête&gt;.&lt;chemin&gt;</code> dans la réponse (voir ci-dessous)</td>
+</tr>
+<tr>
+<td><code>kind</code></td>
+<td><code>binary</code>, <code>numeric</code>, <code>text</code> ou <code>enum</code></td>
+</tr>
+<tr>
+<td><code>values</code></td>
+<td>valeurs de l'enum (obligatoires pour <code>enum</code>, distinctes, non vides)</td>
+</tr>
+<tr>
+<td><code>map</code></td>
+<td>valeur brute (en texte) → sens, appliqué <strong>avant</strong> tout le reste ; chaque valeur doit coller au <code>kind</code></td>
+</tr>
+<tr>
+<td><code>unit</code></td>
+<td>unité (voir ci-dessous)</td>
+</tr>
+<tr>
+<td><code>semantic</code></td>
+<td><code>on_off</code>, <code>brightness</code>, <code>color_temp</code>, <code>color</code>, <code>power</code>, <code>apparent_power</code>, <code>energy</code>, <code>voltage</code>, <code>current</code>, <code>temperature</code>, <code>humidity</code>, <code>pressure</code>, <code>illuminance</code>, <code>battery</code>, <code>battery_low</code>, <code>signal_strength</code>, <code>contact</code>, <code>occupancy</code>, <code>water_leak</code>, <code>smoke</code>, <code>tamper</code>, <code>config</code>, <code>diagnostic</code>, <code>other</code>. Par défaut : déduite de la clé et de l'unité</td>
+</tr>
+<tr>
+<td><code>scale</code></td>
+<td>multiplicateur (numérique seulement ; fini, non nul, |s| ≤ 1e9)</td>
+</tr>
+<tr>
+<td><code>round</code></td>
+<td>décimales gardées après <code>scale</code> (numérique seulement, 6 au plus)</td>
+</tr>
+<tr>
+<td><code>min</code>, <code>max</code></td>
+<td>bornes d'une commande (numérique seulement, finies, <code>min &lt; max</code>) : le hub refuse un ordre hors bornes. Les lectures ne sont pas bornées</td>
+</tr>
+<tr>
+<td><code>step</code></td>
+<td>pas proposé aux humains (numérique seulement, &gt; 0)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Unités acceptées</strong> : celles du cœur (<code>W kWh Wh VA V mV A °C % lx hPa dB ppm s min h</code>) et
+<code>mired lqi dBm Hz L m³ µg/m³ ppb rpm km/h mm ° UV B B/s Mbit/s</code>.
+Une faute de frappe (<code>°c</code>, <code>mn</code>, <code>Mb/s</code>, <code>B/sec</code>) est refusée.</p>
+<p><code>semantic = "diagnostic"</code> désigne une mesure de santé technique de l'équipement (charge,
+mémoire, durée, trafic, température de puce). Une température ambiante garde <code>temperature</code>.
+Les unités de trafic seules ne déclenchent aucune reclassification : sans sémantique
+explicite, un point numérique en <code>B</code>, <code>B/s</code> ou <code>Mbit/s</code> reste <code>other</code>.</p>
+<h3 id="chemins-dans-les-réponses">Chemins dans les réponses</h3>
+<ul>
+<li>Segments séparés par des points : <code>q.result.status.extruder.temperature</code>.</li>
+<li>Dans un tableau : un nombre choisit par position (<code>daily.temperature_2m_max.0</code>) ;
+<code>[champ=valeur]</code> choisit l'élément dont le champ vaut cette valeur
+(<code>electricity.[channel=1].power</code>), insensible à l'ordre. <code>1</code> correspond à <code>1</code> et à <code>"1"</code>.</li>
+<li>Réponse <code>kv</code> : un seul niveau (<code>control.pow</code>).</li>
+<li>Pas de segment vide, sélecteur mal formé refusé (<code>[channel]</code>, <code>[=1]</code>).</li>
+</ul>
+<h3 id="lecture-dune-valeur">Lecture d'une valeur</h3>
+<ol>
+<li><code>map</code> d'abord (valeur brute en texte).</li>
+<li><code>""</code>, <code>-</code>, <code>--</code>, <code>null</code>, <code>nan</code>, <code>NaN</code> : <strong>pas de mesure</strong> (<code>null</code>).</li>
+<li>Selon le <code>kind</code> :
+<ul>
+<li><code>numeric</code> : nombre ou texte numérique, × <code>scale</code>, arrondi ; jamais de NaN ni d'infini publié ;</li>
+<li><code>binary</code> : booléen JSON, ou <code>1/true/on/ON</code>, <code>0/false/off/OFF</code> ;</li>
+<li><code>enum</code> : doit être une des <code>values</code>, sinon <code>null</code> + avertissement (nouveau mode de firmware) ;</li>
+<li><code>text</code> : texte brut.</li>
+</ul>
+</li>
+<li>Une clé absente de la réponse laisse la dernière valeur en place.</li>
+</ol>
+<h3 id="write"><code>[[write]]</code></h3>
+<p>Rend un point écrivable. Une commande sur ce point devient un <code>GET</code> vers <code>path</code>.</p>
+<pre><code class="language-toml">[[write]]
+point = "target_temperature"
+path = "/aircon/set_control_info?pow={control.pow}&amp;mode={control.mode}&amp;stemp={value}&amp;shum={control.shum}&amp;f_rate={control.f_rate}&amp;f_dir={control.f_dir}"
+decimals = 1
+expect = "ret=OK"
+refresh = "control"
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Clé</th>
+<th>Obligatoire</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>point</code></td>
+<td>oui</td>
+<td>clé d'un <code>[[point]]</code> ; un seul <code>[[write]]</code> par point</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td>oui</td>
+<td>chemin envoyé ; doit contenir <code>{value}</code> (voir ci-dessous) ; même forme d'URI que <code>[[request]] path</code></td>
+</tr>
+<tr>
+<td><code>map</code></td>
+<td>non</td>
+<td>valeur commandée (en texte) → texte envoyé : <code>{ true = "1", false = "0" }</code>, <code>{ froid = "3", … }</code>. Sur un point binaire ou enum, s'il est donné il doit couvrir <strong>toutes</strong> les valeurs (sinon le libellé humain partirait vers l'appareil)</td>
+</tr>
+<tr>
+<td><code>decimals</code></td>
+<td>non</td>
+<td>numérique seulement : <code>22</code> part en <code>22.0</code> avec <code>decimals = 1</code>. Par défaut, la forme la plus courte (<code>22</code>, <code>21.5</code>)</td>
+</tr>
+<tr>
+<td><code>expect</code></td>
+<td>non</td>
+<td>texte que la réponse doit contenir pour que l'écriture compte comme faite (Daikin répond 200 même quand il refuse : <code>ret=PARAM NG</code>)</td>
+</tr>
+<tr>
+<td><code>refresh</code></td>
+<td>non</td>
+<td>requête relue juste après l'écriture : le tableau de bord montre ce que l'appareil a fait, pas ce qu'on a demandé</td>
+</tr>
+</tbody>
+</table>
+<p>Dans <code>path</code> :</p>
+<ul>
+<li><code>{value}</code> : la valeur commandée (déjà validée par le hub : type, enum, bornes), passée par
+<code>map</code>, encodée en <code>%XX</code> (une valeur ne peut jamais ajouter un paramètre).</li>
+<li><code>{&lt;requête&gt;.&lt;chemin&gt;}</code> : la valeur telle que l'appareil l'a donnée dans sa <strong>dernière
+réponse</strong> à cette requête (même syntaxe de chemin que <code>from</code>), encodée. Sert aux appareils
+qui veulent tous les paramètres à chaque écriture.</li>
+<li><code>{a.x|b.y}</code> : la première présente. Le chemin peut contenir <code>{value}</code> (seul placeholder
+imbriqué permis) : <code>{control.dt{value}|control.stemp}</code> lit <code>dt3</code> si la valeur envoyée est <code>3</code>.</li>
+<li><code>{secret}</code> et les <code>{var}</code> : mêmes règles que pour les requêtes.</li>
+</ul>
+<p>Validé à la compilation : point connu, <code>{value}</code> présent, chaque requête citée connue, chemins
+bien formés (un seul niveau dans une réponse <code>kv</code>), <code>refresh</code> connue, <code>map</code> cohérent avec le
+point, <code>decimals</code> sur un numérique.</p>
+<h3 id="les-lectures-ne-changent-rien">Les lectures ne changent rien</h3>
+<p>Une <code>[[request]]</code> est relue toutes les quelques secondes, hors garde : elle ne doit jamais
+pouvoir écrire. D'où, à la compilation :</p>
+<ul>
+<li><strong>pas de query</strong> (<code>?…</code>) dans une lecture, sauf sur un point d'accès documenté comme lecture
+seule et listé dans <code>SAFE_QUERIES</code> (<code>profile.rs</code>), avec ses seuls paramètres, et des valeurs
+inertes (lettres, chiffres, <code>_ . , -</code>, <code>{var}</code>). Un <code>GET /aircon/set_control_info?pow=1</code>,
+<code>/relay/0?turn=on</code> ou <code>/cm?cmnd=Power%20On</code> déguisé en lecture est refusé ;</li>
+<li>aucun en-tête de changement de méthode (<code>X-HTTP-Method-Override</code>…) ;</li>
+<li>le transport <code>meross</code> n'envoie que des messages <code>GET</code>.</li>
+</ul>
+<p>Liste blanche actuelle (de quoi garder les profils fournis valides, rien de plus) :</p>
+<table>
+<thead>
+<tr>
+<th>Point d'accès</th>
+<th>Paramètres</th>
+<th>Pourquoi c'est sûr</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/v1/forecast</code></td>
+<td><code>latitude</code>, <code>longitude</code>, <code>current</code>, <code>daily</code>, <code>timezone</code>, <code>forecast_days</code></td>
+<td>API publique Open-Meteo, lecture seule</td>
+</tr>
+<tr>
+<td><code>/v1/air-quality</code></td>
+<td><code>latitude</code>, <code>longitude</code>, <code>current</code>, <code>timezone</code></td>
+<td>idem</td>
+</tr>
+<tr>
+<td><code>/printer/objects/query</code></td>
+<td><code>print_stats</code>, <code>heater_bed</code>, <code>extruder</code>, <code>display_status</code></td>
+<td>Moonraker : chaque paramètre nomme un objet de l'imprimante à lire</td>
+</tr>
+</tbody>
+</table>
+<p>Ajouter une entrée = modifier le code (revue humaine), en disant pourquoi l'API est en
+lecture seule. Une clé d'API passée en query (<code>?appid={secret}</code>) demande aussi une entrée.</p>
+<h3 id="substitutions-secret-et-var">Substitutions <code>{secret}</code> et <code>{var}</code></h3>
+<ul>
+<li>Un <code>{nom}</code> dans <code>path</code> ou dans une valeur d'en-tête : lettres minuscules, chiffres, <code>_</code>.</li>
+<li><code>{secret}</code> = la valeur du secret nommé par <code>[profile] secret</code>. Règles de sûreté :
+<ul>
+<li>refusé si le profil n'a pas <code>https = true</code> (<strong>un secret ne voyage qu'en HTTPS</strong>) ;</li>
+<li>refusé sans <code>[profile] secret</code> ;</li>
+<li>un profil qui a un secret (envoyé, ou qui signe ses messages comme Meross) et un <code>host</code>
+ne peut pas être pointé vers un autre <code>host</code> que le sien ;</li>
+<li>sans <code>[profile] host</code>, le secret part vers l'hôte de l'instance : permis <strong>seulement</strong>
+pour un profil intégré (appareil du LAN avec sa propre clé, comme Meross). Un profil
+fichier avec un secret et sans <code>host</code> est refusé à la compilation ;</li>
+<li>les erreurs et journaux citent le <strong>modèle</strong> de chemin, jamais la valeur substituée.</li>
+</ul>
+</li>
+<li>Tout autre <code>{nom}</code> est une variable que l'instance doit fournir dans <code>vars</code>, sinon le pilote
+refuse de se construire (<code>check-config</code> échoue).</li>
+<li>Dans <code>path</code>, les valeurs sont encodées en <code>%XX</code> ; dans les en-têtes, elles sont brutes.</li>
+<li>Transport <code>meross</code> : la clé ne voyage pas. Le message est signé
+<code>md5(messageId ‖ clé ‖ horodatage)</code>, envoyé en HTTP local, et la réponse doit être un <code>GETACK</code>.</li>
+</ul>
+<p>Les options <code>name_key</code>/<code>label_key</code> prennent une clé de catalogue non vide, bornée à128
+caractères ASCII alphanumériques, <code>_</code> ou <code>.</code> (au moins un point). Un nom commençant par
+<code>@</code> n'a aucune signification spéciale : la localisation est toujours explicitement choisie.</p>
+<h2 id="exécution">Exécution</h2>
+<ul>
+<li>Cible : <code>host</code> de l'instance, sinon celui du profil, sinon erreur. Port : instance, puis profil, puis 443/80.</li>
+<li>Profil fichier non approuvé : statut <code>waiting</code> avec <code>moli-os profile check &lt;p&gt;</code> puis
+<code>moli-os profile trust &lt;p&gt;</code> ; aucune requête n'est faite (voir « Confiance »).</li>
+<li>Secret requis absent : statut <code>waiting</code> avec la commande <code>moli-os secrets set &lt;instance&gt; &lt;nom&gt;</code>.</li>
+<li>Premier tour : chaque requête une fois. Celles dont dépendent <code>identity</code> et <code>name_from</code>
+doivent réussir (sinon échec du pilote, relancé par le superviseur) ; les autres sont
+retentées dans 15 s. Une <code>identity</code> déclarée mais absente de la réponse est une erreur :
+jamais de repli sur l'adresse, qui couperait l'appareil en deux le jour où l'identité revient.</li>
+<li>Ensuite chaque requête a son propre rythme et son propre compteur d'échecs. Après un échec :
+nouvel essai dans <code>min(every, max(15 s, every/4))</code>. Après <strong>3 échecs
+consécutifs</strong>, les points de cette requête passent à <code>null</code>. L'appareil n'est hors ligne que
+si <strong>toutes</strong> les requêtes échouent.</li>
+<li>Chaque échange : 5 s au plus, réponse limitée à 1 Mio, <code>GET</code> (ou <code>POST</code> JSON pour Meross),
+<code>Accept: application/json, text/plain, */*</code>, <code>Host</code> avec le port sauf port par défaut
+(80 en HTTP, 443 en HTTPS).</li>
+<li>⚠️ En-têtes en <strong>Title-Case</strong> (<code>Host:</code>) : l'adaptateur Daikin BRP069 répond 403 à <code>host:</code>.</li>
+</ul>
+<h3 id="une-adresse-qui-change">Une adresse qui change</h3>
+<p>La box peut donner une autre adresse à un appareil (bail renouvelé après une coupure,
+box redémarrée). Le pilote le suit, sans rien demander à personne :</p>
+<ul>
+<li><strong>Qui est suivi</strong> : une instance dont <code>host</code> est une adresse IPv4 privée (le réseau de la
+maison), d'un profil <strong>intégré</strong> qui déclare <code>identity</code> et pas de <code>host</code> à lui. Une API web
+n'est jamais suivie, ni un profil fichier (il n'atteint que l'hôte qu'une personne lui a
+donné, règle 9).</li>
+<li><strong>Ce qu'il retient</strong> (<code>data/addresses.json</code>, par instance) : l'adresse de la config, celle où
+l'appareil a répondu, sa MAC (celle que la table des voisins du système voit à cette
+adresse ; à défaut celle que l'appareil déclare par <code>mac</code>) et son identité. Ce qui est appris
+ne vaut que tant que la config donne la même adresse : une personne qui la change est
+obéie (ce qui répond à la nouvelle adresse est pris, rien n'est cherché). Le fichier n'est pas
+sauvegardé : il se réapprend.</li>
+<li><strong>Quand il cherche</strong> : quand l'appareil n'est plus là, 3 relevés de suite : personne ne répond
+(refus, injoignable, silence), ou ça répond mais le réseau voit une autre MAC à cette adresse
+(la box l'a donnée à un autre appareil). Au démarrage, dès le premier échec de ce genre. Une
+MAC que la table voit toujours à l'ancienne adresse veut dire « il est là, seul son service se
+tait » : rien n'est cherché. Sinon tout de suite, puis 5 min plus tard, et une pause doublée
+à chaque recherche vaine (appareil débranché), jusqu'à 1 h ; remis à zéro dès qu'il répond.</li>
+<li><strong>En marche</strong> : relue (toutes les heures pour Daikin), l'identité doit rester la même, et
+une fois par minute le réseau doit voir la même MAC à l'adresse. Sinon un autre appareil y
+répond (deux appareils ont échangé leurs adresses après un redémarrage de la box) : rien de
+plus ne lui est envoyé, et l'appareil est cherché.</li>
+<li><strong>Comment</strong> (<code>moli_net::lan</code>) : les adresses où la table des voisins (<code>/proc/net/arp</code>) voit sa
+MAC (4 au plus : elle garde parfois de vieilles entrées), puis un octet envoyé à chaque
+adresse du même /24 (port 9) fait demander au système qui est qui (ARP) et la table se
+remplit (la même méthode que le pilote <code>presence</code>). Le réseau n'est interrogé ainsi qu'une
+fois par minute au plus, pour toute la maison. Seulement des adresses privées du /24 de
+l'ancienne.</li>
+<li><strong>La vérification</strong> : à chaque adresse candidate, la requête d'<code>identity</code> doit rendre la même
+identité ; sinon rien n'est suivi. Ce n'est pas une preuve d'authenticité : une MAC et une
+identité se déclarent aussi facilement qu'une adresse IP sur le réseau de la maison (pour
+Daikin, l'identité est la MAC). Un appareil du réseau qui voudrait se faire passer pour un
+autre le peut déjà à son ancienne adresse (ARP) ; suivre la MAC n'ouvre rien de plus. Pour un
+profil à secret local (Meross), la requête part signée vers la candidate, comme elle partirait
+vers un usurpateur de l'ancienne adresse.</li>
+<li><strong>Un autre appareil à l'adresse</strong> : à une adresse seulement apprise, jamais adopté ; le pilote
+revient à l'adresse de la config, puis cherche. À l'adresse de la config, l'appareil attendu
+est d'abord cherché ailleurs (la box a donné son adresse à un autre). Le nouveau n'est pris
+pour celui de l'instance (une personne l'a remplacé) qu'après une longue recherche vaine (la
+cinquième, environ 1 h 15), ou tout de suite si l'attendu ne peut pas être cherché (MAC
+inconnue) ; entre-temps le pilote dit « another device answers at this address ».</li>
+<li><strong>Limite connue</strong> : un répéteur Wi-Fi qui remplace les MAC de ses appareils par la sienne les
+rend indiscernables ; un autre appareil derrière lui qui reprend l'adresse passe pour le bon
+(« il est là, seul son service se tait »).</li>
+<li><strong>Retrouvé</strong> : une ligne au journal (origine <code>system</code>, « retrouvé à une nouvelle adresse :
+ancienne → nouvelle »), l'adresse retenue pour les démarrages suivants, et le pilote continue
+là-bas sans redémarrer. La config n'est jamais réécrite.</li>
+<li>Avant qu'il ait répondu une fois, l'appareil se reconnaît à l'appareil que l'instance a déjà
+publié (étiquette ou valeurs gardées) : quand <code>mac</code> est aussi <code>identity</code>, cette identité
+donne sa MAC.</li>
+</ul>
+<h3 id="une-commande">Une commande</h3>
+<ol>
+<li>Point sans <code>[[write]]</code> : refus « ce point est en lecture seule ».</li>
+<li>Les requêtes citées par <code>path</code> sont <strong>relues</strong> d'abord (comme pydaikin) : renvoyer une
+valeur vieille de 30 s annulerait un réglage fait entre-temps à la télécommande. Relecture
+impossible : refus, rien n'est envoyé.</li>
+<li><code>path</code> est rempli ; une référence absente de la réponse : refus (jamais d'ordre partiel).</li>
+<li><code>GET</code> sur la même cible que les lectures (mêmes en-têtes <code>Host</code>, <code>Accept</code>). Réponse 2xx
+(et <code>expect</code> présent si déclaré) : <code>Ok</code> ; sinon l'erreur (statut HTTP, ou
+« refusé par l'appareil : … » avec le début de la réponse).</li>
+<li>Tout cela tient dans l'échéance de la commande (5 s, celle du hub) : au-delà, la commande
+est abandonnée et rien de plus ne part vers l'appareil.</li>
+<li><code>refresh</code> est relue après la réponse au hub.</li>
+</ol>
+<p>Les erreurs citent le <strong>modèle</strong> de chemin, jamais le chemin rempli.</p>
+<h2 id="confiance">Confiance</h2>
+<p>Un profil intégré a été relu avec le binaire. Un <strong>fichier</strong> (écrit par un agent, téléchargé)
+ne tourne que si un humain l'a approuvé : son SHA-256 doit figurer dans
+<code>&lt;data_dir&gt;/trusted-profiles.toml</code>.</p>
+<pre><code class="language-toml"># Profile files a human approved (moli-os profile trust &lt;file&gt;).
+[[trusted]]
+path = "/data/profiles/capteur.toml"   # pour les humains : seule l'empreinte compte
+sha256 = "685c945a…"
+</code></pre>
+<ul>
+<li><code>moli-os profile trust &lt;fichier&gt;</code> : valide le profil, <strong>affiche chaque chemin lu et écrit</strong>
+(hôte, secret, requêtes avec leurs en-têtes, points, écritures), puis enregistre l'empreinte.
+Redémarrer ensuite. Il lit <code>moli.toml</code> (<code>--config</code>) pour trouver le dossier de données.</li>
+<li>Toute modification du fichier change l'empreinte : le pilote repasse en <code>waiting</code> jusqu'à
+une nouvelle approbation. Approuver la nouvelle version d'un même chemin retire l'ancienne.</li>
+<li>Le chemin du fichier d'approbations est donné au pilote par <code>moli-os</code> (dossier de données),
+jamais par les options du pilote : le pilote et <code>profile trust</code> lisent forcément la même liste.</li>
+</ul>
+<h2 id="déclarer-une-instance">Déclarer une instance</h2>
+<pre><code class="language-toml">[[driver]]
+id = "clim-salon"            # jamais renommé : préfixe des appareils et des secrets
+kind = "profile"
+[driver.options]
+profile = "daikin-brp069"    # id intégré, ou chemin vers un fichier .toml lisible par moli-os
+host = "192.168.1.x"         # appareil du LAN (absent pour une API web : host du profil)
+# port = 80                  # sinon celui du profil, sinon 443/80
+# vars = { lat = "45.0", lon = "4.0" }
+</code></pre>
+<p>Une instance = un appareil. Un profil hors binaire se donne par son chemin, et ne tourne
+qu'approuvé (<code>moli-os profile trust &lt;chemin&gt;</code>, voir « Confiance »).</p>
+<h2 id="moli-os-profile-list-profile-check-et-profile-trust"><code>moli-os profile list</code>, <code>profile check</code> et <code>profile trust</code></h2>
+<ul>
+<li><code>moli-os profile list</code> : les profils intégrés.</li>
+<li><code>moli-os profile check &lt;id|chemin&gt;</code> : sans configuration, n'importe où. Valide le profil et
+affiche ce qu'il déclare : fichier et SHA-256, hôte, secret, <code>needs vars</code>, chaque requête
+(rythme, format, méthode, chemin, en-têtes), chaque point (clé, sémantique, unité, kind,
+bornes), puis la section <strong>writes</strong> (chaque écriture avec son chemin complet, la requête
+relue après, le texte attendu ; <code>writes: none (read-only)</code> sinon). C'est le passage obligé
+de tout profil écrit par un agent. Il ne vérifie ni l'hôte ni les <code>vars</code> d'une instance :
+c'est le rôle de <code>moli-os check-config</code>.</li>
+<li><code>moli-os profile trust &lt;chemin&gt;</code> : la même chose, puis l'empreinte dans
+<code>&lt;data_dir&gt;/trusted-profiles.toml</code>. Refusé pour un profil intégré (rien à approuver).</li>
+</ul>
+<h2 id="le-catalogue-dintégrations">Le catalogue d'intégrations</h2>
+<p>Chaque intégration, pilote natif ou profil, est un <strong>paquet</strong> <code>integrations/&lt;id&gt;/</code> (forme
+décidée dans <a href="../../../decisions/historique-adr.html#le-paquet-dint%C3%A9gration">ARCHITECTURE.md</a>) :</p>
+<table>
+<thead>
+<tr>
+<th>Fichier</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>integration.toml</code></td>
+<td>le manifeste (ci-dessous)</td>
+</tr>
+<tr>
+<td><code>profile.toml</code></td>
+<td>le profil, si <code>driver = "profile"</code> ; absent pour un pilote natif</td>
+</tr>
+<tr>
+<td><code>fixtures/</code></td>
+<td>réponses réelles capturées (anonymisées), citées par le manifeste</td>
+</tr>
+<tr>
+<td><code>README.md</code></td>
+<td>3 à 10 lignes : ce qui a été réutilisé, ce qui est deviné, ce qui reste</td>
+</tr>
+<tr>
+<td><code>onboarding.md</code></td>
+<td>questions à poser, appuis physiques, où trouver les identifiants, comment tester</td>
+</tr>
+</tbody>
+</table>
+<p>18 paquets : 11 pilotes natifs (<code>z2m</code>, <code>hue</code>, <code>tuya</code>, <code>reolink</code>, <code>sonos</code>, <code>philips</code>,
+<code>frigate</code>, <code>bambu</code>, <code>tapo</code>, <code>igd</code>, <code>helpers</code>) et les 7 profils ci-dessous.</p>
+<h3 id="integrationtoml"><code>integration.toml</code></h3>
+<pre><code class="language-toml">[integration]
+id = "daikin-brp069"          # = nom du dossier : minuscules, chiffres, -
+name = "Daikin (adaptateur Wi-Fi BRP069)"
+brands = ["Daikin"]
+models = ["BRP069"]
+transport = "http"            # http | https | mqtt | upnp | tcp | native
+driver = "profile"            # profile | un kind natif (z2m, hue…)
+# crate = "moli-hue"          # pilote natif : obligatoire, moli-&lt;kind&gt;
+
+[discovery]                   # ce que le code fait réellement
+mdns = []                     # services, ex. "_hue._tcp"
+ssdp = []                     # cibles de recherche, ex. "upnp:rootdevice"
+ports = [80]                  # ports parlés sur le LAN (vide : API web)
+
+[needs]
+secrets = []                  # noms qu'un humain range dans le coffre de l'instance
+vars = []                     # profil : ses {placeholders} (`vars` de l'instance)
+options = ["host"]            # clés de [driver.options] sans valeur par défaut
+
+[origin]
+reused = "aucun code ni donnée repris : protocole documenté par pydaikin (…)"
+author = "agent"              # agent | human
+
+[[fixture]]
+file = "fixtures/control_info.kv"
+request = "control"           # profil : la requête dont c'est la réponse (rejouée)
+</code></pre>
+<ul>
+<li><code>native</code> : rien sur le réseau, Moli tient les valeurs lui-même (<code>helpers</code>).</li>
+<li><code>reused</code> reste vide quand rien n'est noté dans le code ni la doc ; le README le dit.</li>
+<li>Les secrets qu'un pilote écrit lui-même (empreintes <code>cert</code>, clés d'appairage Hue) ne sont
+pas dans <code>needs.secrets</code> (rien à fournir) ; un commentaire du manifeste les cite.</li>
+<li>Ajouts au format décrit dans l'architecture : <code>options</code> (ce que l'onboarding doit
+demander) et <code>[[fixture]]</code> (le check doit savoir quelle requête une réponse rejoue).</li>
+</ul>
+<h3 id="moli-os-catalogue-check-dossier"><code>moli-os catalogue check [dossier]</code></h3>
+<p>Dossier par défaut : <code>integrations</code>. Sans configuration ni réseau ; rien n'est construit.
+Pour chaque paquet (un sous-dossier) :</p>
+<ul>
+<li>manifeste lu strictement (clé inconnue refusée), <code>id</code> = nom du dossier, <code>transport</code> et
+<code>author</code> connus, <code>README.md</code> et <code>onboarding.md</code> présents ;</li>
+<li><code>driver</code> : <code>profile</code> ou un <code>kind</code> de <code>KINDS</code> (la liste de ce que construit <code>build_driver</code>,
+<code>crates/moli-os/src/main.rs</code>) ; un pilote natif nomme <code>crate = "moli-&lt;kind&gt;"</code>, n'a pas de
+<code>profile.toml</code>, et n'a qu'un paquet ;</li>
+<li>profil : compilé comme par <code>profile check</code>, en profil intégré si le binaire embarque
+exactement ce texte, sinon en fichier (colonne « needs profile trust ») ; son <code>id</code>, son
+transport (<code>https</code>), <code>needs.secrets</code> (<code>[profile] secret</code>), <code>needs.vars</code> (ses
+placeholders) et <code>host</code> dans <code>needs.options</code> (s'il n'a pas d'hôte) doivent lui correspondre ;</li>
+<li>fixtures : chaque fichier cité existe dans le paquet (pas de <code>..</code>) ; un fichier de
+<code>fixtures/</code> non cité est signalé. Pour un profil, chaque fixture avec <code>request</code> est lue au
+format de la requête et <strong>rejouée</strong> sur ses points ; <code>identity</code> et <code>name_from</code> doivent s'y
+trouver (erreur sinon). Un point jamais lu avec une valeur, ou un profil sans fixture :
+avertissement.</li>
+</ul>
+<p>Il imprime un tableau, puis les avertissements et les erreurs ; code 1 s'il y a une erreur.
+<code>scripts/check.sh</code> le lance après les tests. Les fixtures des pilotes natifs sont rejouées
+par les tests de leur crate (<code>include_bytes!</code> vers le paquet).</p>
+<p>État au 4 octobre 2026 : 18 paquets, aucune erreur, 6 avertissements (4 profils web sans
+fixture : <code>open-meteo</code>, <code>open-meteo-air</code>, <code>tempo</code>, <code>iopool</code> ; Daikin : consigne, humidité et
+code erreur jamais lus avec une valeur ; Meross : canaux 3 à 6 jamais vus).</p>
+<h3 id="profils-intégrés-builtin">Profils intégrés (<code>BUILTIN</code>)</h3>
+<p><code>BUILTIN</code> (<code>profile.rs</code>) liste les ids à la main ; une macro inclut
+<code>integrations/&lt;id&gt;/profile.toml</code> (l'id nomme le fichier, ils ne peuvent pas diverger).
+Plutôt qu'un <code>build.rs</code> : un profil embarqué est de confiance sans <code>profile trust</code>, l'ajouter
+doit donc être une ligne relue, pas un fichier déposé dans un dossier ; et pas de code
+généré. Le test <code>builtin_is_every_profile_of_the_catalogue</code> vérifie la liste contre le
+dossier dans les deux sens.</p>
+<p><code>/api/system</code> donne pour chaque pilote son paquet (<code>integration</code>, voir
+<a href="../../../reference/api.html">api.md</a> § 2.3).</p>
+<h3 id="les-profils-du-catalogue">Les profils du catalogue</h3>
+<table>
+<thead>
+<tr>
+<th>Profil</th>
+<th>Appareil</th>
+<th>Accès</th>
+<th>Requêtes</th>
+<th>Secret</th>
+<th>Vérifié en vrai</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>daikin-brp069</code></td>
+<td>climatiseur Daikin, adaptateur Wi-Fi BRP069</td>
+<td>HTTP local, sans auth, <code>kv</code></td>
+<td><code>basic</code> 1 h, <code>sensor</code> 60 s, <code>control</code> 30 s</td>
+<td>aucun</td>
+<td>oui, en lecture (écritures d'après le protocole documenté par pydaikin)</td>
+</tr>
+<tr>
+<td><code>meross-em06</code></td>
+<td>compteur d'énergie Meross EM06/EM06P, 6 circuits</td>
+<td>HTTP local signé (<code>meross</code>)</td>
+<td><code>all</code> 1 h, <code>e</code> 15 s</td>
+<td><code>key</code></td>
+<td>oui (EM06P)</td>
+</tr>
+<tr>
+<td><code>moonraker</code></td>
+<td>imprimante 3D Klipper + Moonraker</td>
+<td>HTTP local, sans auth</td>
+<td><code>info</code> 1 h, <code>q</code> 15 s</td>
+<td>aucun</td>
+<td>oui (Snapmaker U1) ; remplacé depuis par le pilote natif <code>moonraker</code> (paquet <code>klipper</code>)</td>
+</tr>
+<tr>
+<td><code>open-meteo</code></td>
+<td>météo du moment et du jour</td>
+<td>HTTPS <code>api.open-meteo.com</code>, vars <code>lat</code>, <code>lon</code></td>
+<td><code>w</code> 15 min</td>
+<td>aucun</td>
+<td>oui (sans fixture)</td>
+</tr>
+<tr>
+<td><code>open-meteo-air</code></td>
+<td>qualité de l'air et UV (modèles CAMS)</td>
+<td>HTTPS <code>air-quality-api.open-meteo.com</code>, vars <code>lat</code>, <code>lon</code></td>
+<td><code>a</code> 30 min</td>
+<td>aucun</td>
+<td>oui (sans fixture)</td>
+</tr>
+<tr>
+<td><code>tempo</code></td>
+<td>couleur EDF Tempo du jour et du lendemain</td>
+<td>HTTPS <code>www.api-couleur-tempo.fr</code></td>
+<td><code>today</code> 1 h, <code>tomorrow</code> 30 min</td>
+<td>aucun</td>
+<td>oui (sans fixture)</td>
+</tr>
+<tr>
+<td><code>iopool</code></td>
+<td>sonde de piscine iopool EcO</td>
+<td>HTTPS cloud <code>api.iopool.com</code>, en-tête <code>x-api-key</code></td>
+<td><code>pools</code> 15 min</td>
+<td><code>api_key</code></td>
+<td>oui (sans fixture)</td>
+</tr>
+</tbody>
+</table>
+<p>Seul <code>daikin-brp069</code> écrit (4 points) ; les autres sont en lecture seule.</p>
+<h4 id="daikin-brp069"><code>daikin-brp069</code></h4>
+<ul>
+<li>Identité et MAC : <code>basic.mac</code> (l'unité est retrouvée si la box lui donne une autre
+adresse) ; nom : <code>basic.name</code> (nom donné dans l'appli Daikin).</li>
+<li>Points : <code>on</code>, <code>mode</code> (<code>auto</code>, <code>déshumidification</code>, <code>froid</code>, <code>chaud</code>, <code>ventilation</code>),
+<code>target_temperature</code> (°C, sémantique <code>config</code>, commandes de 16 à 30 °C par pas de 0,5),
+<code>temperature</code>, <code>outdoor_temperature</code>, <code>humidity</code> (<code>-</code> = pas de mesure),
+<code>fan</code> (<code>auto</code>, <code>silence</code>, <code>1</code> à <code>5</code>), <code>error</code>.</li>
+<li>Écritures (<code>on</code>, <code>mode</code>, <code>target_temperature</code>, <code>fan</code>) : <code>GET /aircon/set_control_info</code> avec
+<strong>tous</strong> les paramètres (<code>pow</code>, <code>mode</code>, <code>stemp</code>, <code>shum</code>, <code>f_rate</code>, <code>f_dir</code>), repris de
+<code>control</code> relue juste avant ; un seul change. Correspondances : <code>on</code> <code>1</code>/<code>0</code> ; <code>mode</code>
+<code>auto</code> <code>0</code>, <code>déshumidification</code> <code>2</code>, <code>froid</code> <code>3</code>, <code>chaud</code> <code>4</code>, <code>ventilation</code> <code>6</code> ; <code>fan</code>
+<code>auto</code> <code>A</code>, <code>silence</code> <code>B</code>, <code>1</code> à <code>5</code> → <code>3</code> à <code>7</code> ; consigne envoyée avec une décimale (<code>22.0</code>).</li>
+<li>Changer de mode reprend la consigne, l'humidité et la ventilation que l'unité garde pour ce
+mode (<code>dt&lt;mode&gt;</code>, <code>dh&lt;mode&gt;</code>, <code>dfr&lt;mode&gt;</code>, comme pydaikin) ; un mode qui n'en a pas
+(ventilation : pas de <code>dt6</code>) garde les valeurs actuelles. Changer de mode n'allume pas
+l'unité (<code>pow</code> repris tel quel).</li>
+<li>L'adaptateur répond 200 même quand il refuse : écriture faite seulement si la réponse
+contient <code>ret=OK</code>. <code>control</code> est relue après chaque écriture.</li>
+<li>Champs vérifiés sur une réponse capturée sur un vrai BRP069 ; écritures pas encore
+essayées sur une vraie unité. Si <code>f_dir</code> manque (unités à <code>f_dir_ud</code>/<code>f_dir_lr</code>), l'écriture est refusée
+avec « control.f_dir absent… », sans rien envoyer.</li>
+</ul>
+<h4 id="meross-em06"><code>meross-em06</code></h4>
+<ul>
+<li>Identité : <code>uuid</code> matériel ; nom : type matériel. Requêtes <code>POST /config</code>,
+<code>Appliance.System.All</code> et <code>Appliance.Control.ElectricityX</code> (canaux 1 à 6).</li>
+<li>Points par canal <code>N</code> : <code>power_N</code> (W), <code>current_N</code> (A), <code>voltage_N</code> (V), <code>power_factor_N</code>,
+<code>energy_today_N</code> (Wh), <code>energy_month_N</code> (Wh). Sur le fil : mA, mV, mW, Wh. Canal choisi par
+<code>[channel=N]</code>. Un canal absent reste absent (jamais 0).</li>
+<li>Clé de l'appareil (celle du compte Meross qui l'a installé) :
+<code>moli-os secrets set &lt;instance&gt; key</code>. Les points <code>power_N</code> et <code>energy_month_N</code> alimentent
+la section <code>[energy]</code>.</li>
+</ul>
+<h4 id="moonraker"><code>moonraker</code></h4>
+<ul>
+<li>Identité et nom : <code>hostname</code> de la machine (un nom d'hôte : stable en pratique, mais à garder fixe).</li>
+<li>Points : <code>state</code> (<code>standby</code>, <code>printing</code>, <code>paused</code>, <code>complete</code>, <code>cancelled</code>, <code>error</code>),
+<code>progress</code> (%), <code>file</code>, <code>print_duration</code> (min), <code>nozzle_temperature</code>, <code>nozzle_target</code>,
+<code>bed_temperature</code>, <code>bed_target</code>. Le profil n'a pas de port par défaut : préciser <code>port</code>
+(Moonraker écoute souvent sur 7125).</li>
+</ul>
+<h4 id="open-meteo"><code>open-meteo</code></h4>
+<ul>
+<li>Points : <code>temperature</code>, <code>feels_like</code>, <code>humidity</code>, <code>precipitation</code>, <code>cloud_cover</code>,
+<code>wind_speed</code>, <code>wind_gusts</code>, <code>weather_code</code> (WMO), <code>daylight</code>, <code>today_max</code>, <code>today_min</code>,
+<code>today_rain</code>, <code>today_rain_chance</code>, <code>sunrise</code>, <code>sunset</code> (texte). Remplace le <code>sun</code> de HA.</li>
+<li>Pas d'<code>identity</code> : l'appareil est <code>&lt;instance&gt;:&lt;hôte de l'API&gt;:443</code> (<code>host:port</code>).</li>
+</ul>
+<h4 id="open-meteo-air"><code>open-meteo-air</code></h4>
+<ul>
+<li>Points : <code>aqi</code> (indice européen), <code>pm2_5</code>, <code>pm10</code>, <code>no2</code>, <code>ozone</code> (µg/m³), <code>uv_index</code>.</li>
+</ul>
+<h4 id="tempo"><code>tempo</code></h4>
+<ul>
+<li>Points : <code>today</code>, <code>tomorrow</code>, enum <code>inconnu</code>, <code>bleu</code>, <code>blanc</code>, <code>rouge</code>
+(<code>0</code> = pas encore connu : la couleur du lendemain sort vers 11 h).</li>
+</ul>
+<h4 id="iopool"><code>iopool</code></h4>
+<ul>
+<li>Identité : <code>pools.0.id</code> ; nom : <code>pools.0.title</code>. Seul le <strong>premier</strong> bassin du compte est lu.</li>
+<li>Points : <code>temperature</code> (°C), <code>ph</code>, <code>orp</code> (mV), <code>measured_at</code> (texte), <code>action_required</code>,
+<code>filtration</code> (h conseillées), <code>mode</code>.</li>
+<li>Clé personnelle (appli iopool → Réglages → clé API) : <code>moli-os secrets set &lt;instance&gt; api_key</code>.</li>
+</ul>
+<h2 id="comment-écrire-un-nouveau-profil">Comment écrire un nouveau profil</h2>
+<ol>
+<li>Capturer les vraies réponses de l'appareil (<code>curl</code>) et repérer une valeur d'identité
+stable (MAC, numéro de série). Un appareil du LAN <strong>doit</strong> avoir une <code>identity</code> : sans elle,
+un changement d'IP crée un nouvel appareil. Jamais un nom.</li>
+<li>Écrire le fichier. Exemple minimal pour un capteur JSON local <strong>fictif</strong> qui répondrait
+<code>{"mac": "…", "temp": 21.5, "relay": "on"}</code> sur <code>/api/status</code> :</li>
+</ol>
+<pre><code class="language-toml">[profile]
+id = "exemple-capteur"
+name = "Capteur d'exemple"
+manufacturer = "Exemple"
+identity = "status.mac"
+
+[[request]]
+id = "status"
+path = "/api/status"
+format = "json"
+every = "30s"
+
+[[point]]
+key = "temperature"
+label = "Température"
+from = "status.temp"
+kind = "numeric"
+unit = "°C"
+round = 1
+
+[[point]]
+key = "relay"
+label = "Relais"
+from = "status.relay"
+kind = "binary"
+</code></pre>
+<ol start="3">
+<li>Valider : <code>moli-os profile check ./exemple-capteur.toml</code>, corriger jusqu'au <code>✓</code>.
+Pour écrire, déclarer un <code>[[write]]</code> (jamais une query dans une lecture).</li>
+<li>Faire approuver par un humain : <code>moli-os profile trust ./exemple-capteur.toml</code> (il relit
+chaque chemin affiché).</li>
+<li>Déclarer l'instance avec <code>profile = "&lt;chemin du fichier&gt;"</code> et <code>host</code>, lancer
+<code>moli-os check-config</code>, redémarrer, vérifier les valeurs dans le tableau de bord ou par l'API.</li>
+<li>Pour en faire un profil intégré : créer le paquet <code>integrations/&lt;id&gt;/</code> (<code>profile.toml</code>,
+<code>integration.toml</code>, <code>README.md</code>, <code>onboarding.md</code>, les réponses réelles dans <code>fixtures/</code>
+citées avec leur <code>request</code>), ajouter l'id à <code>BUILTIN</code> (<code>crates/moli-profile/src/profile.rs</code>),
+puis <code>moli-os catalogue check</code> jusqu'à zéro erreur. <code>builtin_profiles_are_valid</code> vérifie
+qu'il compile et que seuls les points prévus sont écrivables (liste à mettre à jour s'il
+écrit) ; un test de décodage sur la fixture (comme <code>daikin_answers_decode</code>) reste utile
+pour les valeurs exactes.</li>
+</ol>
+<p>Règles à retenir : rythme minimal 5 s, pas de secret en clair dans le fichier (<code>[profile] secret</code> + coffre), <code>{secret}</code> seulement en HTTPS, <code>host</code> obligatoire dans un fichier qui a
+un secret, pas de query dans une lecture hors liste blanche, enum fermées (un code inconnu
+lit <code>null</code>).</p>
+<h2 id="tests">Tests</h2>
+<p><code>crates/moli-profile/src/profile.rs</code> : tous les profils intégrés compilent et seuls les 4
+points Daikin déclarés sont écrivables ; <code>BUILTIN</code> = les <code>profile.toml</code> du catalogue, dans les
+deux sens ; décodage sur des réponses réelles (fixtures des paquets Daikin, Moonraker, Meross
+EM06, y compris canaux réordonnés) ; profils cassés expliqués (rythme,
+référence, kind, clé en double, champ inconnu, arrondi, échelle, bornes, chemin d'URI, unité,
+libellé, segment vide) ; sélecteurs mal formés ; substitutions ; Meross sans secret ;
+écritures refusées à la compilation (sans <code>{value}</code>, point inconnu, requête inconnue, chemin
+trop profond en <code>kv</code>, <code>refresh</code> inconnue, imbrication autre que <code>{value}</code>, <code>{secret}</code> en
+HTTP, <code>map</code> incomplète ou étrangère, <code>decimals</code> hors numérique, doublon) ; découpage des
+modèles d'écriture et encodage d'une valeur texte ; lectures qui cacheraient une écriture
+(query hors liste, paramètre non listé, <code>;</code>, en-tête de changement de méthode) ; profil
+fichier avec secret sans <code>host</code>. <code>src/lib.rs</code> : signature Meross (la clé ne voyage jamais,
+identifiants jamais répétés), en-têtes <code>Host</code>, chemins d'écriture Daikin rendus depuis une
+réponse fixée (dont changement de mode et repli), refus sans réponse, profil fichier non
+approuvé qui reste en <code>waiting</code> sans rien publier, paquet annoncé (<code>integration</code>) : l'id
+d'un profil intégré, <code>profile</code> pour un fichier. <code>src/trust.rs</code> : approbation liée au texte
+exact (modification = nouvelle approbation, l'ancienne retirée), fichier illisible.
+<code>crates/moli-os/src/catalogue.rs</code> : le check nomme chaque erreur (pilote inconnu, <code>crate</code>
+faux, id ≠ dossier, manifeste absent, pilote natif en double, transport ou <code>vars</code> qui ne
+collent pas au profil, fixture absente, hors du paquet ou d'une requête inconnue, fichier non
+cité) et compte les points rejoués. <code>src/main.rs</code> : chaque <code>kind</code> de <code>KINDS</code> est construit
+par <code>build_driver</code>, un autre est inconnu ; le vrai catalogue passe sans erreur et décrit
+chaque pilote natif et chaque profil intégré.
+Aucun test ne touche le réseau.</p>
+<h3 id="profil-smlight-public">Profil SMLIGHT public</h3>
+<p>Le paquet <a href="../../../../../integrations/smlight/README.md">smlight</a> utilise ces options pour deux
+GET publics fixes et sept liaisons Diagnostic. Radio à Zigbee2MQTT, aucun secret/ordre,
+aucune adresse devinée. Les champs absents et le cache froid restent inconnus sans
+perdre leurs définitions fixes ; qualification réelle après H1.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="profils.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

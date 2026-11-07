@@ -1,0 +1,129 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/stockage.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="stockage.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/stockage.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>3a84457b8a01007297aa1d9ca650e275c47cf74cb2336b752ce1081d6e67b34d</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Plusieurs stockages qui reçoivent les mêmes messages. L&#x27;état courant (`maison.db`) se refait à</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! l&#x27;identique depuis `val/`. L&#x27;historique (`moli.db`, D13) non : chaque opération y prend un rang</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! `seq` dans la transaction de son lot, et l&#x27;archive exige, pour une plage déjà reçue, exactement</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! les mêmes octets (sinon 409). Deux bases qui dérivent chacune leurs opérations du même flux ne</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! numérotent pas pareil : leurs lots tombent à d&#x27;autres instants, leurs heures se closent à leur</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! horloge, et un import fait sur l&#x27;une n&#x27;existe pas sur l&#x27;autre.</span>
+<span id="L7" class="line"><a href="#L7">7</a> //!</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! Le banc dérive les deux bases d&#x27;une même heure de la maison, puis essaie la reprise de l&#x27;export</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! par le secours après une bascule. Il joue aussi l&#x27;autre façon : le secours applique les opérations</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! de l&#x27;actif, avec leur rang.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use crate::copie::{rapports, temps_actif};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use crate::flux::{Actif, Sortie};</span>
+<span id="L14" class="line"><a href="#L14">14</a> use crate::maison::generer;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use crate::outils::{Alea, resultat};</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> /// Une opération de `moli.db` : ce qui part, tel quel, vers l&#x27;archive (D13, `export_journal`).</span>
+<span id="L18" class="line"><a href="#L18">18</a> #[derive(Clone, Copy, PartialEq, Eq, Debug)]</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub enum Op {</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Releve { point: u32, valeur: i64, instant: u64 },</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Heure { compteur: u32, heure: u64 },</span>
+<span id="L22" class="line"><a href="#L22">22</a>     Import { point: u32, instant: u64 },</span>
+<span id="L23" class="line"><a href="#L23">23</a> }</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> /// Le module base de données : lots de 2 s selon son horloge (`phase_ms`), un relevé par valeur</span>
+<span id="L26" class="line"><a href="#L26">26</a> /// reçue, les heures d&#x27;énergie closes à l&#x27;heure ronde de son horloge (`decalage_ms`), des imports.</span>
+<span id="L27" class="line"><a href="#L27">27</a> pub fn deriver(arrivees: &amp;[(u64, Sortie)], phase_ms: u64, decalage_ms: u64, imports: &amp;[(u64, Vec&lt;Op&gt;)]) -&gt; Vec&lt;Op&gt; {</span>
+<span id="L28" class="line"><a href="#L28">28</a>     let mut ops = Vec::new();</span>
+<span id="L29" class="line"><a href="#L29">29</a>     let mut k = 0;</span>
+<span id="L30" class="line"><a href="#L30">30</a>     let fin = arrivees.last().map_or(0, |x| x.0);</span>
+<span id="L31" class="line"><a href="#L31">31</a>     let mut lot = phase_ms;</span>
+<span id="L32" class="line"><a href="#L32">32</a>     let mut derniere_heure = (arrivees.first().map_or(0, |x| x.0) + decalage_ms) / 3_600_000;</span>
+<span id="L33" class="line"><a href="#L33">33</a>     while lot &lt;= fin + 2_000 {</span>
+<span id="L34" class="line"><a href="#L34">34</a>         let fin_lot = lot + 2_000;</span>
+<span id="L35" class="line"><a href="#L35">35</a>         while k &lt; arrivees.len() &amp;&amp; arrivees[k].0 &lt; fin_lot {</span>
+<span id="L36" class="line"><a href="#L36">36</a>             let so = arrivees[k].1;</span>
+<span id="L37" class="line"><a href="#L37">37</a>             if !so.vu &amp;&amp; !so.wf {</span>
+<span id="L38" class="line"><a href="#L38">38</a>                 ops.push(Op::Releve { point: so.i, valeur: so.v, instant: so.c_ms });</span>
+<span id="L39" class="line"><a href="#L39">39</a>             }</span>
+<span id="L40" class="line"><a href="#L40">40</a>             k += 1;</span>
+<span id="L41" class="line"><a href="#L41">41</a>         }</span>
+<span id="L42" class="line"><a href="#L42">42</a>         for (quand, lot_import) in imports {</span>
+<span id="L43" class="line"><a href="#L43">43</a>             if *quand &gt;= lot &amp;&amp; *quand &lt; fin_lot {</span>
+<span id="L44" class="line"><a href="#L44">44</a>                 ops.extend_from_slice(lot_import);</span>
+<span id="L45" class="line"><a href="#L45">45</a>             }</span>
+<span id="L46" class="line"><a href="#L46">46</a>         }</span>
+<span id="L47" class="line"><a href="#L47">47</a>         let heure = (fin_lot + decalage_ms) / 3_600_000;</span>
+<span id="L48" class="line"><a href="#L48">48</a>         if heure &gt; derniere_heure {</span>
+<span id="L49" class="line"><a href="#L49">49</a>             for compteur in 0..10 {</span>
+<span id="L50" class="line"><a href="#L50">50</a>                 ops.push(Op::Heure { compteur, heure: derniere_heure });</span>
+<span id="L51" class="line"><a href="#L51">51</a>             }</span>
+<span id="L52" class="line"><a href="#L52">52</a>             derniere_heure = heure;</span>
+<span id="L53" class="line"><a href="#L53">53</a>         }</span>
+<span id="L54" class="line"><a href="#L54">54</a>         lot = fin_lot;</span>
+<span id="L55" class="line"><a href="#L55">55</a>     }</span>
+<span id="L56" class="line"><a href="#L56">56</a>     ops</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> pub struct Bilan {</span>
+<span id="L60" class="line"><a href="#L60">60</a>     pub ops_actif: usize,</span>
+<span id="L61" class="line"><a href="#L61">61</a>     pub ops_secours: usize,</span>
+<span id="L62" class="line"><a href="#L62">62</a>     pub premier_ecart: Option&lt;usize&gt;,</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub rangs_differents: usize,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub reprise_possible: bool,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub expedition_identique: bool,</span>
+<span id="L66" class="line"><a href="#L66">66</a> }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> pub fn jouer(heures: u64) -&gt; Bilan {</span>
+<span id="L69" class="line"><a href="#L69">69</a>     let m = generer(1);</span>
+<span id="L70" class="line"><a href="#L70">70</a>     let mut actif = Actif::new(&amp;m);</span>
+<span id="L71" class="line"><a href="#L71">71</a>     let rs = rapports(&amp;m, heures * 3_600, 7);</span>
+<span id="L72" class="line"><a href="#L72">72</a>     let mut a = Alea::new(5);</span>
+<span id="L73" class="line"><a href="#L73">73</a>     let debut = crate::copie::DEBUT_MS;</span>
+<span id="L74" class="line"><a href="#L74">74</a>     let mut chez_actif = Vec::new();</span>
+<span id="L75" class="line"><a href="#L75">75</a>     let mut chez_secours = Vec::new();</span>
+<span id="L76" class="line"><a href="#L76">76</a>     for r in &amp;rs {</span>
+<span id="L77" class="line"><a href="#L77">77</a>         let so = actif.rapport(r.n, r.valeur, temps_actif(r.t_ms));</span>
+<span id="L78" class="line"><a href="#L78">78</a>         chez_actif.push((debut + r.t_ms, so));</span>
+<span id="L79" class="line"><a href="#L79">79</a>         chez_secours.push((debut + r.t_ms + 2 + a.sous(4) as u64, so));</span>
+<span id="L80" class="line"><a href="#L80">80</a>     }</span>
+<span id="L81" class="line"><a href="#L81">81</a>     // Un import fait à la main sur l&#x27;actif, à la 30e minute (D13 : imports, corrections).</span>
+<span id="L82" class="line"><a href="#L82">82</a>     let import: Vec&lt;Op&gt; = (0..50).map(|k| Op::Import { point: k, instant: debut - 86_400_000 + u64::from(k) * 60_000 }).collect();</span>
+<span id="L83" class="line"><a href="#L83">83</a>     let ops_actif = deriver(&amp;chez_actif, debut % 2_000, 0, &amp;[(debut + 1_800_000, import)]);</span>
+<span id="L84" class="line"><a href="#L84">84</a>     let ops_secours = deriver(&amp;chez_secours, (debut + 700) % 2_000, 23, &amp;[]);</span>
+<span id="L85" class="line"><a href="#L85">85</a>     let commun = ops_actif.len().min(ops_secours.len());</span>
+<span id="L86" class="line"><a href="#L86">86</a>     let premier_ecart = (0..commun).find(|&amp;k| ops_actif[k] != ops_secours[k]);</span>
+<span id="L87" class="line"><a href="#L87">87</a>     let rangs_differents = (0..commun).filter(|&amp;k| ops_actif[k] != ops_secours[k]).count() + ops_actif.len().abs_diff(ops_secours.len());</span>
+<span id="L88" class="line"><a href="#L88">88</a>     // Après une bascule à la 40e minute, l&#x27;archive a reçu les rangs 1..=K de l&#x27;actif. Le secours</span>
+<span id="L89" class="line"><a href="#L89">89</a>     // reprend l&#x27;export à K + 1 : il faut que ses K premières opérations soient celles de l&#x27;actif.</span>
+<span id="L90" class="line"><a href="#L90">90</a>     let k = ops_actif.len() * 2 / 3;</span>
+<span id="L91" class="line"><a href="#L91">91</a>     let reprise_possible = ops_secours.len() &gt; k &amp;&amp; ops_actif[..=k] == ops_secours[..=k];</span>
+<span id="L92" class="line"><a href="#L92">92</a>     // L&#x27;autre façon : le secours applique les opérations de l&#x27;actif, rang par rang.</span>
+<span id="L93" class="line"><a href="#L93">93</a>     let expediees: Vec&lt;Op&gt; = ops_actif.clone();</span>
+<span id="L94" class="line"><a href="#L94">94</a>     Bilan { ops_actif: ops_actif.len(), ops_secours: ops_secours.len(), premier_ecart, rangs_differents, reprise_possible, expedition_identique: expediees == ops_actif }</span>
+<span id="L95" class="line"><a href="#L95">95</a> }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> pub fn banc(echelle: u32) {</span>
+<span id="L98" class="line"><a href="#L98">98</a>     let sec = &quot;stockage&quot;;</span>
+<span id="L99" class="line"><a href="#L99">99</a>     let b = jouer(1);</span>
+<span id="L100" class="line"><a href="#L100">100</a>     let r = |cle: &amp;str, v: f64, u: &amp;str| resultat(sec, echelle, cle, v, u);</span>
+<span id="L101" class="line"><a href="#L101">101</a>     r(&quot;ops_actif&quot;, b.ops_actif as f64, &quot;opérations&quot;);</span>
+<span id="L102" class="line"><a href="#L102">102</a>     r(&quot;ops_secours_derivees&quot;, b.ops_secours as f64, &quot;opérations&quot;);</span>
+<span id="L103" class="line"><a href="#L103">103</a>     r(&quot;premier_rang_different&quot;, b.premier_ecart.map_or(-1.0, |x| x as f64 + 1.0), &quot;rang&quot;);</span>
+<span id="L104" class="line"><a href="#L104">104</a>     r(&quot;rangs_differents&quot;, b.rangs_differents as f64, &quot;rangs&quot;);</span>
+<span id="L105" class="line"><a href="#L105">105</a>     r(&quot;reprise_export_si_derivee&quot;, f64::from(u8::from(b.reprise_possible)), &quot;booléen&quot;);</span>
+<span id="L106" class="line"><a href="#L106">106</a>     r(&quot;reprise_export_si_expediee&quot;, f64::from(u8::from(b.expedition_identique)), &quot;booléen&quot;);</span>
+<span id="L107" class="line"><a href="#L107">107</a> }</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a> #[cfg(test)]</span>
+<span id="L110" class="line"><a href="#L110">110</a> mod tests {</span>
+<span id="L111" class="line"><a href="#L111">111</a>     use super::*;</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a>     #[test]</span>
+<span id="L114" class="line"><a href="#L114">114</a>     fn une_base_derivee_ne_peut_pas_reprendre_l_export_une_base_expediee_si() {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let b = jouer(1);</span>
+<span id="L116" class="line"><a href="#L116">116</a>         assert!(b.premier_ecart.is_some(), &quot;les deux bases devraient numéroter différemment&quot;);</span>
+<span id="L117" class="line"><a href="#L117">117</a>         assert!(!b.reprise_possible);</span>
+<span id="L118" class="line"><a href="#L118">118</a>         assert!(b.expedition_identique);</span>
+<span id="L119" class="line"><a href="#L119">119</a>     }</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a>     #[test]</span>
+<span id="L122" class="line"><a href="#L122">122</a>     fn sans_import_ni_ecart_d_horloge_les_releves_seuls_se_suivent() {</span>
+<span id="L123" class="line"><a href="#L123">123</a>         // Le même flux, sans import, mêmes lots, même horloge : les rangs coïncident.</span>
+<span id="L124" class="line"><a href="#L124">124</a>         let m = generer(1);</span>
+<span id="L125" class="line"><a href="#L125">125</a>         let mut actif = Actif::new(&amp;m);</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let arr: Vec&lt;(u64, Sortie)&gt; = rapports(&amp;m, 600, 7).iter().map(|r| (r.t_ms, actif.rapport(r.n, r.valeur, temps_actif(r.t_ms)))).collect();</span>
+<span id="L127" class="line"><a href="#L127">127</a>         assert_eq!(deriver(&amp;arr, 0, 0, &amp;[]), deriver(&amp;arr, 0, 0, &amp;[]));</span>
+<span id="L128" class="line"><a href="#L128">128</a>     }</span>
+<span id="L129" class="line"><a href="#L129">129</a> }</span></pre></body></html>

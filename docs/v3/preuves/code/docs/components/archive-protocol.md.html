@@ -1,0 +1,106 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/archive-protocol.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="archive-protocol.md">Code brut</a></p><h1>docs/components/archive-protocol.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>9186af5456dd40425e1fcc8dcc9469e096ab8c96dd523547b5b2b53094c2842d</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Contrat HTTP du service d’archive</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Complément d’implémentation de [D13](../ARCHITECTURE.md#d13--stockage--le-récent-sur-turso-le-long-terme-dans-un-service-darchive-17-octobre-2026).</span>
+<span id="L4" class="line"><a href="#L4">4</a> Le cœur et l’archive ne partagent aucun fichier. C2 reste limité à l’envoi des lots et au</span>
+<span id="L5" class="line"><a href="#L5">5</a> statut ; D1 branchera le catalogue et les lectures. Un service possède une installation</span>
+<span id="L6" class="line"><a href="#L6">6</a> (identifiant de 128 bits, 32 caractères hexadécimaux minuscules). Une autre installation</span>
+<span id="L7" class="line"><a href="#L7">7</a> utilise un autre volume/service ; une identité différente est refusée.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> ## Lots et accusés — D13 inchangé</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> `POST /v1/installations/{installation}/batches/{first}-{last}`, corps gzip NDJSON.</span>
+<span id="L12" class="line"><a href="#L12">12</a> Chaque ligne est une opération `sample` ou `energy_hour` du format D13. Les séquences</span>
+<span id="L13" class="line"><a href="#L13">13</a> sont strictement contiguës ; aucune opération n’est reconstruite depuis une table mutable.</span>
+<span id="L14" class="line"><a href="#L14">14</a> Les limites sont de 5 000 opérations, 1 Mio compressé et 8 Mio décompressés. Les temps</span>
+<span id="L15" class="line"><a href="#L15">15</a> sont des entiers positifs en millisecondes UTC ; une heure énergie est alignée sur</span>
+<span id="L16" class="line"><a href="#L16">16</a> 3 600 000 ms. Les identifiants de point/compteur sont des chaînes bornées, jamais des chemins.</span>
+<span id="L17" class="line"><a href="#L17">17</a> Les nombres doivent être finis ; `i` accepte tout nombre fini entier, y compris au-delà</span>
+<span id="L18" class="line"><a href="#L18">18</a> de 2^53 (le cœur le conserve en REAL). Le texte `t` est borné à</span>
+<span id="L19" class="line"><a href="#L19">19</a> `moli_core::MAX_TEXT`, soit 4 000 caractères Unicode, et non 4 000 octets ; C2 applique</span>
+<span id="L20" class="line"><a href="#L20">20</a> cette borne avant d’écrire son journal immuable. Un coût absent reste inconnu et ne devient pas zéro.</span>
+<span id="L21" class="line"><a href="#L21">21</a> Les champs inconnus sont refusés : avant d’ajouter un champ exporté par le cœur,</span>
+<span id="L22" class="line"><a href="#L22">22</a> mettre à jour l’archive, puis le producteur.</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> La clé d’idempotence est l’installation, les bornes et SHA-256 des octets NDJSON</span>
+<span id="L25" class="line"><a href="#L25">25</a> originaux après décompression (retours à la ligne compris). Le serveur calcule le hash.</span>
+<span id="L26" class="line"><a href="#L26">26</a> Aucun en-tête supplémentaire n’est demandé. Même lot : statut courant, sans nouvelle</span>
+<span id="L27" class="line"><a href="#L27">27</a> écriture. Même plage avec autre contenu, chevauchement ou trou : HTTP 409 et statut</span>
+<span id="L28" class="line"><a href="#L28">28</a> actuel. Après une erreur réseau, le client lit le statut puis repart de `durable_upto+1`.</span>
+<span id="L29" class="line"><a href="#L29">29</a> Un doublon ne fait jamais reculer l’accusé. Les reçus publiés sont conservés au plus sept</span>
+<span id="L30" class="line"><a href="#L30">30</a> jours, et peuvent être évincés plus tôt sous quota. Hors de cette fenêtre, HTTP 409 avec</span>
+<span id="L31" class="line"><a href="#L31">31</a> le statut courant : l’identité ancienne ne peut plus être vérifiée.</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> `GET /v1/installations/{installation}/status` et accusé de lot :</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> ```json</span>
+<span id="L36" class="line"><a href="#L36">36</a> {&quot;durable_upto&quot;:5000,&quot;published_upto&quot;:0,&quot;generation&quot;:123}</span>
+<span id="L37" class="line"><a href="#L37">37</a> ```</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> `generation` est l’époque de restauration, stable lors des publications, redémarrages et</span>
+<span id="L40" class="line"><a href="#L40">40</a> déplacements. La révision renvoyée par le catalogue et les lectures identifie un manifeste publié dans cette époque ; elle ne figure pas dans le statut D13. Les deux sont</span>
+<span id="L41" class="line"><a href="#L41">41</a> des entiers signés positifs (révision initiale zéro). Restaurer une ancienne sauvegarde</span>
+<span id="L42" class="line"><a href="#L42">42</a> impose une nouvelle époque. Le journal durable ne prouve pas la publication : seul le</span>
+<span id="L43" class="line"><a href="#L43">43</a> manifeste intégralement validé autorise l’avancée de `published_upto`.</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> Les événements bruts de séquences différentes sont conservés, y compris à horodatage</span>
+<span id="L46" class="line"><a href="#L46">46</a> identique. Pour `energy_hour`, la séquence maximale remplace **l’état complet** de la même</span>
+<span id="L47" class="line"><a href="#L47">47</a> paire compteur/heure (kWh et coût), sans addition des versions. Un import répété avec de</span>
+<span id="L48" class="line"><a href="#L48">48</a> nouvelles séquences doit donc renvoyer les heures énergie comme des remplacements ; la</span>
+<span id="L49" class="line"><a href="#L49">49</a> déduplication métier des événements importés appartient au producteur.</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> ## Catalogue et lectures — complément C1/D1</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> Ces routes ne changent pas le journal D13. Le catalogue fait partie du manifeste figé</span>
+<span id="L54" class="line"><a href="#L54">54</a> pour une lecture ; `catalog.json` est une copie de consultation, jamais l’autorité de reprise.</span>
+<span id="L55" class="line"><a href="#L55">55</a> Le catalogue est borné à 4 096 points et 2 Mio de JSON ; un point indique `id`, `family`,</span>
+<span id="L56" class="line"><a href="#L56">56</a> `unit`, `aggregation`, `freshness_ms`, `origin`. `aggregation` peut être absente : le brut</span>
+<span id="L57" class="line"><a href="#L57">57</a> est conservé dans la famille `other` (30 jours par défaut B1), sans inventer de résumé. Un index énergétique cumulatif ne prend</span>
+<span id="L58" class="line"><a href="#L58">58</a> jamais l’agrégation `sum`. La consommation par heure est portée par `energy_hour`.</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> `PUT /v1/installations/{installation}/catalog` reçoit un catalogue complet et</span>
+<span id="L61" class="line"><a href="#L61">61</a> `expected_revision`. Un catalogue tardif ou modifié provoque le recalcul des résumés</span>
+<span id="L62" class="line"><a href="#L62">62</a> concernés, sans modifier les opérations reçues ni leur hash. Le nouveau catalogue et ses</span>
+<span id="L63" class="line"><a href="#L63">63</a> résumés deviennent visibles ensemble dans un manifeste. Une révision devenue ancienne</span>
+<span id="L64" class="line"><a href="#L64">64</a> renvoie 409. Le fuseau IANA sert aux jours et mois locaux ; les heures restent UTC.</span>
+<span id="L65" class="line"><a href="#L65">65</a> `GET .../catalog` renvoie le catalogue du manifeste courant et sa révision.</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a> `POST /v1/installations/{installation}/query` :</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> ```json</span>
+<span id="L70" class="line"><a href="#L70">70</a> {&quot;source&quot;:&quot;samples&quot;,&quot;points&quot;:[&quot;demo.power&quot;],&quot;from&quot;:0,&quot;to&quot;:3600000,&quot;resolution&quot;:&quot;hour&quot;,&quot;max_points&quot;:200}</span>
+<span id="L71" class="line"><a href="#L71">71</a> ```</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> `source` distingue `samples` et `energy`, même si un point et un compteur portent le même identifiant.</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a> Résolutions : `raw`, `hour`, `day`, `month`. Les bornes des résumés doivent coïncider avec les limites de leur résolution (heures UTC, jours/mois locaux). Une période partielle demande le brut ou une résolution plus fine ; aucun total de période entière n’est renvoyé comme s’il était tronqué. Période demi-ouverte `[from,to)`, au plus</span>
+<span id="L76" class="line"><a href="#L76">76</a> 128 identifiants et 5 000 valeurs au total, réponse JSON au plus 1 Mio. Une réponse</span>
+<span id="L77" class="line"><a href="#L77">77</a> porte l’époque, la révision, les bornes réellement couvertes, l’origine et la qualité</span>
+<span id="L78" class="line"><a href="#L78">78</a> par série. Un résultat qui dépasserait le budget est refusé explicitement ; aucune</span>
+<span id="L79" class="line"><a href="#L79">79</a> troncature silencieuse ni agrégation arbitraire. `raw` conserve les versions des événements</span>
+<span id="L80" class="line"><a href="#L80">80</a> et résout les heures énergie ; les résumés exposent les valeurs A3 et leur couverture.</span>
+<span id="L81" class="line"><a href="#L81">81</a> Un point inconnu ou sans règle indique `unknown`, jamais un zéro synthétique.</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> Chaque réponse contient aussi le `published_upto` de son manifeste figé : D1 peut ainsi superposer les opérations locales plus récentes sans se fier à un statut lu à un autre instant.</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> Chaque requête épingle un manifeste avant sa lecture. Une publication concurrente</span>
+<span id="L86" class="line"><a href="#L86">86</a> n’ajoute ni ne retire une partie de son résultat. Les fichiers d’une génération épinglée</span>
+<span id="L87" class="line"><a href="#L87">87</a> par un lecteur ou une future sauvegarde ne sont pas collectés.</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> ## Ressources et erreurs</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> Bearer obligatoire pour toutes les routes, jeton lu depuis un fichier secret. Bouclage</span>
+<span id="L92" class="line"><a href="#L92">92</a> par défaut ; sur VPS, TLS est assuré par le mandataire inverse et le port du service</span>
+<span id="L93" class="line"><a href="#L93">93</a> reste privé. Aucun jeton ou corps d’opération dans les journaux.</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> Une mutation lourde et une lecture bornée peuvent tourner en parallèle ; chacune a</span>
+<span id="L96" class="line"><a href="#L96">96</a> son permis distinct, acquis avant allocation du corps. Une publication ou un compactage</span>
+<span id="L97" class="line"><a href="#L97">97</a> ne prend pas le permis de lecture : celle-ci utilise le manifeste précédemment publié.</span>
+<span id="L98" class="line"><a href="#L98">98</a> Les dépassements de corps renvoient 413, entrées invalides 400, conflits 409,</span>
+<span id="L99" class="line"><a href="#L99">99</a> saturation du permis demandé 503. Chaque erreur 5xx est journalisée avec son code ;</span>
+<span id="L100" class="line"><a href="#L100">100</a> les erreurs de stockage et d’ouverture conservent leur chaîne de causes, sans jeton</span>
+<span id="L101" class="line"><a href="#L101">101</a> ni corps d’opération. Une archive empoisonnée fait sortir `serve` en erreur pour que</span>
+<span id="L102" class="line"><a href="#L102">102</a> `restart: unless-stopped` déclenche la réouverture et la récupération. Le statut reste</span>
+<span id="L103" class="line"><a href="#L103">103</a> rapide ; les limites de stockage et les générations conservées sont des erreurs</span>
+<span id="L104" class="line"><a href="#L104">104</a> explicites. La purge du détail relève d’E1.</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> Les statistiques de somme dans les métadonnées de fichiers vérifient les lignes physiques. Elles ne se somment pas entre fichiers versionnés : les lectures et résumés résolvent d’abord la dernière version de chaque heure.</span></pre></body></html>

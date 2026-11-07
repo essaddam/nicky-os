@@ -1,0 +1,729 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-assistant/src/auto.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="auto.rs">Code brut</a></p><h1>crates/moli-assistant/src/auto.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>1f31b0e860c1bd9150e4cd8ffa4c4510e66ec92d2ea0c4ee05a6325bba6bcd77</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Moli and the automations: drafting a graph from words (or reworking</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! one), and writing the texts « Moli écrit » nodes ask for.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Drafts are only drafts: a person approves them before anything runs.</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! Writing is words only: the engine never lets a model decide.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> use moli_automation::{Automation, Automations, Graph, Mode, Node};</span>
+<span id="L8" class="line"><a href="#L8">8</a> use moli_runtime::BoxFuture;</span>
+<span id="L9" class="line"><a href="#L9">9</a> use serde::Deserialize;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use serde_json::{Value as Json, json};</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use crate::house::{self, Layout};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use crate::{Assistant, AssistantError, is_reasoning, pricing};</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> /// What Moli proposes.</span>
+<span id="L16" class="line"><a href="#L16">16</a> #[derive(Clone, Debug)]</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub struct Draft {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     pub name: String,</span>
+<span id="L19" class="line"><a href="#L19">19</a>     pub mode: Mode,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     pub graph: Graph,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     /// What Moli could not do as asked, in words.</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub note: Option&lt;String&gt;,</span>
+<span id="L23" class="line"><a href="#L23">23</a> }</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> #[derive(Debug, Deserialize)]</span>
+<span id="L26" class="line"><a href="#L26">26</a> struct Flat {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     name: String,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     mode: Mode,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     note: Option&lt;String&gt;,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     nodes: Vec&lt;Json&gt;,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     edges: Vec&lt;moli_automation::Edge&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a> }</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> fn nullable(t: &amp;str) -&gt; Json {</span>
+<span id="L35" class="line"><a href="#L35">35</a>     json!({ &quot;type&quot;: [t, &quot;null&quot;] })</span>
+<span id="L36" class="line"><a href="#L36">36</a> }</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> fn any_value() -&gt; Json {</span>
+<span id="L39" class="line"><a href="#L39">39</a>     json!({ &quot;type&quot;: [&quot;string&quot;, &quot;number&quot;, &quot;boolean&quot;, &quot;null&quot;] })</span>
+<span id="L40" class="line"><a href="#L40">40</a> }</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> fn rule_schema() -&gt; Json {</span>
+<span id="L43" class="line"><a href="#L43">43</a>     json!({</span>
+<span id="L44" class="line"><a href="#L44">44</a>         &quot;type&quot;: &quot;object&quot;,</span>
+<span id="L45" class="line"><a href="#L45">45</a>         &quot;additionalProperties&quot;: false,</span>
+<span id="L46" class="line"><a href="#L46">46</a>         &quot;required&quot;: [&quot;kind&quot;, &quot;point&quot;, &quot;op&quot;, &quot;value&quot;, &quot;after&quot;, &quot;before&quot;, &quot;days&quot;, &quot;is&quot;],</span>
+<span id="L47" class="line"><a href="#L47">47</a>         &quot;properties&quot;: {</span>
+<span id="L48" class="line"><a href="#L48">48</a>             &quot;kind&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;state&quot;, &quot;time&quot;, &quot;sun&quot;] },</span>
+<span id="L49" class="line"><a href="#L49">49</a>             &quot;point&quot;: nullable(&quot;string&quot;),</span>
+<span id="L50" class="line"><a href="#L50">50</a>             &quot;op&quot;: { &quot;type&quot;: [&quot;string&quot;, &quot;null&quot;], &quot;enum&quot;: [&quot;eq&quot;, &quot;ne&quot;, &quot;gt&quot;, &quot;ge&quot;, &quot;lt&quot;, &quot;le&quot;, null] },</span>
+<span id="L51" class="line"><a href="#L51">51</a>             &quot;value&quot;: any_value(),</span>
+<span id="L52" class="line"><a href="#L52">52</a>             &quot;after&quot;: nullable(&quot;string&quot;),</span>
+<span id="L53" class="line"><a href="#L53">53</a>             &quot;before&quot;: nullable(&quot;string&quot;),</span>
+<span id="L54" class="line"><a href="#L54">54</a>             &quot;days&quot;: { &quot;type&quot;: [&quot;array&quot;, &quot;null&quot;], &quot;items&quot;: { &quot;type&quot;: &quot;integer&quot; } },</span>
+<span id="L55" class="line"><a href="#L55">55</a>             &quot;is&quot;: { &quot;type&quot;: [&quot;string&quot;, &quot;null&quot;], &quot;enum&quot;: [&quot;day&quot;, &quot;night&quot;, null] }</span>
+<span id="L56" class="line"><a href="#L56">56</a>         }</span>
+<span id="L57" class="line"><a href="#L57">57</a>     })</span>
+<span id="L58" class="line"><a href="#L58">58</a> }</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> fn schema() -&gt; Json {</span>
+<span id="L61" class="line"><a href="#L61">61</a>     let fields = [</span>
+<span id="L62" class="line"><a href="#L62">62</a>         &quot;id&quot;,</span>
+<span id="L63" class="line"><a href="#L63">63</a>         &quot;type&quot;,</span>
+<span id="L64" class="line"><a href="#L64">64</a>         &quot;point&quot;,</span>
+<span id="L65" class="line"><a href="#L65">65</a>         &quot;value&quot;,</span>
+<span id="L66" class="line"><a href="#L66">66</a>         &quot;to&quot;,</span>
+<span id="L67" class="line"><a href="#L67">67</a>         &quot;from&quot;,</span>
+<span id="L68" class="line"><a href="#L68">68</a>         &quot;for_s&quot;,</span>
+<span id="L69" class="line"><a href="#L69">69</a>         &quot;above&quot;,</span>
+<span id="L70" class="line"><a href="#L70">70</a>         &quot;below&quot;,</span>
+<span id="L71" class="line"><a href="#L71">71</a>         &quot;at&quot;,</span>
+<span id="L72" class="line"><a href="#L72">72</a>         &quot;days&quot;,</span>
+<span id="L73" class="line"><a href="#L73">73</a>         &quot;event&quot;,</span>
+<span id="L74" class="line"><a href="#L74">74</a>         &quot;offset_min&quot;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>         &quot;minutes&quot;,</span>
+<span id="L76" class="line"><a href="#L76">76</a>         &quot;seconds&quot;,</span>
+<span id="L77" class="line"><a href="#L77">77</a>         &quot;timeout_s&quot;,</span>
+<span id="L78" class="line"><a href="#L78">78</a>         &quot;all&quot;,</span>
+<span id="L79" class="line"><a href="#L79">79</a>         &quot;rules&quot;,</span>
+<span id="L80" class="line"><a href="#L80">80</a>         &quot;rule&quot;,</span>
+<span id="L81" class="line"><a href="#L81">81</a>         &quot;title&quot;,</span>
+<span id="L82" class="line"><a href="#L82">82</a>         &quot;message&quot;,</span>
+<span id="L83" class="line"><a href="#L83">83</a>         &quot;channels&quot;,</span>
+<span id="L84" class="line"><a href="#L84">84</a>         &quot;prompt&quot;,</span>
+<span id="L85" class="line"><a href="#L85">85</a>     ];</span>
+<span id="L86" class="line"><a href="#L86">86</a>     json!({</span>
+<span id="L87" class="line"><a href="#L87">87</a>         &quot;type&quot;: &quot;object&quot;,</span>
+<span id="L88" class="line"><a href="#L88">88</a>         &quot;additionalProperties&quot;: false,</span>
+<span id="L89" class="line"><a href="#L89">89</a>         &quot;required&quot;: [&quot;name&quot;, &quot;mode&quot;, &quot;note&quot;, &quot;nodes&quot;, &quot;edges&quot;],</span>
+<span id="L90" class="line"><a href="#L90">90</a>         &quot;properties&quot;: {</span>
+<span id="L91" class="line"><a href="#L91">91</a>             &quot;name&quot;: { &quot;type&quot;: &quot;string&quot; },</span>
+<span id="L92" class="line"><a href="#L92">92</a>             &quot;mode&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;restart&quot;, &quot;single&quot;, &quot;queued&quot;] },</span>
+<span id="L93" class="line"><a href="#L93">93</a>             &quot;note&quot;: nullable(&quot;string&quot;),</span>
+<span id="L94" class="line"><a href="#L94">94</a>             &quot;nodes&quot;: { &quot;type&quot;: &quot;array&quot;, &quot;items&quot;: {</span>
+<span id="L95" class="line"><a href="#L95">95</a>                 &quot;type&quot;: &quot;object&quot;,</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 &quot;additionalProperties&quot;: false,</span>
+<span id="L97" class="line"><a href="#L97">97</a>                 &quot;required&quot;: fields,</span>
+<span id="L98" class="line"><a href="#L98">98</a>                 &quot;properties&quot;: {</span>
+<span id="L99" class="line"><a href="#L99">99</a>                     &quot;id&quot;: { &quot;type&quot;: &quot;string&quot; },</span>
+<span id="L100" class="line"><a href="#L100">100</a>                     &quot;type&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [</span>
+<span id="L101" class="line"><a href="#L101">101</a>                         &quot;when_state&quot;, &quot;when_threshold&quot;, &quot;at_time&quot;, &quot;at_sun&quot;, &quot;every&quot;, &quot;on_start&quot;, &quot;manual&quot;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>                         &quot;if&quot;, &quot;set&quot;, &quot;toggle&quot;, &quot;wait&quot;, &quot;wait_for&quot;, &quot;notify&quot;, &quot;write&quot;</span>
+<span id="L103" class="line"><a href="#L103">103</a>                     ] },</span>
+<span id="L104" class="line"><a href="#L104">104</a>                     &quot;point&quot;: nullable(&quot;string&quot;),</span>
+<span id="L105" class="line"><a href="#L105">105</a>                     &quot;value&quot;: any_value(),</span>
+<span id="L106" class="line"><a href="#L106">106</a>                     &quot;to&quot;: any_value(),</span>
+<span id="L107" class="line"><a href="#L107">107</a>                     &quot;from&quot;: any_value(),</span>
+<span id="L108" class="line"><a href="#L108">108</a>                     &quot;for_s&quot;: nullable(&quot;integer&quot;),</span>
+<span id="L109" class="line"><a href="#L109">109</a>                     &quot;above&quot;: nullable(&quot;number&quot;),</span>
+<span id="L110" class="line"><a href="#L110">110</a>                     &quot;below&quot;: nullable(&quot;number&quot;),</span>
+<span id="L111" class="line"><a href="#L111">111</a>                     &quot;at&quot;: nullable(&quot;string&quot;),</span>
+<span id="L112" class="line"><a href="#L112">112</a>                     &quot;days&quot;: { &quot;type&quot;: [&quot;array&quot;, &quot;null&quot;], &quot;items&quot;: { &quot;type&quot;: &quot;integer&quot; } },</span>
+<span id="L113" class="line"><a href="#L113">113</a>                     &quot;event&quot;: { &quot;type&quot;: [&quot;string&quot;, &quot;null&quot;], &quot;enum&quot;: [&quot;rise&quot;, &quot;set&quot;, null] },</span>
+<span id="L114" class="line"><a href="#L114">114</a>                     &quot;offset_min&quot;: nullable(&quot;integer&quot;),</span>
+<span id="L115" class="line"><a href="#L115">115</a>                     &quot;minutes&quot;: nullable(&quot;integer&quot;),</span>
+<span id="L116" class="line"><a href="#L116">116</a>                     &quot;seconds&quot;: nullable(&quot;integer&quot;),</span>
+<span id="L117" class="line"><a href="#L117">117</a>                     &quot;timeout_s&quot;: nullable(&quot;integer&quot;),</span>
+<span id="L118" class="line"><a href="#L118">118</a>                     &quot;all&quot;: nullable(&quot;boolean&quot;),</span>
+<span id="L119" class="line"><a href="#L119">119</a>                     &quot;rules&quot;: { &quot;type&quot;: [&quot;array&quot;, &quot;null&quot;], &quot;items&quot;: rule_schema() },</span>
+<span id="L120" class="line"><a href="#L120">120</a>                     &quot;rule&quot;: { &quot;anyOf&quot;: [rule_schema(), { &quot;type&quot;: &quot;null&quot; }] },</span>
+<span id="L121" class="line"><a href="#L121">121</a>                     &quot;title&quot;: nullable(&quot;string&quot;),</span>
+<span id="L122" class="line"><a href="#L122">122</a>                     &quot;message&quot;: nullable(&quot;string&quot;),</span>
+<span id="L123" class="line"><a href="#L123">123</a>                     &quot;channels&quot;: { &quot;type&quot;: [&quot;array&quot;, &quot;null&quot;], &quot;items&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;maison&quot;, &quot;voix&quot;, &quot;telephone&quot;, &quot;telegram&quot;] } },</span>
+<span id="L124" class="line"><a href="#L124">124</a>                     &quot;prompt&quot;: nullable(&quot;string&quot;)</span>
+<span id="L125" class="line"><a href="#L125">125</a>                 }</span>
+<span id="L126" class="line"><a href="#L126">126</a>             } },</span>
+<span id="L127" class="line"><a href="#L127">127</a>             &quot;edges&quot;: { &quot;type&quot;: &quot;array&quot;, &quot;items&quot;: {</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 &quot;type&quot;: &quot;object&quot;,</span>
+<span id="L129" class="line"><a href="#L129">129</a>                 &quot;additionalProperties&quot;: false,</span>
+<span id="L130" class="line"><a href="#L130">130</a>                 &quot;required&quot;: [&quot;from&quot;, &quot;port&quot;, &quot;to&quot;],</span>
+<span id="L131" class="line"><a href="#L131">131</a>                 &quot;properties&quot;: {</span>
+<span id="L132" class="line"><a href="#L132">132</a>                     &quot;from&quot;: { &quot;type&quot;: &quot;string&quot; },</span>
+<span id="L133" class="line"><a href="#L133">133</a>                     &quot;port&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;out&quot;, &quot;yes&quot;, &quot;no&quot;, &quot;ok&quot;, &quot;timeout&quot;] },</span>
+<span id="L134" class="line"><a href="#L134">134</a>                     &quot;to&quot;: { &quot;type&quot;: &quot;string&quot; }</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 }</span>
+<span id="L136" class="line"><a href="#L136">136</a>             } }</span>
+<span id="L137" class="line"><a href="#L137">137</a>         }</span>
+<span id="L138" class="line"><a href="#L138">138</a>     })</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> /// Nulls out: the engine&#x27;s format has optional fields, not null ones.</span>
+<span id="L142" class="line"><a href="#L142">142</a> fn strip_nulls(v: &amp;Json) -&gt; Json {</span>
+<span id="L143" class="line"><a href="#L143">143</a>     match v {</span>
+<span id="L144" class="line"><a href="#L144">144</a>         Json::Object(map) =&gt; Json::Object(</span>
+<span id="L145" class="line"><a href="#L145">145</a>             map.iter()</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 .filter(|(_, v)| !v.is_null())</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 .map(|(k, v)| (k.clone(), strip_nulls(v)))</span>
+<span id="L148" class="line"><a href="#L148">148</a>                 .collect(),</span>
+<span id="L149" class="line"><a href="#L149">149</a>         ),</span>
+<span id="L150" class="line"><a href="#L150">150</a>         Json::Array(items) =&gt; Json::Array(items.iter().map(strip_nulls).collect()),</span>
+<span id="L151" class="line"><a href="#L151">151</a>         other =&gt; other.clone(),</span>
+<span id="L152" class="line"><a href="#L152">152</a>     }</span>
+<span id="L153" class="line"><a href="#L153">153</a> }</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> impl Assistant {</span>
+<span id="L156" class="line"><a href="#L156">156</a>     /// Drafts an automation from words, or reworks `current`. Validated</span>
+<span id="L157" class="line"><a href="#L157">157</a>     /// against the house; one correction round if the checker objects.</span>
+<span id="L158" class="line"><a href="#L158">158</a>     pub async fn draft_automation(</span>
+<span id="L159" class="line"><a href="#L159">159</a>         &amp;self,</span>
+<span id="L160" class="line"><a href="#L160">160</a>         autos: &amp;Automations,</span>
+<span id="L161" class="line"><a href="#L161">161</a>         request: &amp;str,</span>
+<span id="L162" class="line"><a href="#L162">162</a>         current: Option&lt;&amp;Automation&gt;,</span>
+<span id="L163" class="line"><a href="#L163">163</a>     ) -&gt; Result&lt;Draft, AssistantError&gt; {</span>
+<span id="L164" class="line"><a href="#L164">164</a>         // What is reworked comes from the client: bounded like a saved</span>
+<span id="L165" class="line"><a href="#L165">165</a>         // automation before it reaches the prompt.</span>
+<span id="L166" class="line"><a href="#L166">166</a>         let current = current</span>
+<span id="L167" class="line"><a href="#L167">167</a>             .cloned()</span>
+<span id="L168" class="line"><a href="#L168">168</a>             .map(|mut a| {</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 a.name = moli_automation::tidy_name(&amp;a.name);</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 moli_automation::tidy(&amp;mut a.graph).map(|()| a)</span>
+<span id="L171" class="line"><a href="#L171">171</a>             })</span>
+<span id="L172" class="line"><a href="#L172">172</a>             .transpose()</span>
+<span id="L173" class="line"><a href="#L173">173</a>             .map_err(|e| AssistantError::Invalid(e.to_string()))?;</span>
+<span id="L174" class="line"><a href="#L174">174</a>         let key = self.key()?;</span>
+<span id="L175" class="line"><a href="#L175">175</a>         let _permit = self.admit()?;</span>
+<span id="L176" class="line"><a href="#L176">176</a>         let request: String = request.chars().take(crate::MAX_MESSAGE_CHARS).collect();</span>
+<span id="L177" class="line"><a href="#L177">177</a>         // Not an exchange with Moli: its cost is not kept.</span>
+<span id="L178" class="line"><a href="#L178">178</a>         self.draft_with(key.as_deref(), autos, &amp;request, current.as_ref(), &amp;mut 0.0)</span>
+<span id="L179" class="line"><a href="#L179">179</a>             .await</span>
+<span id="L180" class="line"><a href="#L180">180</a>     }</span>
+<span id="L181" class="line"><a href="#L181">181</a> </span>
+<span id="L182" class="line"><a href="#L182">182</a>     /// Drafting, inside an admitted turn (the conversation&#x27;s tool). What the</span>
+<span id="L183" class="line"><a href="#L183">183</a>     /// builder model&#x27;s calls cost is added to `spent` (dollars), failed</span>
+<span id="L184" class="line"><a href="#L184">184</a>     /// drafts included.</span>
+<span id="L185" class="line"><a href="#L185">185</a>     pub(crate) async fn draft_with(</span>
+<span id="L186" class="line"><a href="#L186">186</a>         &amp;self,</span>
+<span id="L187" class="line"><a href="#L187">187</a>         key: Option&lt;&amp;str&gt;,</span>
+<span id="L188" class="line"><a href="#L188">188</a>         autos: &amp;Automations,</span>
+<span id="L189" class="line"><a href="#L189">189</a>         request: &amp;str,</span>
+<span id="L190" class="line"><a href="#L190">190</a>         current: Option&lt;&amp;Automation&gt;,</span>
+<span id="L191" class="line"><a href="#L191">191</a>         spent: &amp;mut f64,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     ) -&gt; Result&lt;Draft, AssistantError&gt; {</span>
+<span id="L193" class="line"><a href="#L193">193</a>         // Imports carry a whole YAML; words typed by a person are capped</span>
+<span id="L194" class="line"><a href="#L194">194</a>         // earlier (2 000 characters).</span>
+<span id="L195" class="line"><a href="#L195">195</a>         let request: String = request.trim().chars().take(12_000).collect();</span>
+<span id="L196" class="line"><a href="#L196">196</a>         if request.is_empty() {</span>
+<span id="L197" class="line"><a href="#L197">197</a>             return Err(AssistantError::Invalid(</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 &quot;say what the automation should do&quot;.into(),</span>
+<span id="L199" class="line"><a href="#L199">199</a>             ));</span>
+<span id="L200" class="line"><a href="#L200">200</a>         }</span>
+<span id="L201" class="line"><a href="#L201">201</a>         let layout = Layout::load(self.0.layout_path.as_deref()).await;</span>
+<span id="L202" class="line"><a href="#L202">202</a>         let snapshot = self.0.hub.snapshot();</span>
+<span id="L203" class="line"><a href="#L203">203</a>         let now = jiff::Timestamp::now().to_zoned(self.0.tz.clone());</span>
+<span id="L204" class="line"><a href="#L204">204</a>         let system = builder_prompt(</span>
+<span id="L205" class="line"><a href="#L205">205</a>             &amp;crate::house_date(&amp;now),</span>
+<span id="L206" class="line"><a href="#L206">206</a>             &amp;snapshot.guard.protected_rooms.join(&quot;, &quot;),</span>
+<span id="L207" class="line"><a href="#L207">207</a>             &amp;house::inventory(</span>
+<span id="L208" class="line"><a href="#L208">208</a>                 &amp;snapshot.devices,</span>
+<span id="L209" class="line"><a href="#L209">209</a>                 &amp;layout,</span>
+<span id="L210" class="line"><a href="#L210">210</a>                 &amp;snapshot.guard.protected_rooms,</span>
+<span id="L211" class="line"><a href="#L211">211</a>                 house::Reader::Builder,</span>
+<span id="L212" class="line"><a href="#L212">212</a>             ),</span>
+<span id="L213" class="line"><a href="#L213">213</a>             &amp;self.meters().await,</span>
+<span id="L214" class="line"><a href="#L214">214</a>         );</span>
+<span id="L215" class="line"><a href="#L215">215</a>         let user = request_message(&amp;request, current);</span>
+<span id="L216" class="line"><a href="#L216">216</a>         let mut messages = vec![</span>
+<span id="L217" class="line"><a href="#L217">217</a>             json!({ &quot;role&quot;: &quot;system&quot;, &quot;content&quot;: system }),</span>
+<span id="L218" class="line"><a href="#L218">218</a>             json!({ &quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user }),</span>
+<span id="L219" class="line"><a href="#L219">219</a>         ];</span>
+<span id="L220" class="line"><a href="#L220">220</a>         let mut last_problems = String::new();</span>
+<span id="L221" class="line"><a href="#L221">221</a>         for attempt in 0..2 {</span>
+<span id="L222" class="line"><a href="#L222">222</a>             let model = &amp;self.0.config.builder_model;</span>
+<span id="L223" class="line"><a href="#L223">223</a>             let mut body = json!({</span>
+<span id="L224" class="line"><a href="#L224">224</a>                 &quot;model&quot;: model,</span>
+<span id="L225" class="line"><a href="#L225">225</a>                 &quot;messages&quot;: messages,</span>
+<span id="L226" class="line"><a href="#L226">226</a>                 &quot;response_format&quot;: { &quot;type&quot;: &quot;json_schema&quot;, &quot;json_schema&quot;: { &quot;name&quot;: &quot;automation&quot;, &quot;strict&quot;: true, &quot;schema&quot;: schema() } },</span>
+<span id="L227" class="line"><a href="#L227">227</a>             });</span>
+<span id="L228" class="line"><a href="#L228">228</a>             if is_reasoning(model) {</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 body[&quot;max_completion_tokens&quot;] = json!(8_000);</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 body[&quot;reasoning_effort&quot;] = json!(&quot;low&quot;);</span>
+<span id="L231" class="line"><a href="#L231">231</a>             } else {</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 body[&quot;temperature&quot;] = json!(0.2);</span>
+<span id="L233" class="line"><a href="#L233">233</a>                 body[&quot;max_tokens&quot;] = json!(3_000);</span>
+<span id="L234" class="line"><a href="#L234">234</a>             }</span>
+<span id="L235" class="line"><a href="#L235">235</a>             let answer = self</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 .0</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 .endpoint</span>
+<span id="L238" class="line"><a href="#L238">238</a>                 .chat(key, &amp;body)</span>
+<span id="L239" class="line"><a href="#L239">239</a>                 .await</span>
+<span id="L240" class="line"><a href="#L240">240</a>                 .map_err(|e| AssistantError::Upstream(e.to_string()))?;</span>
+<span id="L241" class="line"><a href="#L241">241</a>             *spent += pricing::chat(model, &amp;answer[&quot;usage&quot;]);</span>
+<span id="L242" class="line"><a href="#L242">242</a>             let content = answer[&quot;choices&quot;][0][&quot;message&quot;][&quot;content&quot;]</span>
+<span id="L243" class="line"><a href="#L243">243</a>                 .as_str()</span>
+<span id="L244" class="line"><a href="#L244">244</a>                 .unwrap_or_default()</span>
+<span id="L245" class="line"><a href="#L245">245</a>                 .to_owned();</span>
+<span id="L246" class="line"><a href="#L246">246</a>             let draft = match parse(&amp;content, current) {</span>
+<span id="L247" class="line"><a href="#L247">247</a>                 Ok(d) =&gt; d,</span>
+<span id="L248" class="line"><a href="#L248">248</a>                 Err(e) =&gt; {</span>
+<span id="L249" class="line"><a href="#L249">249</a>                     last_problems = e;</span>
+<span id="L250" class="line"><a href="#L250">250</a>                     messages.push(json!({ &quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: content }));</span>
+<span id="L251" class="line"><a href="#L251">251</a>                     messages.push(json!({ &quot;role&quot;: &quot;user&quot;, &quot;content&quot;: moli_i18n::tr!(&quot;assistant.auto.unreadable&quot;, problems = last_problems) }));</span>
+<span id="L252" class="line"><a href="#L252">252</a>                     continue;</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 }</span>
+<span id="L254" class="line"><a href="#L254">254</a>             };</span>
+<span id="L255" class="line"><a href="#L255">255</a>             let check = autos.check(&amp;draft.graph);</span>
+<span id="L256" class="line"><a href="#L256">256</a>             let errors: Vec&lt;String&gt; = check</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 .problems</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 .iter()</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 // Errors, and loose ends: a step nothing leads to is a</span>
+<span id="L260" class="line"><a href="#L260">260</a>                 // forgotten link.</span>
+<span id="L261" class="line"><a href="#L261">261</a>                 .filter(|p| p.level == moli_automation::Level::Error || p.is_unreached())</span>
+<span id="L262" class="line"><a href="#L262">262</a>                 .map(|p| {</span>
+<span id="L263" class="line"><a href="#L263">263</a>                     format!(</span>
+<span id="L264" class="line"><a href="#L264">264</a>                         &quot;{}{}&quot;,</span>
+<span id="L265" class="line"><a href="#L265">265</a>                         p.node</span>
+<span id="L266" class="line"><a href="#L266">266</a>                             .as_deref()</span>
+<span id="L267" class="line"><a href="#L267">267</a>                             .map(|n| format!(&quot;[{n}] &quot;))</span>
+<span id="L268" class="line"><a href="#L268">268</a>                             .unwrap_or_default(),</span>
+<span id="L269" class="line"><a href="#L269">269</a>                         p.message</span>
+<span id="L270" class="line"><a href="#L270">270</a>                     )</span>
+<span id="L271" class="line"><a href="#L271">271</a>                 })</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 .collect();</span>
+<span id="L273" class="line"><a href="#L273">273</a>             if errors.is_empty() || attempt == 1 {</span>
+<span id="L274" class="line"><a href="#L274">274</a>                 tracing::info!(</span>
+<span id="L275" class="line"><a href="#L275">275</a>                     nodes = draft.graph.nodes.len(),</span>
+<span id="L276" class="line"><a href="#L276">276</a>                     errors = errors.len(),</span>
+<span id="L277" class="line"><a href="#L277">277</a>                     &quot;automation drafted&quot;</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 );</span>
+<span id="L279" class="line"><a href="#L279">279</a>                 return Ok(draft);</span>
+<span id="L280" class="line"><a href="#L280">280</a>             }</span>
+<span id="L281" class="line"><a href="#L281">281</a>             last_problems = errors.join(&quot; ; &quot;);</span>
+<span id="L282" class="line"><a href="#L282">282</a>             messages.push(json!({ &quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: content }));</span>
+<span id="L283" class="line"><a href="#L283">283</a>             messages.push(json!({ &quot;role&quot;: &quot;user&quot;, &quot;content&quot;: moli_i18n::tr!(&quot;assistant.auto.refused&quot;, problems = last_problems) }));</span>
+<span id="L284" class="line"><a href="#L284">284</a>         }</span>
+<span id="L285" class="line"><a href="#L285">285</a>         Err(AssistantError::Upstream(moli_i18n::tr!(</span>
+<span id="L286" class="line"><a href="#L286">286</a>             &quot;assistant.auto.unusable&quot;,</span>
+<span id="L287" class="line"><a href="#L287">287</a>             problems = last_problems</span>
+<span id="L288" class="line"><a href="#L288">288</a>         )))</span>
+<span id="L289" class="line"><a href="#L289">289</a>     }</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a>     /// A text for a « Moli écrit » node: words for people, from the house&#x27;s</span>
+<span id="L292" class="line"><a href="#L292">292</a>     /// current state. Never a decision.</span>
+<span id="L293" class="line"><a href="#L293">293</a>     pub async fn compose(&amp;self, prompt: &amp;str) -&gt; Result&lt;String, AssistantError&gt; {</span>
+<span id="L294" class="line"><a href="#L294">294</a>         let key = self.key()?;</span>
+<span id="L295" class="line"><a href="#L295">295</a>         // Not counted against the conversation: automations are limited on</span>
+<span id="L296" class="line"><a href="#L296">296</a>         // their own (20 runs a minute), and a busy chat must not silence them.</span>
+<span id="L297" class="line"><a href="#L297">297</a> </span>
+<span id="L298" class="line"><a href="#L298">298</a>         let layout = Layout::load(self.0.layout_path.as_deref()).await;</span>
+<span id="L299" class="line"><a href="#L299">299</a>         let snapshot = self.0.hub.snapshot();</span>
+<span id="L300" class="line"><a href="#L300">300</a>         let now = jiff::Timestamp::now().to_zoned(self.0.tz.clone());</span>
+<span id="L301" class="line"><a href="#L301">301</a>         let power = self.power_now().await;</span>
+<span id="L302" class="line"><a href="#L302">302</a>         let system = compose_prompt(</span>
+<span id="L303" class="line"><a href="#L303">303</a>             &amp;crate::house_date(&amp;now),</span>
+<span id="L304" class="line"><a href="#L304">304</a>             &amp;power,</span>
+<span id="L305" class="line"><a href="#L305">305</a>             &amp;house::inventory(</span>
+<span id="L306" class="line"><a href="#L306">306</a>                 &amp;snapshot.devices,</span>
+<span id="L307" class="line"><a href="#L307">307</a>                 &amp;layout,</span>
+<span id="L308" class="line"><a href="#L308">308</a>                 &amp;snapshot.guard.protected_rooms,</span>
+<span id="L309" class="line"><a href="#L309">309</a>                 house::Reader::Chat,</span>
+<span id="L310" class="line"><a href="#L310">310</a>             ),</span>
+<span id="L311" class="line"><a href="#L311">311</a>         );</span>
+<span id="L312" class="line"><a href="#L312">312</a>         let mut body = json!({</span>
+<span id="L313" class="line"><a href="#L313">313</a>             &quot;model&quot;: self.0.config.model,</span>
+<span id="L314" class="line"><a href="#L314">314</a>             &quot;messages&quot;: [{ &quot;role&quot;: &quot;system&quot;, &quot;content&quot;: system }, { &quot;role&quot;: &quot;user&quot;, &quot;content&quot;: prompt }],</span>
+<span id="L315" class="line"><a href="#L315">315</a>         });</span>
+<span id="L316" class="line"><a href="#L316">316</a>         if is_reasoning(&amp;self.0.config.model) {</span>
+<span id="L317" class="line"><a href="#L317">317</a>             body[&quot;max_completion_tokens&quot;] = json!(3_000);</span>
+<span id="L318" class="line"><a href="#L318">318</a>             body[&quot;reasoning_effort&quot;] = json!(&quot;low&quot;);</span>
+<span id="L319" class="line"><a href="#L319">319</a>         } else {</span>
+<span id="L320" class="line"><a href="#L320">320</a>             body[&quot;temperature&quot;] = json!(0.6);</span>
+<span id="L321" class="line"><a href="#L321">321</a>             body[&quot;max_tokens&quot;] = json!(400);</span>
+<span id="L322" class="line"><a href="#L322">322</a>         }</span>
+<span id="L323" class="line"><a href="#L323">323</a>         let answer = self</span>
+<span id="L324" class="line"><a href="#L324">324</a>             .0</span>
+<span id="L325" class="line"><a href="#L325">325</a>             .endpoint</span>
+<span id="L326" class="line"><a href="#L326">326</a>             .chat(key.as_deref(), &amp;body)</span>
+<span id="L327" class="line"><a href="#L327">327</a>             .await</span>
+<span id="L328" class="line"><a href="#L328">328</a>             .map_err(|e| AssistantError::Upstream(e.to_string()))?;</span>
+<span id="L329" class="line"><a href="#L329">329</a>         Ok(answer[&quot;choices&quot;][0][&quot;message&quot;][&quot;content&quot;]</span>
+<span id="L330" class="line"><a href="#L330">330</a>             .as_str()</span>
+<span id="L331" class="line"><a href="#L331">331</a>             .unwrap_or_default()</span>
+<span id="L332" class="line"><a href="#L332">332</a>             .trim()</span>
+<span id="L333" class="line"><a href="#L333">333</a>             .to_owned())</span>
+<span id="L334" class="line"><a href="#L334">334</a>     }</span>
+<span id="L335" class="line"><a href="#L335">335</a> }</span>
+<span id="L336" class="line"><a href="#L336">336</a> </span>
+<span id="L337" class="line"><a href="#L337">337</a> /// What the drafting model is told: the guide, then the house as it is now.</span>
+<span id="L338" class="line"><a href="#L338">338</a> /// The inventory comes last among the words filled in (see `moli_i18n`).</span>
+<span id="L339" class="line"><a href="#L339">339</a> fn builder_prompt(date: &amp;str, protected: &amp;str, inventory: &amp;str, meters: &amp;str) -&gt; String {</span>
+<span id="L340" class="line"><a href="#L340">340</a>     format!(</span>
+<span id="L341" class="line"><a href="#L341">341</a>         &quot;{}\n\n{}&quot;,</span>
+<span id="L342" class="line"><a href="#L342">342</a>         moli_i18n::tr!(&quot;assistant.auto.guide&quot;),</span>
+<span id="L343" class="line"><a href="#L343">343</a>         moli_i18n::tr!(</span>
+<span id="L344" class="line"><a href="#L344">344</a>             &quot;assistant.auto.context&quot;,</span>
+<span id="L345" class="line"><a href="#L345">345</a>             date = date,</span>
+<span id="L346" class="line"><a href="#L346">346</a>             protected = protected,</span>
+<span id="L347" class="line"><a href="#L347">347</a>             meters = meters,</span>
+<span id="L348" class="line"><a href="#L348">348</a>             inventory = inventory</span>
+<span id="L349" class="line"><a href="#L349">349</a>         )</span>
+<span id="L350" class="line"><a href="#L350">350</a>     )</span>
+<span id="L351" class="line"><a href="#L351">351</a> }</span>
+<span id="L352" class="line"><a href="#L352">352</a> </span>
+<span id="L353" class="line"><a href="#L353">353</a> /// What writes the message of a « Moli écrit » node: who Moli is talking to,</span>
+<span id="L354" class="line"><a href="#L354">354</a> /// the time, the live power, the house.</span>
+<span id="L355" class="line"><a href="#L355">355</a> fn compose_prompt(date: &amp;str, power: &amp;str, inventory: &amp;str) -&gt; String {</span>
+<span id="L356" class="line"><a href="#L356">356</a>     moli_i18n::tr!(</span>
+<span id="L357" class="line"><a href="#L357">357</a>         &quot;assistant.auto.compose&quot;,</span>
+<span id="L358" class="line"><a href="#L358">358</a>         date = date,</span>
+<span id="L359" class="line"><a href="#L359">359</a>         power = power,</span>
+<span id="L360" class="line"><a href="#L360">360</a>         inventory = inventory</span>
+<span id="L361" class="line"><a href="#L361">361</a>     )</span>
+<span id="L362" class="line"><a href="#L362">362</a> }</span>
+<span id="L363" class="line"><a href="#L363">363</a> </span>
+<span id="L364" class="line"><a href="#L364">364</a> /// What Moli is asked: the words, and the automation being reworked.</span>
+<span id="L365" class="line"><a href="#L365">365</a> fn request_message(request: &amp;str, current: Option&lt;&amp;Automation&gt;) -&gt; String {</span>
+<span id="L366" class="line"><a href="#L366">366</a>     let Some(a) = current else {</span>
+<span id="L367" class="line"><a href="#L367">367</a>         return moli_i18n::tr!(&quot;assistant.auto.request&quot;, request = request);</span>
+<span id="L368" class="line"><a href="#L368">368</a>     };</span>
+<span id="L369" class="line"><a href="#L369">369</a>     let flat: Vec&lt;Json&gt; = a</span>
+<span id="L370" class="line"><a href="#L370">370</a>         .graph</span>
+<span id="L371" class="line"><a href="#L371">371</a>         .nodes</span>
+<span id="L372" class="line"><a href="#L372">372</a>         .iter()</span>
+<span id="L373" class="line"><a href="#L373">373</a>         .map(|n| json!({ &quot;id&quot;: n.id, &quot;step&quot;: n.step }))</span>
+<span id="L374" class="line"><a href="#L374">374</a>         .collect();</span>
+<span id="L375" class="line"><a href="#L375">375</a>     moli_i18n::tr!(</span>
+<span id="L376" class="line"><a href="#L376">376</a>         &quot;assistant.auto.rework&quot;,</span>
+<span id="L377" class="line"><a href="#L377">377</a>         mode = format!(&quot;{:?}&quot;, a.mode),</span>
+<span id="L378" class="line"><a href="#L378">378</a>         nodes = Json::Array(flat),</span>
+<span id="L379" class="line"><a href="#L379">379</a>         edges = serde_json::to_string(&amp;a.graph.edges).unwrap_or_default(),</span>
+<span id="L380" class="line"><a href="#L380">380</a>         name = a.name,</span>
+<span id="L381" class="line"><a href="#L381">381</a>         request = request</span>
+<span id="L382" class="line"><a href="#L382">382</a>     )</span>
+<span id="L383" class="line"><a href="#L383">383</a> }</span>
+<span id="L384" class="line"><a href="#L384">384</a> </span>
+<span id="L385" class="line"><a href="#L385">385</a> /// The model&#x27;s flat JSON → the engine&#x27;s graph (canvas positions kept from</span>
+<span id="L386" class="line"><a href="#L386">386</a> /// the current version for nodes that stay).</span>
+<span id="L387" class="line"><a href="#L387">387</a> fn parse(content: &amp;str, current: Option&lt;&amp;Automation&gt;) -&gt; Result&lt;Draft, String&gt; {</span>
+<span id="L388" class="line"><a href="#L388">388</a>     let flat: Flat = serde_json::from_str(content).map_err(|e| e.to_string())?;</span>
+<span id="L389" class="line"><a href="#L389">389</a>     let mut nodes = Vec::new();</span>
+<span id="L390" class="line"><a href="#L390">390</a>     for raw in &amp;flat.nodes {</span>
+<span id="L391" class="line"><a href="#L391">391</a>         let mut raw = strip_nulls(raw);</span>
+<span id="L392" class="line"><a href="#L392">392</a>         // Words in the other field: a writer&#x27;s prompt in `message`, a</span>
+<span id="L393" class="line"><a href="#L393">393</a>         // message in `prompt`.</span>
+<span id="L394" class="line"><a href="#L394">394</a>         match raw[&quot;type&quot;].as_str() {</span>
+<span id="L395" class="line"><a href="#L395">395</a>             Some(&quot;write&quot;) if raw.get(&quot;prompt&quot;).is_none() =&gt; {</span>
+<span id="L396" class="line"><a href="#L396">396</a>                 if let Some(m) = raw.get(&quot;message&quot;).cloned() {</span>
+<span id="L397" class="line"><a href="#L397">397</a>                     raw[&quot;prompt&quot;] = m;</span>
+<span id="L398" class="line"><a href="#L398">398</a>                 }</span>
+<span id="L399" class="line"><a href="#L399">399</a>             }</span>
+<span id="L400" class="line"><a href="#L400">400</a>             Some(&quot;notify&quot;) if raw.get(&quot;message&quot;).is_none() =&gt; {</span>
+<span id="L401" class="line"><a href="#L401">401</a>                 if let Some(p) = raw.get(&quot;prompt&quot;).cloned() {</span>
+<span id="L402" class="line"><a href="#L402">402</a>                     raw[&quot;message&quot;] = p;</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 }</span>
+<span id="L404" class="line"><a href="#L404">404</a>             }</span>
+<span id="L405" class="line"><a href="#L405">405</a>             _ =&gt; {}</span>
+<span id="L406" class="line"><a href="#L406">406</a>         }</span>
+<span id="L407" class="line"><a href="#L407">407</a>         let mut node: Node = serde_json::from_value(raw.clone()).map_err(|e| {</span>
+<span id="L408" class="line"><a href="#L408">408</a>             moli_i18n::tr!(</span>
+<span id="L409" class="line"><a href="#L409">409</a>                 &quot;assistant.auto.node_error&quot;,</span>
+<span id="L410" class="line"><a href="#L410">410</a>                 error = e,</span>
+<span id="L411" class="line"><a href="#L411">411</a>                 id = raw[&quot;id&quot;].as_str().unwrap_or(&quot;?&quot;)</span>
+<span id="L412" class="line"><a href="#L412">412</a>             )</span>
+<span id="L413" class="line"><a href="#L413">413</a>         })?;</span>
+<span id="L414" class="line"><a href="#L414">414</a>         if let Some(old) = current.and_then(|a| a.graph.node(&amp;node.id)) {</span>
+<span id="L415" class="line"><a href="#L415">415</a>             node.x = old.x;</span>
+<span id="L416" class="line"><a href="#L416">416</a>             node.y = old.y;</span>
+<span id="L417" class="line"><a href="#L417">417</a>         }</span>
+<span id="L418" class="line"><a href="#L418">418</a>         nodes.push(node);</span>
+<span id="L419" class="line"><a href="#L419">419</a>     }</span>
+<span id="L420" class="line"><a href="#L420">420</a>     Ok(Draft {</span>
+<span id="L421" class="line"><a href="#L421">421</a>         name: flat.name.trim().chars().take(80).collect(),</span>
+<span id="L422" class="line"><a href="#L422">422</a>         mode: flat.mode,</span>
+<span id="L423" class="line"><a href="#L423">423</a>         graph: Graph {</span>
+<span id="L424" class="line"><a href="#L424">424</a>             nodes,</span>
+<span id="L425" class="line"><a href="#L425">425</a>             edges: flat.edges,</span>
+<span id="L426" class="line"><a href="#L426">426</a>         },</span>
+<span id="L427" class="line"><a href="#L427">427</a>         note: flat.note.filter(|n| !n.trim().is_empty()),</span>
+<span id="L428" class="line"><a href="#L428">428</a>     })</span>
+<span id="L429" class="line"><a href="#L429">429</a> }</span>
+<span id="L430" class="line"><a href="#L430">430</a> </span>
+<span id="L431" class="line"><a href="#L431">431</a> /// The electricity meters by their meaning, one line each (the names the</span>
+<span id="L432" class="line"><a href="#L432">432</a> /// house gave them come last among the words filled in).</span>
+<span id="L433" class="line"><a href="#L433">433</a> fn meters_text(s: &amp;moli_energy::Summary) -&gt; String {</span>
+<span id="L434" class="line"><a href="#L434">434</a>     let mut out = moli_i18n::tr!(&quot;assistant.auto.meters_head&quot;);</span>
+<span id="L435" class="line"><a href="#L435">435</a>     for m in &amp;s.meters {</span>
+<span id="L436" class="line"><a href="#L436">436</a>         let role = match m.role {</span>
+<span id="L437" class="line"><a href="#L437">437</a>             moli_energy::Role::Total =&gt; moli_i18n::tr!(&quot;assistant.auto.role_total&quot;),</span>
+<span id="L438" class="line"><a href="#L438">438</a>             moli_energy::Role::Grid =&gt; moli_i18n::tr!(&quot;assistant.auto.role_grid&quot;),</span>
+<span id="L439" class="line"><a href="#L439">439</a>             moli_energy::Role::Circuit =&gt; moli_i18n::tr!(&quot;assistant.auto.role_circuit&quot;),</span>
+<span id="L440" class="line"><a href="#L440">440</a>             moli_energy::Role::Appliance =&gt; moli_i18n::tr!(&quot;assistant.auto.role_appliance&quot;),</span>
+<span id="L441" class="line"><a href="#L441">441</a>         };</span>
+<span id="L442" class="line"><a href="#L442">442</a>         let line = match &amp;m.power {</span>
+<span id="L443" class="line"><a href="#L443">443</a>             Some(power) =&gt; moli_i18n::tr!(</span>
+<span id="L444" class="line"><a href="#L444">444</a>                 &quot;assistant.auto.meter_power&quot;,</span>
+<span id="L445" class="line"><a href="#L445">445</a>                 role = role,</span>
+<span id="L446" class="line"><a href="#L446">446</a>                 power = power,</span>
+<span id="L447" class="line"><a href="#L447">447</a>                 name = m.name</span>
+<span id="L448" class="line"><a href="#L448">448</a>             ),</span>
+<span id="L449" class="line"><a href="#L449">449</a>             None =&gt; moli_i18n::tr!(</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 &quot;assistant.auto.meter_energy&quot;,</span>
+<span id="L451" class="line"><a href="#L451">451</a>                 role = role,</span>
+<span id="L452" class="line"><a href="#L452">452</a>                 point = m.point,</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 name = m.name</span>
+<span id="L454" class="line"><a href="#L454">454</a>             ),</span>
+<span id="L455" class="line"><a href="#L455">455</a>         };</span>
+<span id="L456" class="line"><a href="#L456">456</a>         out.push_str(&amp;line);</span>
+<span id="L457" class="line"><a href="#L457">457</a>         out.push(&#x27;\n&#x27;);</span>
+<span id="L458" class="line"><a href="#L458">458</a>     }</span>
+<span id="L459" class="line"><a href="#L459">459</a>     out</span>
+<span id="L460" class="line"><a href="#L460">460</a> }</span>
+<span id="L461" class="line"><a href="#L461">461</a> </span>
+<span id="L462" class="line"><a href="#L462">462</a> impl Assistant {</span>
+<span id="L463" class="line"><a href="#L463">463</a>     /// The electricity meters by their meaning: what « the consumption » is,</span>
+<span id="L464" class="line"><a href="#L464">464</a>     /// for the builder.</span>
+<span id="L465" class="line"><a href="#L465">465</a>     async fn meters(&amp;self) -&gt; String {</span>
+<span id="L466" class="line"><a href="#L466">466</a>         let Some(energy) = &amp;self.0.energy else {</span>
+<span id="L467" class="line"><a href="#L467">467</a>             return String::new();</span>
+<span id="L468" class="line"><a href="#L468">468</a>         };</span>
+<span id="L469" class="line"><a href="#L469">469</a>         let Ok(s) = energy.summary().await else {</span>
+<span id="L470" class="line"><a href="#L470">470</a>             return String::new();</span>
+<span id="L471" class="line"><a href="#L471">471</a>         };</span>
+<span id="L472" class="line"><a href="#L472">472</a>         meters_text(&amp;s)</span>
+<span id="L473" class="line"><a href="#L473">473</a>     }</span>
+<span id="L474" class="line"><a href="#L474">474</a> </span>
+<span id="L475" class="line"><a href="#L475">475</a>     pub fn set_automations(&amp;self, automations: Automations) {</span>
+<span id="L476" class="line"><a href="#L476">476</a>         *self</span>
+<span id="L477" class="line"><a href="#L477">477</a>             .0</span>
+<span id="L478" class="line"><a href="#L478">478</a>             .automations</span>
+<span id="L479" class="line"><a href="#L479">479</a>             .write()</span>
+<span id="L480" class="line"><a href="#L480">480</a>             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(automations);</span>
+<span id="L481" class="line"><a href="#L481">481</a>     }</span>
+<span id="L482" class="line"><a href="#L482">482</a> </span>
+<span id="L483" class="line"><a href="#L483">483</a>     fn automations(&amp;self) -&gt; Option&lt;Automations&gt; {</span>
+<span id="L484" class="line"><a href="#L484">484</a>         self.0</span>
+<span id="L485" class="line"><a href="#L485">485</a>             .automations</span>
+<span id="L486" class="line"><a href="#L486">486</a>             .read()</span>
+<span id="L487" class="line"><a href="#L487">487</a>             .unwrap_or_else(std::sync::PoisonError::into_inner)</span>
+<span id="L488" class="line"><a href="#L488">488</a>             .clone()</span>
+<span id="L489" class="line"><a href="#L489">489</a>     }</span>
+<span id="L490" class="line"><a href="#L490">490</a> </span>
+<span id="L491" class="line"><a href="#L491">491</a>     /// The conversation&#x27;s `automation` tool: a draft saved for a person to</span>
+<span id="L492" class="line"><a href="#L492">492</a>     /// approve, shown as a card.</span>
+<span id="L493" class="line"><a href="#L493">493</a>     pub(crate) async fn automation_tool(&amp;self, args: &amp;Json, run: &amp;mut crate::Run) -&gt; Json {</span>
+<span id="L494" class="line"><a href="#L494">494</a>         let Some(autos) = self.automations() else {</span>
+<span id="L495" class="line"><a href="#L495">495</a>             return json!({ &quot;error&quot;: moli_i18n::tr!(&quot;assistant.auto.not_running&quot;) });</span>
+<span id="L496" class="line"><a href="#L496">496</a>         };</span>
+<span id="L497" class="line"><a href="#L497">497</a>         let Some(request) = args[&quot;request&quot;].as_str() else {</span>
+<span id="L498" class="line"><a href="#L498">498</a>             return json!({ &quot;error&quot;: &quot;request is required&quot; });</span>
+<span id="L499" class="line"><a href="#L499">499</a>         };</span>
+<span id="L500" class="line"><a href="#L500">500</a>         let key = match self.key() {</span>
+<span id="L501" class="line"><a href="#L501">501</a>             Ok(k) =&gt; k,</span>
+<span id="L502" class="line"><a href="#L502">502</a>             Err(e) =&gt; return json!({ &quot;error&quot;: e.to_string() }),</span>
+<span id="L503" class="line"><a href="#L503">503</a>         };</span>
+<span id="L504" class="line"><a href="#L504">504</a>         if run.drafts == crate::MAX_DRAFTS {</span>
+<span id="L505" class="line"><a href="#L505">505</a>             return crate::over_budget(&quot;automation&quot;, crate::MAX_DRAFTS);</span>
+<span id="L506" class="line"><a href="#L506">506</a>         }</span>
+<span id="L507" class="line"><a href="#L507">507</a>         run.drafts += 1;</span>
+<span id="L508" class="line"><a href="#L508">508</a>         let request: String = request.chars().take(crate::MAX_MESSAGE_CHARS).collect();</span>
+<span id="L509" class="line"><a href="#L509">509</a>         let draft = match self</span>
+<span id="L510" class="line"><a href="#L510">510</a>             .draft_with(key.as_deref(), &amp;autos, &amp;request, None, &amp;mut run.draft_cost)</span>
+<span id="L511" class="line"><a href="#L511">511</a>             .await</span>
+<span id="L512" class="line"><a href="#L512">512</a>         {</span>
+<span id="L513" class="line"><a href="#L513">513</a>             Ok(d) =&gt; d,</span>
+<span id="L514" class="line"><a href="#L514">514</a>             Err(e) =&gt; return json!({ &quot;error&quot;: e.to_string() }),</span>
+<span id="L515" class="line"><a href="#L515">515</a>         };</span>
+<span id="L516" class="line"><a href="#L516">516</a>         let a = Automation {</span>
+<span id="L517" class="line"><a href="#L517">517</a>             id: String::new(),</span>
+<span id="L518" class="line"><a href="#L518">518</a>             name: draft.name,</span>
+<span id="L519" class="line"><a href="#L519">519</a>             enabled: false,</span>
+<span id="L520" class="line"><a href="#L520">520</a>             mode: draft.mode,</span>
+<span id="L521" class="line"><a href="#L521">521</a>             graph: draft.graph,</span>
+<span id="L522" class="line"><a href="#L522">522</a>             author: moli_automation::Author::Assistant,</span>
+<span id="L523" class="line"><a href="#L523">523</a>             approved: None,</span>
+<span id="L524" class="line"><a href="#L524">524</a>             approved_version: None,</span>
+<span id="L525" class="line"><a href="#L525">525</a>             activation: None,</span>
+<span id="L526" class="line"><a href="#L526">526</a>             note: draft.note.clone(),</span>
+<span id="L527" class="line"><a href="#L527">527</a>             created: 0,</span>
+<span id="L528" class="line"><a href="#L528">528</a>             updated: 0,</span>
+<span id="L529" class="line"><a href="#L529">529</a>         };</span>
+<span id="L530" class="line"><a href="#L530">530</a>         let by = moli_automation::Actor {</span>
+<span id="L531" class="line"><a href="#L531">531</a>             human: false,</span>
+<span id="L532" class="line"><a href="#L532">532</a>             author: moli_automation::Author::Assistant,</span>
+<span id="L533" class="line"><a href="#L533">533</a>         };</span>
+<span id="L534" class="line"><a href="#L534">534</a>         match autos.save(a, by).await {</span>
+<span id="L535" class="line"><a href="#L535">535</a>             Ok(saved) =&gt; {</span>
+<span id="L536" class="line"><a href="#L536">536</a>                 let check = autos.check(&amp;saved.graph);</span>
+<span id="L537" class="line"><a href="#L537">537</a>                 run.cards</span>
+<span id="L538" class="line"><a href="#L538">538</a>                     .push(json!({ &quot;kind&quot;: &quot;automation&quot;, &quot;id&quot;: saved.id }));</span>
+<span id="L539" class="line"><a href="#L539">539</a>                 let problems: Vec&lt;&amp;str&gt; =</span>
+<span id="L540" class="line"><a href="#L540">540</a>                     check.problems.iter().map(|p| p.message.as_str()).collect();</span>
+<span id="L541" class="line"><a href="#L541">541</a>                 json!({</span>
+<span id="L542" class="line"><a href="#L542">542</a>                     &quot;status&quot;: moli_i18n::tr!(&quot;assistant.auto.saved&quot;),</span>
+<span id="L543" class="line"><a href="#L543">543</a>                     &quot;summary&quot;: check.summary,</span>
+<span id="L544" class="line"><a href="#L544">544</a>                     &quot;problems&quot;: problems,</span>
+<span id="L545" class="line"><a href="#L545">545</a>                     &quot;note&quot;: draft.note,</span>
+<span id="L546" class="line"><a href="#L546">546</a>                 })</span>
+<span id="L547" class="line"><a href="#L547">547</a>             }</span>
+<span id="L548" class="line"><a href="#L548">548</a>             Err(e) =&gt; json!({ &quot;error&quot;: e.to_string() }),</span>
+<span id="L549" class="line"><a href="#L549">549</a>         }</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a> }</span>
+<span id="L552" class="line"><a href="#L552">552</a> </span>
+<span id="L553" class="line"><a href="#L553">553</a> impl moli_automation::Writer for Assistant {</span>
+<span id="L554" class="line"><a href="#L554">554</a>     fn write(&amp;self, prompt: String) -&gt; BoxFuture&lt;&#x27;_, anyhow::Result&lt;String&gt;&gt; {</span>
+<span id="L555" class="line"><a href="#L555">555</a>         Box::pin(async move {</span>
+<span id="L556" class="line"><a href="#L556">556</a>             self.compose(&amp;prompt)</span>
+<span id="L557" class="line"><a href="#L557">557</a>                 .await</span>
+<span id="L558" class="line"><a href="#L558">558</a>                 .map_err(|e| anyhow::anyhow!(e.to_string()))</span>
+<span id="L559" class="line"><a href="#L559">559</a>         })</span>
+<span id="L560" class="line"><a href="#L560">560</a>     }</span>
+<span id="L561" class="line"><a href="#L561">561</a> </span>
+<span id="L562" class="line"><a href="#L562">562</a>     /// What the model never reads, in a prompt either (`house::private`).</span>
+<span id="L563" class="line"><a href="#L563">563</a>     fn withholds(&amp;self, key: &amp;str) -&gt; bool {</span>
+<span id="L564" class="line"><a href="#L564">564</a>         house::private(key)</span>
+<span id="L565" class="line"><a href="#L565">565</a>     }</span>
+<span id="L566" class="line"><a href="#L566">566</a> }</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a> #[cfg(test)]</span>
+<span id="L569" class="line"><a href="#L569">569</a> mod tests {</span>
+<span id="L570" class="line"><a href="#L570">570</a>     use super::*;</span>
+<span id="L571" class="line"><a href="#L571">571</a> </span>
+<span id="L572" class="line"><a href="#L572">572</a>     #[test]</span>
+<span id="L573" class="line"><a href="#L573">573</a>     fn flat_drafts_become_graphs() {</span>
+<span id="L574" class="line"><a href="#L574">574</a>         let content = json!({</span>
+<span id="L575" class="line"><a href="#L575">575</a>             &quot;name&quot;: &quot;Entrée la nuit&quot;, &quot;mode&quot;: &quot;restart&quot;, &quot;note&quot;: null,</span>
+<span id="L576" class="line"><a href="#L576">576</a>             &quot;nodes&quot;: [</span>
+<span id="L577" class="line"><a href="#L577">577</a>                 { &quot;id&quot;: &quot;t1&quot;, &quot;type&quot;: &quot;when_state&quot;, &quot;point&quot;: &quot;z:1/contact&quot;, &quot;value&quot;: null, &quot;to&quot;: false, &quot;from&quot;: null, &quot;for_s&quot;: 0,</span>
+<span id="L578" class="line"><a href="#L578">578</a>                   &quot;above&quot;: null, &quot;below&quot;: null, &quot;at&quot;: null, &quot;days&quot;: null, &quot;event&quot;: null, &quot;offset_min&quot;: null, &quot;minutes&quot;: null,</span>
+<span id="L579" class="line"><a href="#L579">579</a>                   &quot;seconds&quot;: null, &quot;timeout_s&quot;: null, &quot;all&quot;: null, &quot;rules&quot;: null, &quot;rule&quot;: null, &quot;title&quot;: null, &quot;message&quot;: null,</span>
+<span id="L580" class="line"><a href="#L580">580</a>                   &quot;channels&quot;: null, &quot;prompt&quot;: null },</span>
+<span id="L581" class="line"><a href="#L581">581</a>                 { &quot;id&quot;: &quot;c1&quot;, &quot;type&quot;: &quot;if&quot;, &quot;rules&quot;: [{ &quot;kind&quot;: &quot;sun&quot;, &quot;is&quot;: &quot;night&quot;, &quot;point&quot;: null, &quot;op&quot;: null, &quot;value&quot;: null,</span>
+<span id="L582" class="line"><a href="#L582">582</a>                   &quot;after&quot;: null, &quot;before&quot;: null, &quot;days&quot;: null }], &quot;all&quot;: true, &quot;point&quot;: null },</span>
+<span id="L583" class="line"><a href="#L583">583</a>                 { &quot;id&quot;: &quot;a1&quot;, &quot;type&quot;: &quot;set&quot;, &quot;point&quot;: &quot;hue:2/on&quot;, &quot;value&quot;: true }</span>
+<span id="L584" class="line"><a href="#L584">584</a>             ],</span>
+<span id="L585" class="line"><a href="#L585">585</a>             &quot;edges&quot;: [{ &quot;from&quot;: &quot;t1&quot;, &quot;port&quot;: &quot;out&quot;, &quot;to&quot;: &quot;c1&quot; }, { &quot;from&quot;: &quot;c1&quot;, &quot;port&quot;: &quot;yes&quot;, &quot;to&quot;: &quot;a1&quot; }]</span>
+<span id="L586" class="line"><a href="#L586">586</a>         })</span>
+<span id="L587" class="line"><a href="#L587">587</a>         .to_string();</span>
+<span id="L588" class="line"><a href="#L588">588</a>         let d = parse(&amp;content, None).unwrap();</span>
+<span id="L589" class="line"><a href="#L589">589</a>         assert_eq!(d.graph.nodes.len(), 3);</span>
+<span id="L590" class="line"><a href="#L590">590</a>         assert_eq!(d.graph.nodes[0].step.kind(), &quot;when_state&quot;);</span>
+<span id="L591" class="line"><a href="#L591">591</a>         assert_eq!(d.graph.next(&quot;c1&quot;, &quot;yes&quot;)[0].id, &quot;a1&quot;);</span>
+<span id="L592" class="line"><a href="#L592">592</a>         assert!(d.note.is_none());</span>
+<span id="L593" class="line"><a href="#L593">593</a>     }</span>
+<span id="L594" class="line"><a href="#L594">594</a> </span>
+<span id="L595" class="line"><a href="#L595">595</a>     /// A « Moli écrit » prompt never carries a position or a Wi-Fi either.</span>
+<span id="L596" class="line"><a href="#L596">596</a>     #[test]</span>
+<span id="L597" class="line"><a href="#L597">597</a>     fn the_writer_withholds_what_the_model_never_reads() {</span>
+<span id="L598" class="line"><a href="#L598">598</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L599" class="line"><a href="#L599">599</a>         let moli = Assistant::new(hub, None, None, None, crate::Config::default()).unwrap();</span>
+<span id="L600" class="line"><a href="#L600">600</a>         let writer: &amp;dyn moli_automation::Writer = &amp;moli;</span>
+<span id="L601" class="line"><a href="#L601">601</a>         for key in [&quot;latitude&quot;, &quot;longitude&quot;, &quot;accuracy&quot;, &quot;wifi&quot;] {</span>
+<span id="L602" class="line"><a href="#L602">602</a>             assert!(writer.withholds(key), &quot;{key}&quot;);</span>
+<span id="L603" class="line"><a href="#L603">603</a>         }</span>
+<span id="L604" class="line"><a href="#L604">604</a>         for key in [&quot;zone&quot;, &quot;home&quot;, &quot;battery&quot;, &quot;on&quot;] {</span>
+<span id="L605" class="line"><a href="#L605">605</a>             assert!(!writer.withholds(key), &quot;{key}&quot;);</span>
+<span id="L606" class="line"><a href="#L606">606</a>         }</span>
+<span id="L607" class="line"><a href="#L607">607</a>     }</span>
+<span id="L608" class="line"><a href="#L608">608</a> </span>
+<span id="L609" class="line"><a href="#L609">609</a>     #[test]</span>
+<span id="L610" class="line"><a href="#L610">610</a>     fn the_schema_lists_every_field_as_required() {</span>
+<span id="L611" class="line"><a href="#L611">611</a>         let s = schema();</span>
+<span id="L612" class="line"><a href="#L612">612</a>         let node = &amp;s[&quot;properties&quot;][&quot;nodes&quot;][&quot;items&quot;];</span>
+<span id="L613" class="line"><a href="#L613">613</a>         let required = node[&quot;required&quot;].as_array().unwrap().len();</span>
+<span id="L614" class="line"><a href="#L614">614</a>         let properties = node[&quot;properties&quot;].as_object().unwrap().len();</span>
+<span id="L615" class="line"><a href="#L615">615</a>         assert_eq!(</span>
+<span id="L616" class="line"><a href="#L616">616</a>             required, properties,</span>
+<span id="L617" class="line"><a href="#L617">617</a>             &quot;strict mode needs every property required&quot;</span>
+<span id="L618" class="line"><a href="#L618">618</a>         );</span>
+<span id="L619" class="line"><a href="#L619">619</a>     }</span>
+<span id="L620" class="line"><a href="#L620">620</a> </span>
+<span id="L621" class="line"><a href="#L621">621</a>     use crate::before;</span>
+<span id="L622" class="line"><a href="#L622">622</a> </span>
+<span id="L623" class="line"><a href="#L623">623</a>     #[test]</span>
+<span id="L624" class="line"><a href="#L624">624</a>     fn the_french_drafting_prompts_are_what_they_always_were() {</span>
+<span id="L625" class="line"><a href="#L625">625</a>         assert_eq!(moli_i18n::tr!(&quot;assistant.auto.guide&quot;), before::GUIDE);</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let inventory = &quot;## Salon\n- hue:1 · Lampe · on✎=true\n## Sans pièce\n- x:1 · Truc\n&quot;;</span>
+<span id="L627" class="line"><a href="#L627">627</a>         let meters = &quot;Électricité (pour « la consommation ») :\n- Maison (toute la maison) : puissance en W = t/p\n&quot;;</span>
+<span id="L628" class="line"><a href="#L628">628</a>         let date = &quot;samedi 3 octobre 2026, 21h05&quot;;</span>
+<span id="L629" class="line"><a href="#L629">629</a>         for protected in [&quot;Chambre des enfants, Bureau&quot;, &quot;&quot;] {</span>
+<span id="L630" class="line"><a href="#L630">630</a>             assert_eq!(</span>
+<span id="L631" class="line"><a href="#L631">631</a>                 builder_prompt(date, protected, inventory, meters),</span>
+<span id="L632" class="line"><a href="#L632">632</a>                 before::builder_prompt(date, protected, inventory, meters)</span>
+<span id="L633" class="line"><a href="#L633">633</a>             );</span>
+<span id="L634" class="line"><a href="#L634">634</a>         }</span>
+<span id="L635" class="line"><a href="#L635">635</a>         for power in [&quot;Électricité en direct : 940 W.&quot;, &quot;&quot;] {</span>
+<span id="L636" class="line"><a href="#L636">636</a>             assert_eq!(</span>
+<span id="L637" class="line"><a href="#L637">637</a>                 compose_prompt(date, power, inventory),</span>
+<span id="L638" class="line"><a href="#L638">638</a>                 before::compose_prompt(date, power, inventory)</span>
+<span id="L639" class="line"><a href="#L639">639</a>             );</span>
+<span id="L640" class="line"><a href="#L640">640</a>         }</span>
+<span id="L641" class="line"><a href="#L641">641</a>     }</span>
+<span id="L642" class="line"><a href="#L642">642</a> </span>
+<span id="L643" class="line"><a href="#L643">643</a>     #[test]</span>
+<span id="L644" class="line"><a href="#L644">644</a>     fn the_french_request_is_what_it_always_was() {</span>
+<span id="L645" class="line"><a href="#L645">645</a>         assert_eq!(</span>
+<span id="L646" class="line"><a href="#L646">646</a>             request_message(&quot;allume le garage&quot;, None),</span>
+<span id="L647" class="line"><a href="#L647">647</a>             before::request_message(&quot;allume le garage&quot;, None)</span>
+<span id="L648" class="line"><a href="#L648">648</a>         );</span>
+<span id="L649" class="line"><a href="#L649">649</a>         let current: Automation = serde_json::from_value(json!({</span>
+<span id="L650" class="line"><a href="#L650">650</a>             &quot;name&quot;: &quot;Garage la nuit&quot;,</span>
+<span id="L651" class="line"><a href="#L651">651</a>             &quot;graph&quot;: { &quot;nodes&quot;: [{ &quot;id&quot;: &quot;a1&quot;, &quot;type&quot;: &quot;set&quot;, &quot;point&quot;: &quot;hue:2/on&quot;, &quot;value&quot;: true }] },</span>
+<span id="L652" class="line"><a href="#L652">652</a>             &quot;author&quot;: &quot;human&quot;</span>
+<span id="L653" class="line"><a href="#L653">653</a>         }))</span>
+<span id="L654" class="line"><a href="#L654">654</a>         .unwrap();</span>
+<span id="L655" class="line"><a href="#L655">655</a>         assert_eq!(</span>
+<span id="L656" class="line"><a href="#L656">656</a>             request_message(&quot;plus tard&quot;, Some(&amp;current)),</span>
+<span id="L657" class="line"><a href="#L657">657</a>             before::request_message(&quot;plus tard&quot;, Some(&amp;current))</span>
+<span id="L658" class="line"><a href="#L658">658</a>         );</span>
+<span id="L659" class="line"><a href="#L659">659</a>     }</span>
+<span id="L660" class="line"><a href="#L660">660</a> </span>
+<span id="L661" class="line"><a href="#L661">661</a>     #[test]</span>
+<span id="L662" class="line"><a href="#L662">662</a>     fn the_french_meters_and_messages_are_what_they_always_were() {</span>
+<span id="L663" class="line"><a href="#L663">663</a>         for full in [true, false] {</span>
+<span id="L664" class="line"><a href="#L664">664</a>             let summary = crate::tests::sample_summary(full);</span>
+<span id="L665" class="line"><a href="#L665">665</a>             assert_eq!(meters_text(&amp;summary), before::meters(&amp;summary));</span>
+<span id="L666" class="line"><a href="#L666">666</a>         }</span>
+<span id="L667" class="line"><a href="#L667">667</a>         assert_eq!(</span>
+<span id="L668" class="line"><a href="#L668">668</a>             moli_i18n::tr!(&quot;assistant.auto.unreadable&quot;, problems = &quot;x&quot;),</span>
+<span id="L669" class="line"><a href="#L669">669</a>             before::unreadable(&quot;x&quot;)</span>
+<span id="L670" class="line"><a href="#L670">670</a>         );</span>
+<span id="L671" class="line"><a href="#L671">671</a>         assert_eq!(</span>
+<span id="L672" class="line"><a href="#L672">672</a>             moli_i18n::tr!(&quot;assistant.auto.refused&quot;, problems = &quot;x ; y&quot;),</span>
+<span id="L673" class="line"><a href="#L673">673</a>             before::refused(&quot;x ; y&quot;)</span>
+<span id="L674" class="line"><a href="#L674">674</a>         );</span>
+<span id="L675" class="line"><a href="#L675">675</a>         assert_eq!(</span>
+<span id="L676" class="line"><a href="#L676">676</a>             moli_i18n::tr!(&quot;assistant.auto.unusable&quot;, problems = &quot;x&quot;),</span>
+<span id="L677" class="line"><a href="#L677">677</a>             before::unusable(&quot;x&quot;)</span>
+<span id="L678" class="line"><a href="#L678">678</a>         );</span>
+<span id="L679" class="line"><a href="#L679">679</a>         assert_eq!(</span>
+<span id="L680" class="line"><a href="#L680">680</a>             moli_i18n::tr!(&quot;assistant.auto.not_running&quot;),</span>
+<span id="L681" class="line"><a href="#L681">681</a>             &quot;les automatisations ne tournent pas&quot;</span>
+<span id="L682" class="line"><a href="#L682">682</a>         );</span>
+<span id="L683" class="line"><a href="#L683">683</a>         assert_eq!(</span>
+<span id="L684" class="line"><a href="#L684">684</a>             moli_i18n::tr!(&quot;assistant.auto.saved&quot;),</span>
+<span id="L685" class="line"><a href="#L685">685</a>             &quot;brouillon enregistré : un adulte doit le valider (bouton sur la carte)&quot;</span>
+<span id="L686" class="line"><a href="#L686">686</a>         );</span>
+<span id="L687" class="line"><a href="#L687">687</a>         let bad = json!({ &quot;name&quot;: &quot;x&quot;, &quot;mode&quot;: &quot;restart&quot;, &quot;note&quot;: null,</span>
+<span id="L688" class="line"><a href="#L688">688</a>             &quot;nodes&quot;: [{ &quot;id&quot;: &quot;t1&quot;, &quot;type&quot;: &quot;nope&quot; }], &quot;edges&quot;: [] })</span>
+<span id="L689" class="line"><a href="#L689">689</a>         .to_string();</span>
+<span id="L690" class="line"><a href="#L690">690</a>         let why = parse(&amp;bad, None).unwrap_err();</span>
+<span id="L691" class="line"><a href="#L691">691</a>         assert!(why.starts_with(&quot;nœud t1 : &quot;), &quot;{why}&quot;);</span>
+<span id="L692" class="line"><a href="#L692">692</a>     }</span>
+<span id="L693" class="line"><a href="#L693">693</a> </span>
+<span id="L694" class="line"><a href="#L694">694</a>     /// The model is told the engine&#x27;s own words (node types, ports,</span>
+<span id="L695" class="line"><a href="#L695">695</a>     /// channels, tokens) in both languages: only the prose is translated.</span>
+<span id="L696" class="line"><a href="#L696">696</a>     #[test]</span>
+<span id="L697" class="line"><a href="#L697">697</a>     fn the_english_guide_keeps_the_engines_words() {</span>
+<span id="L698" class="line"><a href="#L698">698</a>         let (fr, en) = (crate::tests::french(), crate::tests::english());</span>
+<span id="L699" class="line"><a href="#L699">699</a>         let (fr, en) = (&amp;fr[&quot;assistant.auto.guide&quot;], &amp;en[&quot;assistant.auto.guide&quot;]);</span>
+<span id="L700" class="line"><a href="#L700">700</a>         let s = schema();</span>
+<span id="L701" class="line"><a href="#L701">701</a>         let node = &amp;s[&quot;properties&quot;][&quot;nodes&quot;][&quot;items&quot;][&quot;properties&quot;];</span>
+<span id="L702" class="line"><a href="#L702">702</a>         let mut words: Vec&lt;String&gt; = node.as_object().unwrap().keys().cloned().collect();</span>
+<span id="L703" class="line"><a href="#L703">703</a>         for list in [</span>
+<span id="L704" class="line"><a href="#L704">704</a>             &amp;node[&quot;type&quot;][&quot;enum&quot;],</span>
+<span id="L705" class="line"><a href="#L705">705</a>             &amp;node[&quot;channels&quot;][&quot;items&quot;][&quot;enum&quot;],</span>
+<span id="L706" class="line"><a href="#L706">706</a>             &amp;s[&quot;properties&quot;][&quot;edges&quot;][&quot;items&quot;][&quot;properties&quot;][&quot;port&quot;][&quot;enum&quot;],</span>
+<span id="L707" class="line"><a href="#L707">707</a>             &amp;rule_schema()[&quot;properties&quot;][&quot;kind&quot;][&quot;enum&quot;],</span>
+<span id="L708" class="line"><a href="#L708">708</a>         ] {</span>
+<span id="L709" class="line"><a href="#L709">709</a>             words.extend(</span>
+<span id="L710" class="line"><a href="#L710">710</a>                 list.as_array()</span>
+<span id="L711" class="line"><a href="#L711">711</a>                     .unwrap()</span>
+<span id="L712" class="line"><a href="#L712">712</a>                     .iter()</span>
+<span id="L713" class="line"><a href="#L713">713</a>                     .map(|w| w.as_str().unwrap().to_owned()),</span>
+<span id="L714" class="line"><a href="#L714">714</a>             );</span>
+<span id="L715" class="line"><a href="#L715">715</a>         }</span>
+<span id="L716" class="line"><a href="#L716">716</a>         words.extend([&quot;{{texte}}&quot;, &quot;{{heure}}&quot;, &quot;restart&quot;, &quot;single&quot;, &quot;queued&quot;].map(String::from));</span>
+<span id="L717" class="line"><a href="#L717">717</a>         for word in &amp;words {</span>
+<span id="L718" class="line"><a href="#L718">718</a>             assert_eq!(</span>
+<span id="L719" class="line"><a href="#L719">719</a>                 fr.contains(word.as_str()),</span>
+<span id="L720" class="line"><a href="#L720">720</a>                 en.contains(word.as_str()),</span>
+<span id="L721" class="line"><a href="#L721">721</a>                 &quot;{word}&quot;</span>
+<span id="L722" class="line"><a href="#L722">722</a>             );</span>
+<span id="L723" class="line"><a href="#L723">723</a>         }</span>
+<span id="L724" class="line"><a href="#L724">724</a>         assert!(</span>
+<span id="L725" class="line"><a href="#L725">725</a>             en.contains(&quot;{{texte}}&quot;) &amp;&amp; en.contains(&quot;when_state&quot;) &amp;&amp; en.contains(&quot;\&quot;telegram\&quot;&quot;)</span>
+<span id="L726" class="line"><a href="#L726">726</a>         );</span>
+<span id="L727" class="line"><a href="#L727">727</a>         assert!(en.contains(&quot;message (English, short)&quot;) &amp;&amp; en.contains(&quot;short, in English&quot;));</span>
+<span id="L728" class="line"><a href="#L728">728</a>     }</span>
+<span id="L729" class="line"><a href="#L729">729</a> }</span></pre></body></html>

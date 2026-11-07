@@ -1,0 +1,881 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-ipp/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-ipp/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>2e0daa74173b71d5bc1c11e128d2b3659210b3c55d67b1260b0f9d8f6a01ec88</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Network printers that speak IPP (IPP Everywhere, AirPrint: most printers</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! since 2013): their state in words, each cartridge&#x27;s level, the queue, and</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! printing from Moli (a photo, the pages of a PDF the dashboard rendered).</span>
+<span id="L4" class="line"><a href="#L4">4</a> //!</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! Printing goes through [`moli_runtime::media::PrintSink`]: the document is</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! queued at once, a worker sends it (an inkjet takes it as it prints: a</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! minute or more), and its progress shows in the `job` point.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> mod proto;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use std::time::Duration;</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> use anyhow::{Context as _, bail};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use http::Method;</span>
+<span id="L17" class="line"><a href="#L17">17</a> use http_body_util::Full;</span>
+<span id="L18" class="line"><a href="#L18">18</a> use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use moli_runtime::media::{Document, PrintSink};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use moli_runtime::{BoxFuture, Driver, DriverCtx};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use proto::{Request, Response};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde::Deserialize;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use tokio::sync::mpsc;</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> /// The state, when nothing prints.</span>
+<span id="L26" class="line"><a href="#L26">26</a> const POLL: Duration = Duration::from_secs(30);</span>
+<span id="L27" class="line"><a href="#L27">27</a> /// While a job prints: its progress.</span>
+<span id="L28" class="line"><a href="#L28">28</a> const POLL_BUSY: Duration = Duration::from_secs(4);</span>
+<span id="L29" class="line"><a href="#L29">29</a> /// A question to the printer.</span>
+<span id="L30" class="line"><a href="#L30">30</a> const ASK: Duration = Duration::from_secs(8);</span>
+<span id="L31" class="line"><a href="#L31">31</a> /// Sending a document: the printer reads it as it prints (and stops reading</span>
+<span id="L32" class="line"><a href="#L32">32</a> /// while a person puts paper back).</span>
+<span id="L33" class="line"><a href="#L33">33</a> const SEND: Duration = Duration::from_secs(15 * 60);</span>
+<span id="L34" class="line"><a href="#L34">34</a> const MAX_ANSWER: usize = 1024 * 1024;</span>
+<span id="L35" class="line"><a href="#L35">35</a> /// Documents waiting to be sent (the pages of a long PDF).</span>
+<span id="L36" class="line"><a href="#L36">36</a> const QUEUE: usize = 64;</span>
+<span id="L37" class="line"><a href="#L37">37</a> /// The queue&#x27;s weight at most: Moli lives in 128 MB (a page from the</span>
+<span id="L38" class="line"><a href="#L38">38</a> /// dashboard weighs 0.5 to 3 MB; the dashboard retries when it is full).</span>
+<span id="L39" class="line"><a href="#L39">39</a> const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;</span>
+<span id="L40" class="line"><a href="#L40">40</a> /// Said when the queue is full (the dashboard waits and tries again on it):</span>
+<span id="L41" class="line"><a href="#L41">41</a> /// the words themselves are `pilotes.ipp.file_pleine` in the catalogue.</span>
+<span id="L42" class="line"><a href="#L42">42</a> #[cfg(test)]</span>
+<span id="L43" class="line"><a href="#L43">43</a> const QUEUE_FULL: &amp;str = &quot;file d&#x27;impression pleine&quot;;</span>
+<span id="L44" class="line"><a href="#L44">44</a> const MAX_COPIES: u32 = 20;</span>
+<span id="L45" class="line"><a href="#L45">45</a> const USER: &amp;str = &quot;Moli&quot;;</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> const STATUS_ATTRS: &amp;[&amp;str] = &amp;[</span>
+<span id="L48" class="line"><a href="#L48">48</a>     &quot;printer-state&quot;,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     &quot;printer-state-reasons&quot;,</span>
+<span id="L50" class="line"><a href="#L50">50</a>     &quot;printer-make-and-model&quot;,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     &quot;printer-info&quot;,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     &quot;marker-names&quot;,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     &quot;marker-levels&quot;,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     &quot;queued-job-count&quot;,</span>
+<span id="L55" class="line"><a href="#L55">55</a>     &quot;printer-is-accepting-jobs&quot;,</span>
+<span id="L56" class="line"><a href="#L56">56</a>     &quot;document-format-supported&quot;,</span>
+<span id="L57" class="line"><a href="#L57">57</a>     &quot;sides-supported&quot;,</span>
+<span id="L58" class="line"><a href="#L58">58</a> ];</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L61" class="line"><a href="#L61">61</a> #[serde(deny_unknown_fields)]</span>
+<span id="L62" class="line"><a href="#L62">62</a> pub struct Config {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     /// The printer&#x27;s address on the network.</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub host: String,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L66" class="line"><a href="#L66">66</a>     pub port: u16,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     /// Where it answers IPP (`/ipp/print` for IPP Everywhere).</span>
+<span id="L68" class="line"><a href="#L68">68</a>     #[serde(default = &quot;default_path&quot;)]</span>
+<span id="L69" class="line"><a href="#L69">69</a>     pub path: String,</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> fn default_port() -&gt; u16 {</span>
+<span id="L73" class="line"><a href="#L73">73</a>     631</span>
+<span id="L74" class="line"><a href="#L74">74</a> }</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> fn default_path() -&gt; String {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     &quot;/ipp/print&quot;.into()</span>
+<span id="L78" class="line"><a href="#L78">78</a> }</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> #[derive(Debug)]</span>
+<span id="L81" class="line"><a href="#L81">81</a> pub struct Ipp {</span>
+<span id="L82" class="line"><a href="#L82">82</a>     config: Config,</span>
+<span id="L83" class="line"><a href="#L83">83</a> }</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> impl Ipp {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     #[must_use]</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L88" class="line"><a href="#L88">88</a>         Self { config }</span>
+<span id="L89" class="line"><a href="#L89">89</a>     }</span>
+<span id="L90" class="line"><a href="#L90">90</a> }</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> impl Driver for Ipp {</span>
+<span id="L93" class="line"><a href="#L93">93</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         &quot;ipp&quot;</span>
+<span id="L95" class="line"><a href="#L95">95</a>     }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a> }</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a> // ---- talking to the printer ---------------------------------------------------------</span>
+<span id="L103" class="line"><a href="#L103">103</a> </span>
+<span id="L104" class="line"><a href="#L104">104</a> #[derive(Debug)]</span>
+<span id="L105" class="line"><a href="#L105">105</a> struct Printer {</span>
+<span id="L106" class="line"><a href="#L106">106</a>     host: String,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     port: u16,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     path: String,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     uri: String,</span>
+<span id="L110" class="line"><a href="#L110">110</a>     ids: AtomicU32,</span>
+<span id="L111" class="line"><a href="#L111">111</a> }</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a> impl Printer {</span>
+<span id="L114" class="line"><a href="#L114">114</a>     fn new(config: &amp;Config) -&gt; Self {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         Self {</span>
+<span id="L116" class="line"><a href="#L116">116</a>             host: config.host.clone(),</span>
+<span id="L117" class="line"><a href="#L117">117</a>             port: config.port,</span>
+<span id="L118" class="line"><a href="#L118">118</a>             path: config.path.clone(),</span>
+<span id="L119" class="line"><a href="#L119">119</a>             uri: format!(&quot;ipp://{}:{}{}&quot;, config.host, config.port, config.path),</span>
+<span id="L120" class="line"><a href="#L120">120</a>             ids: AtomicU32::new(1),</span>
+<span id="L121" class="line"><a href="#L121">121</a>         }</span>
+<span id="L122" class="line"><a href="#L122">122</a>     }</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a>     fn request(&amp;self, op: u16) -&gt; Request {</span>
+<span id="L125" class="line"><a href="#L125">125</a>         Request::new(op, self.ids.fetch_add(1, Ordering::Relaxed), &amp;self.uri)</span>
+<span id="L126" class="line"><a href="#L126">126</a>     }</span>
+<span id="L127" class="line"><a href="#L127">127</a> </span>
+<span id="L128" class="line"><a href="#L128">128</a>     async fn call(</span>
+<span id="L129" class="line"><a href="#L129">129</a>         &amp;self,</span>
+<span id="L130" class="line"><a href="#L130">130</a>         request: &amp;Request,</span>
+<span id="L131" class="line"><a href="#L131">131</a>         document: &amp;[u8],</span>
+<span id="L132" class="line"><a href="#L132">132</a>         limit: Duration,</span>
+<span id="L133" class="line"><a href="#L133">133</a>     ) -&gt; anyhow::Result&lt;Response&gt; {</span>
+<span id="L134" class="line"><a href="#L134">134</a>         let body = request.encode(document);</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let http = http::Request::builder()</span>
+<span id="L136" class="line"><a href="#L136">136</a>             .method(Method::POST)</span>
+<span id="L137" class="line"><a href="#L137">137</a>             .uri(&amp;self.path)</span>
+<span id="L138" class="line"><a href="#L138">138</a>             .header(&quot;content-type&quot;, &quot;application/ipp&quot;)</span>
+<span id="L139" class="line"><a href="#L139">139</a>             .body(Full::new(moli_net::Body::from(body)))?;</span>
+<span id="L140" class="line"><a href="#L140">140</a>         let (status, bytes) =</span>
+<span id="L141" class="line"><a href="#L141">141</a>             moli_net::web(&amp;self.host, self.port, false, http, limit, MAX_ANSWER).await?;</span>
+<span id="L142" class="line"><a href="#L142">142</a>         if !status.is_success() {</span>
+<span id="L143" class="line"><a href="#L143">143</a>             bail!(moli_i18n::tr!(&quot;pilotes.ipp.http&quot;, status = status));</span>
+<span id="L144" class="line"><a href="#L144">144</a>         }</span>
+<span id="L145" class="line"><a href="#L145">145</a>         let answer = proto::parse(&amp;bytes)?;</span>
+<span id="L146" class="line"><a href="#L146">146</a>         if !answer.ok() {</span>
+<span id="L147" class="line"><a href="#L147">147</a>             let said = answer</span>
+<span id="L148" class="line"><a href="#L148">148</a>                 .text(&quot;status-message&quot;)</span>
+<span id="L149" class="line"><a href="#L149">149</a>                 .map(|m| format!(&quot; ({m})&quot;))</span>
+<span id="L150" class="line"><a href="#L150">150</a>                 .unwrap_or_default();</span>
+<span id="L151" class="line"><a href="#L151">151</a>             bail!(moli_i18n::tr!(</span>
+<span id="L152" class="line"><a href="#L152">152</a>                 &quot;pilotes.ipp.refuse&quot;,</span>
+<span id="L153" class="line"><a href="#L153">153</a>                 code = format!(&quot;{:#06x}&quot;, answer.status),</span>
+<span id="L154" class="line"><a href="#L154">154</a>                 said = said</span>
+<span id="L155" class="line"><a href="#L155">155</a>             ));</span>
+<span id="L156" class="line"><a href="#L156">156</a>         }</span>
+<span id="L157" class="line"><a href="#L157">157</a>         Ok(answer)</span>
+<span id="L158" class="line"><a href="#L158">158</a>     }</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a>     async fn status(&amp;self) -&gt; anyhow::Result&lt;Response&gt; {</span>
+<span id="L161" class="line"><a href="#L161">161</a>         let request = self</span>
+<span id="L162" class="line"><a href="#L162">162</a>             .request(proto::GET_PRINTER_ATTRIBUTES)</span>
+<span id="L163" class="line"><a href="#L163">163</a>             .keywords(&quot;requested-attributes&quot;, STATUS_ATTRS);</span>
+<span id="L164" class="line"><a href="#L164">164</a>         self.call(&amp;request, &amp;[], ASK).await</span>
+<span id="L165" class="line"><a href="#L165">165</a>     }</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a>     /// Sends one document; the printer&#x27;s job id.</span>
+<span id="L168" class="line"><a href="#L168">168</a>     async fn print(&amp;self, doc: &amp;Document, sides: bool) -&gt; anyhow::Result&lt;i32&gt; {</span>
+<span id="L169" class="line"><a href="#L169">169</a>         let mut request = self</span>
+<span id="L170" class="line"><a href="#L170">170</a>             .request(proto::PRINT_JOB)</span>
+<span id="L171" class="line"><a href="#L171">171</a>             .name(&quot;requesting-user-name&quot;, USER)</span>
+<span id="L172" class="line"><a href="#L172">172</a>             .name(&quot;job-name&quot;, &amp;doc.name)</span>
+<span id="L173" class="line"><a href="#L173">173</a>             .mime(&quot;document-format&quot;, &amp;doc.content_type)</span>
+<span id="L174" class="line"><a href="#L174">174</a>             .job_keyword(</span>
+<span id="L175" class="line"><a href="#L175">175</a>                 &quot;print-color-mode&quot;,</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 if doc.color { &quot;color&quot; } else { &quot;monochrome&quot; },</span>
+<span id="L177" class="line"><a href="#L177">177</a>             );</span>
+<span id="L178" class="line"><a href="#L178">178</a>         if doc.copies &gt; 1 {</span>
+<span id="L179" class="line"><a href="#L179">179</a>             request = request.job_integer(&quot;copies&quot;, i32::try_from(doc.copies).unwrap_or(1));</span>
+<span id="L180" class="line"><a href="#L180">180</a>         }</span>
+<span id="L181" class="line"><a href="#L181">181</a>         if sides {</span>
+<span id="L182" class="line"><a href="#L182">182</a>             request = request.job_keyword(</span>
+<span id="L183" class="line"><a href="#L183">183</a>                 &quot;sides&quot;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 if doc.two_sided {</span>
+<span id="L185" class="line"><a href="#L185">185</a>                     &quot;two-sided-long-edge&quot;</span>
+<span id="L186" class="line"><a href="#L186">186</a>                 } else {</span>
+<span id="L187" class="line"><a href="#L187">187</a>                     &quot;one-sided&quot;</span>
+<span id="L188" class="line"><a href="#L188">188</a>                 },</span>
+<span id="L189" class="line"><a href="#L189">189</a>             );</span>
+<span id="L190" class="line"><a href="#L190">190</a>         }</span>
+<span id="L191" class="line"><a href="#L191">191</a>         let answer = self.call(&amp;request, &amp;doc.bytes, SEND).await?;</span>
+<span id="L192" class="line"><a href="#L192">192</a>         answer</span>
+<span id="L193" class="line"><a href="#L193">193</a>             .int(&quot;job-id&quot;)</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .with_context(|| moli_i18n::tr!(&quot;pilotes.ipp.sans_numero&quot;))</span>
+<span id="L195" class="line"><a href="#L195">195</a>     }</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a>     async fn job(&amp;self, id: i32) -&gt; anyhow::Result&lt;Response&gt; {</span>
+<span id="L198" class="line"><a href="#L198">198</a>         let request = self</span>
+<span id="L199" class="line"><a href="#L199">199</a>             .request(proto::GET_JOB_ATTRIBUTES)</span>
+<span id="L200" class="line"><a href="#L200">200</a>             .integer(&quot;job-id&quot;, id)</span>
+<span id="L201" class="line"><a href="#L201">201</a>             .keywords(&quot;requested-attributes&quot;, &amp;[&quot;job-state&quot;, &quot;job-state-reasons&quot;]);</span>
+<span id="L202" class="line"><a href="#L202">202</a>         self.call(&amp;request, &amp;[], ASK).await</span>
+<span id="L203" class="line"><a href="#L203">203</a>     }</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a>     async fn cancel(&amp;self, id: i32) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L206" class="line"><a href="#L206">206</a>         let request = self</span>
+<span id="L207" class="line"><a href="#L207">207</a>             .request(proto::CANCEL_JOB)</span>
+<span id="L208" class="line"><a href="#L208">208</a>             .integer(&quot;job-id&quot;, id)</span>
+<span id="L209" class="line"><a href="#L209">209</a>             .name(&quot;requesting-user-name&quot;, USER);</span>
+<span id="L210" class="line"><a href="#L210">210</a>         self.call(&amp;request, &amp;[], ASK).await.map(|_| ())</span>
+<span id="L211" class="line"><a href="#L211">211</a>     }</span>
+<span id="L212" class="line"><a href="#L212">212</a> </span>
+<span id="L213" class="line"><a href="#L213">213</a>     async fn identify(&amp;self) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         let request = self</span>
+<span id="L215" class="line"><a href="#L215">215</a>             .request(proto::IDENTIFY_PRINTER)</span>
+<span id="L216" class="line"><a href="#L216">216</a>             .keywords(&quot;identify-actions&quot;, &amp;[&quot;flash&quot;])</span>
+<span id="L217" class="line"><a href="#L217">217</a>             .name(&quot;requesting-user-name&quot;, USER);</span>
+<span id="L218" class="line"><a href="#L218">218</a>         self.call(&amp;request, &amp;[], ASK).await.map(|_| ())</span>
+<span id="L219" class="line"><a href="#L219">219</a>     }</span>
+<span id="L220" class="line"><a href="#L220">220</a> }</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a> // ---- what the printer says, in words ----------------------------------------------------</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> /// The printer&#x27;s state as one sentence, the most pressing first.</span>
+<span id="L225" class="line"><a href="#L225">225</a> fn status_words(state: Option&lt;i32&gt;, reasons: &amp;[&amp;str]) -&gt; String {</span>
+<span id="L226" class="line"><a href="#L226">226</a>     let has = |r: &amp;str| reasons.iter().any(|x| x.starts_with(r));</span>
+<span id="L227" class="line"><a href="#L227">227</a>     moli_i18n::tr(if has(&quot;media-jam&quot;) {</span>
+<span id="L228" class="line"><a href="#L228">228</a>         &quot;pilotes.ipp.bourrage&quot;</span>
+<span id="L229" class="line"><a href="#L229">229</a>     } else if has(&quot;media-empty&quot;) || has(&quot;media-needed&quot;) {</span>
+<span id="L230" class="line"><a href="#L230">230</a>         &quot;pilotes.ipp.plus_de_papier&quot;</span>
+<span id="L231" class="line"><a href="#L231">231</a>     } else if has(&quot;door-open&quot;) || has(&quot;cover-open&quot;) {</span>
+<span id="L232" class="line"><a href="#L232">232</a>         &quot;pilotes.ipp.capot&quot;</span>
+<span id="L233" class="line"><a href="#L233">233</a>     } else if has(&quot;marker-supply-empty&quot;) || has(&quot;marker-supply-missing&quot;) {</span>
+<span id="L234" class="line"><a href="#L234">234</a>         &quot;pilotes.ipp.cartouche&quot;</span>
+<span id="L235" class="line"><a href="#L235">235</a>     } else if has(&quot;paused&quot;) {</span>
+<span id="L236" class="line"><a href="#L236">236</a>         &quot;pilotes.ipp.pause&quot;</span>
+<span id="L237" class="line"><a href="#L237">237</a>     } else if state == Some(4) {</span>
+<span id="L238" class="line"><a href="#L238">238</a>         &quot;pilotes.ipp.impression&quot;</span>
+<span id="L239" class="line"><a href="#L239">239</a>     } else if state == Some(5) {</span>
+<span id="L240" class="line"><a href="#L240">240</a>         &quot;pilotes.ipp.arretee&quot;</span>
+<span id="L241" class="line"><a href="#L241">241</a>     } else if has(&quot;marker-supply-low&quot;) {</span>
+<span id="L242" class="line"><a href="#L242">242</a>         &quot;pilotes.ipp.encre_bientot_vide&quot;</span>
+<span id="L243" class="line"><a href="#L243">243</a>     } else {</span>
+<span id="L244" class="line"><a href="#L244">244</a>         &quot;pilotes.ipp.prete&quot;</span>
+<span id="L245" class="line"><a href="#L245">245</a>     })</span>
+<span id="L246" class="line"><a href="#L246">246</a> }</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a> fn state_word(state: Option&lt;i32&gt;) -&gt; Option&lt;&amp;&#x27;static str&gt; {</span>
+<span id="L249" class="line"><a href="#L249">249</a>     match state? {</span>
+<span id="L250" class="line"><a href="#L250">250</a>         3 =&gt; Some(&quot;idle&quot;),</span>
+<span id="L251" class="line"><a href="#L251">251</a>         4 =&gt; Some(&quot;processing&quot;),</span>
+<span id="L252" class="line"><a href="#L252">252</a>         5 =&gt; Some(&quot;stopped&quot;),</span>
+<span id="L253" class="line"><a href="#L253">253</a>         _ =&gt; None,</span>
+<span id="L254" class="line"><a href="#L254">254</a>     }</span>
+<span id="L255" class="line"><a href="#L255">255</a> }</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a> /// « Color » → « couleur »: a cartridge as the family names it.</span>
+<span id="L258" class="line"><a href="#L258">258</a> fn ink_name(name: &amp;str) -&gt; String {</span>
+<span id="L259" class="line"><a href="#L259">259</a>     let lower = name.to_lowercase();</span>
+<span id="L260" class="line"><a href="#L260">260</a>     let known = match lower.as_str() {</span>
+<span id="L261" class="line"><a href="#L261">261</a>         &quot;color&quot; | &quot;colour&quot; | &quot;tri-color&quot; | &quot;tricolor&quot; =&gt; &quot;pilotes.ipp.encre_couleur&quot;,</span>
+<span id="L262" class="line"><a href="#L262">262</a>         &quot;black&quot; =&gt; &quot;pilotes.ipp.encre_noire&quot;,</span>
+<span id="L263" class="line"><a href="#L263">263</a>         &quot;photo black&quot; =&gt; &quot;pilotes.ipp.encre_noire_photo&quot;,</span>
+<span id="L264" class="line"><a href="#L264">264</a>         &quot;yellow&quot; =&gt; &quot;pilotes.ipp.encre_jaune&quot;,</span>
+<span id="L265" class="line"><a href="#L265">265</a>         &quot;cyan&quot; =&gt; &quot;pilotes.ipp.encre_cyan&quot;,</span>
+<span id="L266" class="line"><a href="#L266">266</a>         &quot;magenta&quot; =&gt; &quot;pilotes.ipp.encre_magenta&quot;,</span>
+<span id="L267" class="line"><a href="#L267">267</a>         _ =&gt; return moli_i18n::tr!(&quot;pilotes.ipp.encre&quot;, name = name),</span>
+<span id="L268" class="line"><a href="#L268">268</a>     };</span>
+<span id="L269" class="line"><a href="#L269">269</a>     moli_i18n::tr(known)</span>
+<span id="L270" class="line"><a href="#L270">270</a> }</span>
+<span id="L271" class="line"><a href="#L271">271</a> </span>
+<span id="L272" class="line"><a href="#L272">272</a> /// A level in percent; the negative codes mean « unknown ».</span>
+<span id="L273" class="line"><a href="#L273">273</a> fn level(v: i32) -&gt; Value {</span>
+<span id="L274" class="line"><a href="#L274">274</a>     if (0..=100).contains(&amp;v) {</span>
+<span id="L275" class="line"><a href="#L275">275</a>         Value::Int(i64::from(v))</span>
+<span id="L276" class="line"><a href="#L276">276</a>     } else {</span>
+<span id="L277" class="line"><a href="#L277">277</a>         Value::Null</span>
+<span id="L278" class="line"><a href="#L278">278</a>     }</span>
+<span id="L279" class="line"><a href="#L279">279</a> }</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a> fn job_words(state: i32, reasons: &amp;[&amp;str]) -&gt; String {</span>
+<span id="L282" class="line"><a href="#L282">282</a>     moli_i18n::tr(match state {</span>
+<span id="L283" class="line"><a href="#L283">283</a>         3 | 4 =&gt; &quot;pilotes.ipp.job_attente&quot;,</span>
+<span id="L284" class="line"><a href="#L284">284</a>         6 if reasons.iter().any(|r| r.starts_with(&quot;printer-stopped&quot;)) =&gt; &quot;pilotes.ipp.job_bloquee&quot;,</span>
+<span id="L285" class="line"><a href="#L285">285</a>         6 =&gt; &quot;pilotes.ipp.job_interrompue&quot;,</span>
+<span id="L286" class="line"><a href="#L286">286</a>         7 =&gt; &quot;pilotes.ipp.job_annulee&quot;,</span>
+<span id="L287" class="line"><a href="#L287">287</a>         8 =&gt; &quot;pilotes.ipp.job_echouee&quot;,</span>
+<span id="L288" class="line"><a href="#L288">288</a>         9 =&gt; &quot;pilotes.ipp.job_terminee&quot;,</span>
+<span id="L289" class="line"><a href="#L289">289</a>         _ =&gt; &quot;pilotes.ipp.job_en_cours&quot;,</span>
+<span id="L290" class="line"><a href="#L290">290</a>     })</span>
+<span id="L291" class="line"><a href="#L291">291</a> }</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> // ---- the device ------------------------------------------------------------------------------</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a> fn spec(</span>
+<span id="L296" class="line"><a href="#L296">296</a>     key: &amp;str,</span>
+<span id="L297" class="line"><a href="#L297">297</a>     label: &amp;str,</span>
+<span id="L298" class="line"><a href="#L298">298</a>     kind: Kind,</span>
+<span id="L299" class="line"><a href="#L299">299</a>     write: bool,</span>
+<span id="L300" class="line"><a href="#L300">300</a>     semantic: Semantic,</span>
+<span id="L301" class="line"><a href="#L301">301</a>     unit: Option&lt;Unit&gt;,</span>
+<span id="L302" class="line"><a href="#L302">302</a> ) -&gt; PointSpec {</span>
+<span id="L303" class="line"><a href="#L303">303</a>     PointSpec {</span>
+<span id="L304" class="line"><a href="#L304">304</a>         key: key.into(),</span>
+<span id="L305" class="line"><a href="#L305">305</a>         label: label.into(),</span>
+<span id="L306" class="line"><a href="#L306">306</a>         semantic,</span>
+<span id="L307" class="line"><a href="#L307">307</a>         kind,</span>
+<span id="L308" class="line"><a href="#L308">308</a>         access: Access { read: true, write },</span>
+<span id="L309" class="line"><a href="#L309">309</a>         unit,</span>
+<span id="L310" class="line"><a href="#L310">310</a>     }</span>
+<span id="L311" class="line"><a href="#L311">311</a> }</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a> fn device(ctx: &amp;DriverCtx, id: &amp;DeviceId, model: Option&lt;&amp;str&gt;, inks: &amp;[String]) -&gt; Device {</span>
+<span id="L314" class="line"><a href="#L314">314</a>     let (manufacturer, model) = match model.and_then(|m| m.split_once(&#x27; &#x27;)) {</span>
+<span id="L315" class="line"><a href="#L315">315</a>         Some((brand, rest)) =&gt; (Some(brand.into()), Some(rest.into())),</span>
+<span id="L316" class="line"><a href="#L316">316</a>         None =&gt; (None, model.map(Into::into)),</span>
+<span id="L317" class="line"><a href="#L317">317</a>     };</span>
+<span id="L318" class="line"><a href="#L318">318</a>     let percent = Kind::Numeric {</span>
+<span id="L319" class="line"><a href="#L319">319</a>         min: Some(0.0),</span>
+<span id="L320" class="line"><a href="#L320">320</a>         max: Some(100.0),</span>
+<span id="L321" class="line"><a href="#L321">321</a>         step: None,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     };</span>
+<span id="L323" class="line"><a href="#L323">323</a>     let mut points = vec![</span>
+<span id="L324" class="line"><a href="#L324">324</a>         spec(</span>
+<span id="L325" class="line"><a href="#L325">325</a>             &quot;state&quot;,</span>
+<span id="L326" class="line"><a href="#L326">326</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.etat&quot;),</span>
+<span id="L327" class="line"><a href="#L327">327</a>             Kind::Enum {</span>
+<span id="L328" class="line"><a href="#L328">328</a>                 values: vec![&quot;idle&quot;.into(), &quot;processing&quot;.into(), &quot;stopped&quot;.into()],</span>
+<span id="L329" class="line"><a href="#L329">329</a>             },</span>
+<span id="L330" class="line"><a href="#L330">330</a>             false,</span>
+<span id="L331" class="line"><a href="#L331">331</a>             Semantic::Other,</span>
+<span id="L332" class="line"><a href="#L332">332</a>             None,</span>
+<span id="L333" class="line"><a href="#L333">333</a>         ),</span>
+<span id="L334" class="line"><a href="#L334">334</a>         spec(</span>
+<span id="L335" class="line"><a href="#L335">335</a>             &quot;status&quot;,</span>
+<span id="L336" class="line"><a href="#L336">336</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.message&quot;),</span>
+<span id="L337" class="line"><a href="#L337">337</a>             Kind::Text,</span>
+<span id="L338" class="line"><a href="#L338">338</a>             false,</span>
+<span id="L339" class="line"><a href="#L339">339</a>             Semantic::Other,</span>
+<span id="L340" class="line"><a href="#L340">340</a>             None,</span>
+<span id="L341" class="line"><a href="#L341">341</a>         ),</span>
+<span id="L342" class="line"><a href="#L342">342</a>         spec(</span>
+<span id="L343" class="line"><a href="#L343">343</a>             &quot;ink_low&quot;,</span>
+<span id="L344" class="line"><a href="#L344">344</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.encre_basse&quot;),</span>
+<span id="L345" class="line"><a href="#L345">345</a>             Kind::Binary,</span>
+<span id="L346" class="line"><a href="#L346">346</a>             false,</span>
+<span id="L347" class="line"><a href="#L347">347</a>             Semantic::Other,</span>
+<span id="L348" class="line"><a href="#L348">348</a>             None,</span>
+<span id="L349" class="line"><a href="#L349">349</a>         ),</span>
+<span id="L350" class="line"><a href="#L350">350</a>         spec(</span>
+<span id="L351" class="line"><a href="#L351">351</a>             &quot;jobs&quot;,</span>
+<span id="L352" class="line"><a href="#L352">352</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.impressions_en_attente&quot;),</span>
+<span id="L353" class="line"><a href="#L353">353</a>             Kind::Numeric {</span>
+<span id="L354" class="line"><a href="#L354">354</a>                 min: Some(0.0),</span>
+<span id="L355" class="line"><a href="#L355">355</a>                 max: None,</span>
+<span id="L356" class="line"><a href="#L356">356</a>                 step: Some(1.0),</span>
+<span id="L357" class="line"><a href="#L357">357</a>             },</span>
+<span id="L358" class="line"><a href="#L358">358</a>             false,</span>
+<span id="L359" class="line"><a href="#L359">359</a>             Semantic::Other,</span>
+<span id="L360" class="line"><a href="#L360">360</a>             None,</span>
+<span id="L361" class="line"><a href="#L361">361</a>         ),</span>
+<span id="L362" class="line"><a href="#L362">362</a>         spec(</span>
+<span id="L363" class="line"><a href="#L363">363</a>             &quot;job&quot;,</span>
+<span id="L364" class="line"><a href="#L364">364</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.derniere_impression&quot;),</span>
+<span id="L365" class="line"><a href="#L365">365</a>             Kind::Text,</span>
+<span id="L366" class="line"><a href="#L366">366</a>             false,</span>
+<span id="L367" class="line"><a href="#L367">367</a>             Semantic::Other,</span>
+<span id="L368" class="line"><a href="#L368">368</a>             None,</span>
+<span id="L369" class="line"><a href="#L369">369</a>         ),</span>
+<span id="L370" class="line"><a href="#L370">370</a>         spec(</span>
+<span id="L371" class="line"><a href="#L371">371</a>             &quot;identify&quot;,</span>
+<span id="L372" class="line"><a href="#L372">372</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.clignoter&quot;),</span>
+<span id="L373" class="line"><a href="#L373">373</a>             Kind::Binary,</span>
+<span id="L374" class="line"><a href="#L374">374</a>             true,</span>
+<span id="L375" class="line"><a href="#L375">375</a>             Semantic::Other,</span>
+<span id="L376" class="line"><a href="#L376">376</a>             None,</span>
+<span id="L377" class="line"><a href="#L377">377</a>         ),</span>
+<span id="L378" class="line"><a href="#L378">378</a>         // An agent asking to cancel a print gets a human&#x27;s approval first.</span>
+<span id="L379" class="line"><a href="#L379">379</a>         spec(</span>
+<span id="L380" class="line"><a href="#L380">380</a>             &quot;cancel&quot;,</span>
+<span id="L381" class="line"><a href="#L381">381</a>             &amp;moli_i18n::tr!(&quot;pilotes.ipp.annuler&quot;),</span>
+<span id="L382" class="line"><a href="#L382">382</a>             Kind::Binary,</span>
+<span id="L383" class="line"><a href="#L383">383</a>             true,</span>
+<span id="L384" class="line"><a href="#L384">384</a>             Semantic::Control,</span>
+<span id="L385" class="line"><a href="#L385">385</a>             None,</span>
+<span id="L386" class="line"><a href="#L386">386</a>         ),</span>
+<span id="L387" class="line"><a href="#L387">387</a>     ];</span>
+<span id="L388" class="line"><a href="#L388">388</a>     for (i, name) in inks.iter().enumerate() {</span>
+<span id="L389" class="line"><a href="#L389">389</a>         points.push(spec(</span>
+<span id="L390" class="line"><a href="#L390">390</a>             &amp;format!(&quot;ink_{}&quot;, i + 1),</span>
+<span id="L391" class="line"><a href="#L391">391</a>             &amp;ink_name(name),</span>
+<span id="L392" class="line"><a href="#L392">392</a>             percent.clone(),</span>
+<span id="L393" class="line"><a href="#L393">393</a>             false,</span>
+<span id="L394" class="line"><a href="#L394">394</a>             Semantic::Other,</span>
+<span id="L395" class="line"><a href="#L395">395</a>             Some(Unit::Percent),</span>
+<span id="L396" class="line"><a href="#L396">396</a>         ));</span>
+<span id="L397" class="line"><a href="#L397">397</a>     }</span>
+<span id="L398" class="line"><a href="#L398">398</a>     Device {</span>
+<span id="L399" class="line"><a href="#L399">399</a>         id: id.clone(),</span>
+<span id="L400" class="line"><a href="#L400">400</a>         instance: ctx.instance().clone(),</span>
+<span id="L401" class="line"><a href="#L401">401</a>         native_name: moli_i18n::tr!(&quot;pilotes.ipp.imprimante&quot;).into(),</span>
+<span id="L402" class="line"><a href="#L402">402</a>         manufacturer,</span>
+<span id="L403" class="line"><a href="#L403">403</a>         model,</span>
+<span id="L404" class="line"><a href="#L404">404</a>         description: None,</span>
+<span id="L405" class="line"><a href="#L405">405</a>         native_room: None,</span>
+<span id="L406" class="line"><a href="#L406">406</a>         members: Vec::new(),</span>
+<span id="L407" class="line"><a href="#L407">407</a>         points,</span>
+<span id="L408" class="line"><a href="#L408">408</a>     }</span>
+<span id="L409" class="line"><a href="#L409">409</a> }</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a> // ---- printing --------------------------------------------------------------------------------</span>
+<span id="L412" class="line"><a href="#L412">412</a> </span>
+<span id="L413" class="line"><a href="#L413">413</a> /// What the sink, the worker and the run loop share about printing.</span>
+<span id="L414" class="line"><a href="#L414">414</a> #[derive(Debug, Default)]</span>
+<span id="L415" class="line"><a href="#L415">415</a> struct Spool {</span>
+<span id="L416" class="line"><a href="#L416">416</a>     online: AtomicBool,</span>
+<span id="L417" class="line"><a href="#L417">417</a>     two_sided: AtomicBool,</span>
+<span id="L418" class="line"><a href="#L418">418</a>     /// Out of paper, jammed, cover open: the next page waits.</span>
+<span id="L419" class="line"><a href="#L419">419</a>     stopped: AtomicBool,</span>
+<span id="L420" class="line"><a href="#L420">420</a>     /// Bumped by « cancel »: whatever was queued before it is dropped.</span>
+<span id="L421" class="line"><a href="#L421">421</a>     epoch: AtomicU64,</span>
+<span id="L422" class="line"><a href="#L422">422</a>     /// What waits in the queue (Moli lives in 128 MB: bounded in bytes).</span>
+<span id="L423" class="line"><a href="#L423">423</a>     bytes: AtomicUsize,</span>
+<span id="L424" class="line"><a href="#L424">424</a>     waiting: AtomicUsize,</span>
+<span id="L425" class="line"><a href="#L425">425</a>     /// What the printer said it takes (empty: not known yet).</span>
+<span id="L426" class="line"><a href="#L426">426</a>     formats: Mutex&lt;Vec&lt;String&gt;&gt;,</span>
+<span id="L427" class="line"><a href="#L427">427</a> }</span>
+<span id="L428" class="line"><a href="#L428">428</a> </span>
+<span id="L429" class="line"><a href="#L429">429</a> /// A document in the queue, with the « cancel » epoch it was queued in.</span>
+<span id="L430" class="line"><a href="#L430">430</a> struct Queued {</span>
+<span id="L431" class="line"><a href="#L431">431</a>     doc: Document,</span>
+<span id="L432" class="line"><a href="#L432">432</a>     epoch: u64,</span>
+<span id="L433" class="line"><a href="#L433">433</a> }</span>
+<span id="L434" class="line"><a href="#L434">434</a> </span>
+<span id="L435" class="line"><a href="#L435">435</a> /// What the dashboard hands over: checked, then queued for the worker.</span>
+<span id="L436" class="line"><a href="#L436">436</a> #[derive(Debug)]</span>
+<span id="L437" class="line"><a href="#L437">437</a> struct Sink {</span>
+<span id="L438" class="line"><a href="#L438">438</a>     queue: mpsc::Sender&lt;Queued&gt;,</span>
+<span id="L439" class="line"><a href="#L439">439</a>     spool: Arc&lt;Spool&gt;,</span>
+<span id="L440" class="line"><a href="#L440">440</a> }</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> impl PrintSink for Sink {</span>
+<span id="L443" class="line"><a href="#L443">443</a>     fn print(&amp;self, document: Document) -&gt; BoxFuture&lt;&#x27;_, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L444" class="line"><a href="#L444">444</a>         Box::pin(async move {</span>
+<span id="L445" class="line"><a href="#L445">445</a>             let spool = &amp;self.spool;</span>
+<span id="L446" class="line"><a href="#L446">446</a>             if !spool.online.load(Ordering::Relaxed) {</span>
+<span id="L447" class="line"><a href="#L447">447</a>                 bail!(moli_i18n::tr!(&quot;pilotes.ipp.eteinte&quot;));</span>
+<span id="L448" class="line"><a href="#L448">448</a>             }</span>
+<span id="L449" class="line"><a href="#L449">449</a>             let formats = spool</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 .formats</span>
+<span id="L451" class="line"><a href="#L451">451</a>                 .lock()</span>
+<span id="L452" class="line"><a href="#L452">452</a>                 .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 .clone();</span>
+<span id="L454" class="line"><a href="#L454">454</a>             if !formats.is_empty() &amp;&amp; !formats.contains(&amp;document.content_type) {</span>
+<span id="L455" class="line"><a href="#L455">455</a>                 bail!(moli_i18n::tr!(</span>
+<span id="L456" class="line"><a href="#L456">456</a>                     &quot;pilotes.ipp.format_refuse&quot;,</span>
+<span id="L457" class="line"><a href="#L457">457</a>                     format = document.content_type,</span>
+<span id="L458" class="line"><a href="#L458">458</a>                     accepted = formats.join(&quot;, &quot;)</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 ));</span>
+<span id="L460" class="line"><a href="#L460">460</a>             }</span>
+<span id="L461" class="line"><a href="#L461">461</a>             if document.copies == 0 || document.copies &gt; MAX_COPIES {</span>
+<span id="L462" class="line"><a href="#L462">462</a>                 bail!(moli_i18n::tr!(&quot;pilotes.ipp.exemplaires&quot;, max = MAX_COPIES));</span>
+<span id="L463" class="line"><a href="#L463">463</a>             }</span>
+<span id="L464" class="line"><a href="#L464">464</a>             if document.bytes.is_empty() {</span>
+<span id="L465" class="line"><a href="#L465">465</a>                 bail!(moli_i18n::tr!(&quot;pilotes.ipp.document_vide&quot;));</span>
+<span id="L466" class="line"><a href="#L466">466</a>             }</span>
+<span id="L467" class="line"><a href="#L467">467</a>             let size = document.bytes.len();</span>
+<span id="L468" class="line"><a href="#L468">468</a>             if spool.bytes.load(Ordering::Relaxed) + size &gt; MAX_QUEUED_BYTES {</span>
+<span id="L469" class="line"><a href="#L469">469</a>                 bail!(moli_i18n::tr!(&quot;pilotes.ipp.file_pleine&quot;));</span>
+<span id="L470" class="line"><a href="#L470">470</a>             }</span>
+<span id="L471" class="line"><a href="#L471">471</a>             let epoch = spool.epoch.load(Ordering::Relaxed);</span>
+<span id="L472" class="line"><a href="#L472">472</a>             self.queue</span>
+<span id="L473" class="line"><a href="#L473">473</a>                 .try_send(Queued {</span>
+<span id="L474" class="line"><a href="#L474">474</a>                     doc: document,</span>
+<span id="L475" class="line"><a href="#L475">475</a>                     epoch,</span>
+<span id="L476" class="line"><a href="#L476">476</a>                 })</span>
+<span id="L477" class="line"><a href="#L477">477</a>                 .map_err(|_| anyhow::anyhow!(moli_i18n::tr!(&quot;pilotes.ipp.file_pleine&quot;)))?;</span>
+<span id="L478" class="line"><a href="#L478">478</a>             spool.bytes.fetch_add(size, Ordering::Relaxed);</span>
+<span id="L479" class="line"><a href="#L479">479</a>             spool.waiting.fetch_add(1, Ordering::Relaxed);</span>
+<span id="L480" class="line"><a href="#L480">480</a>             Ok(())</span>
+<span id="L481" class="line"><a href="#L481">481</a>         })</span>
+<span id="L482" class="line"><a href="#L482">482</a>     }</span>
+<span id="L483" class="line"><a href="#L483">483</a> }</span>
+<span id="L484" class="line"><a href="#L484">484</a> </span>
+<span id="L485" class="line"><a href="#L485">485</a> /// What the worker tells the run loop.</span>
+<span id="L486" class="line"><a href="#L486">486</a> enum Sent {</span>
+<span id="L487" class="line"><a href="#L487">487</a>     /// Sending: the name, how many wait behind it.</span>
+<span id="L488" class="line"><a href="#L488">488</a>     Sending(String, usize),</span>
+<span id="L489" class="line"><a href="#L489">489</a>     /// Taken by the printer: its job id.</span>
+<span id="L490" class="line"><a href="#L490">490</a>     Taken(String, i32),</span>
+<span id="L491" class="line"><a href="#L491">491</a>     Failed(String, String),</span>
+<span id="L492" class="line"><a href="#L492">492</a>     /// Cancelled while it was being sent (the printer&#x27;s job is cancelled).</span>
+<span id="L493" class="line"><a href="#L493">493</a>     Dropped(String),</span>
+<span id="L494" class="line"><a href="#L494">494</a> }</span>
+<span id="L495" class="line"><a href="#L495">495</a> </span>
+<span id="L496" class="line"><a href="#L496">496</a> /// Sends the queued documents one after the other.</span>
+<span id="L497" class="line"><a href="#L497">497</a> fn worker(</span>
+<span id="L498" class="line"><a href="#L498">498</a>     printer: Arc&lt;Printer&gt;,</span>
+<span id="L499" class="line"><a href="#L499">499</a>     spool: Arc&lt;Spool&gt;,</span>
+<span id="L500" class="line"><a href="#L500">500</a>     mut queue: mpsc::Receiver&lt;Queued&gt;,</span>
+<span id="L501" class="line"><a href="#L501">501</a>     news: mpsc::Sender&lt;Sent&gt;,</span>
+<span id="L502" class="line"><a href="#L502">502</a> ) {</span>
+<span id="L503" class="line"><a href="#L503">503</a>     tokio::spawn(async move {</span>
+<span id="L504" class="line"><a href="#L504">504</a>         while let Some(Queued { doc, epoch }) = queue.recv().await {</span>
+<span id="L505" class="line"><a href="#L505">505</a>             spool.bytes.fetch_sub(doc.bytes.len(), Ordering::Relaxed);</span>
+<span id="L506" class="line"><a href="#L506">506</a>             spool.waiting.fetch_sub(1, Ordering::Relaxed);</span>
+<span id="L507" class="line"><a href="#L507">507</a>             let cancelled = || spool.epoch.load(Ordering::Relaxed) != epoch;</span>
+<span id="L508" class="line"><a href="#L508">508</a>             // Out of paper: wait for a person (or a cancel).</span>
+<span id="L509" class="line"><a href="#L509">509</a>             while spool.stopped.load(Ordering::Relaxed) &amp;&amp; !cancelled() {</span>
+<span id="L510" class="line"><a href="#L510">510</a>                 tokio::time::sleep(Duration::from_secs(5)).await;</span>
+<span id="L511" class="line"><a href="#L511">511</a>             }</span>
+<span id="L512" class="line"><a href="#L512">512</a>             if cancelled() {</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 continue;</span>
+<span id="L514" class="line"><a href="#L514">514</a>             }</span>
+<span id="L515" class="line"><a href="#L515">515</a>             let behind = spool.waiting.load(Ordering::Relaxed);</span>
+<span id="L516" class="line"><a href="#L516">516</a>             let _ = news.send(Sent::Sending(doc.name.clone(), behind)).await;</span>
+<span id="L517" class="line"><a href="#L517">517</a>             tracing::info!(document = ?doc, &quot;printing&quot;);</span>
+<span id="L518" class="line"><a href="#L518">518</a>             let sent = match printer</span>
+<span id="L519" class="line"><a href="#L519">519</a>                 .print(&amp;doc, spool.two_sided.load(Ordering::Relaxed))</span>
+<span id="L520" class="line"><a href="#L520">520</a>                 .await</span>
+<span id="L521" class="line"><a href="#L521">521</a>             {</span>
+<span id="L522" class="line"><a href="#L522">522</a>                 Ok(job) if cancelled() =&gt; {</span>
+<span id="L523" class="line"><a href="#L523">523</a>                     let _ = printer.cancel(job).await;</span>
+<span id="L524" class="line"><a href="#L524">524</a>                     Sent::Dropped(doc.name)</span>
+<span id="L525" class="line"><a href="#L525">525</a>                 }</span>
+<span id="L526" class="line"><a href="#L526">526</a>                 Ok(job) =&gt; Sent::Taken(doc.name, job),</span>
+<span id="L527" class="line"><a href="#L527">527</a>                 Err(e) =&gt; {</span>
+<span id="L528" class="line"><a href="#L528">528</a>                     tracing::warn!(error = %format!(&quot;{e:#}&quot;), name = %doc.name, &quot;print failed&quot;);</span>
+<span id="L529" class="line"><a href="#L529">529</a>                     Sent::Failed(doc.name, format!(&quot;{e:#}&quot;))</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 }</span>
+<span id="L531" class="line"><a href="#L531">531</a>             };</span>
+<span id="L532" class="line"><a href="#L532">532</a>             if news.send(sent).await.is_err() {</span>
+<span id="L533" class="line"><a href="#L533">533</a>                 return;</span>
+<span id="L534" class="line"><a href="#L534">534</a>             }</span>
+<span id="L535" class="line"><a href="#L535">535</a>         }</span>
+<span id="L536" class="line"><a href="#L536">536</a>     });</span>
+<span id="L537" class="line"><a href="#L537">537</a> }</span>
+<span id="L538" class="line"><a href="#L538">538</a> </span>
+<span id="L539" class="line"><a href="#L539">539</a> // ---- the run loop ------------------------------------------------------------------------------</span>
+<span id="L540" class="line"><a href="#L540">540</a> </span>
+<span id="L541" class="line"><a href="#L541">541</a> /// The state worth keeping between polls.</span>
+<span id="L542" class="line"><a href="#L542">542</a> #[derive(Default)]</span>
+<span id="L543" class="line"><a href="#L543">543</a> struct Seen {</span>
+<span id="L544" class="line"><a href="#L544">544</a>     model: Option&lt;String&gt;,</span>
+<span id="L545" class="line"><a href="#L545">545</a>     inks: Vec&lt;String&gt;,</span>
+<span id="L546" class="line"><a href="#L546">546</a>     online: Option&lt;bool&gt;,</span>
+<span id="L547" class="line"><a href="#L547">547</a> }</span>
+<span id="L548" class="line"><a href="#L548">548</a> </span>
+<span id="L549" class="line"><a href="#L549">549</a> /// What prints now: the page being sent, the job the printer has.</span>
+<span id="L550" class="line"><a href="#L550">550</a> #[derive(Default)]</span>
+<span id="L551" class="line"><a href="#L551">551</a> struct Printing {</span>
+<span id="L552" class="line"><a href="#L552">552</a>     sending: Option&lt;String&gt;,</span>
+<span id="L553" class="line"><a href="#L553">553</a>     current: Option&lt;(i32, String)&gt;,</span>
+<span id="L554" class="line"><a href="#L554">554</a> }</span>
+<span id="L555" class="line"><a href="#L555">555</a> </span>
+<span id="L556" class="line"><a href="#L556">556</a> impl Printing {</span>
+<span id="L557" class="line"><a href="#L557">557</a>     fn busy(&amp;self, spool: &amp;Spool) -&gt; bool {</span>
+<span id="L558" class="line"><a href="#L558">558</a>         self.sending.is_some()</span>
+<span id="L559" class="line"><a href="#L559">559</a>             || self.current.is_some()</span>
+<span id="L560" class="line"><a href="#L560">560</a>             || spool.waiting.load(Ordering::Relaxed) &gt; 0</span>
+<span id="L561" class="line"><a href="#L561">561</a>     }</span>
+<span id="L562" class="line"><a href="#L562">562</a> }</span>
+<span id="L563" class="line"><a href="#L563">563</a> </span>
+<span id="L564" class="line"><a href="#L564">564</a> /// « Cancel »: the queue and the page being sent are dropped, the job the</span>
+<span id="L565" class="line"><a href="#L565">565</a> /// printer has is cancelled.</span>
+<span id="L566" class="line"><a href="#L566">566</a> async fn cancel(printer: &amp;Printer, spool: &amp;Spool, printing: &amp;mut Printing) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L567" class="line"><a href="#L567">567</a>     if !printing.busy(spool) {</span>
+<span id="L568" class="line"><a href="#L568">568</a>         return Err(moli_i18n::tr!(&quot;pilotes.ipp.rien_en_cours&quot;));</span>
+<span id="L569" class="line"><a href="#L569">569</a>     }</span>
+<span id="L570" class="line"><a href="#L570">570</a>     spool.epoch.fetch_add(1, Ordering::Relaxed);</span>
+<span id="L571" class="line"><a href="#L571">571</a>     if let Some((job, _)) = printing.current.take() {</span>
+<span id="L572" class="line"><a href="#L572">572</a>         // Already printed: nothing to say about it.</span>
+<span id="L573" class="line"><a href="#L573">573</a>         let _ = printer.cancel(job).await;</span>
+<span id="L574" class="line"><a href="#L574">574</a>     }</span>
+<span id="L575" class="line"><a href="#L575">575</a>     Ok(())</span>
+<span id="L576" class="line"><a href="#L576">576</a> }</span>
+<span id="L577" class="line"><a href="#L577">577</a> </span>
+<span id="L578" class="line"><a href="#L578">578</a> #[allow(clippy::too_many_lines)] // the run loop, one arm per source of news</span>
+<span id="L579" class="line"><a href="#L579">579</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L580" class="line"><a href="#L580">580</a>     let printer = Arc::new(Printer::new(config));</span>
+<span id="L581" class="line"><a href="#L581">581</a>     let id = ctx.device_id(&amp;config.host);</span>
+<span id="L582" class="line"><a href="#L582">582</a>     ctx.upsert_device(device(ctx, &amp;id, None, &amp;[]));</span>
+<span id="L583" class="line"><a href="#L583">583</a>     let spool = Arc::new(Spool::default());</span>
+<span id="L584" class="line"><a href="#L584">584</a>     let (queue, queued) = mpsc::channel(QUEUE);</span>
+<span id="L585" class="line"><a href="#L585">585</a>     let (news_tx, mut news) = mpsc::channel(16);</span>
+<span id="L586" class="line"><a href="#L586">586</a>     worker(Arc::clone(&amp;printer), Arc::clone(&amp;spool), queued, news_tx);</span>
+<span id="L587" class="line"><a href="#L587">587</a>     ctx.provide_printing(</span>
+<span id="L588" class="line"><a href="#L588">588</a>         &amp;id,</span>
+<span id="L589" class="line"><a href="#L589">589</a>         Arc::new(Sink {</span>
+<span id="L590" class="line"><a href="#L590">590</a>             queue,</span>
+<span id="L591" class="line"><a href="#L591">591</a>             spool: Arc::clone(&amp;spool),</span>
+<span id="L592" class="line"><a href="#L592">592</a>         }),</span>
+<span id="L593" class="line"><a href="#L593">593</a>     );</span>
+<span id="L594" class="line"><a href="#L594">594</a>     ctx.ready();</span>
+<span id="L595" class="line"><a href="#L595">595</a> </span>
+<span id="L596" class="line"><a href="#L596">596</a>     let mut seen = Seen::default();</span>
+<span id="L597" class="line"><a href="#L597">597</a>     let mut printing = Printing::default();</span>
+<span id="L598" class="line"><a href="#L598">598</a>     let mut next = tokio::time::Instant::now();</span>
+<span id="L599" class="line"><a href="#L599">599</a>     loop {</span>
+<span id="L600" class="line"><a href="#L600">600</a>         tokio::select! {</span>
+<span id="L601" class="line"><a href="#L601">601</a>             command = ctx.next_command() =&gt; {</span>
+<span id="L602" class="line"><a href="#L602">602</a>                 let Some(command) = command else { return Ok(()) };</span>
+<span id="L603" class="line"><a href="#L603">603</a>                 let result = match (&amp;*command.key, &amp;command.value) {</span>
+<span id="L604" class="line"><a href="#L604">604</a>                     (&quot;identify&quot;, Value::Bool(true)) =&gt; printer.identify().await.map_err(|e| format!(&quot;{e:#}&quot;)),</span>
+<span id="L605" class="line"><a href="#L605">605</a>                     (&quot;cancel&quot;, Value::Bool(true)) =&gt; {</span>
+<span id="L606" class="line"><a href="#L606">606</a>                         let done = cancel(&amp;printer, &amp;spool, &amp;mut printing).await;</span>
+<span id="L607" class="line"><a href="#L607">607</a>                         if done.is_ok() {</span>
+<span id="L608" class="line"><a href="#L608">608</a>                             ctx.set_state(</span>
+<span id="L609" class="line"><a href="#L609">609</a>                                 &amp;id,</span>
+<span id="L610" class="line"><a href="#L610">610</a>                                 &quot;job&quot;,</span>
+<span id="L611" class="line"><a href="#L611">611</a>                                 Value::Text(moli_i18n::tr!(&quot;pilotes.ipp.impression_annulee&quot;).into()),</span>
+<span id="L612" class="line"><a href="#L612">612</a>                             );</span>
+<span id="L613" class="line"><a href="#L613">613</a>                             next = tokio::time::Instant::now();</span>
+<span id="L614" class="line"><a href="#L614">614</a>                         }</span>
+<span id="L615" class="line"><a href="#L615">615</a>                         done</span>
+<span id="L616" class="line"><a href="#L616">616</a>                     }</span>
+<span id="L617" class="line"><a href="#L617">617</a>                     // Buttons: releasing them does nothing.</span>
+<span id="L618" class="line"><a href="#L618">618</a>                     (&quot;identify&quot; | &quot;cancel&quot;, Value::Bool(false)) =&gt; Ok(()),</span>
+<span id="L619" class="line"><a href="#L619">619</a>                     (key, _) =&gt; Err(moli_i18n::tr!(&quot;pilotes.ipp.lecture_seule&quot;, point = key)),</span>
+<span id="L620" class="line"><a href="#L620">620</a>                 };</span>
+<span id="L621" class="line"><a href="#L621">621</a>                 command.reply(result);</span>
+<span id="L622" class="line"><a href="#L622">622</a>             }</span>
+<span id="L623" class="line"><a href="#L623">623</a>             Some(sent) = news.recv() =&gt; {</span>
+<span id="L624" class="line"><a href="#L624">624</a>                 let line = match sent {</span>
+<span id="L625" class="line"><a href="#L625">625</a>                     Sent::Sending(name, behind) =&gt; {</span>
+<span id="L626" class="line"><a href="#L626">626</a>                         let line = if behind &gt; 0 {</span>
+<span id="L627" class="line"><a href="#L627">627</a>                             moli_i18n::tr!(&quot;pilotes.ipp.envoi_encore&quot;, name = name, behind = behind)</span>
+<span id="L628" class="line"><a href="#L628">628</a>                         } else {</span>
+<span id="L629" class="line"><a href="#L629">629</a>                             moli_i18n::tr!(&quot;pilotes.ipp.envoi&quot;, name = name)</span>
+<span id="L630" class="line"><a href="#L630">630</a>                         };</span>
+<span id="L631" class="line"><a href="#L631">631</a>                         printing.sending = Some(name);</span>
+<span id="L632" class="line"><a href="#L632">632</a>                         line</span>
+<span id="L633" class="line"><a href="#L633">633</a>                     }</span>
+<span id="L634" class="line"><a href="#L634">634</a>                     Sent::Taken(name, job) =&gt; {</span>
+<span id="L635" class="line"><a href="#L635">635</a>                         printing.sending = None;</span>
+<span id="L636" class="line"><a href="#L636">636</a>                         printing.current = Some((job, name.clone()));</span>
+<span id="L637" class="line"><a href="#L637">637</a>                         next = tokio::time::Instant::now() + POLL_BUSY;</span>
+<span id="L638" class="line"><a href="#L638">638</a>                         moli_i18n::tr!(</span>
+<span id="L639" class="line"><a href="#L639">639</a>                             &quot;pilotes.ipp.job_ligne&quot;,</span>
+<span id="L640" class="line"><a href="#L640">640</a>                             name = name,</span>
+<span id="L641" class="line"><a href="#L641">641</a>                             state = job_words(3, &amp;[])</span>
+<span id="L642" class="line"><a href="#L642">642</a>                         )</span>
+<span id="L643" class="line"><a href="#L643">643</a>                     }</span>
+<span id="L644" class="line"><a href="#L644">644</a>                     Sent::Failed(name, error) =&gt; {</span>
+<span id="L645" class="line"><a href="#L645">645</a>                         printing.sending = None;</span>
+<span id="L646" class="line"><a href="#L646">646</a>                         moli_i18n::tr!(&quot;pilotes.ipp.job_echec&quot;, name = name, error = error)</span>
+<span id="L647" class="line"><a href="#L647">647</a>                     }</span>
+<span id="L648" class="line"><a href="#L648">648</a>                     Sent::Dropped(name) =&gt; {</span>
+<span id="L649" class="line"><a href="#L649">649</a>                         printing.sending = None;</span>
+<span id="L650" class="line"><a href="#L650">650</a>                         moli_i18n::tr!(</span>
+<span id="L651" class="line"><a href="#L651">651</a>                             &quot;pilotes.ipp.job_ligne&quot;,</span>
+<span id="L652" class="line"><a href="#L652">652</a>                             name = name,</span>
+<span id="L653" class="line"><a href="#L653">653</a>                             state = job_words(7, &amp;[])</span>
+<span id="L654" class="line"><a href="#L654">654</a>                         )</span>
+<span id="L655" class="line"><a href="#L655">655</a>                     }</span>
+<span id="L656" class="line"><a href="#L656">656</a>                 };</span>
+<span id="L657" class="line"><a href="#L657">657</a>                 ctx.set_state(&amp;id, &quot;job&quot;, Value::Text(line.into()));</span>
+<span id="L658" class="line"><a href="#L658">658</a>             }</span>
+<span id="L659" class="line"><a href="#L659">659</a>             () = tokio::time::sleep_until(next) =&gt; {</span>
+<span id="L660" class="line"><a href="#L660">660</a>                 poll(&amp;printer, ctx, &amp;id, &amp;mut seen, &amp;spool).await;</span>
+<span id="L661" class="line"><a href="#L661">661</a>                 if let Some((job, name)) = printing.current.clone() {</span>
+<span id="L662" class="line"><a href="#L662">662</a>                     match printer.job(job).await {</span>
+<span id="L663" class="line"><a href="#L663">663</a>                         Ok(answer) =&gt; {</span>
+<span id="L664" class="line"><a href="#L664">664</a>                             let state = answer.int(&quot;job-state&quot;).unwrap_or(5);</span>
+<span id="L665" class="line"><a href="#L665">665</a>                             // While the next page is being sent, that is the news.</span>
+<span id="L666" class="line"><a href="#L666">666</a>                             if printing.sending.is_none() {</span>
+<span id="L667" class="line"><a href="#L667">667</a>                                 let words = job_words(state, &amp;answer.texts(&quot;job-state-reasons&quot;));</span>
+<span id="L668" class="line"><a href="#L668">668</a>                                 ctx.set_state(</span>
+<span id="L669" class="line"><a href="#L669">669</a>                                     &amp;id,</span>
+<span id="L670" class="line"><a href="#L670">670</a>                                     &quot;job&quot;,</span>
+<span id="L671" class="line"><a href="#L671">671</a>                                     Value::Text(</span>
+<span id="L672" class="line"><a href="#L672">672</a>                                         moli_i18n::tr!(</span>
+<span id="L673" class="line"><a href="#L673">673</a>                                             &quot;pilotes.ipp.job_ligne&quot;,</span>
+<span id="L674" class="line"><a href="#L674">674</a>                                             name = name,</span>
+<span id="L675" class="line"><a href="#L675">675</a>                                             state = words</span>
+<span id="L676" class="line"><a href="#L676">676</a>                                         )</span>
+<span id="L677" class="line"><a href="#L677">677</a>                                         .into(),</span>
+<span id="L678" class="line"><a href="#L678">678</a>                                     ),</span>
+<span id="L679" class="line"><a href="#L679">679</a>                                 );</span>
+<span id="L680" class="line"><a href="#L680">680</a>                             }</span>
+<span id="L681" class="line"><a href="#L681">681</a>                             if state &gt;= 7 {</span>
+<span id="L682" class="line"><a href="#L682">682</a>                                 printing.current = None;</span>
+<span id="L683" class="line"><a href="#L683">683</a>                             }</span>
+<span id="L684" class="line"><a href="#L684">684</a>                         }</span>
+<span id="L685" class="line"><a href="#L685">685</a>                         // Gone from the printer&#x27;s memory: it printed long ago.</span>
+<span id="L686" class="line"><a href="#L686">686</a>                         Err(_) if seen.online == Some(true) =&gt; printing.current = None,</span>
+<span id="L687" class="line"><a href="#L687">687</a>                         Err(_) =&gt; {}</span>
+<span id="L688" class="line"><a href="#L688">688</a>                     }</span>
+<span id="L689" class="line"><a href="#L689">689</a>                 }</span>
+<span id="L690" class="line"><a href="#L690">690</a>                 next = tokio::time::Instant::now() + if printing.busy(&amp;spool) { POLL_BUSY } else { POLL };</span>
+<span id="L691" class="line"><a href="#L691">691</a>             }</span>
+<span id="L692" class="line"><a href="#L692">692</a>         }</span>
+<span id="L693" class="line"><a href="#L693">693</a>     }</span>
+<span id="L694" class="line"><a href="#L694">694</a> }</span>
+<span id="L695" class="line"><a href="#L695">695</a> </span>
+<span id="L696" class="line"><a href="#L696">696</a> async fn poll(printer: &amp;Printer, ctx: &amp;DriverCtx, id: &amp;DeviceId, seen: &amp;mut Seen, spool: &amp;Spool) {</span>
+<span id="L697" class="line"><a href="#L697">697</a>     let answer = match printer.status().await {</span>
+<span id="L698" class="line"><a href="#L698">698</a>         Ok(answer) =&gt; answer,</span>
+<span id="L699" class="line"><a href="#L699">699</a>         Err(e) =&gt; {</span>
+<span id="L700" class="line"><a href="#L700">700</a>             if seen.online != Some(false) {</span>
+<span id="L701" class="line"><a href="#L701">701</a>                 seen.online = Some(false);</span>
+<span id="L702" class="line"><a href="#L702">702</a>                 spool.online.store(false, Ordering::Relaxed);</span>
+<span id="L703" class="line"><a href="#L703">703</a>                 ctx.set_availability(id, false);</span>
+<span id="L704" class="line"><a href="#L704">704</a>                 // Switched off at the button: the usual case, not a fault.</span>
+<span id="L705" class="line"><a href="#L705">705</a>                 tracing::info!(instance = %ctx.instance(), error = %format!(&quot;{e:#}&quot;), &quot;printer unreachable (switched off?)&quot;);</span>
+<span id="L706" class="line"><a href="#L706">706</a>             }</span>
+<span id="L707" class="line"><a href="#L707">707</a>             return;</span>
+<span id="L708" class="line"><a href="#L708">708</a>         }</span>
+<span id="L709" class="line"><a href="#L709">709</a>     };</span>
+<span id="L710" class="line"><a href="#L710">710</a>     if seen.online != Some(true) {</span>
+<span id="L711" class="line"><a href="#L711">711</a>         seen.online = Some(true);</span>
+<span id="L712" class="line"><a href="#L712">712</a>         spool.online.store(true, Ordering::Relaxed);</span>
+<span id="L713" class="line"><a href="#L713">713</a>         ctx.set_availability(id, true);</span>
+<span id="L714" class="line"><a href="#L714">714</a>     }</span>
+<span id="L715" class="line"><a href="#L715">715</a>     let model = answer</span>
+<span id="L716" class="line"><a href="#L716">716</a>         .text(&quot;printer-make-and-model&quot;)</span>
+<span id="L717" class="line"><a href="#L717">717</a>         .or_else(|| answer.text(&quot;printer-info&quot;))</span>
+<span id="L718" class="line"><a href="#L718">718</a>         .map(str::to_owned);</span>
+<span id="L719" class="line"><a href="#L719">719</a>     let inks: Vec&lt;String&gt; = answer</span>
+<span id="L720" class="line"><a href="#L720">720</a>         .texts(&quot;marker-names&quot;)</span>
+<span id="L721" class="line"><a href="#L721">721</a>         .into_iter()</span>
+<span id="L722" class="line"><a href="#L722">722</a>         .map(str::to_owned)</span>
+<span id="L723" class="line"><a href="#L723">723</a>         .collect();</span>
+<span id="L724" class="line"><a href="#L724">724</a>     if model != seen.model || inks != seen.inks {</span>
+<span id="L725" class="line"><a href="#L725">725</a>         ctx.upsert_device(device(ctx, id, model.as_deref(), &amp;inks));</span>
+<span id="L726" class="line"><a href="#L726">726</a>         seen.model = model;</span>
+<span id="L727" class="line"><a href="#L727">727</a>         seen.inks = inks;</span>
+<span id="L728" class="line"><a href="#L728">728</a>     }</span>
+<span id="L729" class="line"><a href="#L729">729</a>     *spool.formats.lock().unwrap_or_else(PoisonError::into_inner) = answer</span>
+<span id="L730" class="line"><a href="#L730">730</a>         .texts(&quot;document-format-supported&quot;)</span>
+<span id="L731" class="line"><a href="#L731">731</a>         .into_iter()</span>
+<span id="L732" class="line"><a href="#L732">732</a>         .map(str::to_owned)</span>
+<span id="L733" class="line"><a href="#L733">733</a>         .collect();</span>
+<span id="L734" class="line"><a href="#L734">734</a>     spool.two_sided.store(</span>
+<span id="L735" class="line"><a href="#L735">735</a>         answer</span>
+<span id="L736" class="line"><a href="#L736">736</a>             .texts(&quot;sides-supported&quot;)</span>
+<span id="L737" class="line"><a href="#L737">737</a>             .iter()</span>
+<span id="L738" class="line"><a href="#L738">738</a>             .any(|s| s.starts_with(&quot;two-sided&quot;)),</span>
+<span id="L739" class="line"><a href="#L739">739</a>         Ordering::Relaxed,</span>
+<span id="L740" class="line"><a href="#L740">740</a>     );</span>
+<span id="L741" class="line"><a href="#L741">741</a> </span>
+<span id="L742" class="line"><a href="#L742">742</a>     let state = answer.int(&quot;printer-state&quot;);</span>
+<span id="L743" class="line"><a href="#L743">743</a>     let reasons = answer.texts(&quot;printer-state-reasons&quot;);</span>
+<span id="L744" class="line"><a href="#L744">744</a>     spool</span>
+<span id="L745" class="line"><a href="#L745">745</a>         .stopped</span>
+<span id="L746" class="line"><a href="#L746">746</a>         .store(waits_for_a_person(state, &amp;reasons), Ordering::Relaxed);</span>
+<span id="L747" class="line"><a href="#L747">747</a>     if let Some(word) = state_word(state) {</span>
+<span id="L748" class="line"><a href="#L748">748</a>         ctx.set_state(id, &quot;state&quot;, Value::Text(word.into()));</span>
+<span id="L749" class="line"><a href="#L749">749</a>     }</span>
+<span id="L750" class="line"><a href="#L750">750</a>     ctx.set_state(</span>
+<span id="L751" class="line"><a href="#L751">751</a>         id,</span>
+<span id="L752" class="line"><a href="#L752">752</a>         &quot;status&quot;,</span>
+<span id="L753" class="line"><a href="#L753">753</a>         Value::Text(status_words(state, &amp;reasons).into()),</span>
+<span id="L754" class="line"><a href="#L754">754</a>     );</span>
+<span id="L755" class="line"><a href="#L755">755</a>     let low = reasons</span>
+<span id="L756" class="line"><a href="#L756">756</a>         .iter()</span>
+<span id="L757" class="line"><a href="#L757">757</a>         .any(|r| r.starts_with(&quot;marker-supply-low&quot;) || r.starts_with(&quot;marker-supply-empty&quot;));</span>
+<span id="L758" class="line"><a href="#L758">758</a>     ctx.set_state(id, &quot;ink_low&quot;, Value::Bool(low));</span>
+<span id="L759" class="line"><a href="#L759">759</a>     for (i, v) in answer.ints(&quot;marker-levels&quot;).into_iter().enumerate() {</span>
+<span id="L760" class="line"><a href="#L760">760</a>         ctx.set_state(id, &amp;format!(&quot;ink_{}&quot;, i + 1), level(v));</span>
+<span id="L761" class="line"><a href="#L761">761</a>     }</span>
+<span id="L762" class="line"><a href="#L762">762</a>     if let Some(n) = answer.int(&quot;queued-job-count&quot;) {</span>
+<span id="L763" class="line"><a href="#L763">763</a>         ctx.set_state(id, &quot;jobs&quot;, Value::Int(i64::from(n)));</span>
+<span id="L764" class="line"><a href="#L764">764</a>     }</span>
+<span id="L765" class="line"><a href="#L765">765</a> }</span>
+<span id="L766" class="line"><a href="#L766">766</a> </span>
+<span id="L767" class="line"><a href="#L767">767</a> /// Stopped on something only a person fixes: the next page waits for it.</span>
+<span id="L768" class="line"><a href="#L768">768</a> fn waits_for_a_person(state: Option&lt;i32&gt;, reasons: &amp;[&amp;str]) -&gt; bool {</span>
+<span id="L769" class="line"><a href="#L769">769</a>     let has = |r: &amp;str| reasons.iter().any(|x| x.starts_with(r));</span>
+<span id="L770" class="line"><a href="#L770">770</a>     state == Some(5)</span>
+<span id="L771" class="line"><a href="#L771">771</a>         || has(&quot;media-empty&quot;)</span>
+<span id="L772" class="line"><a href="#L772">772</a>         || has(&quot;media-needed&quot;)</span>
+<span id="L773" class="line"><a href="#L773">773</a>         || has(&quot;media-jam&quot;)</span>
+<span id="L774" class="line"><a href="#L774">774</a>         || has(&quot;door-open&quot;)</span>
+<span id="L775" class="line"><a href="#L775">775</a>         || has(&quot;cover-open&quot;)</span>
+<span id="L776" class="line"><a href="#L776">776</a> }</span>
+<span id="L777" class="line"><a href="#L777">777</a> </span>
+<span id="L778" class="line"><a href="#L778">778</a> #[cfg(test)]</span>
+<span id="L779" class="line"><a href="#L779">779</a> mod tests {</span>
+<span id="L780" class="line"><a href="#L780">780</a>     use super::*;</span>
+<span id="L781" class="line"><a href="#L781">781</a> </span>
+<span id="L782" class="line"><a href="#L782">782</a>     #[test]</span>
+<span id="L783" class="line"><a href="#L783">783</a>     fn says_the_printers_state_in_words() {</span>
+<span id="L784" class="line"><a href="#L784">784</a>         assert_eq!(status_words(Some(3), &amp;[&quot;none&quot;]), &quot;Prête&quot;);</span>
+<span id="L785" class="line"><a href="#L785">785</a>         assert_eq!(</span>
+<span id="L786" class="line"><a href="#L786">786</a>             status_words(Some(3), &amp;[&quot;marker-supply-low-warning&quot;]),</span>
+<span id="L787" class="line"><a href="#L787">787</a>             &quot;Prête, encre bientôt vide&quot;</span>
+<span id="L788" class="line"><a href="#L788">788</a>         );</span>
+<span id="L789" class="line"><a href="#L789">789</a>         assert_eq!(</span>
+<span id="L790" class="line"><a href="#L790">790</a>             status_words(Some(5), &amp;[&quot;media-empty-error&quot;]),</span>
+<span id="L791" class="line"><a href="#L791">791</a>             &quot;Plus de papier&quot;</span>
+<span id="L792" class="line"><a href="#L792">792</a>         );</span>
+<span id="L793" class="line"><a href="#L793">793</a>         assert_eq!(</span>
+<span id="L794" class="line"><a href="#L794">794</a>             status_words(Some(4), &amp;[&quot;marker-supply-low-warning&quot;]),</span>
+<span id="L795" class="line"><a href="#L795">795</a>             &quot;Impression en cours&quot;</span>
+<span id="L796" class="line"><a href="#L796">796</a>         );</span>
+<span id="L797" class="line"><a href="#L797">797</a>         assert_eq!(</span>
+<span id="L798" class="line"><a href="#L798">798</a>             status_words(Some(5), &amp;[&quot;media-jam-error&quot;, &quot;door-open&quot;]),</span>
+<span id="L799" class="line"><a href="#L799">799</a>             &quot;Bourrage papier&quot;</span>
+<span id="L800" class="line"><a href="#L800">800</a>         );</span>
+<span id="L801" class="line"><a href="#L801">801</a>     }</span>
+<span id="L802" class="line"><a href="#L802">802</a> </span>
+<span id="L803" class="line"><a href="#L803">803</a>     #[test]</span>
+<span id="L804" class="line"><a href="#L804">804</a>     fn names_the_cartridges_and_their_levels() {</span>
+<span id="L805" class="line"><a href="#L805">805</a>         assert_eq!(ink_name(&quot;Color&quot;), &quot;Encre couleur&quot;);</span>
+<span id="L806" class="line"><a href="#L806">806</a>         assert_eq!(ink_name(&quot;Black&quot;), &quot;Encre noire&quot;);</span>
+<span id="L807" class="line"><a href="#L807">807</a>         assert_eq!(ink_name(&quot;Light Gray&quot;), &quot;Encre Light Gray&quot;);</span>
+<span id="L808" class="line"><a href="#L808">808</a>         assert_eq!(level(42), Value::Int(42));</span>
+<span id="L809" class="line"><a href="#L809">809</a>         assert_eq!(level(0), Value::Int(0));</span>
+<span id="L810" class="line"><a href="#L810">810</a>         // -1 other, -2 unknown, -3 « some left »: not a number to show.</span>
+<span id="L811" class="line"><a href="#L811">811</a>         assert_eq!(level(-3), Value::Null);</span>
+<span id="L812" class="line"><a href="#L812">812</a>     }</span>
+<span id="L813" class="line"><a href="#L813">813</a> </span>
+<span id="L814" class="line"><a href="#L814">814</a>     #[test]</span>
+<span id="L815" class="line"><a href="#L815">815</a>     fn jobs_in_words() {</span>
+<span id="L816" class="line"><a href="#L816">816</a>         assert_eq!(job_words(9, &amp;[]), &quot;terminée&quot;);</span>
+<span id="L817" class="line"><a href="#L817">817</a>         assert_eq!(job_words(5, &amp;[]), &quot;en cours&quot;);</span>
+<span id="L818" class="line"><a href="#L818">818</a>         assert_eq!(</span>
+<span id="L819" class="line"><a href="#L819">819</a>             job_words(6, &amp;[&quot;printer-stopped&quot;]),</span>
+<span id="L820" class="line"><a href="#L820">820</a>             &quot;bloquée (voir l&#x27;imprimante)&quot;</span>
+<span id="L821" class="line"><a href="#L821">821</a>         );</span>
+<span id="L822" class="line"><a href="#L822">822</a>         assert_eq!(job_words(7, &amp;[]), &quot;annulée&quot;);</span>
+<span id="L823" class="line"><a href="#L823">823</a>     }</span>
+<span id="L824" class="line"><a href="#L824">824</a> </span>
+<span id="L825" class="line"><a href="#L825">825</a>     #[tokio::test]</span>
+<span id="L826" class="line"><a href="#L826">826</a>     async fn the_sink_refuses_what_the_printer_cannot_take() {</span>
+<span id="L827" class="line"><a href="#L827">827</a>         let (queue, mut queued) = mpsc::channel(4);</span>
+<span id="L828" class="line"><a href="#L828">828</a>         let spool = Arc::new(Spool::default());</span>
+<span id="L829" class="line"><a href="#L829">829</a>         spool.online.store(true, Ordering::Relaxed);</span>
+<span id="L830" class="line"><a href="#L830">830</a>         *spool.formats.lock().unwrap() = vec![&quot;image/jpeg&quot;.into()];</span>
+<span id="L831" class="line"><a href="#L831">831</a>         let sink = Sink {</span>
+<span id="L832" class="line"><a href="#L832">832</a>             queue,</span>
+<span id="L833" class="line"><a href="#L833">833</a>             spool: Arc::clone(&amp;spool),</span>
+<span id="L834" class="line"><a href="#L834">834</a>         };</span>
+<span id="L835" class="line"><a href="#L835">835</a>         let doc = |content_type: &amp;str, copies, size| Document {</span>
+<span id="L836" class="line"><a href="#L836">836</a>             name: &quot;photo.jpg&quot;.into(),</span>
+<span id="L837" class="line"><a href="#L837">837</a>             content_type: content_type.into(),</span>
+<span id="L838" class="line"><a href="#L838">838</a>             bytes: vec![1; size],</span>
+<span id="L839" class="line"><a href="#L839">839</a>             copies,</span>
+<span id="L840" class="line"><a href="#L840">840</a>             color: true,</span>
+<span id="L841" class="line"><a href="#L841">841</a>             two_sided: false,</span>
+<span id="L842" class="line"><a href="#L842">842</a>         };</span>
+<span id="L843" class="line"><a href="#L843">843</a>         assert!(sink.print(doc(&quot;application/pdf&quot;, 1, 3)).await.is_err());</span>
+<span id="L844" class="line"><a href="#L844">844</a>         assert!(sink.print(doc(&quot;image/jpeg&quot;, 0, 3)).await.is_err());</span>
+<span id="L845" class="line"><a href="#L845">845</a>         sink.print(doc(&quot;image/jpeg&quot;, 2, 3)).await.unwrap();</span>
+<span id="L846" class="line"><a href="#L846">846</a>         assert_eq!(spool.waiting.load(Ordering::Relaxed), 1);</span>
+<span id="L847" class="line"><a href="#L847">847</a>         let q = queued.recv().await.unwrap();</span>
+<span id="L848" class="line"><a href="#L848">848</a>         assert_eq!((q.doc.copies, q.epoch), (2, 0));</span>
+<span id="L849" class="line"><a href="#L849">849</a>         // Bounded in bytes, said so (the dashboard waits on it).</span>
+<span id="L850" class="line"><a href="#L850">850</a>         let too_much = sink</span>
+<span id="L851" class="line"><a href="#L851">851</a>             .print(doc(&quot;image/jpeg&quot;, 1, MAX_QUEUED_BYTES))</span>
+<span id="L852" class="line"><a href="#L852">852</a>             .await</span>
+<span id="L853" class="line"><a href="#L853">853</a>             .unwrap_err();</span>
+<span id="L854" class="line"><a href="#L854">854</a>         assert!(too_much.to_string().contains(QUEUE_FULL));</span>
+<span id="L855" class="line"><a href="#L855">855</a>         spool.online.store(false, Ordering::Relaxed);</span>
+<span id="L856" class="line"><a href="#L856">856</a>         assert!(sink.print(doc(&quot;image/jpeg&quot;, 1, 3)).await.is_err());</span>
+<span id="L857" class="line"><a href="#L857">857</a>     }</span>
+<span id="L858" class="line"><a href="#L858">858</a> </span>
+<span id="L859" class="line"><a href="#L859">859</a>     #[tokio::test]</span>
+<span id="L860" class="line"><a href="#L860">860</a>     async fn cancel_drops_the_queue_and_needs_something_to_cancel() {</span>
+<span id="L861" class="line"><a href="#L861">861</a>         let printer = Printer::new(&amp;Config {</span>
+<span id="L862" class="line"><a href="#L862">862</a>             host: &quot;192.0.2.1&quot;.into(),</span>
+<span id="L863" class="line"><a href="#L863">863</a>             port: 631,</span>
+<span id="L864" class="line"><a href="#L864">864</a>             path: &quot;/ipp/print&quot;.into(),</span>
+<span id="L865" class="line"><a href="#L865">865</a>         });</span>
+<span id="L866" class="line"><a href="#L866">866</a>         let spool = Spool::default();</span>
+<span id="L867" class="line"><a href="#L867">867</a>         let mut printing = Printing::default();</span>
+<span id="L868" class="line"><a href="#L868">868</a>         assert!(cancel(&amp;printer, &amp;spool, &amp;mut printing).await.is_err());</span>
+<span id="L869" class="line"><a href="#L869">869</a>         spool.waiting.store(3, Ordering::Relaxed);</span>
+<span id="L870" class="line"><a href="#L870">870</a>         cancel(&amp;printer, &amp;spool, &amp;mut printing).await.unwrap();</span>
+<span id="L871" class="line"><a href="#L871">871</a>         // Every page queued before is now of an old epoch: the worker drops it.</span>
+<span id="L872" class="line"><a href="#L872">872</a>         assert_eq!(spool.epoch.load(Ordering::Relaxed), 1);</span>
+<span id="L873" class="line"><a href="#L873">873</a>     }</span>
+<span id="L874" class="line"><a href="#L874">874</a> </span>
+<span id="L875" class="line"><a href="#L875">875</a>     #[test]</span>
+<span id="L876" class="line"><a href="#L876">876</a>     fn paper_out_holds_the_queue() {</span>
+<span id="L877" class="line"><a href="#L877">877</a>         assert!(waits_for_a_person(Some(5), &amp;[&quot;media-empty-error&quot;]));</span>
+<span id="L878" class="line"><a href="#L878">878</a>         assert!(waits_for_a_person(Some(3), &amp;[&quot;media-jam&quot;]));</span>
+<span id="L879" class="line"><a href="#L879">879</a>         assert!(!waits_for_a_person(Some(3), &amp;[&quot;marker-supply-low-warning&quot;]));</span>
+<span id="L880" class="line"><a href="#L880">880</a>     }</span>
+<span id="L881" class="line"><a href="#L881">881</a> }</span></pre></body></html>

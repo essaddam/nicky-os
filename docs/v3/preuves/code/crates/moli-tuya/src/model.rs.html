@@ -1,0 +1,419 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-tuya/src/model.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="model.rs">Code brut</a></p><h1>crates/moli-tuya/src/model.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>9d35e2f8c66d351e88b82ce577b4f4eb329f81bb3833e2b22d17edde1d3cfb74</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Tuya devices as Moli sees them: the device file (no secret in it) and</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! the translation between data points (DPs) and Moli points.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! A DP has an id (« 1 »), a code (« switch_1 ») and a type. The code</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! becomes the point key; integers carry a decimal `scale`.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::collections::BTreeMap;</span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::sync::Arc;</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> use moli_core::{Access, Device, DeviceId, InstanceId, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use serde::{Deserialize, Serialize};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use serde_json::Value as Json;</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use crate::protocol::Version;</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> /// `data/tuya.json`, written by `moli-os tuya import`. Hand-editable: `ip`,</span>
+<span id="L17" class="line"><a href="#L17">17</a> /// `version` and `room` are kept across re-imports.</span>
+<span id="L18" class="line"><a href="#L18">18</a> #[derive(Clone, Debug, Default, Serialize, Deserialize)]</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub struct DeviceFile {</span>
+<span id="L20" class="line"><a href="#L20">20</a>     pub devices: Vec&lt;TuyaDevice&gt;,</span>
+<span id="L21" class="line"><a href="#L21">21</a> }</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> #[derive(Clone, Debug, Serialize, Deserialize)]</span>
+<span id="L24" class="line"><a href="#L24">24</a> pub struct TuyaDevice {</span>
+<span id="L25" class="line"><a href="#L25">25</a>     pub id: String,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub name: String,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     #[serde(default)]</span>
+<span id="L28" class="line"><a href="#L28">28</a>     pub category: String,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub product: Option&lt;String&gt;,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// Found by discovery when absent.</span>
+<span id="L32" class="line"><a href="#L32">32</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub ip: Option&lt;String&gt;,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L35" class="line"><a href="#L35">35</a>     pub version: Option&lt;Version&gt;,</span>
+<span id="L36" class="line"><a href="#L36">36</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub room: Option&lt;String&gt;,</span>
+<span id="L38" class="line"><a href="#L38">38</a>     /// Sub-device of a gateway (Zigbee/BLE behind a Tuya hub): not</span>
+<span id="L39" class="line"><a href="#L39">39</a>     /// reachable directly.</span>
+<span id="L40" class="line"><a href="#L40">40</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L41" class="line"><a href="#L41">41</a>     pub gateway: Option&lt;String&gt;,</span>
+<span id="L42" class="line"><a href="#L42">42</a>     #[serde(default)]</span>
+<span id="L43" class="line"><a href="#L43">43</a>     pub dps: Vec&lt;Dp&gt;,</span>
+<span id="L44" class="line"><a href="#L44">44</a> }</span>
+<span id="L45" class="line"><a href="#L45">45</a> </span>
+<span id="L46" class="line"><a href="#L46">46</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L47" class="line"><a href="#L47">47</a> pub struct Dp {</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub id: u32,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub code: String,</span>
+<span id="L50" class="line"><a href="#L50">50</a>     #[serde(rename = &quot;type&quot;)]</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub kind: DpKind,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     #[serde(default)]</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub writable: bool,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L55" class="line"><a href="#L55">55</a>     pub unit: Option&lt;String&gt;,</span>
+<span id="L56" class="line"><a href="#L56">56</a>     #[serde(default)]</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub scale: u32,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L59" class="line"><a href="#L59">59</a>     pub min: Option&lt;f64&gt;,</span>
+<span id="L60" class="line"><a href="#L60">60</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L61" class="line"><a href="#L61">61</a>     pub max: Option&lt;f64&gt;,</span>
+<span id="L62" class="line"><a href="#L62">62</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub step: Option&lt;f64&gt;,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     #[serde(default, skip_serializing_if = &quot;Vec::is_empty&quot;)]</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub range: Vec&lt;String&gt;,</span>
+<span id="L66" class="line"><a href="#L66">66</a> }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L69" class="line"><a href="#L69">69</a> pub enum DpKind {</span>
+<span id="L70" class="line"><a href="#L70">70</a>     Boolean,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     Integer,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     Enum,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     String,</span>
+<span id="L74" class="line"><a href="#L74">74</a>     Json,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     Raw,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     Bitmap,</span>
+<span id="L77" class="line"><a href="#L77">77</a> }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> impl Dp {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     /// Unit as Moli knows it, and the factor turning raw (after scale)</span>
+<span id="L81" class="line"><a href="#L81">81</a>     /// into it (Tuya says mA: Moli shows A).</span>
+<span id="L82" class="line"><a href="#L82">82</a>     fn unit(&amp;self) -&gt; (Option&lt;Unit&gt;, f64) {</span>
+<span id="L83" class="line"><a href="#L83">83</a>         let Some(raw) = self</span>
+<span id="L84" class="line"><a href="#L84">84</a>             .unit</span>
+<span id="L85" class="line"><a href="#L85">85</a>             .as_deref()</span>
+<span id="L86" class="line"><a href="#L86">86</a>             .map(str::trim)</span>
+<span id="L87" class="line"><a href="#L87">87</a>             .filter(|u| !u.is_empty())</span>
+<span id="L88" class="line"><a href="#L88">88</a>         else {</span>
+<span id="L89" class="line"><a href="#L89">89</a>             return (None, 1.0);</span>
+<span id="L90" class="line"><a href="#L90">90</a>         };</span>
+<span id="L91" class="line"><a href="#L91">91</a>         match raw {</span>
+<span id="L92" class="line"><a href="#L92">92</a>             &quot;℃&quot; | &quot;°C&quot; | &quot;C&quot; =&gt; (Some(Unit::Celsius), 1.0),</span>
+<span id="L93" class="line"><a href="#L93">93</a>             &quot;kwh&quot; | &quot;kWh&quot; | &quot;KWH&quot; | &quot;kW·h&quot; | &quot;度&quot; =&gt; (Some(Unit::KiloWattHour), 1.0),</span>
+<span id="L94" class="line"><a href="#L94">94</a>             &quot;mA&quot; =&gt; (Some(Unit::Ampere), 0.001),</span>
+<span id="L95" class="line"><a href="#L95">95</a>             other =&gt; (Unit::parse(other), 1.0),</span>
+<span id="L96" class="line"><a href="#L96">96</a>         }</span>
+<span id="L97" class="line"><a href="#L97">97</a>     }</span>
+<span id="L98" class="line"><a href="#L98">98</a> </span>
+<span id="L99" class="line"><a href="#L99">99</a>     fn divisor(&amp;self) -&gt; f64 {</span>
+<span id="L100" class="line"><a href="#L100">100</a>         10f64.powi(i32::try_from(self.scale.min(9)).unwrap_or(0))</span>
+<span id="L101" class="line"><a href="#L101">101</a>     }</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a>     /// The Moli point for this DP; `None` for opaque types.</span>
+<span id="L104" class="line"><a href="#L104">104</a>     fn point(&amp;self) -&gt; Option&lt;PointSpec&gt; {</span>
+<span id="L105" class="line"><a href="#L105">105</a>         let (unit, factor) = self.unit();</span>
+<span id="L106" class="line"><a href="#L106">106</a>         let kind = match self.kind {</span>
+<span id="L107" class="line"><a href="#L107">107</a>             DpKind::Boolean =&gt; Kind::Binary,</span>
+<span id="L108" class="line"><a href="#L108">108</a>             DpKind::Integer =&gt; {</span>
+<span id="L109" class="line"><a href="#L109">109</a>                 let k = |v: Option&lt;f64&gt;| v.map(|v| v / self.divisor() * factor);</span>
+<span id="L110" class="line"><a href="#L110">110</a>                 Kind::Numeric {</span>
+<span id="L111" class="line"><a href="#L111">111</a>                     min: k(self.min),</span>
+<span id="L112" class="line"><a href="#L112">112</a>                     max: k(self.max),</span>
+<span id="L113" class="line"><a href="#L113">113</a>                     step: k(self.step),</span>
+<span id="L114" class="line"><a href="#L114">114</a>                 }</span>
+<span id="L115" class="line"><a href="#L115">115</a>             }</span>
+<span id="L116" class="line"><a href="#L116">116</a>             DpKind::Enum if !self.range.is_empty() =&gt; Kind::Enum {</span>
+<span id="L117" class="line"><a href="#L117">117</a>                 values: self.range.iter().map(|v| Arc::from(v.as_str())).collect(),</span>
+<span id="L118" class="line"><a href="#L118">118</a>             },</span>
+<span id="L119" class="line"><a href="#L119">119</a>             DpKind::Enum | DpKind::String =&gt; Kind::Text,</span>
+<span id="L120" class="line"><a href="#L120">120</a>             DpKind::Json | DpKind::Raw | DpKind::Bitmap =&gt; return None,</span>
+<span id="L121" class="line"><a href="#L121">121</a>         };</span>
+<span id="L122" class="line"><a href="#L122">122</a>         let writable =</span>
+<span id="L123" class="line"><a href="#L123">123</a>             self.writable &amp;&amp; matches!(self.kind, DpKind::Boolean | DpKind::Integer | DpKind::Enum);</span>
+<span id="L124" class="line"><a href="#L124">124</a>         Some(PointSpec {</span>
+<span id="L125" class="line"><a href="#L125">125</a>             key: self.code.as_str().into(),</span>
+<span id="L126" class="line"><a href="#L126">126</a>             label: label(&amp;self.code).into(),</span>
+<span id="L127" class="line"><a href="#L127">127</a>             semantic: semantic(&amp;self.code, unit.as_ref()),</span>
+<span id="L128" class="line"><a href="#L128">128</a>             kind,</span>
+<span id="L129" class="line"><a href="#L129">129</a>             access: Access {</span>
+<span id="L130" class="line"><a href="#L130">130</a>                 read: true,</span>
+<span id="L131" class="line"><a href="#L131">131</a>                 write: writable,</span>
+<span id="L132" class="line"><a href="#L132">132</a>             },</span>
+<span id="L133" class="line"><a href="#L133">133</a>             unit,</span>
+<span id="L134" class="line"><a href="#L134">134</a>         })</span>
+<span id="L135" class="line"><a href="#L135">135</a>     }</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a>     /// A raw DP value → Moli value.</span>
+<span id="L138" class="line"><a href="#L138">138</a>     #[must_use]</span>
+<span id="L139" class="line"><a href="#L139">139</a>     pub fn decode(&amp;self, raw: &amp;Json) -&gt; Option&lt;Value&gt; {</span>
+<span id="L140" class="line"><a href="#L140">140</a>         Some(match (self.kind, raw) {</span>
+<span id="L141" class="line"><a href="#L141">141</a>             (DpKind::Boolean, Json::Bool(b)) =&gt; Value::Bool(*b),</span>
+<span id="L142" class="line"><a href="#L142">142</a>             (DpKind::Integer, Json::Number(n)) =&gt; {</span>
+<span id="L143" class="line"><a href="#L143">143</a>                 let (_, factor) = self.unit();</span>
+<span id="L144" class="line"><a href="#L144">144</a>                 let v = n.as_f64()?;</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 if self.scale == 0 &amp;&amp; (factor - 1.0).abs() &lt; f64::EPSILON {</span>
+<span id="L146" class="line"><a href="#L146">146</a>                     n.as_i64().map_or(Value::Float(v), Value::Int)</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 } else {</span>
+<span id="L148" class="line"><a href="#L148">148</a>                     Value::Float(round(v / self.divisor() * factor, self.scale + 3))</span>
+<span id="L149" class="line"><a href="#L149">149</a>                 }</span>
+<span id="L150" class="line"><a href="#L150">150</a>             }</span>
+<span id="L151" class="line"><a href="#L151">151</a>             (DpKind::Enum | DpKind::String, Json::String(s)) =&gt; Value::Text(s.as_str().into()),</span>
+<span id="L152" class="line"><a href="#L152">152</a>             _ =&gt; return None,</span>
+<span id="L153" class="line"><a href="#L153">153</a>         })</span>
+<span id="L154" class="line"><a href="#L154">154</a>     }</span>
+<span id="L155" class="line"><a href="#L155">155</a> </span>
+<span id="L156" class="line"><a href="#L156">156</a>     /// A Moli value (already validated against the point) → raw DP value.</span>
+<span id="L157" class="line"><a href="#L157">157</a>     #[must_use]</span>
+<span id="L158" class="line"><a href="#L158">158</a>     pub fn encode(&amp;self, value: &amp;Value) -&gt; Option&lt;Json&gt; {</span>
+<span id="L159" class="line"><a href="#L159">159</a>         match (self.kind, value) {</span>
+<span id="L160" class="line"><a href="#L160">160</a>             (DpKind::Boolean, Value::Bool(b)) =&gt; Some(Json::Bool(*b)),</span>
+<span id="L161" class="line"><a href="#L161">161</a>             (DpKind::Integer, v) =&gt; {</span>
+<span id="L162" class="line"><a href="#L162">162</a>                 let (_, factor) = self.unit();</span>
+<span id="L163" class="line"><a href="#L163">163</a>                 let mut raw = (v.as_f64()? / factor * self.divisor()).round();</span>
+<span id="L164" class="line"><a href="#L164">164</a>                 // Devices refuse values off their step.</span>
+<span id="L165" class="line"><a href="#L165">165</a>                 if let Some(step) = self.step.filter(|s| *s &gt; 1.0) {</span>
+<span id="L166" class="line"><a href="#L166">166</a>                     raw = (raw / step).round() * step;</span>
+<span id="L167" class="line"><a href="#L167">167</a>                 }</span>
+<span id="L168" class="line"><a href="#L168">168</a>                 #[allow(clippy::cast_possible_truncation)]</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 Some(Json::from(raw as i64))</span>
+<span id="L170" class="line"><a href="#L170">170</a>             }</span>
+<span id="L171" class="line"><a href="#L171">171</a>             (DpKind::Enum | DpKind::String, Value::Text(s)) =&gt; Some(Json::String(s.to_string())),</span>
+<span id="L172" class="line"><a href="#L172">172</a>             _ =&gt; None,</span>
+<span id="L173" class="line"><a href="#L173">173</a>         }</span>
+<span id="L174" class="line"><a href="#L174">174</a>     }</span>
+<span id="L175" class="line"><a href="#L175">175</a> }</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a> fn round(v: f64, decimals: u32) -&gt; f64 {</span>
+<span id="L178" class="line"><a href="#L178">178</a>     let p = 10f64.powi(i32::try_from(decimals.min(9)).unwrap_or(0));</span>
+<span id="L179" class="line"><a href="#L179">179</a>     (v * p).round() / p</span>
+<span id="L180" class="line"><a href="#L180">180</a> }</span>
+<span id="L181" class="line"><a href="#L181">181</a> </span>
+<span id="L182" class="line"><a href="#L182">182</a> /// What Tuya&#x27;s standard codes mean, where the name alone does not say it.</span>
+<span id="L183" class="line"><a href="#L183">183</a> /// `doorcontact_state` stays `Other`: it is true when the door is *open*,</span>
+<span id="L184" class="line"><a href="#L184">184</a> /// the opposite of a `contact`.</span>
+<span id="L185" class="line"><a href="#L185">185</a> fn semantic(code: &amp;str, unit: Option&lt;&amp;Unit&gt;) -&gt; Semantic {</span>
+<span id="L186" class="line"><a href="#L186">186</a>     match code {</span>
+<span id="L187" class="line"><a href="#L187">187</a>         &quot;battery_percentage&quot; | &quot;va_battery&quot; =&gt; Semantic::Battery,</span>
+<span id="L188" class="line"><a href="#L188">188</a>         &quot;humidity_value&quot; | &quot;va_humidity&quot; =&gt; Semantic::Humidity,</span>
+<span id="L189" class="line"><a href="#L189">189</a>         &quot;temp_current&quot; | &quot;va_temperature&quot; =&gt; Semantic::Temperature,</span>
+<span id="L190" class="line"><a href="#L190">190</a>         // A relay (`switch_1`, `switch_2`…) or a light (`switch_led`); a</span>
+<span id="L191" class="line"><a href="#L191">191</a>         // fan&#x27;s `fan_switch` is not the device&#x27;s main on/off.</span>
+<span id="L192" class="line"><a href="#L192">192</a>         &quot;switch&quot; | &quot;switch_led&quot; =&gt; Semantic::OnOff,</span>
+<span id="L193" class="line"><a href="#L193">193</a>         c if c</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .strip_prefix(&quot;switch_&quot;)</span>
+<span id="L195" class="line"><a href="#L195">195</a>             .is_some_and(|n| !n.is_empty() &amp;&amp; n.bytes().all(|b| b.is_ascii_digit())) =&gt;</span>
+<span id="L196" class="line"><a href="#L196">196</a>         {</span>
+<span id="L197" class="line"><a href="#L197">197</a>             Semantic::OnOff</span>
+<span id="L198" class="line"><a href="#L198">198</a>         }</span>
+<span id="L199" class="line"><a href="#L199">199</a>         _ =&gt; Semantic::infer(code, unit),</span>
+<span id="L200" class="line"><a href="#L200">200</a>     }</span>
+<span id="L201" class="line"><a href="#L201">201</a> }</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a> /// Tuya&#x27;s standard codes in words; others: `cur_power` → « Cur power ».</span>
+<span id="L204" class="line"><a href="#L204">204</a> fn label(code: &amp;str) -&gt; String {</span>
+<span id="L205" class="line"><a href="#L205">205</a>     // The outlets of a strip and their timers: `switch_3` → « Marche 3 ».</span>
+<span id="L206" class="line"><a href="#L206">206</a>     for (prefix, key) in [</span>
+<span id="L207" class="line"><a href="#L207">207</a>         (&quot;switch_&quot;, &quot;pilotes.tuya.marche_n&quot;),</span>
+<span id="L208" class="line"><a href="#L208">208</a>         (&quot;countdown_&quot;, &quot;pilotes.tuya.minuterie_n&quot;),</span>
+<span id="L209" class="line"><a href="#L209">209</a>     ] {</span>
+<span id="L210" class="line"><a href="#L210">210</a>         if let Some(n) = code</span>
+<span id="L211" class="line"><a href="#L211">211</a>             .strip_prefix(prefix)</span>
+<span id="L212" class="line"><a href="#L212">212</a>             .filter(|n| n.parse::&lt;u8&gt;().is_ok_and(|n| n &gt;= 2))</span>
+<span id="L213" class="line"><a href="#L213">213</a>         {</span>
+<span id="L214" class="line"><a href="#L214">214</a>             return moli_i18n::tr!(key, n = n);</span>
+<span id="L215" class="line"><a href="#L215">215</a>         }</span>
+<span id="L216" class="line"><a href="#L216">216</a>     }</span>
+<span id="L217" class="line"><a href="#L217">217</a>     let known = match code {</span>
+<span id="L218" class="line"><a href="#L218">218</a>         &quot;switch&quot; | &quot;switch_1&quot; =&gt; &quot;pilotes.tuya.marche&quot;,</span>
+<span id="L219" class="line"><a href="#L219">219</a>         &quot;relay_status&quot; =&gt; &quot;pilotes.tuya.retour_courant&quot;,</span>
+<span id="L220" class="line"><a href="#L220">220</a>         &quot;light_mode&quot; =&gt; &quot;pilotes.tuya.voyant&quot;,</span>
+<span id="L221" class="line"><a href="#L221">221</a>         &quot;child_lock&quot; =&gt; &quot;pilotes.tuya.securite_enfant&quot;,</span>
+<span id="L222" class="line"><a href="#L222">222</a>         &quot;cur_power&quot; =&gt; &quot;pilotes.tuya.puissance&quot;,</span>
+<span id="L223" class="line"><a href="#L223">223</a>         &quot;cur_voltage&quot; =&gt; &quot;pilotes.tuya.tension&quot;,</span>
+<span id="L224" class="line"><a href="#L224">224</a>         &quot;cur_current&quot; =&gt; &quot;pilotes.tuya.courant&quot;,</span>
+<span id="L225" class="line"><a href="#L225">225</a>         &quot;add_ele&quot; =&gt; &quot;pilotes.tuya.energie&quot;,</span>
+<span id="L226" class="line"><a href="#L226">226</a>         &quot;countdown_1&quot; | &quot;countdown&quot; =&gt; &quot;pilotes.tuya.minuterie&quot;,</span>
+<span id="L227" class="line"><a href="#L227">227</a>         &quot;doorcontact_state&quot; =&gt; &quot;pilotes.tuya.porte_ouverte&quot;,</span>
+<span id="L228" class="line"><a href="#L228">228</a>         &quot;watersensor_state&quot; =&gt; &quot;pilotes.tuya.fuite_eau&quot;,</span>
+<span id="L229" class="line"><a href="#L229">229</a>         &quot;battery_percentage&quot; | &quot;va_battery&quot; =&gt; &quot;pilotes.tuya.pile&quot;,</span>
+<span id="L230" class="line"><a href="#L230">230</a>         &quot;battery_state&quot; =&gt; &quot;pilotes.tuya.etat_pile&quot;,</span>
+<span id="L231" class="line"><a href="#L231">231</a>         &quot;pir&quot; =&gt; &quot;pilotes.tuya.mouvement&quot;,</span>
+<span id="L232" class="line"><a href="#L232">232</a>         &quot;temp_current&quot; | &quot;va_temperature&quot; =&gt; &quot;pilotes.tuya.temperature&quot;,</span>
+<span id="L233" class="line"><a href="#L233">233</a>         &quot;humidity_value&quot; | &quot;va_humidity&quot; =&gt; &quot;pilotes.tuya.humidite&quot;,</span>
+<span id="L234" class="line"><a href="#L234">234</a>         &quot;co2_value&quot; =&gt; &quot;pilotes.tuya.co2&quot;,</span>
+<span id="L235" class="line"><a href="#L235">235</a>         &quot;voc_value&quot; =&gt; &quot;pilotes.tuya.cov&quot;,</span>
+<span id="L236" class="line"><a href="#L236">236</a>         &quot;ch2o_value&quot; =&gt; &quot;pilotes.tuya.formaldehyde&quot;,</span>
+<span id="L237" class="line"><a href="#L237">237</a>         &quot;tds_in&quot; =&gt; &quot;pilotes.tuya.mineraux&quot;,</span>
+<span id="L238" class="line"><a href="#L238">238</a>         &quot;percent_control&quot; =&gt; &quot;pilotes.tuya.ouverture&quot;,</span>
+<span id="L239" class="line"><a href="#L239">239</a>         &quot;control&quot; =&gt; &quot;pilotes.tuya.commande&quot;,</span>
+<span id="L240" class="line"><a href="#L240">240</a>         _ =&gt; &quot;&quot;,</span>
+<span id="L241" class="line"><a href="#L241">241</a>     };</span>
+<span id="L242" class="line"><a href="#L242">242</a>     if !known.is_empty() {</span>
+<span id="L243" class="line"><a href="#L243">243</a>         return moli_i18n::tr(known);</span>
+<span id="L244" class="line"><a href="#L244">244</a>     }</span>
+<span id="L245" class="line"><a href="#L245">245</a>     let words = code.replace(&#x27;_&#x27;, &quot; &quot;);</span>
+<span id="L246" class="line"><a href="#L246">246</a>     let mut chars = words.chars();</span>
+<span id="L247" class="line"><a href="#L247">247</a>     chars</span>
+<span id="L248" class="line"><a href="#L248">248</a>         .next()</span>
+<span id="L249" class="line"><a href="#L249">249</a>         .map(|c| c.to_uppercase().chain(chars).collect())</span>
+<span id="L250" class="line"><a href="#L250">250</a>         .unwrap_or_default()</span>
+<span id="L251" class="line"><a href="#L251">251</a> }</span>
+<span id="L252" class="line"><a href="#L252">252</a> </span>
+<span id="L253" class="line"><a href="#L253">253</a> impl TuyaDevice {</span>
+<span id="L254" class="line"><a href="#L254">254</a>     #[must_use]</span>
+<span id="L255" class="line"><a href="#L255">255</a>     pub fn device(&amp;self, instance: &amp;InstanceId) -&gt; Device {</span>
+<span id="L256" class="line"><a href="#L256">256</a>         Device {</span>
+<span id="L257" class="line"><a href="#L257">257</a>             id: DeviceId::new(instance, &amp;self.id),</span>
+<span id="L258" class="line"><a href="#L258">258</a>             instance: instance.clone(),</span>
+<span id="L259" class="line"><a href="#L259">259</a>             native_name: self.name.trim().into(),</span>
+<span id="L260" class="line"><a href="#L260">260</a>             manufacturer: Some(&quot;Tuya&quot;.into()),</span>
+<span id="L261" class="line"><a href="#L261">261</a>             model: self.product.as_deref().map(|p| p.trim().into()),</span>
+<span id="L262" class="line"><a href="#L262">262</a>             description: None,</span>
+<span id="L263" class="line"><a href="#L263">263</a>             native_room: self.room.as_deref().map(Into::into),</span>
+<span id="L264" class="line"><a href="#L264">264</a>             members: Vec::new(),</span>
+<span id="L265" class="line"><a href="#L265">265</a>             points: self.dps.iter().filter_map(Dp::point).collect(),</span>
+<span id="L266" class="line"><a href="#L266">266</a>         }</span>
+<span id="L267" class="line"><a href="#L267">267</a>     }</span>
+<span id="L268" class="line"><a href="#L268">268</a> </span>
+<span id="L269" class="line"><a href="#L269">269</a>     #[must_use]</span>
+<span id="L270" class="line"><a href="#L270">270</a>     pub fn dp_by_code(&amp;self, code: &amp;str) -&gt; Option&lt;&amp;Dp&gt; {</span>
+<span id="L271" class="line"><a href="#L271">271</a>         self.dps.iter().find(|d| d.code == code)</span>
+<span id="L272" class="line"><a href="#L272">272</a>     }</span>
+<span id="L273" class="line"><a href="#L273">273</a> </span>
+<span id="L274" class="line"><a href="#L274">274</a>     /// `{&quot;1&quot;: true, &quot;18&quot;: 120}` → `[(code, value)]`, unknown DPs skipped.</span>
+<span id="L275" class="line"><a href="#L275">275</a>     #[must_use]</span>
+<span id="L276" class="line"><a href="#L276">276</a>     pub fn decode_dps(&amp;self, dps: &amp;serde_json::Map&lt;String, Json&gt;) -&gt; Vec&lt;(String, Value)&gt; {</span>
+<span id="L277" class="line"><a href="#L277">277</a>         let by_id: BTreeMap&lt;u32, &amp;Dp&gt; = self.dps.iter().map(|d| (d.id, d)).collect();</span>
+<span id="L278" class="line"><a href="#L278">278</a>         dps.iter()</span>
+<span id="L279" class="line"><a href="#L279">279</a>             .filter_map(|(id, raw)| {</span>
+<span id="L280" class="line"><a href="#L280">280</a>                 let dp = by_id.get(&amp;id.parse().ok()?)?;</span>
+<span id="L281" class="line"><a href="#L281">281</a>                 Some((dp.code.clone(), dp.decode(raw)?))</span>
+<span id="L282" class="line"><a href="#L282">282</a>             })</span>
+<span id="L283" class="line"><a href="#L283">283</a>             .collect()</span>
+<span id="L284" class="line"><a href="#L284">284</a>     }</span>
+<span id="L285" class="line"><a href="#L285">285</a> }</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a> #[cfg(test)]</span>
+<span id="L288" class="line"><a href="#L288">288</a> mod tests {</span>
+<span id="L289" class="line"><a href="#L289">289</a>     use super::*;</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a>     #[test]</span>
+<span id="L292" class="line"><a href="#L292">292</a>     fn a_strips_outlets_are_numbered_in_words() {</span>
+<span id="L293" class="line"><a href="#L293">293</a>         assert_eq!(label(&quot;switch_1&quot;), &quot;Marche&quot;);</span>
+<span id="L294" class="line"><a href="#L294">294</a>         assert_eq!(label(&quot;switch_2&quot;), &quot;Marche 2&quot;);</span>
+<span id="L295" class="line"><a href="#L295">295</a>         assert_eq!(label(&quot;switch_3&quot;), &quot;Marche 3&quot;);</span>
+<span id="L296" class="line"><a href="#L296">296</a>         assert_eq!(label(&quot;countdown_1&quot;), &quot;Minuterie&quot;);</span>
+<span id="L297" class="line"><a href="#L297">297</a>         assert_eq!(label(&quot;countdown_3&quot;), &quot;Minuterie 3&quot;);</span>
+<span id="L298" class="line"><a href="#L298">298</a>         assert_eq!(label(&quot;relay_status&quot;), &quot;État au retour du courant&quot;);</span>
+<span id="L299" class="line"><a href="#L299">299</a>         assert_eq!(label(&quot;child_lock&quot;), &quot;Sécurité enfant&quot;);</span>
+<span id="L300" class="line"><a href="#L300">300</a>         // Not a number: as the code says.</span>
+<span id="L301" class="line"><a href="#L301">301</a>         assert_eq!(label(&quot;switch_led&quot;), &quot;Switch led&quot;);</span>
+<span id="L302" class="line"><a href="#L302">302</a>         assert_eq!(label(&quot;switch_inching&quot;), &quot;Switch inching&quot;);</span>
+<span id="L303" class="line"><a href="#L303">303</a>     }</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>     fn plug() -&gt; TuyaDevice {</span>
+<span id="L306" class="line"><a href="#L306">306</a>         serde_json::from_value(serde_json::json!({</span>
+<span id="L307" class="line"><a href="#L307">307</a>             &quot;id&quot;: &quot;bf123&quot;, &quot;name&quot;: &quot;Prise télé &quot;, &quot;category&quot;: &quot;cz&quot;, &quot;product&quot;: &quot;Smart Plug&quot;,</span>
+<span id="L308" class="line"><a href="#L308">308</a>             &quot;dps&quot;: [</span>
+<span id="L309" class="line"><a href="#L309">309</a>                 { &quot;id&quot;: 1, &quot;code&quot;: &quot;switch_1&quot;, &quot;type&quot;: &quot;Boolean&quot;, &quot;writable&quot;: true },</span>
+<span id="L310" class="line"><a href="#L310">310</a>                 { &quot;id&quot;: 18, &quot;code&quot;: &quot;cur_current&quot;, &quot;type&quot;: &quot;Integer&quot;, &quot;unit&quot;: &quot;mA&quot;, &quot;scale&quot;: 0, &quot;min&quot;: 0, &quot;max&quot;: 30000 },</span>
+<span id="L311" class="line"><a href="#L311">311</a>                 { &quot;id&quot;: 19, &quot;code&quot;: &quot;cur_power&quot;, &quot;type&quot;: &quot;Integer&quot;, &quot;unit&quot;: &quot;W&quot;, &quot;scale&quot;: 1, &quot;min&quot;: 0, &quot;max&quot;: 80000 },</span>
+<span id="L312" class="line"><a href="#L312">312</a>                 { &quot;id&quot;: 20, &quot;code&quot;: &quot;cur_voltage&quot;, &quot;type&quot;: &quot;Integer&quot;, &quot;unit&quot;: &quot;V&quot;, &quot;scale&quot;: 1 },</span>
+<span id="L313" class="line"><a href="#L313">313</a>                 { &quot;id&quot;: 38, &quot;code&quot;: &quot;relay_status&quot;, &quot;type&quot;: &quot;Enum&quot;, &quot;writable&quot;: true, &quot;range&quot;: [&quot;power_off&quot;, &quot;power_on&quot;, &quot;last&quot;] },</span>
+<span id="L314" class="line"><a href="#L314">314</a>                 { &quot;id&quot;: 41, &quot;code&quot;: &quot;cycle_time&quot;, &quot;type&quot;: &quot;String&quot;, &quot;writable&quot;: true },</span>
+<span id="L315" class="line"><a href="#L315">315</a>                 { &quot;id&quot;: 99, &quot;code&quot;: &quot;blob&quot;, &quot;type&quot;: &quot;Raw&quot; },</span>
+<span id="L316" class="line"><a href="#L316">316</a>             ]</span>
+<span id="L317" class="line"><a href="#L317">317</a>         }))</span>
+<span id="L318" class="line"><a href="#L318">318</a>         .unwrap()</span>
+<span id="L319" class="line"><a href="#L319">319</a>     }</span>
+<span id="L320" class="line"><a href="#L320">320</a> </span>
+<span id="L321" class="line"><a href="#L321">321</a>     #[test]</span>
+<span id="L322" class="line"><a href="#L322">322</a>     fn dps_become_points_with_units_and_scale() {</span>
+<span id="L323" class="line"><a href="#L323">323</a>         let d = plug().device(&amp;InstanceId::from(&quot;tuya&quot;));</span>
+<span id="L324" class="line"><a href="#L324">324</a>         assert_eq!(d.id.as_str(), &quot;tuya:bf123&quot;);</span>
+<span id="L325" class="line"><a href="#L325">325</a>         assert_eq!(&amp;*d.native_name, &quot;Prise télé&quot;);</span>
+<span id="L326" class="line"><a href="#L326">326</a>         let keys: Vec&lt;&amp;str&gt; = d.points.iter().map(|p| &amp;*p.key).collect();</span>
+<span id="L327" class="line"><a href="#L327">327</a>         assert_eq!(</span>
+<span id="L328" class="line"><a href="#L328">328</a>             keys,</span>
+<span id="L329" class="line"><a href="#L329">329</a>             [</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 &quot;switch_1&quot;,</span>
+<span id="L331" class="line"><a href="#L331">331</a>                 &quot;cur_current&quot;,</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 &quot;cur_power&quot;,</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 &quot;cur_voltage&quot;,</span>
+<span id="L334" class="line"><a href="#L334">334</a>                 &quot;relay_status&quot;,</span>
+<span id="L335" class="line"><a href="#L335">335</a>                 &quot;cycle_time&quot;</span>
+<span id="L336" class="line"><a href="#L336">336</a>             ]</span>
+<span id="L337" class="line"><a href="#L337">337</a>         );</span>
+<span id="L338" class="line"><a href="#L338">338</a>         let power = d.point(&quot;cur_power&quot;).unwrap();</span>
+<span id="L339" class="line"><a href="#L339">339</a>         assert_eq!(power.unit, Some(Unit::Watt));</span>
+<span id="L340" class="line"><a href="#L340">340</a>         assert_eq!(power.semantic, Semantic::Power);</span>
+<span id="L341" class="line"><a href="#L341">341</a>         assert!(</span>
+<span id="L342" class="line"><a href="#L342">342</a>             matches!(power.kind, Kind::Numeric { max: Some(m), .. } if (m - 8000.0).abs() &lt; 1e-9)</span>
+<span id="L343" class="line"><a href="#L343">343</a>         );</span>
+<span id="L344" class="line"><a href="#L344">344</a>         assert!(!power.access.write);</span>
+<span id="L345" class="line"><a href="#L345">345</a>         assert!(d.point(&quot;switch_1&quot;).unwrap().access.write);</span>
+<span id="L346" class="line"><a href="#L346">346</a>         assert!(</span>
+<span id="L347" class="line"><a href="#L347">347</a>             !d.point(&quot;cycle_time&quot;).unwrap().access.write,</span>
+<span id="L348" class="line"><a href="#L348">348</a>             &quot;free text is never written&quot;</span>
+<span id="L349" class="line"><a href="#L349">349</a>         );</span>
+<span id="L350" class="line"><a href="#L350">350</a>         assert_eq!(d.point(&quot;cur_current&quot;).unwrap().unit, Some(Unit::Ampere));</span>
+<span id="L351" class="line"><a href="#L351">351</a>         assert_eq!(&amp;*power.label, &quot;Puissance&quot;);</span>
+<span id="L352" class="line"><a href="#L352">352</a>         assert_eq!(&amp;*d.point(&quot;cycle_time&quot;).unwrap().label, &quot;Cycle time&quot;);</span>
+<span id="L353" class="line"><a href="#L353">353</a>     }</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a>     #[test]</span>
+<span id="L356" class="line"><a href="#L356">356</a>     fn standard_sensor_codes_say_what_they_are() {</span>
+<span id="L357" class="line"><a href="#L357">357</a>         let d: TuyaDevice = serde_json::from_value(serde_json::json!({</span>
+<span id="L358" class="line"><a href="#L358">358</a>             &quot;id&quot;: &quot;bf9&quot;, &quot;name&quot;: &quot;Porte&quot;, &quot;category&quot;: &quot;mcs&quot;,</span>
+<span id="L359" class="line"><a href="#L359">359</a>             &quot;dps&quot;: [</span>
+<span id="L360" class="line"><a href="#L360">360</a>                 { &quot;id&quot;: 1, &quot;code&quot;: &quot;doorcontact_state&quot;, &quot;type&quot;: &quot;Boolean&quot; },</span>
+<span id="L361" class="line"><a href="#L361">361</a>                 { &quot;id&quot;: 2, &quot;code&quot;: &quot;battery_percentage&quot;, &quot;type&quot;: &quot;Integer&quot;, &quot;unit&quot;: &quot;%&quot; },</span>
+<span id="L362" class="line"><a href="#L362">362</a>                 { &quot;id&quot;: 3, &quot;code&quot;: &quot;humidity_value&quot;, &quot;type&quot;: &quot;Integer&quot;, &quot;unit&quot;: &quot;%&quot; },</span>
+<span id="L363" class="line"><a href="#L363">363</a>             ]</span>
+<span id="L364" class="line"><a href="#L364">364</a>         }))</span>
+<span id="L365" class="line"><a href="#L365">365</a>         .unwrap();</span>
+<span id="L366" class="line"><a href="#L366">366</a>         let d = d.device(&amp;InstanceId::from(&quot;tuya&quot;));</span>
+<span id="L367" class="line"><a href="#L367">367</a>         let door = d.point(&quot;doorcontact_state&quot;).unwrap();</span>
+<span id="L368" class="line"><a href="#L368">368</a>         assert_eq!(</span>
+<span id="L369" class="line"><a href="#L369">369</a>             door.semantic,</span>
+<span id="L370" class="line"><a href="#L370">370</a>             Semantic::Other,</span>
+<span id="L371" class="line"><a href="#L371">371</a>             &quot;true means open: not a contact&quot;</span>
+<span id="L372" class="line"><a href="#L372">372</a>         );</span>
+<span id="L373" class="line"><a href="#L373">373</a>         assert_eq!(&amp;*door.label, &quot;Porte ouverte&quot;);</span>
+<span id="L374" class="line"><a href="#L374">374</a>         assert_eq!(</span>
+<span id="L375" class="line"><a href="#L375">375</a>             d.point(&quot;battery_percentage&quot;).unwrap().semantic,</span>
+<span id="L376" class="line"><a href="#L376">376</a>             Semantic::Battery</span>
+<span id="L377" class="line"><a href="#L377">377</a>         );</span>
+<span id="L378" class="line"><a href="#L378">378</a>         assert_eq!(</span>
+<span id="L379" class="line"><a href="#L379">379</a>             d.point(&quot;humidity_value&quot;).unwrap().semantic,</span>
+<span id="L380" class="line"><a href="#L380">380</a>             Semantic::Humidity</span>
+<span id="L381" class="line"><a href="#L381">381</a>         );</span>
+<span id="L382" class="line"><a href="#L382">382</a>         assert_eq!(semantic(&quot;switch_1&quot;, None), Semantic::OnOff);</span>
+<span id="L383" class="line"><a href="#L383">383</a>         assert_eq!(semantic(&quot;switch_led&quot;, None), Semantic::OnOff);</span>
+<span id="L384" class="line"><a href="#L384">384</a>         assert_eq!(</span>
+<span id="L385" class="line"><a href="#L385">385</a>             semantic(&quot;fan_switch&quot;, None),</span>
+<span id="L386" class="line"><a href="#L386">386</a>             Semantic::Other,</span>
+<span id="L387" class="line"><a href="#L387">387</a>             &quot;the fan, not the device&quot;</span>
+<span id="L388" class="line"><a href="#L388">388</a>         );</span>
+<span id="L389" class="line"><a href="#L389">389</a>         assert_eq!(semantic(&quot;switch_inching&quot;, None), Semantic::Other);</span>
+<span id="L390" class="line"><a href="#L390">390</a>     }</span>
+<span id="L391" class="line"><a href="#L391">391</a> </span>
+<span id="L392" class="line"><a href="#L392">392</a>     #[test]</span>
+<span id="L393" class="line"><a href="#L393">393</a>     fn values_decode_and_encode() {</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let dev = plug();</span>
+<span id="L395" class="line"><a href="#L395">395</a>         let raw = serde_json::json!({ &quot;1&quot;: true, &quot;18&quot;: 1234, &quot;19&quot;: 1205, &quot;38&quot;: &quot;last&quot;, &quot;77&quot;: 5 });</span>
+<span id="L396" class="line"><a href="#L396">396</a>         let decoded = dev.decode_dps(raw.as_object().unwrap());</span>
+<span id="L397" class="line"><a href="#L397">397</a>         assert_eq!(</span>
+<span id="L398" class="line"><a href="#L398">398</a>             decoded,</span>
+<span id="L399" class="line"><a href="#L399">399</a>             vec![</span>
+<span id="L400" class="line"><a href="#L400">400</a>                 (&quot;switch_1&quot;.into(), Value::Bool(true)),</span>
+<span id="L401" class="line"><a href="#L401">401</a>                 (&quot;cur_current&quot;.into(), Value::Float(1.234)),</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 (&quot;cur_power&quot;.into(), Value::Float(120.5)),</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 (&quot;relay_status&quot;.into(), Value::Text(&quot;last&quot;.into())),</span>
+<span id="L404" class="line"><a href="#L404">404</a>             ]</span>
+<span id="L405" class="line"><a href="#L405">405</a>         );</span>
+<span id="L406" class="line"><a href="#L406">406</a>         let power = dev.dp_by_code(&quot;cur_power&quot;).unwrap();</span>
+<span id="L407" class="line"><a href="#L407">407</a>         assert_eq!(power.encode(&amp;Value::Float(120.5)), Some(Json::from(1205)));</span>
+<span id="L408" class="line"><a href="#L408">408</a>         assert_eq!(</span>
+<span id="L409" class="line"><a href="#L409">409</a>             dev.dp_by_code(&quot;switch_1&quot;)</span>
+<span id="L410" class="line"><a href="#L410">410</a>                 .unwrap()</span>
+<span id="L411" class="line"><a href="#L411">411</a>                 .encode(&amp;Value::Bool(false)),</span>
+<span id="L412" class="line"><a href="#L412">412</a>             Some(Json::Bool(false))</span>
+<span id="L413" class="line"><a href="#L413">413</a>         );</span>
+<span id="L414" class="line"><a href="#L414">414</a>         assert_eq!(</span>
+<span id="L415" class="line"><a href="#L415">415</a>             dev.dp_by_code(&quot;switch_1&quot;).unwrap().encode(&amp;Value::Int(1)),</span>
+<span id="L416" class="line"><a href="#L416">416</a>             None</span>
+<span id="L417" class="line"><a href="#L417">417</a>         );</span>
+<span id="L418" class="line"><a href="#L418">418</a>     }</span>
+<span id="L419" class="line"><a href="#L419">419</a> }</span></pre></body></html>

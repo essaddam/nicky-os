@@ -1,0 +1,552 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-archive/src/summaries.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="summaries.rs">Code brut</a></p><h1>crates/moli-archive/src/summaries.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>65411c3c26adb76848ed6d1f45912ad664aa93b392bfbcb53a88983b61be5fd2</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Incremental hour rebuilds from raw rows, then days from hours and months from days.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! All affected points share each scan; only one point/hour accumulator is live.</span>
+<span id="L3" class="line"><a href="#L3">3</a> use crate::{</span>
+<span id="L4" class="line"><a href="#L4">4</a>     Archive,</span>
+<span id="L5" class="line"><a href="#L5">5</a>     manifest::{Manifest, Part},</span>
+<span id="L6" class="line"><a href="#L6">6</a>     merge::ExternalMerge,</span>
+<span id="L7" class="line"><a href="#L7">7</a>     parquet::{self, Neighbors, Record, Selection},</span>
+<span id="L8" class="line"><a href="#L8">8</a>     parts::RecordSink,</span>
+<span id="L9" class="line"><a href="#L9">9</a>     protocol::{CatalogUpdate, HOUR_MS, Operation, Resolution, Source},</span>
+<span id="L10" class="line"><a href="#L10">10</a> };</span>
+<span id="L11" class="line"><a href="#L11">11</a> use anyhow::{Context, Result, ensure};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use jiff::tz::TimeZone;</span>
+<span id="L13" class="line"><a href="#L13">13</a> use moli_core::Value;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use moli_rollup::{</span>
+<span id="L15" class="line"><a href="#L15">15</a>     Aggregate, Aggregation, Hour, Origin, Period, PeriodAccumulator, Quality, Rollup, Stat,</span>
+<span id="L16" class="line"><a href="#L16">16</a> };</span>
+<span id="L17" class="line"><a href="#L17">17</a> use serde::{Deserialize, Serialize};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::{collections::BTreeMap, sync::Arc};</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> #[derive(Debug, Default, Clone, Copy)]</span>
+<span id="L21" class="line"><a href="#L21">21</a> struct Costs {</span>
+<span id="L22" class="line"><a href="#L22">22</a>     sum: f64,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     known: u64,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     observed: u64,</span>
+<span id="L25" class="line"><a href="#L25">25</a> }</span>
+<span id="L26" class="line"><a href="#L26">26</a> #[derive(Debug, Serialize, Deserialize)]</span>
+<span id="L27" class="line"><a href="#L27">27</a> struct Summary {</span>
+<span id="L28" class="line"><a href="#L28">28</a>     point: String,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     source: Source,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     catalog_revision: i64,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     stat: Stat,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     known_cost_sum: f64,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     cost_hours_known: u64,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     hours_observed: u64,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     coverage: String,</span>
+<span id="L36" class="line"><a href="#L36">36</a> }</span>
+<span id="L37" class="line"><a href="#L37">37</a> fn prefix(source: Source) -&gt; &amp;&#x27;static str {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     match source {</span>
+<span id="L39" class="line"><a href="#L39">39</a>         Source::Samples =&gt; &quot;s:&quot;,</span>
+<span id="L40" class="line"><a href="#L40">40</a>         Source::Energy =&gt; &quot;e:&quot;,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     }</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> fn raw_group(group: &amp;str, source: Source) -&gt; bool {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     match source {</span>
+<span id="L45" class="line"><a href="#L45">45</a>         Source::Samples =&gt; [&quot;numeric&quot;, &quot;events&quot;, &quot;other&quot;].contains(&amp;group),</span>
+<span id="L46" class="line"><a href="#L46">46</a>         Source::Energy =&gt; [&quot;energy&quot;, &quot;corrections&quot;].contains(&amp;group),</span>
+<span id="L47" class="line"><a href="#L47">47</a>     }</span>
+<span id="L48" class="line"><a href="#L48">48</a> }</span>
+<span id="L49" class="line"><a href="#L49">49</a> fn floor_hour(ts: i64) -&gt; i64 {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     ts / HOUR_MS * HOUR_MS</span>
+<span id="L51" class="line"><a href="#L51">51</a> }</span>
+<span id="L52" class="line"><a href="#L52">52</a> fn after_hour(ts: i64) -&gt; Result&lt;i64&gt; {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     floor_hour(ts)</span>
+<span id="L54" class="line"><a href="#L54">54</a>         .checked_add(HOUR_MS)</span>
+<span id="L55" class="line"><a href="#L55">55</a>         .context(&quot;timestamp_overflow&quot;)</span>
+<span id="L56" class="line"><a href="#L56">56</a> }</span>
+<span id="L57" class="line"><a href="#L57">57</a> fn rule(m: &amp;Manifest, id: &amp;str, source: Source) -&gt; Option&lt;Rollup&gt; {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     match source {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         Source::Samples =&gt; {</span>
+<span id="L60" class="line"><a href="#L60">60</a>             let p = m.catalog.points.iter().find(|p| p.id == id)?;</span>
+<span id="L61" class="line"><a href="#L61">61</a>             Some(Rollup {</span>
+<span id="L62" class="line"><a href="#L62">62</a>                 aggregation: p.aggregation?,</span>
+<span id="L63" class="line"><a href="#L63">63</a>                 freshness_ms: p.freshness_ms,</span>
+<span id="L64" class="line"><a href="#L64">64</a>                 origin: p.origin,</span>
+<span id="L65" class="line"><a href="#L65">65</a>             })</span>
+<span id="L66" class="line"><a href="#L66">66</a>         }</span>
+<span id="L67" class="line"><a href="#L67">67</a>         Source::Energy =&gt; Some(Rollup {</span>
+<span id="L68" class="line"><a href="#L68">68</a>             aggregation: Aggregation::Sum,</span>
+<span id="L69" class="line"><a href="#L69">69</a>             freshness_ms: Some(0),</span>
+<span id="L70" class="line"><a href="#L70">70</a>             origin: m</span>
+<span id="L71" class="line"><a href="#L71">71</a>                 .catalog</span>
+<span id="L72" class="line"><a href="#L72">72</a>                 .meters</span>
+<span id="L73" class="line"><a href="#L73">73</a>                 .iter()</span>
+<span id="L74" class="line"><a href="#L74">74</a>                 .find(|p| p.id == id)</span>
+<span id="L75" class="line"><a href="#L75">75</a>                 .map_or(Origin::Estimated, |p| p.origin),</span>
+<span id="L76" class="line"><a href="#L76">76</a>         }),</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a> }</span>
+<span id="L79" class="line"><a href="#L79">79</a> fn number(aggregate: Option&lt;&amp;Aggregate&gt;) -&gt; Option&lt;f64&gt; {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     match aggregate {</span>
+<span id="L81" class="line"><a href="#L81">81</a>         Some(Aggregate::TimeWeighted { mean, .. }) =&gt; Some(*mean),</span>
+<span id="L82" class="line"><a href="#L82">82</a>         Some(Aggregate::Sum { total }) =&gt; Some(*total),</span>
+<span id="L83" class="line"><a href="#L83">83</a>         _ =&gt; None,</span>
+<span id="L84" class="line"><a href="#L84">84</a>     }</span>
+<span id="L85" class="line"><a href="#L85">85</a> }</span>
+<span id="L86" class="line"><a href="#L86">86</a> fn summary_record(</span>
+<span id="L87" class="line"><a href="#L87">87</a>     m: &amp;Manifest,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     id: &amp;str,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     source: Source,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     resolution: Resolution,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     stat: Stat,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     cost: Costs,</span>
+<span id="L93" class="line"><a href="#L93">93</a> ) -&gt; Result&lt;Record&gt; {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     ensure!(cost.sum.is_finite(), &quot;cost_sum_overflow&quot;);</span>
+<span id="L95" class="line"><a href="#L95">95</a>     let covered_ms = i64::try_from(stat.covered_ms)?;</span>
+<span id="L96" class="line"><a href="#L96">96</a>     let ts = i64::try_from(stat.start)?;</span>
+<span id="L97" class="line"><a href="#L97">97</a>     let num = number(stat.aggregate.as_ref());</span>
+<span id="L98" class="line"><a href="#L98">98</a>     let summary = Summary {</span>
+<span id="L99" class="line"><a href="#L99">99</a>         point: id.into(),</span>
+<span id="L100" class="line"><a href="#L100">100</a>         source,</span>
+<span id="L101" class="line"><a href="#L101">101</a>         catalog_revision: m.catalog_revision,</span>
+<span id="L102" class="line"><a href="#L102">102</a>         stat,</span>
+<span id="L103" class="line"><a href="#L103">103</a>         known_cost_sum: cost.sum,</span>
+<span id="L104" class="line"><a href="#L104">104</a>         cost_hours_known: cost.known,</span>
+<span id="L105" class="line"><a href="#L105">105</a>         hours_observed: cost.observed,</span>
+<span id="L106" class="line"><a href="#L106">106</a>         coverage: if source == Source::Energy {</span>
+<span id="L107" class="line"><a href="#L107">107</a>             &quot;unknown&quot;</span>
+<span id="L108" class="line"><a href="#L108">108</a>         } else {</span>
+<span id="L109" class="line"><a href="#L109">109</a>             &quot;measured&quot;</span>
+<span id="L110" class="line"><a href="#L110">110</a>         }</span>
+<span id="L111" class="line"><a href="#L111">111</a>         .into(),</span>
+<span id="L112" class="line"><a href="#L112">112</a>     };</span>
+<span id="L113" class="line"><a href="#L113">113</a>     Ok(Record {</span>
+<span id="L114" class="line"><a href="#L114">114</a>         entity: format!(&quot;{}{id}&quot;, prefix(source)),</span>
+<span id="L115" class="line"><a href="#L115">115</a>         ts,</span>
+<span id="L116" class="line"><a href="#L116">116</a>         seq: m.revision,</span>
+<span id="L117" class="line"><a href="#L117">117</a>         kind: format!(&quot;{resolution:?}&quot;).to_ascii_lowercase(),</span>
+<span id="L118" class="line"><a href="#L118">118</a>         payload: serde_json::to_string(&amp;summary)?,</span>
+<span id="L119" class="line"><a href="#L119">119</a>         num,</span>
+<span id="L120" class="line"><a href="#L120">120</a>         cost: None,</span>
+<span id="L121" class="line"><a href="#L121">121</a>         covered_ms,</span>
+<span id="L122" class="line"><a href="#L122">122</a>     })</span>
+<span id="L123" class="line"><a href="#L123">123</a> }</span>
+<span id="L124" class="line"><a href="#L124">124</a> fn empty(start: i64, end: i64, origin: Origin) -&gt; Result&lt;Stat&gt; {</span>
+<span id="L125" class="line"><a href="#L125">125</a>     Ok(Stat {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         start: u64::try_from(start)?,</span>
+<span id="L127" class="line"><a href="#L127">127</a>         end: u64::try_from(end)?,</span>
+<span id="L128" class="line"><a href="#L128">128</a>         aggregate: None,</span>
+<span id="L129" class="line"><a href="#L129">129</a>         covered_ms: 0,</span>
+<span id="L130" class="line"><a href="#L130">130</a>         changes: 0,</span>
+<span id="L131" class="line"><a href="#L131">131</a>         last: None,</span>
+<span id="L132" class="line"><a href="#L132">132</a>         quality: Quality::Empty,</span>
+<span id="L133" class="line"><a href="#L133">133</a>         origin,</span>
+<span id="L134" class="line"><a href="#L134">134</a>     })</span>
+<span id="L135" class="line"><a href="#L135">135</a> }</span>
+<span id="L136" class="line"><a href="#L136">136</a> fn bounds(ts: i64, period: Period, tz: &amp;TimeZone) -&gt; Result&lt;(i64, i64)&gt; {</span>
+<span id="L137" class="line"><a href="#L137">137</a>     let (a, b) = moli_rollup::period_bounds(u64::try_from(ts)?, period, tz)?;</span>
+<span id="L138" class="line"><a href="#L138">138</a>     Ok((i64::try_from(a)?, i64::try_from(b)?))</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> #[allow(clippy::cast_possible_truncation)] // Protocol validates integer f64s within the exact integer range.</span>
+<span id="L141" class="line"><a href="#L141">141</a> fn value(row: &amp;Record) -&gt; Result&lt;Value&gt; {</span>
+<span id="L142" class="line"><a href="#L142">142</a>     match serde_json::from_str::&lt;Operation&gt;(&amp;row.payload)? {</span>
+<span id="L143" class="line"><a href="#L143">143</a>         Operation::Sample { kind, num, txt, .. } =&gt; Ok(match kind.as_str() {</span>
+<span id="L144" class="line"><a href="#L144">144</a>             &quot;b&quot; =&gt; Value::Bool(num.and_then(|n| n.as_f64()) == Some(1.0)),</span>
+<span id="L145" class="line"><a href="#L145">145</a>             &quot;i&quot; =&gt; {</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 let n = num.context(&quot;missing_integer&quot;)?;</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 Value::Int(</span>
+<span id="L148" class="line"><a href="#L148">148</a>                     n.as_i64()</span>
+<span id="L149" class="line"><a href="#L149">149</a>                         .unwrap_or_else(|| n.as_f64().expect(&quot;validated integer&quot;) as i64),</span>
+<span id="L150" class="line"><a href="#L150">150</a>                 )</span>
+<span id="L151" class="line"><a href="#L151">151</a>             }</span>
+<span id="L152" class="line"><a href="#L152">152</a>             &quot;f&quot; =&gt; Value::Float(num.and_then(|n| n.as_f64()).context(&quot;missing_float&quot;)?),</span>
+<span id="L153" class="line"><a href="#L153">153</a>             &quot;t&quot; =&gt; Value::Text(txt.context(&quot;missing_text&quot;)?.into()),</span>
+<span id="L154" class="line"><a href="#L154">154</a>             _ =&gt; Value::Null,</span>
+<span id="L155" class="line"><a href="#L155">155</a>         }),</span>
+<span id="L156" class="line"><a href="#L156">156</a>         Operation::EnergyHour { kwh, .. } =&gt; Ok(Value::Float(kwh)),</span>
+<span id="L157" class="line"><a href="#L157">157</a>     }</span>
+<span id="L158" class="line"><a href="#L158">158</a> }</span>
+<span id="L159" class="line"><a href="#L159">159</a> fn selected(</span>
+<span id="L160" class="line"><a href="#L160">160</a>     parts: &amp;[Part],</span>
+<span id="L161" class="line"><a href="#L161">161</a>     windows: &amp;Selection,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     resolution: Option&lt;Resolution&gt;,</span>
+<span id="L163" class="line"><a href="#L163">163</a>     source: Source,</span>
+<span id="L164" class="line"><a href="#L164">164</a> ) -&gt; Vec&lt;Part&gt; {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     parts</span>
+<span id="L166" class="line"><a href="#L166">166</a>         .iter()</span>
+<span id="L167" class="line"><a href="#L167">167</a>         .filter(|p| {</span>
+<span id="L168" class="line"><a href="#L168">168</a>             let group = if let Some(r) = resolution {</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 p.group == &quot;stats&quot; &amp;&amp; p.resolution == Some(r)</span>
+<span id="L170" class="line"><a href="#L170">170</a>             } else {</span>
+<span id="L171" class="line"><a href="#L171">171</a>                 raw_group(&amp;p.group, source)</span>
+<span id="L172" class="line"><a href="#L172">172</a>             };</span>
+<span id="L173" class="line"><a href="#L173">173</a>             group</span>
+<span id="L174" class="line"><a href="#L174">174</a>                 &amp;&amp; windows</span>
+<span id="L175" class="line"><a href="#L175">175</a>                     .range(p.bounds.first.clone()..=p.bounds.last.clone())</span>
+<span id="L176" class="line"><a href="#L176">176</a>                     .any(|(_, (a, b))| p.bounds.start &lt; *b &amp;&amp; p.bounds.end &gt; *a)</span>
+<span id="L177" class="line"><a href="#L177">177</a>         })</span>
+<span id="L178" class="line"><a href="#L178">178</a>         .cloned()</span>
+<span id="L179" class="line"><a href="#L179">179</a>         .collect()</span>
+<span id="L180" class="line"><a href="#L180">180</a> }</span>
+<span id="L181" class="line"><a href="#L181">181</a> impl Archive {</span>
+<span id="L182" class="line"><a href="#L182">182</a>     pub fn set_catalog(&amp;mut self, update: CatalogUpdate) -&gt; Result&lt;crate::protocol::Status&gt; {</span>
+<span id="L183" class="line"><a href="#L183">183</a>         ensure!(!self.poisoned, &quot;archive_requires_reopen&quot;);</span>
+<span id="L184" class="line"><a href="#L184">184</a>         update.catalog.validate()?;</span>
+<span id="L185" class="line"><a href="#L185">185</a>         ensure!(</span>
+<span id="L186" class="line"><a href="#L186">186</a>             update.expected_revision == self.current.revision,</span>
+<span id="L187" class="line"><a href="#L187">187</a>             &quot;catalog_revision_conflict&quot;</span>
+<span id="L188" class="line"><a href="#L188">188</a>         );</span>
+<span id="L189" class="line"><a href="#L189">189</a>         if serde_json::to_vec(&amp;update.catalog)? == serde_json::to_vec(&amp;self.current.catalog)? {</span>
+<span id="L190" class="line"><a href="#L190">190</a>             return Ok(self.status());</span>
+<span id="L191" class="line"><a href="#L191">191</a>         }</span>
+<span id="L192" class="line"><a href="#L192">192</a>         let result = (|| {</span>
+<span id="L193" class="line"><a href="#L193">193</a>             let mut next = (*self.current).clone();</span>
+<span id="L194" class="line"><a href="#L194">194</a>             next.revision = next.revision.checked_add(1).context(&quot;revision_overflow&quot;)?;</span>
+<span id="L195" class="line"><a href="#L195">195</a>             next.catalog_revision = next.revision;</span>
+<span id="L196" class="line"><a href="#L196">196</a>             next.catalog = update.catalog;</span>
+<span id="L197" class="line"><a href="#L197">197</a>             self.update_summaries(&amp;mut next, None)?;</span>
+<span id="L198" class="line"><a href="#L198">198</a>             self.compact_manifest(&amp;mut next, false)?;</span>
+<span id="L199" class="line"><a href="#L199">199</a>             self.publish_manifest(next)?;</span>
+<span id="L200" class="line"><a href="#L200">200</a>             self.log</span>
+<span id="L201" class="line"><a href="#L201">201</a>                 .published(self.current.published_upto, self.current.revision)?;</span>
+<span id="L202" class="line"><a href="#L202">202</a>             Ok(self.status())</span>
+<span id="L203" class="line"><a href="#L203">203</a>         })();</span>
+<span id="L204" class="line"><a href="#L204">204</a>         if result.is_err() {</span>
+<span id="L205" class="line"><a href="#L205">205</a>             self.poisoned = true;</span>
+<span id="L206" class="line"><a href="#L206">206</a>         }</span>
+<span id="L207" class="line"><a href="#L207">207</a>         result</span>
+<span id="L208" class="line"><a href="#L208">208</a>     }</span>
+<span id="L209" class="line"><a href="#L209">209</a>     pub(crate) fn update_summaries(</span>
+<span id="L210" class="line"><a href="#L210">210</a>         &amp;self,</span>
+<span id="L211" class="line"><a href="#L211">211</a>         m: &amp;mut Manifest,</span>
+<span id="L212" class="line"><a href="#L212">212</a>         operations: Option&lt;&amp;[Operation]&gt;,</span>
+<span id="L213" class="line"><a href="#L213">213</a>     ) -&gt; Result&lt;()&gt; {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         for source in [Source::Energy, Source::Samples] {</span>
+<span id="L215" class="line"><a href="#L215">215</a>             let mut wanted = self.affected_points(m, operations, source)?;</span>
+<span id="L216" class="line"><a href="#L216">216</a>             if wanted.is_empty() {</span>
+<span id="L217" class="line"><a href="#L217">217</a>                 continue;</span>
+<span id="L218" class="line"><a href="#L218">218</a>             }</span>
+<span id="L219" class="line"><a href="#L219">219</a>             let mut raw: Vec&lt;_&gt; = m</span>
+<span id="L220" class="line"><a href="#L220">220</a>                 .parts</span>
+<span id="L221" class="line"><a href="#L221">221</a>                 .iter()</span>
+<span id="L222" class="line"><a href="#L222">222</a>                 .filter(|p| {</span>
+<span id="L223" class="line"><a href="#L223">223</a>                     raw_group(&amp;p.group, source)</span>
+<span id="L224" class="line"><a href="#L224">224</a>                         &amp;&amp; wanted</span>
+<span id="L225" class="line"><a href="#L225">225</a>                             .range(p.bounds.first.clone()..=p.bounds.last.clone())</span>
+<span id="L226" class="line"><a href="#L226">226</a>                             .next()</span>
+<span id="L227" class="line"><a href="#L227">227</a>                             .is_some()</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 })</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 .cloned()</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 .collect();</span>
+<span id="L231" class="line"><a href="#L231">231</a>             raw.sort_by_key(|p| std::cmp::Reverse(p.bounds.max_seq));</span>
+<span id="L232" class="line"><a href="#L232">232</a>             self.verify_parts(&amp;raw)?;</span>
+<span id="L233" class="line"><a href="#L233">233</a>             if source == Source::Samples {</span>
+<span id="L234" class="line"><a href="#L234">234</a>                 let paths: Vec&lt;_&gt; = raw.iter().map(|p| self.root.join(&amp;p.file)).collect();</span>
+<span id="L235" class="line"><a href="#L235">235</a>                 parquet::neighbors(&amp;paths, &amp;mut wanted)?;</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 let mut expanded = false;</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 for window in wanted.values_mut() {</span>
+<span id="L238" class="line"><a href="#L238">238</a>                     if let Some(anchor) = &amp;window.anchor {</span>
+<span id="L239" class="line"><a href="#L239">239</a>                         let start = floor_hour(anchor.ts);</span>
+<span id="L240" class="line"><a href="#L240">240</a>                         if start &lt; window.start {</span>
+<span id="L241" class="line"><a href="#L241">241</a>                             window.start = start;</span>
+<span id="L242" class="line"><a href="#L242">242</a>                             window.anchor = None;</span>
+<span id="L243" class="line"><a href="#L243">243</a>                             expanded = true;</span>
+<span id="L244" class="line"><a href="#L244">244</a>                         }</span>
+<span id="L245" class="line"><a href="#L245">245</a>                     }</span>
+<span id="L246" class="line"><a href="#L246">246</a>                 }</span>
+<span id="L247" class="line"><a href="#L247">247</a>                 if expanded {</span>
+<span id="L248" class="line"><a href="#L248">248</a>                     parquet::neighbors(&amp;paths, &amp;mut wanted)?;</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 }</span>
+<span id="L250" class="line"><a href="#L250">250</a>             }</span>
+<span id="L251" class="line"><a href="#L251">251</a>             let windows: Selection = wanted</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 .iter()</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 .map(|(id, w)| {</span>
+<span id="L254" class="line"><a href="#L254">254</a>                     Ok((</span>
+<span id="L255" class="line"><a href="#L255">255</a>                         id.clone(),</span>
+<span id="L256" class="line"><a href="#L256">256</a>                         (w.start, after_hour(w.next.unwrap_or(w.last_new))?),</span>
+<span id="L257" class="line"><a href="#L257">257</a>                     ))</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 })</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 .collect::&lt;Result&lt;_&gt;&gt;()?;</span>
+<span id="L260" class="line"><a href="#L260">260</a>             m.parts</span>
+<span id="L261" class="line"><a href="#L261">261</a>                 .extend(self.rebuild_hours(m, source, &amp;wanted, &amp;windows)?);</span>
+<span id="L262" class="line"><a href="#L262">262</a>             let tz = TimeZone::get(&amp;m.catalog.timezone)?;</span>
+<span id="L263" class="line"><a href="#L263">263</a>             let day_windows: Selection = windows</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 .iter()</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 .map(|(id, (a, b))| {</span>
+<span id="L266" class="line"><a href="#L266">266</a>                     Ok((</span>
+<span id="L267" class="line"><a href="#L267">267</a>                         format!(&quot;{}{id}&quot;, prefix(source)),</span>
+<span id="L268" class="line"><a href="#L268">268</a>                         (</span>
+<span id="L269" class="line"><a href="#L269">269</a>                             bounds(*a, Period::Day, &amp;tz)?.0,</span>
+<span id="L270" class="line"><a href="#L270">270</a>                             bounds(b - 1, Period::Day, &amp;tz)?.1,</span>
+<span id="L271" class="line"><a href="#L271">271</a>                         ),</span>
+<span id="L272" class="line"><a href="#L272">272</a>                     ))</span>
+<span id="L273" class="line"><a href="#L273">273</a>                 })</span>
+<span id="L274" class="line"><a href="#L274">274</a>                 .collect::&lt;Result&lt;_&gt;&gt;()?;</span>
+<span id="L275" class="line"><a href="#L275">275</a>             self.calendar_summaries(m, &amp;day_windows, source, Resolution::Day, &amp;tz)?;</span>
+<span id="L276" class="line"><a href="#L276">276</a>             let month_windows: Selection = day_windows</span>
+<span id="L277" class="line"><a href="#L277">277</a>                 .iter()</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 .map(|(id, (a, b))| {</span>
+<span id="L279" class="line"><a href="#L279">279</a>                     Ok((</span>
+<span id="L280" class="line"><a href="#L280">280</a>                         id.clone(),</span>
+<span id="L281" class="line"><a href="#L281">281</a>                         (</span>
+<span id="L282" class="line"><a href="#L282">282</a>                             bounds(*a, Period::Month, &amp;tz)?.0,</span>
+<span id="L283" class="line"><a href="#L283">283</a>                             bounds(b - 1, Period::Month, &amp;tz)?.1,</span>
+<span id="L284" class="line"><a href="#L284">284</a>                         ),</span>
+<span id="L285" class="line"><a href="#L285">285</a>                     ))</span>
+<span id="L286" class="line"><a href="#L286">286</a>                 })</span>
+<span id="L287" class="line"><a href="#L287">287</a>                 .collect::&lt;Result&lt;_&gt;&gt;()?;</span>
+<span id="L288" class="line"><a href="#L288">288</a>             self.calendar_summaries(m, &amp;month_windows, source, Resolution::Month, &amp;tz)?;</span>
+<span id="L289" class="line"><a href="#L289">289</a>         }</span>
+<span id="L290" class="line"><a href="#L290">290</a>         Ok(())</span>
+<span id="L291" class="line"><a href="#L291">291</a>     }</span>
+<span id="L292" class="line"><a href="#L292">292</a>     fn affected_points(</span>
+<span id="L293" class="line"><a href="#L293">293</a>         &amp;self,</span>
+<span id="L294" class="line"><a href="#L294">294</a>         m: &amp;Manifest,</span>
+<span id="L295" class="line"><a href="#L295">295</a>         operations: Option&lt;&amp;[Operation]&gt;,</span>
+<span id="L296" class="line"><a href="#L296">296</a>         source: Source,</span>
+<span id="L297" class="line"><a href="#L297">297</a>     ) -&gt; Result&lt;BTreeMap&lt;String, Neighbors&gt;&gt; {</span>
+<span id="L298" class="line"><a href="#L298">298</a>         let mut wanted: BTreeMap&lt;String, Neighbors&gt; = BTreeMap::new();</span>
+<span id="L299" class="line"><a href="#L299">299</a>         let mut include = |id: &amp;str, ts: i64| {</span>
+<span id="L300" class="line"><a href="#L300">300</a>             if rule(m, id, source).is_none() {</span>
+<span id="L301" class="line"><a href="#L301">301</a>                 return;</span>
+<span id="L302" class="line"><a href="#L302">302</a>             }</span>
+<span id="L303" class="line"><a href="#L303">303</a>             wanted</span>
+<span id="L304" class="line"><a href="#L304">304</a>                 .entry(id.into())</span>
+<span id="L305" class="line"><a href="#L305">305</a>                 .and_modify(|w| {</span>
+<span id="L306" class="line"><a href="#L306">306</a>                     w.start = w.start.min(floor_hour(ts));</span>
+<span id="L307" class="line"><a href="#L307">307</a>                     w.last_new = w.last_new.max(ts);</span>
+<span id="L308" class="line"><a href="#L308">308</a>                 })</span>
+<span id="L309" class="line"><a href="#L309">309</a>                 .or_insert(Neighbors {</span>
+<span id="L310" class="line"><a href="#L310">310</a>                     start: floor_hour(ts),</span>
+<span id="L311" class="line"><a href="#L311">311</a>                     last_new: ts,</span>
+<span id="L312" class="line"><a href="#L312">312</a>                     anchor: None,</span>
+<span id="L313" class="line"><a href="#L313">313</a>                     next: None,</span>
+<span id="L314" class="line"><a href="#L314">314</a>                 });</span>
+<span id="L315" class="line"><a href="#L315">315</a>         };</span>
+<span id="L316" class="line"><a href="#L316">316</a>         if let Some(operations) = operations {</span>
+<span id="L317" class="line"><a href="#L317">317</a>             for op in operations {</span>
+<span id="L318" class="line"><a href="#L318">318</a>                 match (source, op) {</span>
+<span id="L319" class="line"><a href="#L319">319</a>                     (Source::Samples, Operation::Sample { point, ts, .. }) =&gt; include(point, *ts),</span>
+<span id="L320" class="line"><a href="#L320">320</a>                     (Source::Energy, Operation::EnergyHour { meter, hour, .. }) =&gt; {</span>
+<span id="L321" class="line"><a href="#L321">321</a>                         include(meter, *hour);</span>
+<span id="L322" class="line"><a href="#L322">322</a>                     }</span>
+<span id="L323" class="line"><a href="#L323">323</a>                     _ =&gt; {}</span>
+<span id="L324" class="line"><a href="#L324">324</a>                 }</span>
+<span id="L325" class="line"><a href="#L325">325</a>             }</span>
+<span id="L326" class="line"><a href="#L326">326</a>         } else {</span>
+<span id="L327" class="line"><a href="#L327">327</a>             let parts: Vec&lt;_&gt; = m</span>
+<span id="L328" class="line"><a href="#L328">328</a>                 .parts</span>
+<span id="L329" class="line"><a href="#L329">329</a>                 .iter()</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 .filter(|p| raw_group(&amp;p.group, source))</span>
+<span id="L331" class="line"><a href="#L331">331</a>                 .cloned()</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 .collect();</span>
+<span id="L333" class="line"><a href="#L333">333</a>             self.verify_parts(&amp;parts)?;</span>
+<span id="L334" class="line"><a href="#L334">334</a>             for p in parts {</span>
+<span id="L335" class="line"><a href="#L335">335</a>                 let mut reader = parquet::PartReader::new(&amp;self.root.join(&amp;p.file))?;</span>
+<span id="L336" class="line"><a href="#L336">336</a>                 while let Some(row) = reader.next_record()? {</span>
+<span id="L337" class="line"><a href="#L337">337</a>                     include(&amp;row.entity, row.ts);</span>
+<span id="L338" class="line"><a href="#L338">338</a>                 }</span>
+<span id="L339" class="line"><a href="#L339">339</a>             }</span>
+<span id="L340" class="line"><a href="#L340">340</a>         }</span>
+<span id="L341" class="line"><a href="#L341">341</a>         Ok(wanted)</span>
+<span id="L342" class="line"><a href="#L342">342</a>     }</span>
+<span id="L343" class="line"><a href="#L343">343</a>     fn rebuild_hours(</span>
+<span id="L344" class="line"><a href="#L344">344</a>         &amp;self,</span>
+<span id="L345" class="line"><a href="#L345">345</a>         m: &amp;Manifest,</span>
+<span id="L346" class="line"><a href="#L346">346</a>         source: Source,</span>
+<span id="L347" class="line"><a href="#L347">347</a>         wanted: &amp;BTreeMap&lt;String, Neighbors&gt;,</span>
+<span id="L348" class="line"><a href="#L348">348</a>         windows: &amp;Selection,</span>
+<span id="L349" class="line"><a href="#L349">349</a>     ) -&gt; Result&lt;Vec&lt;Part&gt;&gt; {</span>
+<span id="L350" class="line"><a href="#L350">350</a>         let inputs = selected(&amp;m.parts, windows, None, source);</span>
+<span id="L351" class="line"><a href="#L351">351</a>         self.verify_parts(&amp;inputs)?;</span>
+<span id="L352" class="line"><a href="#L352">352</a>         let merge = ExternalMerge::new(</span>
+<span id="L353" class="line"><a href="#L353">353</a>             &amp;self.root,</span>
+<span id="L354" class="line"><a href="#L354">354</a>             &amp;inputs,</span>
+<span id="L355" class="line"><a href="#L355">355</a>             Some(&amp;Arc::new(windows.clone())),</span>
+<span id="L356" class="line"><a href="#L356">356</a>             source == Source::Energy,</span>
+<span id="L357" class="line"><a href="#L357">357</a>             &quot;hours&quot;,</span>
+<span id="L358" class="line"><a href="#L358">358</a>         )?;</span>
+<span id="L359" class="line"><a href="#L359">359</a>         let mut cursor = Cursor::new(merge)?;</span>
+<span id="L360" class="line"><a href="#L360">360</a>         let tag = match source {</span>
+<span id="L361" class="line"><a href="#L361">361</a>             Source::Samples =&gt; &quot;samples&quot;,</span>
+<span id="L362" class="line"><a href="#L362">362</a>             Source::Energy =&gt; &quot;energy&quot;,</span>
+<span id="L363" class="line"><a href="#L363">363</a>         };</span>
+<span id="L364" class="line"><a href="#L364">364</a>         let mut sink = RecordSink::new(self, &quot;stats&quot;, tag, Some(Resolution::Hour), m.revision, 0);</span>
+<span id="L365" class="line"><a href="#L365">365</a>         for (id, window) in windows {</span>
+<span id="L366" class="line"><a href="#L366">366</a>             point_hours(</span>
+<span id="L367" class="line"><a href="#L367">367</a>                 m,</span>
+<span id="L368" class="line"><a href="#L368">368</a>                 source,</span>
+<span id="L369" class="line"><a href="#L369">369</a>                 id,</span>
+<span id="L370" class="line"><a href="#L370">370</a>                 *window,</span>
+<span id="L371" class="line"><a href="#L371">371</a>                 wanted.get(id).context(&quot;missing_point_window&quot;)?,</span>
+<span id="L372" class="line"><a href="#L372">372</a>                 &amp;mut cursor,</span>
+<span id="L373" class="line"><a href="#L373">373</a>                 &amp;mut sink,</span>
+<span id="L374" class="line"><a href="#L374">374</a>             )?;</span>
+<span id="L375" class="line"><a href="#L375">375</a>         }</span>
+<span id="L376" class="line"><a href="#L376">376</a>         drop(cursor);</span>
+<span id="L377" class="line"><a href="#L377">377</a>         sink.finish()</span>
+<span id="L378" class="line"><a href="#L378">378</a>     }</span>
+<span id="L379" class="line"><a href="#L379">379</a>     fn calendar_summaries(</span>
+<span id="L380" class="line"><a href="#L380">380</a>         &amp;self,</span>
+<span id="L381" class="line"><a href="#L381">381</a>         m: &amp;mut Manifest,</span>
+<span id="L382" class="line"><a href="#L382">382</a>         windows: &amp;Selection,</span>
+<span id="L383" class="line"><a href="#L383">383</a>         source: Source,</span>
+<span id="L384" class="line"><a href="#L384">384</a>         resolution: Resolution,</span>
+<span id="L385" class="line"><a href="#L385">385</a>         tz: &amp;TimeZone,</span>
+<span id="L386" class="line"><a href="#L386">386</a>     ) -&gt; Result&lt;()&gt; {</span>
+<span id="L387" class="line"><a href="#L387">387</a>         let (base, period) = match resolution {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             Resolution::Day =&gt; (Resolution::Hour, Period::Day),</span>
+<span id="L389" class="line"><a href="#L389">389</a>             Resolution::Month =&gt; (Resolution::Day, Period::Month),</span>
+<span id="L390" class="line"><a href="#L390">390</a>             _ =&gt; anyhow::bail!(&quot;invalid_calendar_resolution&quot;),</span>
+<span id="L391" class="line"><a href="#L391">391</a>         };</span>
+<span id="L392" class="line"><a href="#L392">392</a>         let inputs = selected(&amp;m.parts, windows, Some(base), source);</span>
+<span id="L393" class="line"><a href="#L393">393</a>         self.verify_parts(&amp;inputs)?;</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let mut merge = ExternalMerge::new(</span>
+<span id="L395" class="line"><a href="#L395">395</a>             &amp;self.root,</span>
+<span id="L396" class="line"><a href="#L396">396</a>             &amp;inputs,</span>
+<span id="L397" class="line"><a href="#L397">397</a>             Some(&amp;Arc::new(windows.clone())),</span>
+<span id="L398" class="line"><a href="#L398">398</a>             true,</span>
+<span id="L399" class="line"><a href="#L399">399</a>             &quot;calendar&quot;,</span>
+<span id="L400" class="line"><a href="#L400">400</a>         )?;</span>
+<span id="L401" class="line"><a href="#L401">401</a>         let mut next = next_summary(&amp;mut merge, m.catalog_revision)?;</span>
+<span id="L402" class="line"><a href="#L402">402</a>         let tag = match source {</span>
+<span id="L403" class="line"><a href="#L403">403</a>             Source::Samples =&gt; &quot;samples&quot;,</span>
+<span id="L404" class="line"><a href="#L404">404</a>             Source::Energy =&gt; &quot;energy&quot;,</span>
+<span id="L405" class="line"><a href="#L405">405</a>         };</span>
+<span id="L406" class="line"><a href="#L406">406</a>         let mut sink = RecordSink::new(self, &quot;stats&quot;, tag, Some(resolution), m.revision, 0);</span>
+<span id="L407" class="line"><a href="#L407">407</a>         for (entity, (from, to)) in windows {</span>
+<span id="L408" class="line"><a href="#L408">408</a>             let id = entity</span>
+<span id="L409" class="line"><a href="#L409">409</a>                 .strip_prefix(prefix(source))</span>
+<span id="L410" class="line"><a href="#L410">410</a>                 .context(&quot;invalid_summary_namespace&quot;)?;</span>
+<span id="L411" class="line"><a href="#L411">411</a>             let origin = rule(m, id, source).context(&quot;missing_rollup_rule&quot;)?.origin;</span>
+<span id="L412" class="line"><a href="#L412">412</a>             let mut cursor = *from;</span>
+<span id="L413" class="line"><a href="#L413">413</a>             while cursor &lt; *to {</span>
+<span id="L414" class="line"><a href="#L414">414</a>                 let end = bounds(cursor, period, tz)?.1;</span>
+<span id="L415" class="line"><a href="#L415">415</a>                 let mut acc = PeriodAccumulator::new(period, tz.clone(), 64);</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 let mut cost = Costs::default();</span>
+<span id="L417" class="line"><a href="#L417">417</a>                 while cursor &lt; end {</span>
+<span id="L418" class="line"><a href="#L418">418</a>                     let base_end = if base == Resolution::Hour {</span>
+<span id="L419" class="line"><a href="#L419">419</a>                         cursor + HOUR_MS</span>
+<span id="L420" class="line"><a href="#L420">420</a>                     } else {</span>
+<span id="L421" class="line"><a href="#L421">421</a>                         bounds(cursor, Period::Day, tz)?.1</span>
+<span id="L422" class="line"><a href="#L422">422</a>                     };</span>
+<span id="L423" class="line"><a href="#L423">423</a>                     let stat = if next</span>
+<span id="L424" class="line"><a href="#L424">424</a>                         .as_ref()</span>
+<span id="L425" class="line"><a href="#L425">425</a>                         .is_some_and(|(r, _)| r.entity == *entity &amp;&amp; r.ts == cursor)</span>
+<span id="L426" class="line"><a href="#L426">426</a>                     {</span>
+<span id="L427" class="line"><a href="#L427">427</a>                         let (_, s) = next.take().expect(&quot;checked summary&quot;);</span>
+<span id="L428" class="line"><a href="#L428">428</a>                         ensure!(</span>
+<span id="L429" class="line"><a href="#L429">429</a>                             s.source == source</span>
+<span id="L430" class="line"><a href="#L430">430</a>                                 &amp;&amp; s.stat.start == u64::try_from(cursor)?</span>
+<span id="L431" class="line"><a href="#L431">431</a>                                 &amp;&amp; s.stat.end == u64::try_from(base_end)?,</span>
+<span id="L432" class="line"><a href="#L432">432</a>                             &quot;invalid_summary_bounds&quot;</span>
+<span id="L433" class="line"><a href="#L433">433</a>                         );</span>
+<span id="L434" class="line"><a href="#L434">434</a>                         cost.sum += s.known_cost_sum;</span>
+<span id="L435" class="line"><a href="#L435">435</a>                         cost.known += s.cost_hours_known;</span>
+<span id="L436" class="line"><a href="#L436">436</a>                         cost.observed += s.hours_observed;</span>
+<span id="L437" class="line"><a href="#L437">437</a>                         next = next_summary(&amp;mut merge, m.catalog_revision)?;</span>
+<span id="L438" class="line"><a href="#L438">438</a>                         s.stat</span>
+<span id="L439" class="line"><a href="#L439">439</a>                     } else {</span>
+<span id="L440" class="line"><a href="#L440">440</a>                         empty(cursor, base_end, origin)?</span>
+<span id="L441" class="line"><a href="#L441">441</a>                     };</span>
+<span id="L442" class="line"><a href="#L442">442</a>                     ensure!(</span>
+<span id="L443" class="line"><a href="#L443">443</a>                         acc.push_span(&amp;stat)?.is_none(),</span>
+<span id="L444" class="line"><a href="#L444">444</a>                         &quot;unexpected_period_boundary&quot;</span>
+<span id="L445" class="line"><a href="#L445">445</a>                     );</span>
+<span id="L446" class="line"><a href="#L446">446</a>                     cursor = base_end;</span>
+<span id="L447" class="line"><a href="#L447">447</a>                 }</span>
+<span id="L448" class="line"><a href="#L448">448</a>                 if let Some(stat) = acc.finish()</span>
+<span id="L449" class="line"><a href="#L449">449</a>                     &amp;&amp; (stat.aggregate.is_some() || stat.changes &gt; 0)</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 {</span>
+<span id="L451" class="line"><a href="#L451">451</a>                     sink.push(&amp;summary_record(m, id, source, resolution, stat, cost)?)?;</span>
+<span id="L452" class="line"><a href="#L452">452</a>                 }</span>
+<span id="L453" class="line"><a href="#L453">453</a>             }</span>
+<span id="L454" class="line"><a href="#L454">454</a>         }</span>
+<span id="L455" class="line"><a href="#L455">455</a>         drop(merge);</span>
+<span id="L456" class="line"><a href="#L456">456</a>         m.parts.extend(sink.finish()?);</span>
+<span id="L457" class="line"><a href="#L457">457</a>         Ok(())</span>
+<span id="L458" class="line"><a href="#L458">458</a>     }</span>
+<span id="L459" class="line"><a href="#L459">459</a> }</span>
+<span id="L460" class="line"><a href="#L460">460</a> fn next_summary(merge: &amp;mut ExternalMerge, revision: i64) -&gt; Result&lt;Option&lt;(Record, Summary)&gt;&gt; {</span>
+<span id="L461" class="line"><a href="#L461">461</a>     for row in merge.by_ref() {</span>
+<span id="L462" class="line"><a href="#L462">462</a>         let row = row?;</span>
+<span id="L463" class="line"><a href="#L463">463</a>         let summary: Summary = serde_json::from_str(&amp;row.payload)?;</span>
+<span id="L464" class="line"><a href="#L464">464</a>         if summary.catalog_revision == revision {</span>
+<span id="L465" class="line"><a href="#L465">465</a>             return Ok(Some((row, summary)));</span>
+<span id="L466" class="line"><a href="#L466">466</a>         }</span>
+<span id="L467" class="line"><a href="#L467">467</a>     }</span>
+<span id="L468" class="line"><a href="#L468">468</a>     Ok(None)</span>
+<span id="L469" class="line"><a href="#L469">469</a> }</span>
+<span id="L470" class="line"><a href="#L470">470</a> </span>
+<span id="L471" class="line"><a href="#L471">471</a> struct Cursor {</span>
+<span id="L472" class="line"><a href="#L472">472</a>     merge: ExternalMerge,</span>
+<span id="L473" class="line"><a href="#L473">473</a>     next: Option&lt;Record&gt;,</span>
+<span id="L474" class="line"><a href="#L474">474</a> }</span>
+<span id="L475" class="line"><a href="#L475">475</a> impl Cursor {</span>
+<span id="L476" class="line"><a href="#L476">476</a>     fn new(mut merge: ExternalMerge) -&gt; Result&lt;Self&gt; {</span>
+<span id="L477" class="line"><a href="#L477">477</a>         let next = merge.next().transpose()?;</span>
+<span id="L478" class="line"><a href="#L478">478</a>         Ok(Self { merge, next })</span>
+<span id="L479" class="line"><a href="#L479">479</a>     }</span>
+<span id="L480" class="line"><a href="#L480">480</a>     fn pop(&amp;mut self) -&gt; Result&lt;Record&gt; {</span>
+<span id="L481" class="line"><a href="#L481">481</a>         let row = self.next.take().context(&quot;missing_cursor_row&quot;)?;</span>
+<span id="L482" class="line"><a href="#L482">482</a>         self.next = self.merge.next().transpose()?;</span>
+<span id="L483" class="line"><a href="#L483">483</a>         Ok(row)</span>
+<span id="L484" class="line"><a href="#L484">484</a>     }</span>
+<span id="L485" class="line"><a href="#L485">485</a> }</span>
+<span id="L486" class="line"><a href="#L486">486</a> fn save_hour(</span>
+<span id="L487" class="line"><a href="#L487">487</a>     sink: &amp;mut RecordSink&lt;&#x27;_&gt;,</span>
+<span id="L488" class="line"><a href="#L488">488</a>     m: &amp;Manifest,</span>
+<span id="L489" class="line"><a href="#L489">489</a>     id: &amp;str,</span>
+<span id="L490" class="line"><a href="#L490">490</a>     source: Source,</span>
+<span id="L491" class="line"><a href="#L491">491</a>     stat: Stat,</span>
+<span id="L492" class="line"><a href="#L492">492</a>     cost: Costs,</span>
+<span id="L493" class="line"><a href="#L493">493</a> ) -&gt; Result&lt;Option&lt;(u64, Value)&gt;&gt; {</span>
+<span id="L494" class="line"><a href="#L494">494</a>     let carry = stat.last.clone();</span>
+<span id="L495" class="line"><a href="#L495">495</a>     if stat.aggregate.is_some() || stat.changes &gt; 0 {</span>
+<span id="L496" class="line"><a href="#L496">496</a>         sink.push(&amp;summary_record(</span>
+<span id="L497" class="line"><a href="#L497">497</a>             m,</span>
+<span id="L498" class="line"><a href="#L498">498</a>             id,</span>
+<span id="L499" class="line"><a href="#L499">499</a>             source,</span>
+<span id="L500" class="line"><a href="#L500">500</a>             Resolution::Hour,</span>
+<span id="L501" class="line"><a href="#L501">501</a>             stat,</span>
+<span id="L502" class="line"><a href="#L502">502</a>             cost,</span>
+<span id="L503" class="line"><a href="#L503">503</a>         )?)?;</span>
+<span id="L504" class="line"><a href="#L504">504</a>     }</span>
+<span id="L505" class="line"><a href="#L505">505</a>     Ok(carry)</span>
+<span id="L506" class="line"><a href="#L506">506</a> }</span>
+<span id="L507" class="line"><a href="#L507">507</a> fn point_hours(</span>
+<span id="L508" class="line"><a href="#L508">508</a>     m: &amp;Manifest,</span>
+<span id="L509" class="line"><a href="#L509">509</a>     source: Source,</span>
+<span id="L510" class="line"><a href="#L510">510</a>     id: &amp;str,</span>
+<span id="L511" class="line"><a href="#L511">511</a>     (start, end): (i64, i64),</span>
+<span id="L512" class="line"><a href="#L512">512</a>     neighbors: &amp;Neighbors,</span>
+<span id="L513" class="line"><a href="#L513">513</a>     rows: &amp;mut Cursor,</span>
+<span id="L514" class="line"><a href="#L514">514</a>     sink: &amp;mut RecordSink&lt;&#x27;_&gt;,</span>
+<span id="L515" class="line"><a href="#L515">515</a> ) -&gt; Result&lt;()&gt; {</span>
+<span id="L516" class="line"><a href="#L516">516</a>     let rule = rule(m, id, source).context(&quot;missing_rollup_rule&quot;)?;</span>
+<span id="L517" class="line"><a href="#L517">517</a>     let anchor = neighbors</span>
+<span id="L518" class="line"><a href="#L518">518</a>         .anchor</span>
+<span id="L519" class="line"><a href="#L519">519</a>         .as_ref()</span>
+<span id="L520" class="line"><a href="#L520">520</a>         .map(|r| -&gt; Result&lt;_&gt; { Ok((u64::try_from(r.ts)?, value(r)?)) })</span>
+<span id="L521" class="line"><a href="#L521">521</a>         .transpose()?;</span>
+<span id="L522" class="line"><a href="#L522">522</a>     let mut cursor = start;</span>
+<span id="L523" class="line"><a href="#L523">523</a>     let mut hour = Hour::new(&amp;rule, u64::try_from(cursor)?, anchor, 64)?;</span>
+<span id="L524" class="line"><a href="#L524">524</a>     let mut cost = Costs::default();</span>
+<span id="L525" class="line"><a href="#L525">525</a>     while rows.next.as_ref().is_some_and(|r| r.entity == id) {</span>
+<span id="L526" class="line"><a href="#L526">526</a>         let row = rows.pop()?;</span>
+<span id="L527" class="line"><a href="#L527">527</a>         while row.ts &gt;= cursor + HOUR_MS {</span>
+<span id="L528" class="line"><a href="#L528">528</a>             let carry = save_hour(sink, m, id, source, hour.finish()?, cost)?;</span>
+<span id="L529" class="line"><a href="#L529">529</a>             cursor += HOUR_MS;</span>
+<span id="L530" class="line"><a href="#L530">530</a>             hour = Hour::new(&amp;rule, u64::try_from(cursor)?, carry, 64)?;</span>
+<span id="L531" class="line"><a href="#L531">531</a>             cost = Costs::default();</span>
+<span id="L532" class="line"><a href="#L532">532</a>         }</span>
+<span id="L533" class="line"><a href="#L533">533</a>         hour.push(u64::try_from(row.ts)?, value(&amp;row)?)?;</span>
+<span id="L534" class="line"><a href="#L534">534</a>         if source == Source::Energy {</span>
+<span id="L535" class="line"><a href="#L535">535</a>             cost.observed += 1;</span>
+<span id="L536" class="line"><a href="#L536">536</a>             if let Some(value) = row.cost {</span>
+<span id="L537" class="line"><a href="#L537">537</a>                 cost.sum += value;</span>
+<span id="L538" class="line"><a href="#L538">538</a>                 cost.known += 1;</span>
+<span id="L539" class="line"><a href="#L539">539</a>             }</span>
+<span id="L540" class="line"><a href="#L540">540</a>         }</span>
+<span id="L541" class="line"><a href="#L541">541</a>     }</span>
+<span id="L542" class="line"><a href="#L542">542</a>     while cursor &lt; end {</span>
+<span id="L543" class="line"><a href="#L543">543</a>         let carry = save_hour(sink, m, id, source, hour.finish()?, cost)?;</span>
+<span id="L544" class="line"><a href="#L544">544</a>         cursor += HOUR_MS;</span>
+<span id="L545" class="line"><a href="#L545">545</a>         if cursor &gt;= end {</span>
+<span id="L546" class="line"><a href="#L546">546</a>             break;</span>
+<span id="L547" class="line"><a href="#L547">547</a>         }</span>
+<span id="L548" class="line"><a href="#L548">548</a>         hour = Hour::new(&amp;rule, u64::try_from(cursor)?, carry, 64)?;</span>
+<span id="L549" class="line"><a href="#L549">549</a>         cost = Costs::default();</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a>     Ok(())</span>
+<span id="L552" class="line"><a href="#L552">552</a> }</span></pre></body></html>

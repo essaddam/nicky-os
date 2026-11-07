@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Architecture effectivement raccordée · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="existant.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#démarrage-et-responsabilités">Démarrage et responsabilités</a><a class="h2" href="#présent-et-flux">Présent et flux</a><a class="h2" href="#commandes-et-garde">Commandes et garde</a><a class="h2" href="#stockage-raccordé">Stockage raccordé</a><a class="h2" href="#pont-ha-et-migration">Pont HA et migration</a><a class="h2" href="#ce-qui-reste-une-cible">Ce qui reste une cible</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="architecture-effectivement-raccordée">Architecture effectivement raccordée</h1>
+<p>Cette vue décrit la base <code>46465bf</code>. Elle évite d’attribuer au produit les propriétés d’un prototype autonome. Les références ci-dessous pointent vers le dépôt conservé après retrait des anciennes docs.</p>
+<h2 id="démarrage-et-responsabilités">Démarrage et responsabilités</h2>
+<p><a href="../../../apps/server/moli-os/src/main.rs"><code>moli-os</code></a> assemble le Hub, les pilotes et les services. Le manifeste <a href="../../../apps/server/moli-os/Cargo.toml"><code>moli-os/Cargo.toml</code></a> montre les dépendances effectivement utilisées. <a href="../../../engine/moli-runtime/src/lib.rs"><code>moli-runtime</code></a> expose les commandes, permis, secrets, états et supervision.</p>
+<pre><code class="language-text">Dashboard / scripts / agents
+             ↓
+      moli-api : routes, appelant, sessions et bornes
+             ↓
+      Hub : modèle, garde, commandes et journal
+        ↙             ↓                  ↘
+  pilotes       bus broadcast        briques métier
+        ↘             ↓                  ↙
+          observations et états
+</code></pre>
+<h2 id="présent-et-flux">Présent et flux</h2>
+<p>Le <a href="../../../engine/moli-runtime/src/hub.rs">Hub</a> conserve l’état vivant et crée son canal <code>broadcast</code>. <code>subscribe_with_position()</code> raccorde un consommateur à une position de flux. Cette position locale sert à ordonner une reprise de lecture ; elle ne suffit pas à constituer une réplication distribuée ou un consensus.</p>
+<p>Les <a href="../reference/coeur.html">contrats du cœur</a> détaillent identités, qualité, événements, garde, journal et persistance. Les <a href="../reference/pilotes.html">pilotes</a> décrivent les obligations de chaque transport.</p>
+<h2 id="commandes-et-garde">Commandes et garde</h2>
+<p>Le Hub valide le point et la valeur, examine la garde puis route vers son pilote propriétaire. Le <a href="../../../engine/moli-runtime/src/driver.rs">permis de commande</a> reste vivant jusqu’à l’émission. L’abandon d’un appel ne permet pas de rejouer ultérieurement l’ordre après reconnexion.</p>
+<p>L’<a href="../../../engine/moli-runtime/src/write_authority.rs">autorité d’écriture</a> installée par le Hub ajoute une génération et une fermeture aux appareils gérés par la migration. La garde humaine et cette propriété d’écriture sont deux contrôles complémentaires : l’un ne remplace pas l’autre.</p>
+<h2 id="stockage-raccordé">Stockage raccordé</h2>
+<p>Le démarrage utilise <a href="../../../modules/history/moli-history/src/lib.rs"><code>moli-history</code></a> et <a href="../../../modules/energy/moli-energy/src/lib.rs"><code>moli-energy</code></a>. Les caches d’état, fichiers métier, journal et coffre possèdent leurs propres règles. Voir <a href="../reference/historique-energie.html">historique et énergie</a> et <a href="../exploitation/operations.html">exploitation</a>.</p>
+<p>Le <a href="stockage-archive.html">contrat D13</a> organise une cible de stockage différente. Les mesures de Turso ou de Parquet sont des preuves de leurs bancs ; elles ne constituent pas, seules, la preuve d’un raccordement complet à <code>serve</code>.</p>
+<h2 id="pont-ha-et-migration">Pont HA et migration</h2>
+<p><a href="../../../plugins/home-assistant/src/lib.rs"><code>moli-home-assistant</code></a> traduit catalogue, états et commandes ; <a href="../../../modules/migration/moli-migration/src/lib.rs"><code>moli-migration</code></a> conserve les correspondances et les phases durables. Les <a href="../../../modules/api/moli-api/src/home_assistant.rs">routes HA</a> exigent les preuves de session prévues pour les mutations.</p>
+<p>Ce jalon est qualifié en simulation. Le compagnon n’émet pas une preuve de quiescence sur la simple intention de couper HA : sans observateur fiable, la bascule reste fermée. Voir <a href="../domaines/migration-ha.html">migration HA</a>.</p>
+<h2 id="ce-qui-reste-une-cible">Ce qui reste une cible</h2>
+<p>Le courtier central comme unique transport des valeurs, les fiches compactes généralisées, les droits nominatifs complets, la réplication du moteur et la migration des workflows ne sont pas déduits de la présence de prototypes sous <code>tests/experiments/</code>. La <a href="../synthese.html">synthèse</a> situe les jalons et le <a href="../tests/registre.html">registre des preuves</a> fournit leur portée.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="existant.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

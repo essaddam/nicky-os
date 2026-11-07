@@ -1,0 +1,1001 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Valeurs, appareils et stockage, V2 : le type décide, le temps résume · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="valeurs-appareils-stockage-v2.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#ce-qui-change-depuis-la-v1">Ce qui change depuis la V1</a><a class="h2" href="#en-bref">En bref</a><a class="h2" href="#1-le-besoin">1. Le besoin</a><a class="h2" href="#2-ce-qui-existe-constats-du-21-octobre-code-à-bd1714d">2. Ce qui existe (constats du 21 octobre, code à bd1714d)</a><a class="h2" href="#3-quatre-étages">3. Quatre étages</a><a class="h2" href="#4-le-type-décide">4. Le type décide</a><a class="h2" href="#5-tout-est-segment">5. Tout est segment</a><a class="h3" href="#51-la-mesure--le-relevé-à-bande">5.1 La mesure : le relevé à bande</a><a class="h3" href="#52-létat--les-transitions-sans-perte">5.2 L&#x27;état : les transitions, sans perte</a><a class="h3" href="#53-lindex-cumulé--lélagage">5.3 L&#x27;index cumulé : l&#x27;élagage</a><a class="h3" href="#54-les-segments-à-tolérance-option">5.4 Les segments à tolérance (option)</a><a class="h2" href="#6-vieillir-petit-à-petit--les-paliers">6. Vieillir petit à petit : les paliers</a><a class="h2" href="#7-énumérations-et-textes--des-codes-de-bout-en-bout">7. Énumérations et textes : des codes de bout en bout</a><a class="h2" href="#8-le-long-terme-en-parquet-typé-archive_v2">8. Le long terme en Parquet typé (archivev2)</a><a class="h2" href="#9-le-récent-dans-molidb--seulement-le-récent">9. Le récent dans moli.db : seulement le récent</a><a class="h2" href="#10-état-courant-et-double-écriture">10. État courant et double écriture</a><a class="h2" href="#11-la-nuit-et-la-compaction">11. La nuit et la compaction</a><a class="h2" href="#12-algorithmes">12. Algorithmes</a><a class="h2" href="#13-ce-qui-ne-change-pas-depuis-la-v1">13. Ce qui ne change pas depuis la V1</a><a class="h2" href="#14-changements-de-base">14. Changements de base</a><a class="h3" href="#141-molidb--le-récent">14.1 moli.db : le récent</a><a class="h3" href="#142-larchive--archive_v2">14.2 L&#x27;archive : archivev2</a><a class="h3" href="#143-maisondb">14.3 maison.db</a><a class="h2" href="#15-ce-quon-ne-fait-pas">15. Ce qu&#x27;on ne fait pas</a><a class="h2" href="#16-décisions-à-prendre">16. Décisions à prendre</a><a class="h2" href="#17-mesures-et-expériences">17. Mesures et expériences</a><a class="h2" href="#18-méthode">18. Méthode</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="valeurs-appareils-et-stockage-v2--le-type-décide-le-temps-résume">Valeurs, appareils et stockage, V2 : le type décide, le temps résume</h1>
+<blockquote>
+<p><strong>Version 2, remplacée par la <a href="../../../architecture/stockage-archive.html">V3</a></strong> (21 octobre 2026). La V3
+mesure ce que la V2 estimait : le format de l'archive devient le premier levier, les heures
+creuses et la coupure de bande à l'heure sont abandonnées, les transitions de sûreté suivent
+D13. Ce texte reste en historique.</p>
+</blockquote>
+<blockquote>
+<p><strong>Proposition V2, non livrée.</strong> 21 octobre 2026, références au code vérifiées sur <code>bd1714d</code>.
+Elle remplace la <a href="valeurs-appareils-stockage.md.html">V1</a> du même jour, gardée comme historique. Aucun
+code de production n'a été modifié. Les chiffres mesurés viennent de deux séries datées,
+produites par <a href="../../../../../tools/storage-writes/README.md"><code>tools/storage-writes</code></a> :</p>
+<ul>
+<li><a href="../reports/mesure-ecritures-2026-10-21T114647Z.md.html"><code>mesure-ecritures-2026-10-21T114647Z</code></a> :
+ce que coûte chaque façon d'écrire ;</li>
+<li><a href="../reports/profil-historique-2026-10-21T151507Z.md.html"><code>profil-historique-2026-10-21T151507Z</code></a> :
+ce que contient l'historique et ce que pèserait chaque forme à long terme.</li>
+</ul>
+<p>Page d'explication illustrée : <a href="valeurs-appareils-stockage-v2.html">valeurs-appareils-stockage-v2.html</a>.</p>
+</blockquote>
+<h2 id="ce-qui-change-depuis-la-v1">Ce qui change depuis la V1</h2>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>V1</th>
+<th>V2</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Long terme</td>
+<td>agrégats horaires et journaliers gardés sans fin dans <code>moli.db</code> (Turso)</td>
+<td>dans l'archive Parquet seulement ; <code>moli.db</code> ne garde que le récent</td>
+<td>décision du propriétaire, confirmée le 21 octobre : le récent sur Turso, le long terme sur Parquet ; D13 dit déjà « le cœur ne garde que des fenêtres chaudes » (<a href="../../../decisions/historique-adr.html">ARCHITECTURE.md:199</a>)</td>
+</tr>
+<tr>
+<td>Format du long terme</td>
+<td>non examiné</td>
+<td><code>archive_v1</code> est générique : nom du point et JSON complet sur chaque ligne, sans dictionnaire, en Snappy. La V2 propose un Parquet typé par nature</td>
+<td>l'étude mesurait 7,2 à 9,6 octets par relevé en colonnes typées ; <code>archive_v1</code> en est loin (§ 2)</td>
+</tr>
+<tr>
+<td>Vieillissement</td>
+<td>des heures pour tout</td>
+<td>des paliers par nature (§ 6). Aujourd'hui, l'archive ne retire rien</td>
+<td>un tiers des séries écrit tous les relevés du jour, et 34 séries en écrivent 78 %</td>
+</tr>
+<tr>
+<td>Mesures</td>
+<td>heures denses</td>
+<td>relevé à bande → heures creuses → jours creux ; segments à tolérance en option</td>
+<td>une grille horaire dense écrit 36 288 lignes par jour, les heures creuses 4 827</td>
+</tr>
+<tr>
+<td>États (porte)</td>
+<td>durées par heure</td>
+<td>transitions gardées telles quelles, jamais lissées ; durées par jour en plus</td>
+<td>une ouverture de porte est un fait, pas une mesure</td>
+</tr>
+<tr>
+<td>Cumuls (énergie)</td>
+<td>delta réparti, périodes additives</td>
+<td>mêmes règles, plus un élagage explicite : deltas par heure, puis par jour, puis par mois, index de fin gardé</td>
+<td>un cumul ne se moyenne jamais</td>
+</tr>
+<tr>
+<td>Intervalle minimal</td>
+<td>le dernier gagne ; extrêmes dans un agrégat horaire à part</td>
+<td>la bande : le relevé écrit porte le minimum, le maximum et la moyenne de ce qu'il a absorbé</td>
+<td>un seul mécanisme au lieu de trois</td>
+</tr>
+<tr>
+<td>Énumérations, textes</td>
+<td>dictionnaires dans <code>moli.db</code></td>
+<td>des codes de bout en bout : journal d'export, archive, résumés</td>
+<td>9,1 % des changements sont des textes courts, presque tous des énumérations</td>
+</tr>
+<tr>
+<td>Double écriture, nuit</td>
+<td>V1 § 13.7 à 13.9</td>
+<td>inchangées ; le vieillissement du long terme revient à l'archive (E1)</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="en-bref">En bref</h2>
+<ol>
+<li><strong>Quatre étages, chacun sa technique.</strong>
+<ul>
+<li>La mémoire du hub est la vérité vive.</li>
+<li><code>maison.db</code> garde l'état courant.</li>
+<li><code>moli.db</code> garde le récent, sur Turso, dans les fenêtres de D13 : 7 à 31 jours.</li>
+<li>L'archive garde le long terme, en Parquet.</li>
+<li>Un étage ne garde jamais ce qui revient au suivant.</li>
+</ul>
+</li>
+<li><strong>Le type décide de tout</strong> (§ 4) : l'encodage, le filtre, le vieillissement, et ce qu'on ne fait
+jamais.</li>
+<li><strong>Tout est segment</strong> (§ 5) : un intervalle <code>[début, fin)</code> et une charge utile qui dépend de la
+nature. Vieillir, c'est fusionner des voisins selon la règle de la nature : c'est ta proposition
+« valeur moyenne, date de début et de fin », généralisée.</li>
+<li><strong>Mesures</strong> : relevé à bande, puis heures creuses, puis jours creux.
+<ul>
+<li>Le relevé à bande garde, pour l'intervalle qu'il ferme, le minimum, le maximum et la moyenne
+de ce qu'il a absorbé.</li>
+<li>Une heure creuse n'est écrite que si la valeur a changé.</li>
+</ul>
+</li>
+<li><strong>États</strong> (porte, serrure, mode) : les transitions sont gardées à l'identique, jamais lissées. Des
+durées par jour s'y ajoutent pour les statistiques.</li>
+<li><strong>Cumuls</strong> (énergie, eau) : élagués, jamais moyennés. On garde des deltas par heure, puis par
+jour, puis par mois, avec l'index de fin et les remises à zéro.</li>
+<li><strong>Énumérations et textes</strong> : des codes d'un octet, de bout en bout.
+<ul>
+<li>Un texte répété n'est stocké qu'une fois.</li>
+<li>Effacer un texte l'efface partout, sans réécrire l'archive.</li>
+</ul>
+</li>
+<li><strong>Le long terme en Parquet typé</strong>, avec un jeu de fichiers par nature, rangé par mois.
+<ul>
+<li>Pour la charge ×1, les heures creuses pèsent 11,7 à 15,2 Mo par an.</li>
+<li>Les relevés bruts pèseraient 430 à 573 Mo par an (série profil, octets de l'étude).</li>
+</ul>
+</li>
+<li><strong><code>moli.db</code> ne garde que le récent</strong> : environ 70 à 90 Mo en régime établi (<em>estimation</em>).</li>
+<li><strong>La double écriture et la nuit de la V1 restent.</strong> On écrit ≈ 0,32 Go par jour contre ≈ 3,1 Go
+pour le chemin de D13 (série écritures).</li>
+<li><strong>Le chantier existe déjà en tickets</strong> : C2 (Turso), D1 (lectures fusionnées), E1 (vieillissement
+de l'archive). La V2 donne à E1 ses règles.</li>
+</ol>
+<h2 id="1-le-besoin">1. Le besoin</h2>
+<p>La V1 reste valable pour les valeurs, les instants, la fraîcheur, les équipements et les
+conditions (§ 13). La V2 répond à six demandes :</p>
+<ul>
+<li>garder le long terme dans la base optimisée dont on a parlé : l'archive Parquet ;</li>
+<li>garder des données qu'on agrège petit à petit, suivant le type ;</li>
+<li>conserver « une valeur moyenne, une date de début et une date de fin », toujours selon la valeur ;</li>
+<li>une ouverture ou une fermeture de porte se garde : on ne la lisse pas ;</li>
+<li>l'énergie n'a pas de moyenne : c'est un cumul, on l'élague ;</li>
+<li>les énumérations évitent de stocker des textes coûteux.</li>
+</ul>
+<p><strong>Questions de cadrage (« Comment pourrions-nous… »)</strong></p>
+<ol>
+<li>… garder des années d'historique en ne payant que ce qui change ?</li>
+<li>… faire vieillir chaque valeur selon sa nature, sans jamais perdre ce qui ne se résume pas ?</li>
+<li>… que le long terme vive dans le format fait pour lui, et le récent dans le sien ?</li>
+<li>… ne jamais stocker deux fois le même texte ?</li>
+</ol>
+<h2 id="2-ce-qui-existe-constats-du-21-octobre-code-à-bd1714d">2. Ce qui existe (constats du 21 octobre, code à <code>bd1714d</code>)</h2>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>Aujourd'hui</th>
+<th>Conséquence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cœur</td>
+<td>SQLite (<code>history.db</code>, <code>energy.db</code>). Turso (<code>moli.db</code>, C2) est en développement, pas intégré</td>
+<td>la V2 vise la cible ; rien n'est à migrer deux fois si elle est décidée avant C2</td>
+</tr>
+<tr>
+<td>Archive</td>
+<td><code>moli-archive</code> est fusionné : binaire à part, HTTP, image <code>FROM scratch</code>, d'abord sur la même machine (<a href="../../../decisions/historique-adr.html">ARCHITECTURE.md:200</a>). Aucun crate du cœur ne l'appelle encore : pas de client (D1)</td>
+<td>le long terme existe, mais rien ne l'alimente</td>
+</tr>
+<tr>
+<td>Format <code>archive_v1</code></td>
+<td>une seule forme de ligne : <code>entity</code> (nom du point en texte), <code>ts</code>, <code>seq</code>, <code>kind</code> (texte), <code>payload</code> (le JSON complet de l'opération), <code>num</code>, <code>cost</code>, <code>covered_ms</code> (<a href="../../../../../crates/moli-archive/src/parquet.rs#L27">parquet.rs:27</a>). Snappy, dictionnaire désactivé, groupes de 256 lignes au plus (<a href="../../../../../crates/moli-archive/src/parquet.rs#L190">parquet.rs:190</a>)</td>
+<td>chaque ligne répète le nom du point et l'opération entière : loin des 7,2 à 9,6 octets par relevé que l'étude a mesurés en colonnes typées et zstd</td>
+</tr>
+<tr>
+<td>Rangement</td>
+<td>fichiers <code>{groupe}/year=…/month=…/part-…</code> (<a href="../../../../../crates/moli-archive/src/parts.rs#L118">parts.rs:118</a>) ; groupes <code>numeric</code>, <code>events</code>, <code>energy</code>, <code>stats</code>, <code>corrections</code>, <code>other</code> (<a href="../../../../../crates/moli-archive/src/manifest.rs#L77">manifest.rs:77</a>)</td>
+<td>les états (<code>b</code>, <code>t</code>) vont dans <code>events</code>, mêlés aux événements (<a href="../../../../../crates/moli-archive/src/store.rs#L294">store.rs:294</a>)</td>
+</tr>
+<tr>
+<td>Résumés</td>
+<td>heures, jours et mois calculés par l'archive depuis le brut, avec <code>moli-rollup</code></td>
+<td>ils s'ajoutent au brut : rien n'est retiré</td>
+</tr>
+<tr>
+<td>Vieillissement</td>
+<td>aucun : ni rétention, ni sous-échantillonnage, ni suppression. « La purge du détail relève d'E1 » (<a href="../../../reference/archive-protocol.html">archive-protocol.md</a>)</td>
+<td>l'archive grossit au rythme du brut, sans fin</td>
+</tr>
+<tr>
+<td>Horizons par famille</td>
+<td>écrits dans D13 (<a href="../../../decisions/historique-adr.html">ARCHITECTURE.md:282</a>), codés nulle part. Le cœur ne connaît que <code>history_days</code> = 30 (<a href="../../../../../crates/moli-os/src/config.rs#L153">config.rs:153</a>)</td>
+<td>à coder dans B1 (local) et E1 (archive)</td>
+</tr>
+<tr>
+<td>États et énumérations</td>
+<td>valeur en texte (<code>t</code>) ; durées par état indexées par ce texte. Plus de 64 états distincts dans une période font échouer la publication (<a href="../../../../../crates/moli-rollup/src/lib.rs#L236">lib.rs:236</a>). L'archive se met alors en panne (<a href="../../../../../crates/moli-archive/src/store.rs#L338">store.rs:338</a>, <a href="../../../../../crates/moli-archive/src/http.rs#L398">http.rs:398</a>) et rejoue le lot à chaque redémarrage</td>
+<td>une énumération bavarde peut bloquer l'archive</td>
+</tr>
+<tr>
+<td>Énergie</td>
+<td>l'archive reçoit des heures déjà dérivées des index par le cœur ; seul <code>Sum</code> est interdit sur la famille <code>energy</code> (<a href="../../../../../crates/moli-archive/src/protocol.rs#L277">protocol.rs:277</a>)</td>
+<td>une moyenne d'index reste acceptée</td>
+</tr>
+<tr>
+<td>Segments</td>
+<td>aucun, ni dans l'archive ni dans <code>moli-rollup</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>Lectures longues</td>
+<td><code>POST /query</code> : brut, heure, jour ou mois, 5 000 points au plus, 2 s, réponse en JSON brut (<a href="../../../../../crates/moli-archive/src/manifest.rs#L163">manifest.rs:163</a>)</td>
+<td>la base existe pour D1</td>
+</tr>
+<tr>
+<td>Sauvegarde</td>
+<td><code>FILES</code> compte 23 fichiers, dont le nouveau <code>durations.json</code>, mais toujours sans <code>people.json</code>, <code>settings.json</code> ni <code>assistant.json</code> (<a href="../../../../../crates/moli-os/src/backup.rs#L22">backup.rs:22</a>)</td>
+<td>chaque nouveau fichier d'état allonge la liste ; <code>maison.db</code> la supprime (V1 § 13.6)</td>
+</tr>
+</tbody>
+</table>
+<p>Les tickets ne portent pas les mêmes numéros partout. D13 nomme C1 la bascule du cœur et C3
+l'archive (<a href="../../../decisions/historique-adr.html">ARCHITECTURE.md:187</a>). Le plan, le code et <code>compose.yaml</code>
+nomment C1 l'archive. Ce document suit le plan : C1 archive, C2 récent sur Turso, D1 lectures
+fusionnées, E1 vieillissement de l'archive.</p>
+<h2 id="3-quatre-étages">3. Quatre étages</h2>
+<table>
+<thead>
+<tr>
+<th>Étage</th>
+<th>Où</th>
+<th>Contient</th>
+<th>Horizon</th>
+<th>Technique</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Vif</td>
+<td>mémoire du hub</td>
+<td>valeur, trois instants, qualité</td>
+<td>maintenant</td>
+<td>structures en mémoire</td>
+<td>une décision n'attend jamais le disque</td>
+</tr>
+<tr>
+<td>État courant</td>
+<td><code>maison.db</code> (Turso)</td>
+<td>une ligne par point</td>
+<td>la dernière valeur</td>
+<td>table écrite par lots de 60 s</td>
+<td>démarrage sans l'historique (V1 § 13.7)</td>
+</tr>
+<tr>
+<td>Récent</td>
+<td><code>moli.db</code> (Turso)</td>
+<td>journal du jour, relevés rangés, heures creuses de la fenêtre, énergie de D13</td>
+<td>fenêtres de D13 : 7 à 31 jours, heures d'énergie 2 mois</td>
+<td>lignes, rowid calculé</td>
+<td>courbes rapides, export, purge par plages</td>
+</tr>
+<tr>
+<td>Long terme</td>
+<td>archive Parquet (<code>moli-archive</code>)</td>
+<td>paliers par nature (§ 6)</td>
+<td>des mois à toujours</td>
+<td>colonnes typées, compressées, fichiers immuables</td>
+<td>7 à 10 octets par ligne (étude)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Un étage ne garde jamais ce qui revient au suivant.</strong> <code>moli.db</code> n'a plus de table « pour
+toujours » ; l'archive n'a pas d'état courant.</li>
+<li><strong>Les passages</strong> : de la mémoire aux deux bases par lots (V1 § 13.7) ; du récent à l'archive par
+l'export (opérations compactes, lots de 5 000) ; d'un palier à l'autre par la compaction de
+l'archive (E1, § 11).</li>
+<li><strong>Une lecture longue</strong> prend le récent dans <code>moli.db</code> et le reste dans l'archive (D1). Si
+l'archive est injoignable, on rend la partie locale, marquée comme telle
+(<a href="../../../decisions/historique-adr.html">ARCHITECTURE.md:291</a>).</li>
+<li><strong>L'archive est en option</strong> (<a href="../../../../../compose.yaml">compose.yaml</a>). Sans elle, il n'y a pas de long
+terme : le cœur garde ses fenêtres, et rien au-delà. Dès qu'on veut garder plus que les
+fenêtres de D13, l'archive devient nécessaire. Ce choix fait partie de la décision 1.</li>
+</ul>
+<h2 id="4-le-type-décide">4. Le type décide</h2>
+<p>Chaque point déclare sa <strong>nature</strong>. Elle fixe tout le reste.</p>
+<table>
+<thead>
+<tr>
+<th>Nature</th>
+<th>Exemples</th>
+<th>Encodage</th>
+<th>Filtre à l'entrée de l'historique</th>
+<th>Récent (<code>moli.db</code>)</th>
+<th>Long terme (archive)</th>
+<th>Jamais</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mesure</td>
+<td>température, humidité, luminosité, puissance</td>
+<td>entier mis à l'échelle de la source</td>
+<td>la bande (§ 5.1)</td>
+<td>relevés à bande</td>
+<td>heures creuses, puis jours creux ; segments à tolérance en option</td>
+<td>éclaircir au hasard, moyenne simple</td>
+</tr>
+<tr>
+<td>État</td>
+<td>porte, fenêtre, serrure, alarme, mode, programme</td>
+<td>code de dictionnaire (1 octet)</td>
+<td>aucun ; anti-rebond au bord s'il est prouvé</td>
+<td>transitions</td>
+<td>transitions telles quelles, puis durées et nombre de transitions par jour</td>
+<td>lisser, moyenner, échantillonner</td>
+</tr>
+<tr>
+<td>Index cumulé</td>
+<td>Linky, eau, gaz, production</td>
+<td>entier mis à l'échelle</td>
+<td>intervalle minimal seulement ; le dernier relevé avant une remise à zéro est toujours gardé</td>
+<td>relevés, heures d'énergie (D13)</td>
+<td>deltas par heure, puis par jour, puis par mois, avec l'index de fin</td>
+<td>moyenne, « fin − début », durée par état</td>
+</tr>
+<tr>
+<td>Occurrence</td>
+<td>bouton, sonnette, passage</td>
+<td>code du geste</td>
+<td>aucun</td>
+<td>événements</td>
+<td>événements, puis nombre par jour</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Texte, média</td>
+<td>titre en cours, application</td>
+<td>code de contenu</td>
+<td>session : début, fin, contenu</td>
+<td>sessions</td>
+<td>sessions, selon la vie privée</td>
+<td>écrire le texte à chaque changement</td>
+</tr>
+<tr>
+<td>Diagnostic</td>
+<td>qualité de lien, batterie</td>
+<td>entier</td>
+<td>la bande</td>
+<td>relevés (7 j)</td>
+<td>rien, comme le dit D13</td>
+<td>archiver le détail</td>
+</tr>
+<tr>
+<td>Résumé de période</td>
+<td>énergie du jour</td>
+<td>—</td>
+<td>non historisé : recalculé</td>
+<td>—</td>
+<td>—</td>
+<td>stocker un total déjà tenu ailleurs</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>La nature se déclare dans le profil ou le pilote, jamais par l'unité (V1 § 7.5).</li>
+<li>Une valeur calculée prend la nature de ce qu'elle calcule ; un index n'alimente qu'un delta.</li>
+<li>Les familles de D13 (<code>states</code>, <code>power</code>, <code>climate</code>, <code>energy</code>, <code>diagnostic</code>, <code>other</code>) donnent les
+horizons. La nature donne la forme. Les deux se combinent au § 6.</li>
+</ul>
+<h2 id="5-tout-est-segment">5. Tout est segment</h2>
+<p>Un segment est un intervalle <code>[début, fin)</code> et une charge utile. Les deux règles d'une nature
+disent ce que porte un segment et comment deux segments voisins se fusionnent. Les heures, jours
+et mois ne sont que des fusions alignées sur le calendrier local, aux jours de 23 ou 25 heures,
+comme <code>moli-rollup</code> le fait déjà.</p>
+<table>
+<thead>
+<tr>
+<th>Nature</th>
+<th>Charge utile</th>
+<th>Fusion de deux voisins</th>
+<th>Ce qu'on perd</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mesure</td>
+<td>valeur tenue ; avec bande : moyenne pondérée par le temps, min, max, nombre de rapports</td>
+<td>moyenne pondérée par les durées, min des min, max des max, nombres additionnés</td>
+<td>la forme de la courbe dans le segment ; jamais ses extrêmes ni sa moyenne</td>
+</tr>
+<tr>
+<td>État</td>
+<td>code</td>
+<td>seulement si le code est le même ; sinon les deux restent</td>
+<td>rien</td>
+</tr>
+<tr>
+<td>Index</td>
+<td>delta, index de fin, remise à zéro éventuelle</td>
+<td>deltas additionnés, index de fin du second, remises gardées</td>
+<td>le moment exact d'un relevé intermédiaire, jamais une quantité</td>
+</tr>
+<tr>
+<td>Occurrence</td>
+<td>nombre (par code)</td>
+<td>nombres additionnés</td>
+<td>l'instant de chaque appui, au-delà de l'horizon du détail</td>
+</tr>
+<tr>
+<td>Texte, média</td>
+<td>code de contenu</td>
+<td>seulement si c'est le même contenu</td>
+<td>rien</td>
+</tr>
+</tbody>
+</table>
+<h3 id="51-la-mesure--le-relevé-à-bande">5.1 La mesure : le relevé à bande</h3>
+<p>C'est ta proposition « valeur moyenne, date de début et de fin », appliquée dès l'entrée de
+l'historique.</p>
+<pre><code class="language-text">pour chaque rapport (t, v) d'une mesure p :
+    b ← bande[p] ; b.aire += b.tenue × (t − b.dernier_t)      -- la valeur précédente a tenu jusqu'à t
+    si |v − b.écrite| ≥ bande_morte(p) et t − b.début ≥ intervalle_min(p) :
+        écrire (p, t, v, b.n &gt; 1 ? (b.aire / (t − b.début), b.min, b.max, b.n) : rien)
+        bande[p] ← (début = t, écrite = v, tenue = v, min = max = v, aire = 0, n = 1, dernier_t = t)
+    sinon :                                                  -- absorbé : rien n'est écrit
+        b.min ← min(b.min, v) ; b.max ← max(b.max, v) ; b.n += 1 ; b.tenue ← v ; b.dernier_t ← t
+à chaque heure close h, pour chaque bande ouverte avec n &gt; 1 :
+    écrire (p, h, b.tenue, résumé de [b.début, h)) ; rouvrir la bande à h
+</code></pre>
+<ul>
+<li><strong>Ce que dit un relevé écrit</strong> : « à partir de t, la valeur est v ; depuis le relevé précédent,
+elle a varié entre min et max, avec cette moyenne ». Le relevé qui ferme un intervalle en porte
+le résumé : l'écriture reste en ajout seul.</li>
+<li>Un intervalle sans rapport absorbé n'a pas de résumé : ses colonnes restent vides.</li>
+<li><strong>Ce que ça remplace</strong> : la bande morte, l'intervalle minimal « le dernier gagne » et
+l'accumulateur horaire séparé de la V1 (§ 6, § 12.3, § 12.5). Les extrêmes et la moyenne restent
+exacts, et les heures se déduisent exactement des intervalles, puisque la bande est coupée à
+chaque heure.</li>
+<li><strong>Coût</strong> : une ligne seulement quand la valeur sort de la bande, plus au plus une coupure par
+heure pour un point bavard. Les 34 séries qui font 78,2 % des relevés (série profil) sont
+justement celles que la bande résume le plus.</li>
+</ul>
+<h3 id="52-létat--les-transitions-sans-perte">5.2 L'état : les transitions, sans perte</h3>
+<p>Une porte s'ouvre à 08:03 et se ferme à 08:05 : on garde exactement ces deux transitions.</p>
+<ul>
+<li><strong>Forme</strong> : <code>(point, début, code)</code>. La fin est le début de la transition suivante, et la
+disponibilité dit si la source vivait.</li>
+<li>On ne lisse jamais un état, et on ne le ré-échantillonne pas.</li>
+<li>Pour les statistiques, des <strong>durées par jour</strong> s'y ajoutent (<code>point, jour, code, ms, transitions</code>) : « porte ouverte 2 h 10 hier, 14 ouvertures ».</li>
+<li>Avec des codes, la limite des 64 états de <code>moli-rollup</code> devient une alerte sur la taille du
+dictionnaire, et ne bloque plus jamais l'archive (§ 7).</li>
+</ul>
+<h3 id="53-lindex-cumulé--lélagage">5.3 L'index cumulé : l'élagage</h3>
+<p>On ne moyenne jamais un cumul : <strong>on l'élague</strong>.</p>
+<ul>
+<li>On ne garde que des deltas de plus en plus larges : par heure, puis par jour, puis par mois.</li>
+<li>L'élagage ne perd aucune quantité. Les remises à zéro et les trous sont traités avant, par les
+règles de <code>meter.rs</code> (V1 § 7.5) : un delta n'est jamais négatif.</li>
+<li>L'<strong>index de fin</strong> de chaque période reste, pour comparer au compteur.</li>
+<li>Les heures d'énergie que le cœur envoie déjà à l'archive sont le premier palier.</li>
+</ul>
+<h3 id="54-les-segments-à-tolérance-option">5.4 Les segments à tolérance (option)</h3>
+<p>Pour garder plus de détail que des heures pendant des mois, on fusionne les intervalles voisins
+tant que <code>max − min ≤ 2ε</code> (ε : la tolérance du point).</p>
+<ul>
+<li><strong>Garantie</strong> : toute valeur réelle du segment est dans <code>[min, max]</code>.</li>
+<li>C'est l'algorithme des historiens industriels (compression par bande, PI). Sa durée est variable :
+long la nuit, court quand la valeur bouge.</li>
+<li><strong>Gain inconnu ici</strong> : le profil n'a que des comptes, pas les valeurs. Il se mesure sur un export
+anonymisé avec valeurs (§ 17) avant de décider s'il prend place entre le détail et les heures.</li>
+</ul>
+<h2 id="6-vieillir-petit-à-petit--les-paliers">6. Vieillir petit à petit : les paliers</h2>
+<p>Pour chaque nature et chaque famille, ce que garde chaque étage. Les horizons marqués D13 sont
+décidés, les autres sont proposés. « Toujours » se décide avec le propriétaire, pour la vie
+privée autant que pour la place.</p>
+<table>
+<thead>
+<tr>
+<th>Nature (famille D13)</th>
+<th>Récent, <code>moli.db</code></th>
+<th>Archive, palier 1</th>
+<th>Palier 2</th>
+<th>Palier 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mesure, puissance (<code>power</code>)</td>
+<td>relevés à bande, 7 j</td>
+<td>relevés à bande, 30 j (détail D13)</td>
+<td>heures creuses, 10 ans (D13)</td>
+<td>jours creux, toujours</td>
+</tr>
+<tr>
+<td>Mesure, climat (<code>climate</code>)</td>
+<td>14 j</td>
+<td>90 j</td>
+<td>heures creuses, 5 ans (D13)</td>
+<td>jours creux, toujours</td>
+</tr>
+<tr>
+<td>États de sûreté : portes, fenêtres, serrures, alarme (<code>states</code>)</td>
+<td>transitions, 31 j</td>
+<td>transitions, toujours</td>
+<td>durées par jour, toujours</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Autres états, occurrences (<code>states</code>)</td>
+<td>31 j</td>
+<td>transitions et événements, 365 j (D13)</td>
+<td>durées, transitions et nombres par jour, toujours</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Index cumulé (<code>energy</code>)</td>
+<td>relevés, heures 2 mois, totaux 62 j et 13 mois (D13)</td>
+<td>deltas par heure et index de fin, 10 ans (D13)</td>
+<td>jours, toujours</td>
+<td>mois, toujours</td>
+</tr>
+<tr>
+<td>Diagnostic</td>
+<td>7 j</td>
+<td>rien (D13)</td>
+<td>—</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Autres mesures (<code>other</code>)</td>
+<td>7 j</td>
+<td>30 j</td>
+<td>heures creuses, 5 ans</td>
+<td>jours creux, toujours</td>
+</tr>
+<tr>
+<td>Texte, média</td>
+<td>sessions de la fenêtre</td>
+<td>sessions, selon la vie privée : court et effaçable</td>
+<td>durées et nombres par contenu</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Ce que ça pèse</strong>, charge ×1, série profil :</p>
+<table>
+<thead>
+<tr>
+<th>Forme</th>
+<th>Lignes par jour</th>
+<th>Mo par an en Parquet</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Relevés bruts</td>
+<td>164 126</td>
+<td>430 à 573</td>
+</tr>
+<tr>
+<td>Heures denses : chaque point, chaque heure</td>
+<td>36 288</td>
+<td>88 à 115</td>
+</tr>
+<tr>
+<td><strong>Heures creuses</strong> : seulement si la valeur a changé</td>
+<td>4 827</td>
+<td><strong>11,7 à 15,2</strong></td>
+</tr>
+<tr>
+<td>Jours denses</td>
+<td>1 512</td>
+<td>3,7 à 4,8</td>
+</tr>
+<tr>
+<td><strong>Jours creux</strong></td>
+<td>506</td>
+<td><strong>1,2 à 1,6</strong></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Dix ans d'heures creuses tiennent dans 120 à 150 Mo, quand une seule année de bruts en pèse 430 à
+573.</li>
+<li>La grille horaire dense de la V1 aurait écrit 7,5 fois plus de lignes que les heures creuses, et
+presque toutes identiques : 1 006 séries sur 1 512 n'ont pas changé de la journée.</li>
+<li>Les fenêtres de détail tournent sans grossir. Trente jours de bruts pèsent 35 à 47 Mo, et
+90 jours 106 à 142 Mo (<em>estimation</em> : lignes × octets de l'étude).</li>
+<li>Ces octets supposent le Parquet typé du § 8. En <code>archive_v1</code>, chaque ligne pèse bien plus, et
+reste à mesurer (§ 17).</li>
+</ul>
+<p><strong>Qui le fait : l'archive (E1)</strong>, par sa compaction. Les fichiers Parquet sont immuables : vieillir
+un mois revient à réécrire ses paliers puis à basculer le manifeste. C'est déjà le modèle de
+l'archive : révisions, <code>current.json</code>, ramasse-miettes.</p>
+<pre><code class="language-text">chaque nuit, pour chaque (nature, mois) dont l'âge dépasse l'horizon de son palier :
+    lire les lignes du palier courant
+    écrire le palier suivant (fusion selon la nature, § 5)
+    vérifier : mêmes totaux (deltas, durées, nombres), mêmes min et max, couverture identique
+    publier une révision du manifeste, puis retirer l'ancien palier au ramasse-miettes
+jamais : retirer un palier avant que le suivant soit écrit, vérifié et publié
+raccourcir un horizon demande la validation humaine de B1, comme en local
+</code></pre>
+<h2 id="7-énumérations-et-textes--des-codes-de-bout-en-bout">7. Énumérations et textes : des codes de bout en bout</h2>
+<ul>
+<li><strong>Dictionnaire en ajout seul</strong>, par énumération : clé stable → code (V1 § 4.3). Le code circule
+partout : relevés de <code>moli.db</code>, opérations compactes, archive, durées par état.</li>
+<li><strong>Un code nouveau voyage avant sa première valeur.</strong> Une opération <code>dictionnaire</code> part dans le
+même lot d'export, comme le catalogue. L'archive peut donc toujours décoder.</li>
+<li><strong>Ce que ça change</strong> :
+<ul>
+<li>9,1 % des changements sont des textes courts, presque tous des énumérations (série profil) ;</li>
+<li>un octet au lieu d'un mot ;</li>
+<li>plus de valeur <code>t</code> pour une énumération dans l'archive ;</li>
+<li>des durées par état indexées par un entier ;</li>
+<li>un nombre d'états connu d'avance : la limite des 64 états devient une alerte sur le
+dictionnaire, jamais une panne de publication.</li>
+</ul>
+</li>
+<li><strong>Textes de contenu</strong> (titres, applications) : un dictionnaire <code>contenu(id, titre, type, application)</code> et des sessions <code>(appareil, début, fin, contenu)</code>. Un titre revu dix fois n'est
+stocké qu'une fois.</li>
+<li><strong>Effacer pour la vie privée</strong> : on efface l'entrée du dictionnaire. Toutes les sessions gardent
+leur forme, sans le titre, et aucun fichier de l'archive n'est réécrit.</li>
+<li><strong>Texte libre</strong> (messages) : borné à 4 000 caractères au bord ; non historisé, ou gardé peu de
+temps.</li>
+</ul>
+<h2 id="8-le-long-terme-en-parquet-typé-archive_v2">8. Le long terme en Parquet typé (<code>archive_v2</code>)</h2>
+<p>Un jeu de fichiers par nature et par mois, chaque fichier trié par (point, début) :</p>
+<table>
+<thead>
+<tr>
+<th>Fichier</th>
+<th>Colonnes</th>
+<th>Palier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mesures</code></td>
+<td>point (INT32), début (INT64), valeur (INT32 mis à l'échelle, ou DOUBLE), moyenne, min, max (facultatifs), n</td>
+<td>1 : relevés à bande</td>
+</tr>
+<tr>
+<td><code>mesures_heures</code>, <code>mesures_jours</code></td>
+<td>point, début, moyenne, min, max, couvert_ms, changements</td>
+<td>2 et 3 : creux</td>
+</tr>
+<tr>
+<td><code>etats</code></td>
+<td>point, début, code (INT16)</td>
+<td>transitions</td>
+</tr>
+<tr>
+<td><code>etats_jours</code></td>
+<td>point, jour, code, ms, transitions</td>
+<td>durées</td>
+</tr>
+<tr>
+<td><code>index</code></td>
+<td>point (compteur), heure, delta (INT64 mis à l'échelle), index de fin, coût, origine</td>
+<td>1 : heures d'énergie</td>
+</tr>
+<tr>
+<td><code>index_jours</code>, <code>index_mois</code></td>
+<td>point, période, delta, index de fin, coût</td>
+<td>2 et 3</td>
+</tr>
+<tr>
+<td><code>occurrences</code>, <code>occurrences_jours</code></td>
+<td>point, instant ou jour, code, nombre</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>sessions</code></td>
+<td>point, début, fin, contenu (INT32)</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>catalogue</code>, <code>dictionnaires</code></td>
+<td>points, natures, unités, échelles ; codes → clés</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Écriture</strong> :
+<ul>
+<li>compression zstd ;</li>
+<li>dictionnaire activé ;</li>
+<li>groupes de dizaines de milliers de lignes ;</li>
+<li>statistiques sur <code>point</code> et <code>début</code>, pour sauter les groupes inutiles ;</li>
+<li>aucune colonne JSON.</li>
+</ul>
+</li>
+<li><strong>Le NDJSON reçu</strong> reste où il est aujourd'hui : dans le journal de réception, jusqu'à sa
+publication. Il sert à l'idempotence, pas au stockage.</li>
+<li><strong>Pourquoi pas Turso pour le long terme</strong> : une ligne SQLite coûte environ 21 à 39 octets, plus
+son b-arbre ; une ligne Parquet typée, 7 à 10. Les fichiers immuables se sauvegardent et se
+déplacent sur un VPS sans transformation.</li>
+<li><strong>À soumettre à la revue de D13 et de l'archive</strong> :
+<ul>
+<li><code>archive_v1</code> → <code>archive_v2</code> se convertit une fois, en relisant les fichiers existants ;</li>
+<li><code>deny_unknown_fields</code> impose de mettre l'archive à jour avant le cœur
+(<a href="../../../reference/archive-protocol.html">archive-protocol.md</a>) ;</li>
+<li>les réponses de <code>POST /query</code> se construisent depuis les colonnes, et non plus depuis le JSON
+stocké.</li>
+</ul>
+</li>
+</ul>
+<h2 id="9-le-récent-dans-molidb--seulement-le-récent">9. Le récent dans <code>moli.db</code> : seulement le récent</h2>
+<ul>
+<li><strong>Contenu</strong> :
+<ul>
+<li>les opérations compactes, qui servent de journal du jour et d'export (V1 § 13.8) ;</li>
+<li>les relevés à bande, rangés par point à l'heure close ;</li>
+<li>les heures creuses de la fenêtre, pour les courbes de 7 à 31 jours ;</li>
+<li>l'énergie de D13 : heures sur 2 mois, totaux de jours et de mois ;</li>
+<li>le catalogue, les dictionnaires, la garde B1, le progrès de la nuit.</li>
+</ul>
+</li>
+<li><strong>Retiré par rapport à la V1</strong> : <code>agg_day</code>, <code>state_day</code>, et <code>agg_hour</code> au-delà de la fenêtre.
+Le long terme est dans l'archive.</li>
+<li><strong>Purge</strong> : chaque nuit, par famille, aux horizons de D13. Les heures creuses suivent leurs
+relevés.</li>
+<li><strong>Taille en régime établi</strong> : environ 70 à 90 Mo pour la charge ×1 (<em>estimation</em>), contre
+« des centaines de Mo » dans la V1.
+<ul>
+<li>Relevés à bande, pondérés par les fenêtres : ≈ 1,6 million de lignes, soit ≈ 40 Mo.</li>
+<li>Journal compact gardé 7 jours après publication : ≈ 28 Mo.</li>
+<li>Heures creuses sur 31 jours : ≈ 4 Mo.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-état-courant-et-double-écriture">10. État courant et double écriture</h2>
+<p>Inchangés depuis la V1 (§ 13.7) :</p>
+<ul>
+<li><code>maison.db</code> garde une ligne complète par point et suffit au démarrage ;</li>
+<li><code>moli.db</code> reçoit l'historique en parallèle ;</li>
+<li>au démarrage, une réconciliation silencieuse garde la valeur la plus récente ;</li>
+<li>aucune transaction commune aux deux fichiers.</li>
+</ul>
+<p>Coût mesuré (série écritures) :</p>
+<ul>
+<li><code>point_state</code> par lots de 60 s : ≈ 65 Mo écrits par jour, contre ≈ 117 Mo pour <code>state.json</code>
+aujourd'hui (<em>estimation</em>) ;</li>
+<li>avec l'historique : ≈ 0,32 Go écrits par jour, contre ≈ 3,1 Go pour le chemin de D13.</li>
+</ul>
+<h2 id="11-la-nuit-et-la-compaction">11. La nuit et la compaction</h2>
+<table>
+<thead>
+<tr>
+<th>Où</th>
+<th>Quand</th>
+<th>Quoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cœur, au fil de l'eau</td>
+<td>lots de 60 s et de 2 s</td>
+<td>état courant, relevés à bande, opérations compactes</td>
+</tr>
+<tr>
+<td>Cœur, à l'heure close</td>
+<td>une transaction</td>
+<td>rangement de l'heure par point, heures creuses locales</td>
+</tr>
+<tr>
+<td>Cœur, la nuit (V1 § 13.9)</td>
+<td>03 h 30 – 06 h 00</td>
+<td>vérifier les heures, purger les fenêtres de D13, sauvegarder, point de contrôle</td>
+</tr>
+<tr>
+<td>Archive, à la réception</td>
+<td>lot par lot</td>
+<td>publication des lignes reçues dans le palier 1 de leur nature</td>
+</tr>
+<tr>
+<td>Archive, la nuit (E1)</td>
+<td>après la nuit du cœur</td>
+<td>paliers suivants (§ 6), vérification, manifeste, ramasse-miettes</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Le cœur ne calcule plus d'agrégat de long terme. Ses heures creuses ne servent qu'aux courbes
+locales et partent avec la purge.</li>
+<li>Les tranches de nuit restent courtes et reprenables, des deux côtés (V1 § 13.9).</li>
+</ul>
+<h2 id="12-algorithmes">12. Algorithmes</h2>
+<table>
+<thead>
+<tr>
+<th>Algorithme</th>
+<th>Où</th>
+<th>Coût</th>
+<th>Garantie</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Relevé à bande (§ 5.1)</td>
+<td>rédacteur de l'historique</td>
+<td>O(1) par rapport</td>
+<td>extrêmes et moyenne exacts par intervalle</td>
+</tr>
+<tr>
+<td>Heure creuse (§ 5.1)</td>
+<td>rangement à l'heure close</td>
+<td>une ligne par point qui a bougé</td>
+<td>heure exacte, puisque la bande est coupée à l'heure</td>
+</tr>
+<tr>
+<td>Transitions (§ 5.2)</td>
+<td>rédacteur</td>
+<td>une ligne par changement</td>
+<td>sans perte</td>
+</tr>
+<tr>
+<td>Élagage d'un index (§ 5.3)</td>
+<td>énergie, puis archive</td>
+<td>une ligne par période</td>
+<td>totaux exacts, jamais de delta négatif</td>
+</tr>
+<tr>
+<td>Fusion de paliers (§ 6)</td>
+<td>archive (E1)</td>
+<td>lecture et écriture d'un mois par nature</td>
+<td>totaux, min, max et couverture vérifiés avant retrait</td>
+</tr>
+<tr>
+<td>Dictionnaire (§ 7)</td>
+<td>bord et rédacteur</td>
+<td>un code par valeur, une entrée par clé nouvelle</td>
+<td>décodable partout, effaçable en un point</td>
+</tr>
+<tr>
+<td>Segments à tolérance (§ 5.4)</td>
+<td>archive, en option</td>
+<td>une passe par mois</td>
+<td>toute valeur dans <code>[min, max]</code></td>
+</tr>
+</tbody>
+</table>
+<p>Fusion de deux segments de mesure voisins, la même opération à tous les paliers :</p>
+<pre><code class="language-text">fusion(a, b) où a.fin = b.début :
+    durée ← (a.fin − a.début) + (b.fin − b.début)
+    moyenne ← (a.moyenne × durée(a) + b.moyenne × durée(b)) / durée      -- pondérée par le temps
+    min ← min(a.min, b.min) ; max ← max(a.max, b.max) ; n ← a.n + b.n
+    couvert ← a.couvert + b.couvert                                      -- un trou n'est pas zéro
+</code></pre>
+<h2 id="13-ce-qui-ne-change-pas-depuis-la-v1">13. Ce qui ne change pas depuis la V1</h2>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>V1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Valeur canonique au bord, échelle de la source, dictionnaires</td>
+<td>§ 4</td>
+</tr>
+<tr>
+<td>Trois instants : observé, reçu, changé</td>
+<td>§ 5</td>
+</tr>
+<tr>
+<td>Fraîcheur, qualité, pannes en cascade</td>
+<td>§ 8</td>
+</tr>
+<tr>
+<td>Équipements logiques par liaisons</td>
+<td>§ 9</td>
+</tr>
+<tr>
+<td>Conditions avec durée, échéancier unique</td>
+<td>§ 10, § 12.7</td>
+</tr>
+<tr>
+<td>Familles particulières : Linky, notes scolaires, médias</td>
+<td>§ 11</td>
+</tr>
+<tr>
+<td>Deux bases, règle des noms stables</td>
+<td>§ 13.1 à 13.6</td>
+</tr>
+<tr>
+<td>Double écriture, coût réel d'une écriture, nuit</td>
+<td>§ 13.7 à 13.9</td>
+</tr>
+<tr>
+<td>État métier en tables</td>
+<td>§ 14.7</td>
+</tr>
+</tbody>
+</table>
+<h2 id="14-changements-de-base">14. Changements de base</h2>
+<h3 id="141-molidb--le-récent">14.1 <code>moli.db</code> : le récent</h3>
+<pre><code class="language-sql">CREATE TABLE samples (            -- relevés à bande, rangés par point à l'heure close
+    id   INTEGER PRIMARY KEY,     -- (point &lt;&lt; 44) + ts en ms
+    seq  INTEGER NOT NULL,
+    num  ANY,                     -- valeur à partir de ts (code pour un état)
+    txt  TEXT,
+    q    INTEGER,                 -- marqueur rare
+    moy  ANY, lo ANY, hi ANY,     -- résumé de l'intervalle que ce relevé ferme ; NULL sans bande
+    n    INTEGER                  -- rapports absorbés dans cet intervalle
+) STRICT;
+CREATE TABLE hours (              -- heures creuses de la fenêtre seulement
+    id      INTEGER PRIMARY KEY,  -- (point &lt;&lt; 24) + heures depuis 1970
+    moy ANY, lo ANY, hi ANY,
+    covered INTEGER NOT NULL,     -- ms couvertes par une source fraîche
+    changes INTEGER NOT NULL
+) STRICT;
+-- ops : comme la V1 § 14.6, avec les mêmes colonnes de bande (moy, lo, hi, n)
+-- inchangés : catalog, dict_entry, meter_state, energy_hour, energy_total, archive_ack, meta,
+--             progress, garde B1
+-- retirés : agg_day, state_day, et agg_hour au-delà de la fenêtre
+</code></pre>
+<p>Les colonnes de bande coûtent un octet d'en-tête chacune quand elles sont vides : environ
+4 octets de plus par relevé sans bande. C'est à vérifier au banc. Une table à part pour les
+seuls résumés est l'autre option.</p>
+<h3 id="142-larchive--archive_v2">14.2 L'archive : <code>archive_v2</code></h3>
+<p>Les colonnes du § 8. Les lignes de résumé d'aujourd'hui (<code>hour</code>, <code>day</code>, <code>month</code> dans <code>stats</code>)
+deviennent les paliers 2 et 3 de chaque nature. Le brut reçu devient le palier 1. Un palier n'en
+remplace un autre qu'à son horizon.</p>
+<h3 id="143-maisondb">14.3 <code>maison.db</code></h3>
+<p>Inchangée depuis la V1 (§ 14.4) : <code>point_state</code> complet, appareils, équipements, échéances.</p>
+<h2 id="15-ce-quon-ne-fait-pas">15. Ce qu'on ne fait pas</h2>
+<ul>
+<li>Lisser, moyenner ou ré-échantillonner un état.</li>
+<li>Moyenner un index, ou calculer une période par « index de fin − index de début ».</li>
+<li>Garder le long terme dans <code>moli.db</code>.</li>
+<li>Écrire une grille horaire dense pour des points qui ne changent pas.</li>
+<li>Écrire le nom du point ou l'opération JSON sur chaque ligne du long terme.</li>
+<li>Retirer un palier avant que le suivant soit écrit, vérifié et publié.</li>
+<li>Stocker le texte d'une énumération ou un titre répété.</li>
+<li>Laisser une valeur inattendue (65ᵉ état) mettre l'archive en panne.</li>
+<li>Et tout ce que la V1 écarte déjà (V1 § 15).</li>
+</ul>
+<h2 id="16-décisions-à-prendre">16. Décisions à prendre</h2>
+<ol>
+<li><strong>Quatre étages</strong> : le long terme dans l'archive seulement, <code>moli.db</code> limitée au récent
+(proposé) ? Et l'archive, aujourd'hui en option, lancée par défaut dès qu'on veut un long
+terme ?</li>
+<li><strong><code>archive_v2</code> typé</strong> : codes, dictionnaire, zstd, sans JSON par ligne. À présenter à la revue de
+D13 et de l'archive ?</li>
+<li><strong>Paliers et horizons par nature</strong> (table du § 6) : faut-il garder pour toujours les transitions
+de sûreté et les jours creux ?</li>
+<li><strong>Relevé à bande</strong> à la place de l'intervalle minimal « le dernier gagne » (proposé) ? Colonnes
+de bande dans <code>samples</code> ou table à part ?</li>
+<li><strong>Segments à tolérance</strong> : un palier entre le détail et les heures, à décider après la mesure du
+§ 17 ?</li>
+<li><strong>Énumérations codées dans le protocole d'export</strong> : opération <code>dictionnaire</code>, valeur codée. Avec
+<code>deny_unknown_fields</code>, l'archive doit être mise à jour d'abord.</li>
+<li><strong>Qui fait vieillir le long terme</strong> : l'archive, par E1 (proposé), ou le cœur ?</li>
+<li><strong>Numérotation des tickets</strong> : aligner D13 sur le plan (C1 archive, C2 récent) ?</li>
+<li>Les décisions encore ouvertes de la V1 (§ 16) restent valables.</li>
+</ol>
+<h2 id="17-mesures-et-expériences">17. Mesures et expériences</h2>
+<ul>
+<li><strong>Profil de l'historique</strong> : fait, série <code>2026-10-21T151507Z</code> (<a href="../reports/profil-historique-2026-10-21T151507Z.md.html">rapport</a>).</li>
+<li><strong>Écritures</strong> : fait, série <code>2026-10-21T114647Z</code> (<a href="../reports/mesure-ecritures-2026-10-21T114647Z.md.html">rapport</a>).</li>
+<li><strong><code>archive_v1</code> contre <code>archive_v2</code></strong> : octets par ligne à la charge ×1, avec l'archive réelle. On
+peut partir de <code>tools/archive-tests</code>, qui mesure aujourd'hui la mémoire, le binaire et l'image,
+et y ajouter un relevé de taille.</li>
+<li><strong>Bande et segments à tolérance</strong> : sur un export anonymisé <strong>avec valeurs</strong>, que le propriétaire
+produit en local depuis la copie privée. On mesure le nombre de lignes et l'erreur, point par
+point. Un scénario s'ajoutera à <code>tools/storage-writes</code> quand cet export existera, avec son
+rapport daté.</li>
+<li><strong>E1</strong> : durée d'un mois de paliers sur un Pi Zero 2 W, et vérification des totaux avant retrait.</li>
+<li><strong>Durée par état codée</strong> : rejouer une énumération à plus de 64 valeurs, pour vérifier qu'elle
+ne met plus l'archive en panne.</li>
+</ul>
+<h2 id="18-méthode">18. Méthode</h2>
+<ul>
+<li>Premiers principes : ce que chaque nature doit permettre (lire, décider, consolider), avant la
+technique de stockage.</li>
+<li>Analyse morphologique : pour chaque nature, la forme, le filtre, les paliers, et ce qu'on ne fait
+jamais (§ 4 à 6).</li>
+<li>Analogies :
+<ul>
+<li>RRDtool : archives consolidées par fonction ;</li>
+<li>historiens industriels (PI) : exception puis compression par bande ;</li>
+<li>TimescaleDB et InfluxDB : agrégats continus, compression par série, rétention par palier ;</li>
+<li>Gorilla : horodatages en différences, valeurs compressées par colonnes ;</li>
+<li>arbres LSM : écrire en ajout, ranger plus tard.</li>
+</ul>
+</li>
+<li>Mesure plutôt qu'estimation, avec des outils versionnés et des séries datées (§ 17).</li>
+<li>Inversion : comment rater (§ 15).</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="valeurs-appareils-stockage-v2.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

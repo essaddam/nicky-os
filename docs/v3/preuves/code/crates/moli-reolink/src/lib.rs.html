@@ -1,0 +1,771 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-reolink/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-reolink/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>ef4d2a1028dcf1dc7937c071734579db61fbf939aeb04eca2073c241d664cbbe</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Reolink cameras and doorbells behind a Home Hub (or one camera/NVR),</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! through the HTTPS API: motion, AI detections (person, vehicle, animal,</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! package) and the doorbell button. A camera with a speaker (a doorbell)</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! also says what Moli writes to its `say` point (`talk.rs`).</span>
+<span id="L5" class="line"><a href="#L5">5</a> //!</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! Credentials come from the encrypted secret store (`username`,</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! `password`). The station&#x27;s self-signed certificate is pinned on first</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! contact, *before* any credential is sent. Events are polled once a</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! second on a kept-alive connection; one session (token) is kept across</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! driver restarts, since stations cap concurrent sessions.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> mod door;</span>
+<span id="L13" class="line"><a href="#L13">13</a> mod listen;</span>
+<span id="L14" class="line"><a href="#L14">14</a> mod rtsp;</span>
+<span id="L15" class="line"><a href="#L15">15</a> mod talk;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> use std::collections::BTreeMap;</span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use std::time::Duration;</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> use anyhow::{Context as _, bail};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Value};</span>
+<span id="L23" class="line"><a href="#L23">23</a> use moli_net::{Method, PIN_MISMATCH, PinnedHttps};</span>
+<span id="L24" class="line"><a href="#L24">24</a> use moli_runtime::media::{Image, SnapshotSource};</span>
+<span id="L25" class="line"><a href="#L25">25</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};</span>
+<span id="L26" class="line"><a href="#L26">26</a> use serde::Deserialize;</span>
+<span id="L27" class="line"><a href="#L27">27</a> use serde_json::{Value as Json, json};</span>
+<span id="L28" class="line"><a href="#L28">28</a> use tokio::time::Instant;</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> const USERNAME: &amp;str = &quot;username&quot;;</span>
+<span id="L31" class="line"><a href="#L31">31</a> const PASSWORD: &amp;str = &quot;password&quot;;</span>
+<span id="L32" class="line"><a href="#L32">32</a> const CERT: &amp;str = &quot;cert&quot;;</span>
+<span id="L33" class="line"><a href="#L33">33</a> const POLL: Duration = Duration::from_secs(1);</span>
+<span id="L34" class="line"><a href="#L34">34</a> /// Channel list and names refresh.</span>
+<span id="L35" class="line"><a href="#L35">35</a> const RESCAN: Duration = Duration::from_secs(300);</span>
+<span id="L36" class="line"><a href="#L36">36</a> const BACKOFF_MAX: Duration = Duration::from_secs(60);</span>
+<span id="L37" class="line"><a href="#L37">37</a> /// Renew the token this long before its lease ends.</span>
+<span id="L38" class="line"><a href="#L38">38</a> const LEASE_MARGIN: Duration = Duration::from_secs(60);</span>
+<span id="L39" class="line"><a href="#L39">39</a> /// What a doorbell may say at once.</span>
+<span id="L40" class="line"><a href="#L40">40</a> const MAX_SAY: usize = 500;</span>
+<span id="L41" class="line"><a href="#L41">41</a> /// Reolink session errors: « please login first », « login failed ».</span>
+<span id="L42" class="line"><a href="#L42">42</a> const LOGIN_CODES: [i64; 2] = [-6, -7];</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> /// Event kinds as the API names them, and how Moli shows them (the key of</span>
+<span id="L45" class="line"><a href="#L45">45</a> /// the label in the catalogue).</span>
+<span id="L46" class="line"><a href="#L46">46</a> const EVENTS: [(&amp;str, &amp;str, &amp;str); 6] = [</span>
+<span id="L47" class="line"><a href="#L47">47</a>     (&quot;md&quot;, &quot;motion&quot;, &quot;pilotes.reolink.mouvement&quot;),</span>
+<span id="L48" class="line"><a href="#L48">48</a>     (&quot;people&quot;, &quot;person&quot;, &quot;pilotes.reolink.personne&quot;),</span>
+<span id="L49" class="line"><a href="#L49">49</a>     (&quot;vehicle&quot;, &quot;vehicle&quot;, &quot;pilotes.reolink.vehicule&quot;),</span>
+<span id="L50" class="line"><a href="#L50">50</a>     (&quot;dog_cat&quot;, &quot;animal&quot;, &quot;pilotes.reolink.animal&quot;),</span>
+<span id="L51" class="line"><a href="#L51">51</a>     (&quot;package&quot;, &quot;package&quot;, &quot;pilotes.reolink.colis&quot;),</span>
+<span id="L52" class="line"><a href="#L52">52</a>     (&quot;visitor&quot;, &quot;doorbell&quot;, &quot;pilotes.reolink.sonnette&quot;),</span>
+<span id="L53" class="line"><a href="#L53">53</a> ];</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L56" class="line"><a href="#L56">56</a> #[serde(deny_unknown_fields)]</span>
+<span id="L57" class="line"><a href="#L57">57</a> pub struct Config {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     pub host: String,</span>
+<span id="L59" class="line"><a href="#L59">59</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L60" class="line"><a href="#L60">60</a>     pub port: u16,</span>
+<span id="L61" class="line"><a href="#L61">61</a>     /// The station&#x27;s RTSP server: the doorbell&#x27;s speaker is reached there.</span>
+<span id="L62" class="line"><a href="#L62">62</a>     #[serde(default = &quot;default_rtsp_port&quot;)]</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub rtsp_port: u16,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     /// The doorbell answers when someone rings (absent: it does not).</span>
+<span id="L65" class="line"><a href="#L65">65</a>     #[serde(default)]</span>
+<span id="L66" class="line"><a href="#L66">66</a>     pub interphone: Option&lt;door::Interphone&gt;,</span>
+<span id="L67" class="line"><a href="#L67">67</a> }</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> fn default_port() -&gt; u16 {</span>
+<span id="L70" class="line"><a href="#L70">70</a>     443</span>
+<span id="L71" class="line"><a href="#L71">71</a> }</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> fn default_rtsp_port() -&gt; u16 {</span>
+<span id="L74" class="line"><a href="#L74">74</a>     554</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> /// A session token and when it must be renewed. Never printed.</span>
+<span id="L78" class="line"><a href="#L78">78</a> #[derive(Clone)]</span>
+<span id="L79" class="line"><a href="#L79">79</a> struct Token {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     name: String,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     renew_at: Instant,</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> #[derive(Debug)]</span>
+<span id="L85" class="line"><a href="#L85">85</a> pub struct Reolink {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     config: Config,</span>
+<span id="L87" class="line"><a href="#L87">87</a>     /// Survives driver restarts: one session, not one per restart.</span>
+<span id="L88" class="line"><a href="#L88">88</a>     token: Arc&lt;Mutex&lt;Option&lt;Token&gt;&gt;&gt;,</span>
+<span id="L89" class="line"><a href="#L89">89</a> }</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> impl Reolink {</span>
+<span id="L92" class="line"><a href="#L92">92</a>     #[must_use]</span>
+<span id="L93" class="line"><a href="#L93">93</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         Self {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             config,</span>
+<span id="L96" class="line"><a href="#L96">96</a>             token: Arc::new(Mutex::new(None)),</span>
+<span id="L97" class="line"><a href="#L97">97</a>         }</span>
+<span id="L98" class="line"><a href="#L98">98</a>     }</span>
+<span id="L99" class="line"><a href="#L99">99</a> }</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a> impl std::fmt::Debug for Token {</span>
+<span id="L102" class="line"><a href="#L102">102</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         f.write_str(&quot;Token(&lt;redacted&gt;)&quot;)</span>
+<span id="L104" class="line"><a href="#L104">104</a>     }</span>
+<span id="L105" class="line"><a href="#L105">105</a> }</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> impl Driver for Reolink {</span>
+<span id="L108" class="line"><a href="#L108">108</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L109" class="line"><a href="#L109">109</a>         &quot;reolink&quot;</span>
+<span id="L110" class="line"><a href="#L110">110</a>     }</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L113" class="line"><a href="#L113">113</a>         Box::pin(run(&amp;self.config, Arc::clone(&amp;self.token), ctx))</span>
+<span id="L114" class="line"><a href="#L114">114</a>     }</span>
+<span id="L115" class="line"><a href="#L115">115</a> }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> /// A logged-in session with the station.</span>
+<span id="L118" class="line"><a href="#L118">118</a> struct Session {</span>
+<span id="L119" class="line"><a href="#L119">119</a>     http: PinnedHttps,</span>
+<span id="L120" class="line"><a href="#L120">120</a>     username: String,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     password: String,</span>
+<span id="L122" class="line"><a href="#L122">122</a>     token: Arc&lt;Mutex&lt;Option&lt;Token&gt;&gt;&gt;,</span>
+<span id="L123" class="line"><a href="#L123">123</a> }</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> /// The answer of one command in a batch, or why it failed.</span>
+<span id="L126" class="line"><a href="#L126">126</a> fn value(answer: &amp;Json) -&gt; Result&lt;&amp;Json, String&gt; {</span>
+<span id="L127" class="line"><a href="#L127">127</a>     if answer[&quot;code&quot;].as_i64().unwrap_or(0) == 0 {</span>
+<span id="L128" class="line"><a href="#L128">128</a>         Ok(&amp;answer[&quot;value&quot;])</span>
+<span id="L129" class="line"><a href="#L129">129</a>     } else {</span>
+<span id="L130" class="line"><a href="#L130">130</a>         Err(answer[&quot;error&quot;][&quot;detail&quot;]</span>
+<span id="L131" class="line"><a href="#L131">131</a>             .as_str()</span>
+<span id="L132" class="line"><a href="#L132">132</a>             .unwrap_or(&quot;error&quot;)</span>
+<span id="L133" class="line"><a href="#L133">133</a>             .to_owned())</span>
+<span id="L134" class="line"><a href="#L134">134</a>     }</span>
+<span id="L135" class="line"><a href="#L135">135</a> }</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a> impl std::fmt::Debug for Session {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L139" class="line"><a href="#L139">139</a>         f.debug_struct(&quot;Session&quot;)</span>
+<span id="L140" class="line"><a href="#L140">140</a>             .field(&quot;station&quot;, &amp;self.http.host())</span>
+<span id="L141" class="line"><a href="#L141">141</a>             .finish_non_exhaustive()</span>
+<span id="L142" class="line"><a href="#L142">142</a>     }</span>
+<span id="L143" class="line"><a href="#L143">143</a> }</span>
+<span id="L144" class="line"><a href="#L144">144</a> </span>
+<span id="L145" class="line"><a href="#L145">145</a> /// One camera&#x27;s images, through the station&#x27;s session.</span>
+<span id="L146" class="line"><a href="#L146">146</a> #[derive(Debug)]</span>
+<span id="L147" class="line"><a href="#L147">147</a> struct ChannelImages {</span>
+<span id="L148" class="line"><a href="#L148">148</a>     session: Arc&lt;Session&gt;,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     channel: u64,</span>
+<span id="L150" class="line"><a href="#L150">150</a> }</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> impl SnapshotSource for ChannelImages {</span>
+<span id="L153" class="line"><a href="#L153">153</a>     fn snapshot(&amp;self) -&gt; BoxFuture&lt;&#x27;_, anyhow::Result&lt;Image&gt;&gt; {</span>
+<span id="L154" class="line"><a href="#L154">154</a>         Box::pin(self.session.snap(self.channel))</span>
+<span id="L155" class="line"><a href="#L155">155</a>     }</span>
+<span id="L156" class="line"><a href="#L156">156</a> }</span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a> impl Session {</span>
+<span id="L159" class="line"><a href="#L159">159</a>     /// A JPEG from one channel. A refusal (expired token…) logs in again</span>
+<span id="L160" class="line"><a href="#L160">160</a>     /// once. The token travels in the URL: no error ever quotes the URL.</span>
+<span id="L161" class="line"><a href="#L161">161</a>     async fn snap(&amp;self, channel: u64) -&gt; anyhow::Result&lt;Image&gt; {</span>
+<span id="L162" class="line"><a href="#L162">162</a>         for attempt in 0..2 {</span>
+<span id="L163" class="line"><a href="#L163">163</a>             let token = match self.current() {</span>
+<span id="L164" class="line"><a href="#L164">164</a>                 Some(token) =&gt; token,</span>
+<span id="L165" class="line"><a href="#L165">165</a>                 None =&gt; self.login().await?,</span>
+<span id="L166" class="line"><a href="#L166">166</a>             };</span>
+<span id="L167" class="line"><a href="#L167">167</a>             let path = format!(</span>
+<span id="L168" class="line"><a href="#L168">168</a>                 &quot;/cgi-bin/api.cgi?cmd=Snap&amp;channel={channel}&amp;rs=moli{}&amp;token={token}&quot;,</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 moli_core::now_ms()</span>
+<span id="L170" class="line"><a href="#L170">170</a>             );</span>
+<span id="L171" class="line"><a href="#L171">171</a>             let request = moli_net::empty(self.http.request(Method::GET, &amp;path))?;</span>
+<span id="L172" class="line"><a href="#L172">172</a>             // A battery camera wakes up first: up to ~10 s.</span>
+<span id="L173" class="line"><a href="#L173">173</a>             let (status, bytes) = self</span>
+<span id="L174" class="line"><a href="#L174">174</a>                 .http</span>
+<span id="L175" class="line"><a href="#L175">175</a>                 .send_slow(request, Duration::from_secs(14))</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 .await?;</span>
+<span id="L177" class="line"><a href="#L177">177</a>             if status.is_success() &amp;&amp; bytes.starts_with(&amp;[0xFF, 0xD8]) {</span>
+<span id="L178" class="line"><a href="#L178">178</a>                 return Ok(Image {</span>
+<span id="L179" class="line"><a href="#L179">179</a>                     content_type: &quot;image/jpeg&quot;.into(),</span>
+<span id="L180" class="line"><a href="#L180">180</a>                     bytes: bytes.to_vec(),</span>
+<span id="L181" class="line"><a href="#L181">181</a>                 });</span>
+<span id="L182" class="line"><a href="#L182">182</a>             }</span>
+<span id="L183" class="line"><a href="#L183">183</a>             if attempt == 0 {</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 *self.token.lock().unwrap_or_else(PoisonError::into_inner) = None;</span>
+<span id="L185" class="line"><a href="#L185">185</a>             }</span>
+<span id="L186" class="line"><a href="#L186">186</a>         }</span>
+<span id="L187" class="line"><a href="#L187">187</a>         bail!(moli_i18n::tr!(&quot;pilotes.reolink.aucune_image&quot;))</span>
+<span id="L188" class="line"><a href="#L188">188</a>     }</span>
+<span id="L189" class="line"><a href="#L189">189</a> </span>
+<span id="L190" class="line"><a href="#L190">190</a>     fn current(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L191" class="line"><a href="#L191">191</a>         let token = self.token.lock().unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L192" class="line"><a href="#L192">192</a>         token</span>
+<span id="L193" class="line"><a href="#L193">193</a>             .as_ref()</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .filter(|t| Instant::now() &lt; t.renew_at)</span>
+<span id="L195" class="line"><a href="#L195">195</a>             .map(|t| t.name.clone())</span>
+<span id="L196" class="line"><a href="#L196">196</a>     }</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a>     /// One batch; the per-command answers (each may hold its own error).</span>
+<span id="L199" class="line"><a href="#L199">199</a>     async fn call(&amp;self, cmd: &amp;str, body: &amp;Json) -&gt; anyhow::Result&lt;Vec&lt;Json&gt;&gt; {</span>
+<span id="L200" class="line"><a href="#L200">200</a>         let token = match self.current() {</span>
+<span id="L201" class="line"><a href="#L201">201</a>             Some(token) =&gt; token,</span>
+<span id="L202" class="line"><a href="#L202">202</a>             None =&gt; self.login().await?,</span>
+<span id="L203" class="line"><a href="#L203">203</a>         };</span>
+<span id="L204" class="line"><a href="#L204">204</a>         match self.raw(cmd, body, Some(&amp;token)).await {</span>
+<span id="L205" class="line"><a href="#L205">205</a>             Err(e) if e.to_string().contains(&quot;new login&quot;) =&gt; {</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 // The station forgot us (restart): once more.</span>
+<span id="L207" class="line"><a href="#L207">207</a>                 let token = self.login().await?;</span>
+<span id="L208" class="line"><a href="#L208">208</a>                 self.raw(cmd, body, Some(&amp;token)).await</span>
+<span id="L209" class="line"><a href="#L209">209</a>             }</span>
+<span id="L210" class="line"><a href="#L210">210</a>             other =&gt; other,</span>
+<span id="L211" class="line"><a href="#L211">211</a>         }</span>
+<span id="L212" class="line"><a href="#L212">212</a>     }</span>
+<span id="L213" class="line"><a href="#L213">213</a> </span>
+<span id="L214" class="line"><a href="#L214">214</a>     async fn raw(&amp;self, cmd: &amp;str, body: &amp;Json, token: Option&lt;&amp;str&gt;) -&gt; anyhow::Result&lt;Vec&lt;Json&gt;&gt; {</span>
+<span id="L215" class="line"><a href="#L215">215</a>         let mut path = format!(&quot;/api.cgi?cmd={cmd}&quot;);</span>
+<span id="L216" class="line"><a href="#L216">216</a>         if let Some(token) = token {</span>
+<span id="L217" class="line"><a href="#L217">217</a>             path.push_str(&quot;&amp;token=&quot;);</span>
+<span id="L218" class="line"><a href="#L218">218</a>             path.push_str(token);</span>
+<span id="L219" class="line"><a href="#L219">219</a>         }</span>
+<span id="L220" class="line"><a href="#L220">220</a>         let request = moli_net::json_body(self.http.request(Method::POST, &amp;path), body)?;</span>
+<span id="L221" class="line"><a href="#L221">221</a>         let (status, bytes) = if cmd == &quot;Login&quot; {</span>
+<span id="L222" class="line"><a href="#L222">222</a>             self.http.send_once(request).await?</span>
+<span id="L223" class="line"><a href="#L223">223</a>         } else {</span>
+<span id="L224" class="line"><a href="#L224">224</a>             self.http.send(request).await?</span>
+<span id="L225" class="line"><a href="#L225">225</a>         };</span>
+<span id="L226" class="line"><a href="#L226">226</a>         if !status.is_success() {</span>
+<span id="L227" class="line"><a href="#L227">227</a>             bail!(&quot;station answered {status}&quot;);</span>
+<span id="L228" class="line"><a href="#L228">228</a>         }</span>
+<span id="L229" class="line"><a href="#L229">229</a>         let answers: Vec&lt;Json&gt; = serde_json::from_slice(&amp;bytes).context(&quot;station answer&quot;)?;</span>
+<span id="L230" class="line"><a href="#L230">230</a>         if answers</span>
+<span id="L231" class="line"><a href="#L231">231</a>             .iter()</span>
+<span id="L232" class="line"><a href="#L232">232</a>             .any(|a| LOGIN_CODES.contains(&amp;a[&quot;error&quot;][&quot;rspCode&quot;].as_i64().unwrap_or(0)))</span>
+<span id="L233" class="line"><a href="#L233">233</a>         {</span>
+<span id="L234" class="line"><a href="#L234">234</a>             bail!(&quot;station wants a new login&quot;);</span>
+<span id="L235" class="line"><a href="#L235">235</a>         }</span>
+<span id="L236" class="line"><a href="#L236">236</a>         Ok(answers)</span>
+<span id="L237" class="line"><a href="#L237">237</a>     }</span>
+<span id="L238" class="line"><a href="#L238">238</a> </span>
+<span id="L239" class="line"><a href="#L239">239</a>     async fn login(&amp;self) -&gt; anyhow::Result&lt;String&gt; {</span>
+<span id="L240" class="line"><a href="#L240">240</a>         *self.token.lock().unwrap_or_else(PoisonError::into_inner) = None;</span>
+<span id="L241" class="line"><a href="#L241">241</a>         let body = json!([{ &quot;cmd&quot;: &quot;Login&quot;, &quot;action&quot;: 0, &quot;param&quot;: { &quot;User&quot;: {</span>
+<span id="L242" class="line"><a href="#L242">242</a>             &quot;Version&quot;: &quot;0&quot;, &quot;userName&quot;: self.username, &quot;password&quot;: self.password } } }]);</span>
+<span id="L243" class="line"><a href="#L243">243</a>         let answers = self.raw(&quot;Login&quot;, &amp;body, None).await.context(&quot;login&quot;)?;</span>
+<span id="L244" class="line"><a href="#L244">244</a>         let token = answers</span>
+<span id="L245" class="line"><a href="#L245">245</a>             .first()</span>
+<span id="L246" class="line"><a href="#L246">246</a>             .map(value)</span>
+<span id="L247" class="line"><a href="#L247">247</a>             .context(&quot;login: empty answer&quot;)?</span>
+<span id="L248" class="line"><a href="#L248">248</a>             .map_err(|e| anyhow::anyhow!(&quot;login refused: {e}&quot;))?;</span>
+<span id="L249" class="line"><a href="#L249">249</a>         let name = token[&quot;Token&quot;][&quot;name&quot;]</span>
+<span id="L250" class="line"><a href="#L250">250</a>             .as_str()</span>
+<span id="L251" class="line"><a href="#L251">251</a>             .context(&quot;login: no token&quot;)?</span>
+<span id="L252" class="line"><a href="#L252">252</a>             .to_owned();</span>
+<span id="L253" class="line"><a href="#L253">253</a>         let lease = Duration::from_secs(token[&quot;Token&quot;][&quot;leaseTime&quot;].as_u64().unwrap_or(3600));</span>
+<span id="L254" class="line"><a href="#L254">254</a>         *self.token.lock().unwrap_or_else(PoisonError::into_inner) = Some(Token {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             name: name.clone(),</span>
+<span id="L256" class="line"><a href="#L256">256</a>             renew_at: Instant::now() + lease.saturating_sub(LEASE_MARGIN),</span>
+<span id="L257" class="line"><a href="#L257">257</a>         });</span>
+<span id="L258" class="line"><a href="#L258">258</a>         Ok(name)</span>
+<span id="L259" class="line"><a href="#L259">259</a>     }</span>
+<span id="L260" class="line"><a href="#L260">260</a> }</span>
+<span id="L261" class="line"><a href="#L261">261</a> </span>
+<span id="L262" class="line"><a href="#L262">262</a> /// One camera (or doorbell) channel of the station.</span>
+<span id="L263" class="line"><a href="#L263">263</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L264" class="line"><a href="#L264">264</a> struct Channel {</span>
+<span id="L265" class="line"><a href="#L265">265</a>     number: u64,</span>
+<span id="L266" class="line"><a href="#L266">266</a>     /// The camera&#x27;s own UID: its identity, whatever channel it is plugged</span>
+<span id="L267" class="line"><a href="#L267">267</a>     /// into. Empty on firmwares that do not report it.</span>
+<span id="L268" class="line"><a href="#L268">268</a>     uid: String,</span>
+<span id="L269" class="line"><a href="#L269">269</a>     name: String,</span>
+<span id="L270" class="line"><a href="#L270">270</a>     online: bool,</span>
+<span id="L271" class="line"><a href="#L271">271</a>     /// API event names this channel supports.</span>
+<span id="L272" class="line"><a href="#L272">272</a>     events: Vec&lt;&amp;&#x27;static str&gt;,</span>
+<span id="L273" class="line"><a href="#L273">273</a>     /// It has a speaker Moli can talk through (`None`: not asked yet).</span>
+<span id="L274" class="line"><a href="#L274">274</a>     talks: Option&lt;bool&gt;,</span>
+<span id="L275" class="line"><a href="#L275">275</a> }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> fn point(key: &amp;str, label: &amp;str) -&gt; PointSpec {</span>
+<span id="L278" class="line"><a href="#L278">278</a>     PointSpec {</span>
+<span id="L279" class="line"><a href="#L279">279</a>         key: key.into(),</span>
+<span id="L280" class="line"><a href="#L280">280</a>         label: label.into(),</span>
+<span id="L281" class="line"><a href="#L281">281</a>         kind: Kind::Binary,</span>
+<span id="L282" class="line"><a href="#L282">282</a>         access: Access {</span>
+<span id="L283" class="line"><a href="#L283">283</a>             read: true,</span>
+<span id="L284" class="line"><a href="#L284">284</a>             write: false,</span>
+<span id="L285" class="line"><a href="#L285">285</a>         },</span>
+<span id="L286" class="line"><a href="#L286">286</a>         unit: None,</span>
+<span id="L287" class="line"><a href="#L287">287</a>         semantic: Semantic::infer(key, None),</span>
+<span id="L288" class="line"><a href="#L288">288</a>     }</span>
+<span id="L289" class="line"><a href="#L289">289</a> }</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a> fn channel_id(ctx: &amp;DriverCtx, channel: &amp;Channel) -&gt; DeviceId {</span>
+<span id="L292" class="line"><a href="#L292">292</a>     if channel.uid.is_empty() {</span>
+<span id="L293" class="line"><a href="#L293">293</a>         ctx.device_id(&amp;format!(&quot;ch{}&quot;, channel.number))</span>
+<span id="L294" class="line"><a href="#L294">294</a>     } else {</span>
+<span id="L295" class="line"><a href="#L295">295</a>         ctx.device_id(&amp;channel.uid)</span>
+<span id="L296" class="line"><a href="#L296">296</a>     }</span>
+<span id="L297" class="line"><a href="#L297">297</a> }</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a> fn channel_device(ctx: &amp;DriverCtx, model: &amp;str, channel: &amp;Channel) -&gt; Device {</span>
+<span id="L300" class="line"><a href="#L300">300</a>     Device {</span>
+<span id="L301" class="line"><a href="#L301">301</a>         id: channel_id(ctx, channel),</span>
+<span id="L302" class="line"><a href="#L302">302</a>         instance: ctx.instance().clone(),</span>
+<span id="L303" class="line"><a href="#L303">303</a>         native_name: channel.name.as_str().into(),</span>
+<span id="L304" class="line"><a href="#L304">304</a>         manufacturer: Some(&quot;Reolink&quot;.into()),</span>
+<span id="L305" class="line"><a href="#L305">305</a>         model: Some(model.into()),</span>
+<span id="L306" class="line"><a href="#L306">306</a>         description: None,</span>
+<span id="L307" class="line"><a href="#L307">307</a>         native_room: None,</span>
+<span id="L308" class="line"><a href="#L308">308</a>         members: Vec::new(),</span>
+<span id="L309" class="line"><a href="#L309">309</a>         points: EVENTS</span>
+<span id="L310" class="line"><a href="#L310">310</a>             .iter()</span>
+<span id="L311" class="line"><a href="#L311">311</a>             .filter(|(api, _, _)| channel.events.contains(api))</span>
+<span id="L312" class="line"><a href="#L312">312</a>             .map(|(_, key, label)| point(key, &amp;moli_i18n::tr(label)))</span>
+<span id="L313" class="line"><a href="#L313">313</a>             .chain((channel.talks == Some(true)).then(|| PointSpec {</span>
+<span id="L314" class="line"><a href="#L314">314</a>                 kind: Kind::Text,</span>
+<span id="L315" class="line"><a href="#L315">315</a>                 access: Access {</span>
+<span id="L316" class="line"><a href="#L316">316</a>                     read: true,</span>
+<span id="L317" class="line"><a href="#L317">317</a>                     write: true,</span>
+<span id="L318" class="line"><a href="#L318">318</a>                 },</span>
+<span id="L319" class="line"><a href="#L319">319</a>                 semantic: Semantic::Other,</span>
+<span id="L320" class="line"><a href="#L320">320</a>                 ..point(&quot;say&quot;, &amp;moli_i18n::tr!(&quot;pilotes.reolink.dire&quot;))</span>
+<span id="L321" class="line"><a href="#L321">321</a>             }))</span>
+<span id="L322" class="line"><a href="#L322">322</a>             .collect(),</span>
+<span id="L323" class="line"><a href="#L323">323</a>     }</span>
+<span id="L324" class="line"><a href="#L324">324</a> }</span>
+<span id="L325" class="line"><a href="#L325">325</a> </span>
+<span id="L326" class="line"><a href="#L326">326</a> /// Which events a `GetEvents` answer says the channel supports, and their</span>
+<span id="L327" class="line"><a href="#L327">327</a> /// states (`md`/`visitor` at the top, AI kinds under `ai`).</span>
+<span id="L328" class="line"><a href="#L328">328</a> fn read_events(value: &amp;Json) -&gt; Vec&lt;(&amp;&#x27;static str, bool, bool)&gt; {</span>
+<span id="L329" class="line"><a href="#L329">329</a>     EVENTS</span>
+<span id="L330" class="line"><a href="#L330">330</a>         .iter()</span>
+<span id="L331" class="line"><a href="#L331">331</a>         .filter_map(|(api, _, _)| {</span>
+<span id="L332" class="line"><a href="#L332">332</a>             let e = value.get(*api).or_else(|| value[&quot;ai&quot;].get(*api))?;</span>
+<span id="L333" class="line"><a href="#L333">333</a>             Some((</span>
+<span id="L334" class="line"><a href="#L334">334</a>                 *api,</span>
+<span id="L335" class="line"><a href="#L335">335</a>                 e[&quot;support&quot;].as_i64() == Some(1),</span>
+<span id="L336" class="line"><a href="#L336">336</a>                 e[&quot;alarm_state&quot;].as_i64() == Some(1),</span>
+<span id="L337" class="line"><a href="#L337">337</a>             ))</span>
+<span id="L338" class="line"><a href="#L338">338</a>         })</span>
+<span id="L339" class="line"><a href="#L339">339</a>         .collect()</span>
+<span id="L340" class="line"><a href="#L340">340</a> }</span>
+<span id="L341" class="line"><a href="#L341">341</a> </span>
+<span id="L342" class="line"><a href="#L342">342</a> /// The station&#x27;s model and channels (named or online ones).</span>
+<span id="L343" class="line"><a href="#L343">343</a> /// The device and its channels. `verbose`: say what each slot holds (the</span>
+<span id="L344" class="line"><a href="#L344">344</a> /// first scan, so that a missing camera can be explained from the log).</span>
+<span id="L345" class="line"><a href="#L345">345</a> async fn scan(session: &amp;Session, verbose: bool) -&gt; anyhow::Result&lt;(String, Vec&lt;Channel&gt;)&gt; {</span>
+<span id="L346" class="line"><a href="#L346">346</a>     let info = session</span>
+<span id="L347" class="line"><a href="#L347">347</a>         .call(</span>
+<span id="L348" class="line"><a href="#L348">348</a>             &quot;GetDevInfo&quot;,</span>
+<span id="L349" class="line"><a href="#L349">349</a>             &amp;json!([{ &quot;cmd&quot;: &quot;GetDevInfo&quot;, &quot;action&quot;: 0, &quot;param&quot;: {} }]),</span>
+<span id="L350" class="line"><a href="#L350">350</a>         )</span>
+<span id="L351" class="line"><a href="#L351">351</a>         .await?;</span>
+<span id="L352" class="line"><a href="#L352">352</a>     let model = info</span>
+<span id="L353" class="line"><a href="#L353">353</a>         .first()</span>
+<span id="L354" class="line"><a href="#L354">354</a>         .and_then(|a| value(a).ok())</span>
+<span id="L355" class="line"><a href="#L355">355</a>         .and_then(|v| v[&quot;DevInfo&quot;][&quot;model&quot;].as_str())</span>
+<span id="L356" class="line"><a href="#L356">356</a>         .unwrap_or(&quot;Reolink&quot;)</span>
+<span id="L357" class="line"><a href="#L357">357</a>         .to_owned();</span>
+<span id="L358" class="line"><a href="#L358">358</a>     let status = session</span>
+<span id="L359" class="line"><a href="#L359">359</a>         .call(</span>
+<span id="L360" class="line"><a href="#L360">360</a>             &quot;GetChannelstatus&quot;,</span>
+<span id="L361" class="line"><a href="#L361">361</a>             &amp;json!([{ &quot;cmd&quot;: &quot;GetChannelstatus&quot;, &quot;action&quot;: 0, &quot;param&quot;: {} }]),</span>
+<span id="L362" class="line"><a href="#L362">362</a>         )</span>
+<span id="L363" class="line"><a href="#L363">363</a>         .await?;</span>
+<span id="L364" class="line"><a href="#L364">364</a>     let status = status</span>
+<span id="L365" class="line"><a href="#L365">365</a>         .first()</span>
+<span id="L366" class="line"><a href="#L366">366</a>         .map(value)</span>
+<span id="L367" class="line"><a href="#L367">367</a>         .context(&quot;no channel status&quot;)?</span>
+<span id="L368" class="line"><a href="#L368">368</a>         .map_err(|e| anyhow::anyhow!(&quot;channel status: {e}&quot;))?;</span>
+<span id="L369" class="line"><a href="#L369">369</a>     let mut channels = Vec::new();</span>
+<span id="L370" class="line"><a href="#L370">370</a>     for ch in status[&quot;status&quot;].as_array().into_iter().flatten() {</span>
+<span id="L371" class="line"><a href="#L371">371</a>         let number = ch[&quot;channel&quot;].as_u64().unwrap_or(0);</span>
+<span id="L372" class="line"><a href="#L372">372</a>         let online = ch[&quot;online&quot;].as_i64() == Some(1);</span>
+<span id="L373" class="line"><a href="#L373">373</a>         let name = ch[&quot;name&quot;].as_str().filter(|n| !n.is_empty());</span>
+<span id="L374" class="line"><a href="#L374">374</a>         let uid = ch[&quot;uid&quot;].as_str().filter(|u| !u.is_empty());</span>
+<span id="L375" class="line"><a href="#L375">375</a>         if verbose {</span>
+<span id="L376" class="line"><a href="#L376">376</a>             tracing::info!(</span>
+<span id="L377" class="line"><a href="#L377">377</a>                 number,</span>
+<span id="L378" class="line"><a href="#L378">378</a>                 online,</span>
+<span id="L379" class="line"><a href="#L379">379</a>                 sleeping = ch[&quot;sleep&quot;].as_i64() == Some(1),</span>
+<span id="L380" class="line"><a href="#L380">380</a>                 named = name.is_some(),</span>
+<span id="L381" class="line"><a href="#L381">381</a>                 camera = uid.is_some(),</span>
+<span id="L382" class="line"><a href="#L382">382</a>                 &quot;reolink channel&quot;</span>
+<span id="L383" class="line"><a href="#L383">383</a>             );</span>
+<span id="L384" class="line"><a href="#L384">384</a>         }</span>
+<span id="L385" class="line"><a href="#L385">385</a>         // An empty slot has neither name nor camera; an offline camera</span>
+<span id="L386" class="line"><a href="#L386">386</a>         // (battery, unplugged) still has its uid.</span>
+<span id="L387" class="line"><a href="#L387">387</a>         if !online &amp;&amp; name.is_none() &amp;&amp; uid.is_none() {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             continue;</span>
+<span id="L389" class="line"><a href="#L389">389</a>         }</span>
+<span id="L390" class="line"><a href="#L390">390</a>         let events = if online {</span>
+<span id="L391" class="line"><a href="#L391">391</a>             let answers = session</span>
+<span id="L392" class="line"><a href="#L392">392</a>                 .call(</span>
+<span id="L393" class="line"><a href="#L393">393</a>                     &quot;GetEvents&quot;,</span>
+<span id="L394" class="line"><a href="#L394">394</a>                     &amp;json!([{ &quot;cmd&quot;: &quot;GetEvents&quot;, &quot;action&quot;: 0, &quot;param&quot;: { &quot;channel&quot;: number } }]),</span>
+<span id="L395" class="line"><a href="#L395">395</a>                 )</span>
+<span id="L396" class="line"><a href="#L396">396</a>                 .await?;</span>
+<span id="L397" class="line"><a href="#L397">397</a>             answers</span>
+<span id="L398" class="line"><a href="#L398">398</a>                 .first()</span>
+<span id="L399" class="line"><a href="#L399">399</a>                 .and_then(|a| value(a).ok())</span>
+<span id="L400" class="line"><a href="#L400">400</a>                 .map(|v| {</span>
+<span id="L401" class="line"><a href="#L401">401</a>                     read_events(v)</span>
+<span id="L402" class="line"><a href="#L402">402</a>                         .into_iter()</span>
+<span id="L403" class="line"><a href="#L403">403</a>                         .filter(|(_, support, _)| *support)</span>
+<span id="L404" class="line"><a href="#L404">404</a>                         .map(|(api, _, _)| api)</span>
+<span id="L405" class="line"><a href="#L405">405</a>                         .collect()</span>
+<span id="L406" class="line"><a href="#L406">406</a>                 })</span>
+<span id="L407" class="line"><a href="#L407">407</a>                 .unwrap_or_default()</span>
+<span id="L408" class="line"><a href="#L408">408</a>         } else {</span>
+<span id="L409" class="line"><a href="#L409">409</a>             Vec::new()</span>
+<span id="L410" class="line"><a href="#L410">410</a>         };</span>
+<span id="L411" class="line"><a href="#L411">411</a>         channels.push(Channel {</span>
+<span id="L412" class="line"><a href="#L412">412</a>             number,</span>
+<span id="L413" class="line"><a href="#L413">413</a>             uid: ch[&quot;uid&quot;].as_str().unwrap_or_default().to_owned(),</span>
+<span id="L414" class="line"><a href="#L414">414</a>             name: name.map_or_else(</span>
+<span id="L415" class="line"><a href="#L415">415</a>                 || moli_i18n::tr!(&quot;pilotes.reolink.camera&quot;, number = number),</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 str::to_owned,</span>
+<span id="L417" class="line"><a href="#L417">417</a>             ),</span>
+<span id="L418" class="line"><a href="#L418">418</a>             online,</span>
+<span id="L419" class="line"><a href="#L419">419</a>             events,</span>
+<span id="L420" class="line"><a href="#L420">420</a>             talks: None,</span>
+<span id="L421" class="line"><a href="#L421">421</a>         });</span>
+<span id="L422" class="line"><a href="#L422">422</a>     }</span>
+<span id="L423" class="line"><a href="#L423">423</a>     Ok((model, channels))</span>
+<span id="L424" class="line"><a href="#L424">424</a> }</span>
+<span id="L425" class="line"><a href="#L425">425</a> </span>
+<span id="L426" class="line"><a href="#L426">426</a> async fn run(</span>
+<span id="L427" class="line"><a href="#L427">427</a>     config: &amp;Config,</span>
+<span id="L428" class="line"><a href="#L428">428</a>     token: Arc&lt;Mutex&lt;Option&lt;Token&gt;&gt;&gt;,</span>
+<span id="L429" class="line"><a href="#L429">429</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L430" class="line"><a href="#L430">430</a> ) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L431" class="line"><a href="#L431">431</a>     let (Some(username), Some(password)) = (ctx.secret(USERNAME), ctx.secret(PASSWORD)) else {</span>
+<span id="L432" class="line"><a href="#L432">432</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L433" class="line"><a href="#L433">433</a>             &quot;pilotes.reolink.identifiants_manquants&quot;,</span>
+<span id="L434" class="line"><a href="#L434">434</a>             instance = ctx.instance(),</span>
+<span id="L435" class="line"><a href="#L435">435</a>             username = USERNAME,</span>
+<span id="L436" class="line"><a href="#L436">436</a>             password = PASSWORD</span>
+<span id="L437" class="line"><a href="#L437">437</a>         ));</span>
+<span id="L438" class="line"><a href="#L438">438</a>         ctx.cancelled().await;</span>
+<span id="L439" class="line"><a href="#L439">439</a>         return Ok(());</span>
+<span id="L440" class="line"><a href="#L440">440</a>     };</span>
+<span id="L441" class="line"><a href="#L441">441</a>     // Pin the certificate before any credential leaves.</span>
+<span id="L442" class="line"><a href="#L442">442</a>     let pin = if let Some(pin) = ctx.secret(CERT) {</span>
+<span id="L443" class="line"><a href="#L443">443</a>         pin</span>
+<span id="L444" class="line"><a href="#L444">444</a>     } else {</span>
+<span id="L445" class="line"><a href="#L445">445</a>         first_pin(config, ctx).await?</span>
+<span id="L446" class="line"><a href="#L446">446</a>     };</span>
+<span id="L447" class="line"><a href="#L447">447</a>     let station = rtsp::Station {</span>
+<span id="L448" class="line"><a href="#L448">448</a>         host: config.host.clone(),</span>
+<span id="L449" class="line"><a href="#L449">449</a>         port: config.rtsp_port,</span>
+<span id="L450" class="line"><a href="#L450">450</a>         user: username.clone(),</span>
+<span id="L451" class="line"><a href="#L451">451</a>         password: password.clone(),</span>
+<span id="L452" class="line"><a href="#L452">452</a>     };</span>
+<span id="L453" class="line"><a href="#L453">453</a>     let session = Arc::new(Session {</span>
+<span id="L454" class="line"><a href="#L454">454</a>         http: PinnedHttps::new(&amp;config.host, config.port, Some(pin))?,</span>
+<span id="L455" class="line"><a href="#L455">455</a>         username,</span>
+<span id="L456" class="line"><a href="#L456">456</a>         password,</span>
+<span id="L457" class="line"><a href="#L457">457</a>         token,</span>
+<span id="L458" class="line"><a href="#L458">458</a>     });</span>
+<span id="L459" class="line"><a href="#L459">459</a>     let doors = Arc::new(door::Doors::new(station, config.interphone.clone()));</span>
+<span id="L460" class="line"><a href="#L460">460</a>     serve(ctx, &amp;session, &amp;doors).await</span>
+<span id="L461" class="line"><a href="#L461">461</a> }</span>
+<span id="L462" class="line"><a href="#L462">462</a> </span>
+<span id="L463" class="line"><a href="#L463">463</a> /// First contact: a bare handshake records the certificate, stored before</span>
+<span id="L464" class="line"><a href="#L464">464</a> /// anything else is sent.</span>
+<span id="L465" class="line"><a href="#L465">465</a> async fn first_pin(config: &amp;Config, ctx: &amp;DriverCtx) -&gt; anyhow::Result&lt;String&gt; {</span>
+<span id="L466" class="line"><a href="#L466">466</a>     if !ctx.can_store_secrets() {</span>
+<span id="L467" class="line"><a href="#L467">467</a>         bail!(&quot;cannot pin the station&#x27;s certificate: the secret store is unavailable&quot;);</span>
+<span id="L468" class="line"><a href="#L468">468</a>     }</span>
+<span id="L469" class="line"><a href="#L469">469</a>     let probe = PinnedHttps::new(&amp;config.host, config.port, None)?;</span>
+<span id="L470" class="line"><a href="#L470">470</a>     probe.handshake().await.context(&quot;first contact&quot;)?;</span>
+<span id="L471" class="line"><a href="#L471">471</a>     let seen = probe.seen_fingerprint().context(&quot;no certificate seen&quot;)?;</span>
+<span id="L472" class="line"><a href="#L472">472</a>     ctx.store_secret(CERT, &amp;seen).await?;</span>
+<span id="L473" class="line"><a href="#L473">473</a>     tracing::info!(instance = %ctx.instance(), &quot;reolink certificate pinned&quot;);</span>
+<span id="L474" class="line"><a href="#L474">474</a>     Ok(seen)</span>
+<span id="L475" class="line"><a href="#L475">475</a> }</span>
+<span id="L476" class="line"><a href="#L476">476</a> </span>
+<span id="L477" class="line"><a href="#L477">477</a> async fn serve(</span>
+<span id="L478" class="line"><a href="#L478">478</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L479" class="line"><a href="#L479">479</a>     session: &amp;Arc&lt;Session&gt;,</span>
+<span id="L480" class="line"><a href="#L480">480</a>     doors: &amp;Arc&lt;door::Doors&gt;,</span>
+<span id="L481" class="line"><a href="#L481">481</a> ) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L482" class="line"><a href="#L482">482</a>     // Each event&#x27;s last reading, for its rising edges.</span>
+<span id="L483" class="line"><a href="#L483">483</a>     let mut last: BTreeMap&lt;(u64, &amp;&#x27;static str), bool&gt; = BTreeMap::new();</span>
+<span id="L484" class="line"><a href="#L484">484</a>     let mut model = String::from(&quot;Reolink&quot;);</span>
+<span id="L485" class="line"><a href="#L485">485</a>     let mut channels: BTreeMap&lt;u64, Channel&gt; = BTreeMap::new();</span>
+<span id="L486" class="line"><a href="#L486">486</a>     let mut backoff = Duration::from_secs(2);</span>
+<span id="L487" class="line"><a href="#L487">487</a>     let mut retry_at: Option&lt;Instant&gt; = Some(Instant::now());</span>
+<span id="L488" class="line"><a href="#L488">488</a>     let mut rescan_at = Instant::now();</span>
+<span id="L489" class="line"><a href="#L489">489</a>     let mut ready = false;</span>
+<span id="L490" class="line"><a href="#L490">490</a>     let mut poll = tokio::time::interval(POLL);</span>
+<span id="L491" class="line"><a href="#L491">491</a>     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L492" class="line"><a href="#L492">492</a>     loop {</span>
+<span id="L493" class="line"><a href="#L493">493</a>         tokio::select! {</span>
+<span id="L494" class="line"><a href="#L494">494</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L495" class="line"><a href="#L495">495</a>                 Some(command) =&gt; {</span>
+<span id="L496" class="line"><a href="#L496">496</a>                     let result = speak(ctx, doors, &amp;channels, &amp;command);</span>
+<span id="L497" class="line"><a href="#L497">497</a>                     command.reply(result);</span>
+<span id="L498" class="line"><a href="#L498">498</a>                 }</span>
+<span id="L499" class="line"><a href="#L499">499</a>                 None =&gt; return Ok(()),</span>
+<span id="L500" class="line"><a href="#L500">500</a>             },</span>
+<span id="L501" class="line"><a href="#L501">501</a>             _ = poll.tick() =&gt; {</span>
+<span id="L502" class="line"><a href="#L502">502</a>                 if retry_at.is_some_and(|t| Instant::now() &lt; t) {</span>
+<span id="L503" class="line"><a href="#L503">503</a>                     continue;</span>
+<span id="L504" class="line"><a href="#L504">504</a>                 }</span>
+<span id="L505" class="line"><a href="#L505">505</a>                 let result = if retry_at.is_some() || Instant::now() &gt;= rescan_at {</span>
+<span id="L506" class="line"><a href="#L506">506</a>                     rescan(ctx, session, doors.station(), &amp;mut model, &amp;mut channels).await.map(|()| {</span>
+<span id="L507" class="line"><a href="#L507">507</a>                         rescan_at = Instant::now() + RESCAN;</span>
+<span id="L508" class="line"><a href="#L508">508</a>                     })</span>
+<span id="L509" class="line"><a href="#L509">509</a>                 } else {</span>
+<span id="L510" class="line"><a href="#L510">510</a>                     poll_events(ctx, session, &amp;channels, &amp;mut last)</span>
+<span id="L511" class="line"><a href="#L511">511</a>                         .await</span>
+<span id="L512" class="line"><a href="#L512">512</a>                         .map(|risen| at_the_door(ctx, doors, &amp;channels, &amp;risen))</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 };</span>
+<span id="L514" class="line"><a href="#L514">514</a>                 match result {</span>
+<span id="L515" class="line"><a href="#L515">515</a>                     Ok(()) =&gt; {</span>
+<span id="L516" class="line"><a href="#L516">516</a>                         retry_at = None;</span>
+<span id="L517" class="line"><a href="#L517">517</a>                         backoff = Duration::from_secs(2);</span>
+<span id="L518" class="line"><a href="#L518">518</a>                         if !ready {</span>
+<span id="L519" class="line"><a href="#L519">519</a>                             ready = true;</span>
+<span id="L520" class="line"><a href="#L520">520</a>                             ctx.ready();</span>
+<span id="L521" class="line"><a href="#L521">521</a>                             tracing::info!(instance = %ctx.instance(), channels = channels.len(), &quot;reolink station loaded&quot;);</span>
+<span id="L522" class="line"><a href="#L522">522</a>                         }</span>
+<span id="L523" class="line"><a href="#L523">523</a>                     }</span>
+<span id="L524" class="line"><a href="#L524">524</a>                     Err(e) if format!(&quot;{e:#}&quot;).contains(PIN_MISMATCH) =&gt; {</span>
+<span id="L525" class="line"><a href="#L525">525</a>                         unavailable(ctx, &amp;channels);</span>
+<span id="L526" class="line"><a href="#L526">526</a>                         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L527" class="line"><a href="#L527">527</a>                             &quot;pilotes.reolink.certificat_change&quot;,</span>
+<span id="L528" class="line"><a href="#L528">528</a>                             instance = ctx.instance(),</span>
+<span id="L529" class="line"><a href="#L529">529</a>                             key = CERT</span>
+<span id="L530" class="line"><a href="#L530">530</a>                         ));</span>
+<span id="L531" class="line"><a href="#L531">531</a>                         ctx.cancelled().await;</span>
+<span id="L532" class="line"><a href="#L532">532</a>                         return Ok(());</span>
+<span id="L533" class="line"><a href="#L533">533</a>                     }</span>
+<span id="L534" class="line"><a href="#L534">534</a>                     Err(e) =&gt; {</span>
+<span id="L535" class="line"><a href="#L535">535</a>                         tracing::warn!(instance = %ctx.instance(), error = %e, retry_in = ?backoff, &quot;reolink station unreachable&quot;);</span>
+<span id="L536" class="line"><a href="#L536">536</a>                         unavailable(ctx, &amp;channels);</span>
+<span id="L537" class="line"><a href="#L537">537</a>                         retry_at = Some(Instant::now() + backoff);</span>
+<span id="L538" class="line"><a href="#L538">538</a>                         backoff = (backoff * 2).min(BACKOFF_MAX);</span>
+<span id="L539" class="line"><a href="#L539">539</a>                     }</span>
+<span id="L540" class="line"><a href="#L540">540</a>                 }</span>
+<span id="L541" class="line"><a href="#L541">541</a>             }</span>
+<span id="L542" class="line"><a href="#L542">542</a>         }</span>
+<span id="L543" class="line"><a href="#L543">543</a>     }</span>
+<span id="L544" class="line"><a href="#L544">544</a> }</span>
+<span id="L545" class="line"><a href="#L545">545</a> </span>
+<span id="L546" class="line"><a href="#L546">546</a> /// Station down: nothing is known any more — no stale « person seen ».</span>
+<span id="L547" class="line"><a href="#L547">547</a> fn unavailable(ctx: &amp;DriverCtx, channels: &amp;BTreeMap&lt;u64, Channel&gt;) {</span>
+<span id="L548" class="line"><a href="#L548">548</a>     for channel in channels.values() {</span>
+<span id="L549" class="line"><a href="#L549">549</a>         let id = channel_id(ctx, channel);</span>
+<span id="L550" class="line"><a href="#L550">550</a>         ctx.set_availability(&amp;id, false);</span>
+<span id="L551" class="line"><a href="#L551">551</a>         for (api, key, _) in EVENTS {</span>
+<span id="L552" class="line"><a href="#L552">552</a>             if channel.events.contains(&amp;api) {</span>
+<span id="L553" class="line"><a href="#L553">553</a>                 ctx.set_state(&amp;id, key, Value::Null);</span>
+<span id="L554" class="line"><a href="#L554">554</a>             }</span>
+<span id="L555" class="line"><a href="#L555">555</a>         }</span>
+<span id="L556" class="line"><a href="#L556">556</a>     }</span>
+<span id="L557" class="line"><a href="#L557">557</a> }</span>
+<span id="L558" class="line"><a href="#L558">558</a> </span>
+<span id="L559" class="line"><a href="#L559">559</a> async fn rescan(</span>
+<span id="L560" class="line"><a href="#L560">560</a>     ctx: &amp;DriverCtx,</span>
+<span id="L561" class="line"><a href="#L561">561</a>     session: &amp;Arc&lt;Session&gt;,</span>
+<span id="L562" class="line"><a href="#L562">562</a>     station: &amp;rtsp::Station,</span>
+<span id="L563" class="line"><a href="#L563">563</a>     model: &amp;mut String,</span>
+<span id="L564" class="line"><a href="#L564">564</a>     channels: &amp;mut BTreeMap&lt;u64, Channel&gt;,</span>
+<span id="L565" class="line"><a href="#L565">565</a> ) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L566" class="line"><a href="#L566">566</a>     let (found_model, found) = scan(session, channels.is_empty()).await?;</span>
+<span id="L567" class="line"><a href="#L567">567</a>     *model = found_model;</span>
+<span id="L568" class="line"><a href="#L568">568</a>     for channel in found {</span>
+<span id="L569" class="line"><a href="#L569">569</a>         let known = channels.get(&amp;channel.number);</span>
+<span id="L570" class="line"><a href="#L570">570</a>         // An offline channel keeps the events it had.</span>
+<span id="L571" class="line"><a href="#L571">571</a>         let mut channel = match known {</span>
+<span id="L572" class="line"><a href="#L572">572</a>             Some(old) if !channel.online =&gt; Channel {</span>
+<span id="L573" class="line"><a href="#L573">573</a>                 events: old.events.clone(),</span>
+<span id="L574" class="line"><a href="#L574">574</a>                 ..channel</span>
+<span id="L575" class="line"><a href="#L575">575</a>             },</span>
+<span id="L576" class="line"><a href="#L576">576</a>             _ =&gt; channel,</span>
+<span id="L577" class="line"><a href="#L577">577</a>         };</span>
+<span id="L578" class="line"><a href="#L578">578</a>         // Whether it has a speaker: asked once, when it is first online.</span>
+<span id="L579" class="line"><a href="#L579">579</a>         channel.talks = known.and_then(|old| old.talks);</span>
+<span id="L580" class="line"><a href="#L580">580</a>         if channel.talks.is_none() &amp;&amp; channel.online {</span>
+<span id="L581" class="line"><a href="#L581">581</a>             ask_speaker(ctx, station, &amp;mut channel).await;</span>
+<span id="L582" class="line"><a href="#L582">582</a>         }</span>
+<span id="L583" class="line"><a href="#L583">583</a>         if known != Some(&amp;channel) {</span>
+<span id="L584" class="line"><a href="#L584">584</a>             ctx.upsert_device(channel_device(ctx, model, &amp;channel));</span>
+<span id="L585" class="line"><a href="#L585">585</a>             ctx.provide_snapshots(</span>
+<span id="L586" class="line"><a href="#L586">586</a>                 &amp;channel_id(ctx, &amp;channel),</span>
+<span id="L587" class="line"><a href="#L587">587</a>                 Arc::new(ChannelImages {</span>
+<span id="L588" class="line"><a href="#L588">588</a>                     session: Arc::clone(session),</span>
+<span id="L589" class="line"><a href="#L589">589</a>                     channel: channel.number,</span>
+<span id="L590" class="line"><a href="#L590">590</a>                 }),</span>
+<span id="L591" class="line"><a href="#L591">591</a>             );</span>
+<span id="L592" class="line"><a href="#L592">592</a>         }</span>
+<span id="L593" class="line"><a href="#L593">593</a>         ctx.set_availability(&amp;channel_id(ctx, &amp;channel), channel.online);</span>
+<span id="L594" class="line"><a href="#L594">594</a>         channels.insert(channel.number, channel);</span>
+<span id="L595" class="line"><a href="#L595">595</a>     }</span>
+<span id="L596" class="line"><a href="#L596">596</a>     Ok(())</span>
+<span id="L597" class="line"><a href="#L597">597</a> }</span>
+<span id="L598" class="line"><a href="#L598">598</a> </span>
+<span id="L599" class="line"><a href="#L599">599</a> /// Asks the station whether `channel` has a speaker; unanswered, it is</span>
+<span id="L600" class="line"><a href="#L600">600</a> /// asked again at the next scan.</span>
+<span id="L601" class="line"><a href="#L601">601</a> async fn ask_speaker(ctx: &amp;DriverCtx, station: &amp;rtsp::Station, channel: &amp;mut Channel) {</span>
+<span id="L602" class="line"><a href="#L602">602</a>     match talk::offers(station, channel.number).await {</span>
+<span id="L603" class="line"><a href="#L603">603</a>         Ok(talks) =&gt; {</span>
+<span id="L604" class="line"><a href="#L604">604</a>             tracing::info!(instance = %ctx.instance(), channel = channel.number, talks, &quot;reolink speaker&quot;);</span>
+<span id="L605" class="line"><a href="#L605">605</a>             channel.talks = Some(talks);</span>
+<span id="L606" class="line"><a href="#L606">606</a>         }</span>
+<span id="L607" class="line"><a href="#L607">607</a>         Err(e) =&gt; tracing::debug!(</span>
+<span id="L608" class="line"><a href="#L608">608</a>             instance = %ctx.instance(),</span>
+<span id="L609" class="line"><a href="#L609">609</a>             channel = channel.number,</span>
+<span id="L610" class="line"><a href="#L610">610</a>             error = %format!(&quot;{e:#}&quot;),</span>
+<span id="L611" class="line"><a href="#L611">611</a>             &quot;reolink back channel not asked&quot;</span>
+<span id="L612" class="line"><a href="#L612">612</a>         ),</span>
+<span id="L613" class="line"><a href="#L613">613</a>     }</span>
+<span id="L614" class="line"><a href="#L614">614</a> }</span>
+<span id="L615" class="line"><a href="#L615">615</a> </span>
+<span id="L616" class="line"><a href="#L616">616</a> /// A sentence through a channel&#x27;s speaker: checked now, said in the</span>
+<span id="L617" class="line"><a href="#L617">617</a> /// background (Moli&#x27;s voice is made, then sent in real time), one at a time.</span>
+<span id="L618" class="line"><a href="#L618">618</a> fn speak(</span>
+<span id="L619" class="line"><a href="#L619">619</a>     ctx: &amp;DriverCtx,</span>
+<span id="L620" class="line"><a href="#L620">620</a>     doors: &amp;Arc&lt;door::Doors&gt;,</span>
+<span id="L621" class="line"><a href="#L621">621</a>     channels: &amp;BTreeMap&lt;u64, Channel&gt;,</span>
+<span id="L622" class="line"><a href="#L622">622</a>     command: &amp;CommandRequest,</span>
+<span id="L623" class="line"><a href="#L623">623</a> ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L624" class="line"><a href="#L624">624</a>     if &amp;*command.key != &quot;say&quot; {</span>
+<span id="L625" class="line"><a href="#L625">625</a>         return Err(moli_i18n::tr!(&quot;pilotes.reolink.lecture_seule&quot;));</span>
+<span id="L626" class="line"><a href="#L626">626</a>     }</span>
+<span id="L627" class="line"><a href="#L627">627</a>     let channel = channels</span>
+<span id="L628" class="line"><a href="#L628">628</a>         .values()</span>
+<span id="L629" class="line"><a href="#L629">629</a>         .find(|c| c.talks == Some(true) &amp;&amp; channel_id(ctx, c) == command.device.id)</span>
+<span id="L630" class="line"><a href="#L630">630</a>         .ok_or_else(|| moli_i18n::tr!(&quot;pilotes.reolink.sans_haut_parleur&quot;))?;</span>
+<span id="L631" class="line"><a href="#L631">631</a>     let text = match &amp;command.value {</span>
+<span id="L632" class="line"><a href="#L632">632</a>         Value::Text(t) if !t.trim().is_empty() &amp;&amp; t.trim().chars().count() &lt;= MAX_SAY =&gt; {</span>
+<span id="L633" class="line"><a href="#L633">633</a>             t.trim().to_owned()</span>
+<span id="L634" class="line"><a href="#L634">634</a>         }</span>
+<span id="L635" class="line"><a href="#L635">635</a>         _ =&gt; return Err(moli_i18n::tr!(&quot;pilotes.reolink.phrase&quot;)),</span>
+<span id="L636" class="line"><a href="#L636">636</a>     };</span>
+<span id="L637" class="line"><a href="#L637">637</a>     let brain = ctx</span>
+<span id="L638" class="line"><a href="#L638">638</a>         .voice_brain()</span>
+<span id="L639" class="line"><a href="#L639">639</a>         .ok_or_else(|| moli_i18n::tr!(&quot;pilotes.reolink.sans_voix&quot;))?;</span>
+<span id="L640" class="line"><a href="#L640">640</a>     let (doors, number) = (Arc::clone(doors), channel.number);</span>
+<span id="L641" class="line"><a href="#L641">641</a>     let door = channel_id(ctx, channel).to_string();</span>
+<span id="L642" class="line"><a href="#L642">642</a>     let instance = ctx.instance().to_string();</span>
+<span id="L643" class="line"><a href="#L643">643</a>     tokio::spawn(async move {</span>
+<span id="L644" class="line"><a href="#L644">644</a>         let result = doors.house_says(&amp;brain, &amp;door, number, &amp;text).await;</span>
+<span id="L645" class="line"><a href="#L645">645</a>         match result {</span>
+<span id="L646" class="line"><a href="#L646">646</a>             Ok(()) =&gt; tracing::info!(instance, channel = number, &quot;said through the doorbell&quot;),</span>
+<span id="L647" class="line"><a href="#L647">647</a>             Err(e) =&gt; {</span>
+<span id="L648" class="line"><a href="#L648">648</a>                 tracing::warn!(instance, channel = number, error = %format!(&quot;{e:#}&quot;), &quot;doorbell speech failed&quot;);</span>
+<span id="L649" class="line"><a href="#L649">649</a>             }</span>
+<span id="L650" class="line"><a href="#L650">650</a>         }</span>
+<span id="L651" class="line"><a href="#L651">651</a>     });</span>
+<span id="L652" class="line"><a href="#L652">652</a>     Ok(())</span>
+<span id="L653" class="line"><a href="#L653">653</a> }</span>
+<span id="L654" class="line"><a href="#L654">654</a> </span>
+<span id="L655" class="line"><a href="#L655">655</a> /// Someone rang, or is seen, at a door Moli can talk through: the visit</span>
+<span id="L656" class="line"><a href="#L656">656</a> /// runs in the background (it takes seconds of speech and listening).</span>
+<span id="L657" class="line"><a href="#L657">657</a> fn at_the_door(</span>
+<span id="L658" class="line"><a href="#L658">658</a>     ctx: &amp;DriverCtx,</span>
+<span id="L659" class="line"><a href="#L659">659</a>     doors: &amp;Arc&lt;door::Doors&gt;,</span>
+<span id="L660" class="line"><a href="#L660">660</a>     channels: &amp;BTreeMap&lt;u64, Channel&gt;,</span>
+<span id="L661" class="line"><a href="#L661">661</a>     risen: &amp;[(u64, &amp;&#x27;static str)],</span>
+<span id="L662" class="line"><a href="#L662">662</a> ) {</span>
+<span id="L663" class="line"><a href="#L663">663</a>     for (number, api) in risen {</span>
+<span id="L664" class="line"><a href="#L664">664</a>         let Some(channel) = channels.get(number).filter(|c| c.talks == Some(true)) else {</span>
+<span id="L665" class="line"><a href="#L665">665</a>             continue;</span>
+<span id="L666" class="line"><a href="#L666">666</a>         };</span>
+<span id="L667" class="line"><a href="#L667">667</a>         let rang = *api == &quot;visitor&quot;;</span>
+<span id="L668" class="line"><a href="#L668">668</a>         let wanted = if rang {</span>
+<span id="L669" class="line"><a href="#L669">669</a>             doors.answers()</span>
+<span id="L670" class="line"><a href="#L670">670</a>         } else {</span>
+<span id="L671" class="line"><a href="#L671">671</a>             *api == &quot;people&quot; &amp;&amp; doors.by_name()</span>
+<span id="L672" class="line"><a href="#L672">672</a>         };</span>
+<span id="L673" class="line"><a href="#L673">673</a>         if !wanted {</span>
+<span id="L674" class="line"><a href="#L674">674</a>             continue;</span>
+<span id="L675" class="line"><a href="#L675">675</a>         }</span>
+<span id="L676" class="line"><a href="#L676">676</a>         let Some(brain) = ctx.voice_brain() else {</span>
+<span id="L677" class="line"><a href="#L677">677</a>             continue;</span>
+<span id="L678" class="line"><a href="#L678">678</a>         };</span>
+<span id="L679" class="line"><a href="#L679">679</a>         let (doors, number) = (Arc::clone(doors), *number);</span>
+<span id="L680" class="line"><a href="#L680">680</a>         let door = channel_id(ctx, channel).to_string();</span>
+<span id="L681" class="line"><a href="#L681">681</a>         let instance = ctx.instance().to_string();</span>
+<span id="L682" class="line"><a href="#L682">682</a>         tokio::spawn(async move {</span>
+<span id="L683" class="line"><a href="#L683">683</a>             let result = if rang {</span>
+<span id="L684" class="line"><a href="#L684">684</a>                 doors.rang(&amp;brain, &amp;door, number).await</span>
+<span id="L685" class="line"><a href="#L685">685</a>             } else {</span>
+<span id="L686" class="line"><a href="#L686">686</a>                 doors.seen(&amp;brain, &amp;door, number).await</span>
+<span id="L687" class="line"><a href="#L687">687</a>             };</span>
+<span id="L688" class="line"><a href="#L688">688</a>             if let Err(e) = result {</span>
+<span id="L689" class="line"><a href="#L689">689</a>                 tracing::warn!(instance, channel = number, rang, error = %format!(&quot;{e:#}&quot;), &quot;interphone&quot;);</span>
+<span id="L690" class="line"><a href="#L690">690</a>             }</span>
+<span id="L691" class="line"><a href="#L691">691</a>         });</span>
+<span id="L692" class="line"><a href="#L692">692</a>     }</span>
+<span id="L693" class="line"><a href="#L693">693</a> }</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> /// The events of every online channel, set on their devices; the ones that</span>
+<span id="L696" class="line"><a href="#L696">696</a> /// just became active (none on a first reading).</span>
+<span id="L697" class="line"><a href="#L697">697</a> async fn poll_events(</span>
+<span id="L698" class="line"><a href="#L698">698</a>     ctx: &amp;DriverCtx,</span>
+<span id="L699" class="line"><a href="#L699">699</a>     session: &amp;Session,</span>
+<span id="L700" class="line"><a href="#L700">700</a>     channels: &amp;BTreeMap&lt;u64, Channel&gt;,</span>
+<span id="L701" class="line"><a href="#L701">701</a>     last: &amp;mut BTreeMap&lt;(u64, &amp;&#x27;static str), bool&gt;,</span>
+<span id="L702" class="line"><a href="#L702">702</a> ) -&gt; anyhow::Result&lt;Vec&lt;(u64, &amp;&#x27;static str)&gt;&gt; {</span>
+<span id="L703" class="line"><a href="#L703">703</a>     let mut risen = Vec::new();</span>
+<span id="L704" class="line"><a href="#L704">704</a>     let online: Vec&lt;&amp;Channel&gt; = channels.values().filter(|c| c.online).collect();</span>
+<span id="L705" class="line"><a href="#L705">705</a>     if online.is_empty() {</span>
+<span id="L706" class="line"><a href="#L706">706</a>         return Ok(risen);</span>
+<span id="L707" class="line"><a href="#L707">707</a>     }</span>
+<span id="L708" class="line"><a href="#L708">708</a>     let body: Vec&lt;Json&gt; = online</span>
+<span id="L709" class="line"><a href="#L709">709</a>         .iter()</span>
+<span id="L710" class="line"><a href="#L710">710</a>         .map(|c| json!({ &quot;cmd&quot;: &quot;GetEvents&quot;, &quot;action&quot;: 0, &quot;param&quot;: { &quot;channel&quot;: c.number } }))</span>
+<span id="L711" class="line"><a href="#L711">711</a>         .collect();</span>
+<span id="L712" class="line"><a href="#L712">712</a>     let answers = session.call(&quot;GetEvents&quot;, &amp;Json::Array(body)).await?;</span>
+<span id="L713" class="line"><a href="#L713">713</a>     for (channel, answer) in online.iter().zip(&amp;answers) {</span>
+<span id="L714" class="line"><a href="#L714">714</a>         let id = channel_id(ctx, channel);</span>
+<span id="L715" class="line"><a href="#L715">715</a>         let Ok(value) = value(answer) else {</span>
+<span id="L716" class="line"><a href="#L716">716</a>             // This channel only: the others still count.</span>
+<span id="L717" class="line"><a href="#L717">717</a>             ctx.set_availability(&amp;id, false);</span>
+<span id="L718" class="line"><a href="#L718">718</a>             continue;</span>
+<span id="L719" class="line"><a href="#L719">719</a>         };</span>
+<span id="L720" class="line"><a href="#L720">720</a>         ctx.set_availability(&amp;id, true);</span>
+<span id="L721" class="line"><a href="#L721">721</a>         for (api, support, active) in read_events(value) {</span>
+<span id="L722" class="line"><a href="#L722">722</a>             if support &amp;&amp; let Some((_, key, _)) = EVENTS.iter().find(|(a, _, _)| *a == api) {</span>
+<span id="L723" class="line"><a href="#L723">723</a>                 ctx.set_state(&amp;id, key, Value::Bool(active));</span>
+<span id="L724" class="line"><a href="#L724">724</a>                 let was = last.insert((channel.number, api), active).unwrap_or(active);</span>
+<span id="L725" class="line"><a href="#L725">725</a>                 if active &amp;&amp; !was {</span>
+<span id="L726" class="line"><a href="#L726">726</a>                     risen.push((channel.number, api));</span>
+<span id="L727" class="line"><a href="#L727">727</a>                 }</span>
+<span id="L728" class="line"><a href="#L728">728</a>             }</span>
+<span id="L729" class="line"><a href="#L729">729</a>         }</span>
+<span id="L730" class="line"><a href="#L730">730</a>     }</span>
+<span id="L731" class="line"><a href="#L731">731</a>     Ok(risen)</span>
+<span id="L732" class="line"><a href="#L732">732</a> }</span>
+<span id="L733" class="line"><a href="#L733">733</a> </span>
+<span id="L734" class="line"><a href="#L734">734</a> #[cfg(test)]</span>
+<span id="L735" class="line"><a href="#L735">735</a> mod tests {</span>
+<span id="L736" class="line"><a href="#L736">736</a>     use super::*;</span>
+<span id="L737" class="line"><a href="#L737">737</a> </span>
+<span id="L738" class="line"><a href="#L738">738</a>     #[test]</span>
+<span id="L739" class="line"><a href="#L739">739</a>     fn events_are_read_from_both_levels() {</span>
+<span id="L740" class="line"><a href="#L740">740</a>         // As the Home Hub answered for the doorbell (2026-10-03).</span>
+<span id="L741" class="line"><a href="#L741">741</a>         let value = serde_json::json!({</span>
+<span id="L742" class="line"><a href="#L742">742</a>             &quot;ai&quot;: {&quot;cry&quot;: {&quot;alarm_state&quot;: 0, &quot;support&quot;: 0}, &quot;dog_cat&quot;: {&quot;alarm_state&quot;: 0, &quot;support&quot;: 1},</span>
+<span id="L743" class="line"><a href="#L743">743</a>                    &quot;people&quot;: {&quot;alarm_state&quot;: 1, &quot;support&quot;: 1}, &quot;package&quot;: {&quot;alarm_state&quot;: 0, &quot;support&quot;: 1},</span>
+<span id="L744" class="line"><a href="#L744">744</a>                    &quot;vehicle&quot;: {&quot;alarm_state&quot;: 0, &quot;support&quot;: 1}},</span>
+<span id="L745" class="line"><a href="#L745">745</a>             &quot;channel&quot;: 1, &quot;md&quot;: {&quot;alarm_state&quot;: 1, &quot;support&quot;: 1}, &quot;visitor&quot;: {&quot;alarm_state&quot;: 0, &quot;support&quot;: 1}</span>
+<span id="L746" class="line"><a href="#L746">746</a>         });</span>
+<span id="L747" class="line"><a href="#L747">747</a>         let events = read_events(&amp;value);</span>
+<span id="L748" class="line"><a href="#L748">748</a>         assert!(events.contains(&amp;(&quot;md&quot;, true, true)));</span>
+<span id="L749" class="line"><a href="#L749">749</a>         assert!(events.contains(&amp;(&quot;people&quot;, true, true)));</span>
+<span id="L750" class="line"><a href="#L750">750</a>         assert!(events.contains(&amp;(&quot;visitor&quot;, true, false)));</span>
+<span id="L751" class="line"><a href="#L751">751</a>         assert_eq!(events.len(), 6);</span>
+<span id="L752" class="line"><a href="#L752">752</a>     }</span>
+<span id="L753" class="line"><a href="#L753">753</a> </span>
+<span id="L754" class="line"><a href="#L754">754</a>     #[test]</span>
+<span id="L755" class="line"><a href="#L755">755</a>     fn per_command_errors_stay_per_command() {</span>
+<span id="L756" class="line"><a href="#L756">756</a>         let ok = json!({&quot;cmd&quot;: &quot;GetEvents&quot;, &quot;code&quot;: 0, &quot;value&quot;: {&quot;md&quot;: {}}});</span>
+<span id="L757" class="line"><a href="#L757">757</a>         let failed = json!({&quot;cmd&quot;: &quot;GetEvents&quot;, &quot;code&quot;: 1, &quot;error&quot;: {&quot;detail&quot;: &quot;not support&quot;, &quot;rspCode&quot;: -9}});</span>
+<span id="L758" class="line"><a href="#L758">758</a>         assert!(value(&amp;ok).is_ok());</span>
+<span id="L759" class="line"><a href="#L759">759</a>         assert_eq!(value(&amp;failed), Err(&quot;not support&quot;.to_owned()));</span>
+<span id="L760" class="line"><a href="#L760">760</a>         assert!(</span>
+<span id="L761" class="line"><a href="#L761">761</a>             format!(</span>
+<span id="L762" class="line"><a href="#L762">762</a>                 &quot;{:?}&quot;,</span>
+<span id="L763" class="line"><a href="#L763">763</a>                 Token {</span>
+<span id="L764" class="line"><a href="#L764">764</a>                     name: &quot;secret&quot;.into(),</span>
+<span id="L765" class="line"><a href="#L765">765</a>                     renew_at: Instant::now()</span>
+<span id="L766" class="line"><a href="#L766">766</a>                 }</span>
+<span id="L767" class="line"><a href="#L767">767</a>             )</span>
+<span id="L768" class="line"><a href="#L768">768</a>             .contains(&quot;redacted&quot;)</span>
+<span id="L769" class="line"><a href="#L769">769</a>         );</span>
+<span id="L770" class="line"><a href="#L770">770</a>     }</span>
+<span id="L771" class="line"><a href="#L771">771</a> }</span></pre></body></html>

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Plan d&#x27;implémentation — Android TV et contenus · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-19-androidtv.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes-globales">Contraintes globales</a><a class="h2" href="#points-de-relecture-prioritaires">Points de relecture prioritaires</a><a class="h2" href="#task-1-contrat-de-lancement-partagé">Task 1: Contrat de lancement partagé</a><a class="h2" href="#task-2-appairage-polo-et-identité">Task 2: Appairage Polo et identité</a><a class="h2" href="#task-3-transport-avec-échéance-et-résultat">Task 3: Transport avec échéance et résultat</a><a class="h2" href="#task-4-pilote-et-passerelle">Task 4: Pilote et passerelle</a><a class="h2" href="#task-5-câblage-http-et-interface">Task 5: Câblage, HTTP et interface</a><a class="h2" href="#task-6-catalogue-garde-fou-et-remise">Task 6: Catalogue, garde-fou et remise</a><a class="h2" href="#état-de-réalisation-21-octobre">État de réalisation (21 octobre)</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="plan-dimplémentation--android-tv-et-contenus">Plan d'implémentation — Android TV et contenus</h1>
+<blockquote>
+<p>Pour l'exécution : appliquer <code>superpowers:executing-plans</code> tâche par tâche.
+Méthode proposée : réalisation dans cette session, sans nouvel agent.</p>
+</blockquote>
+<p><strong>But :</strong> appairer une Android TV depuis Moli et piloter la télé ainsi que
+les contenus Netflix, Crunchyroll, Free TV, Prime Video, Disney+, Molotov et
+Apple TV selon les capacités observables des applications.</p>
+<p><strong>Architecture :</strong> protocoles dans <code>moli-androidtv</code>, pilote séparé dans
+<code>moli-androidtv-driver</code>, passerelle d'appairage partagée avec <code>moli-api</code>.
+Les contenus passent par le même hub que toute commande physique.</p>
+<p><strong>Technologies :</strong> Rust, Tokio, TLS épinglé, protobuf existant, Svelte 5.</p>
+<p><strong>Spécification :</strong> <a href="../specs/2026-10-19-androidtv-design.md.html">conception et extension contenus</a>.</p>
+<h2 id="contraintes-globales">Contraintes globales</h2>
+<ul>
+<li>Conserver les signatures et les variantes publiques consommées par Philips.</li>
+<li>File FIFO : quatre requêtes au maximum, un seul ordre physique en vol.</li>
+<li>Échéance absolue du hub : cinq secondes, abandon vérifié avant émission.</li>
+<li>Appairage : une tentative par instance, 120 s, étapes réseau de 4 s,
+trames de 64 Kio maximum ; identité conservée atomiquement dans le coffre.</li>
+<li>JSON d'appairage : 1 Kio ; requête de contenu : 4096 octets ; URL : 2048 octets.</li>
+<li>Les sept services sont proposés ; les capacités non établies restent
+explicitement indisponibles. Transmission, appli ouverte et lecture observée
+sont trois résultats différents.</li>
+<li>Pas de donnée personnelle, d'identifiant de compte ou de catalogue privé
+dans les fixtures ; textes fr/en dès leur introduction.</li>
+<li>Pas de commande physique ni déploiement avant H1. Aucun push.</li>
+<li>Décision propriétaire du 20 octobre : tests natifs Rust 1.99.1 dans le
+worktree, deux jobs depuis la décision du 20 octobre à 20:56 UTC ;
+itérations ciblées libres, sans octroi, préflight ni manifeste.
+Les quatre tests réseau <code>moli-profile</code> Linux restent réservés au tour de
+fusion sur <code>main</code>, dans un target neuf et avec un seul job Docker sur la machine ;
+ils ne bloquent ni la soumission ni la fusion. Le
+contrôle natif complet reste obligatoire une seule fois à la fusion, un
+seul à la fois selon la file du coordinateur. La soumission exige fmt et
+Clippy workspace, puis les tests ciblés verts des crates touchées. Le
+test <code>authenticated_d13_transport_handles_replay_conflict_gap_and_read</code>
+est réintégré au contrôle complet depuis la fusion du correctif archive
+dans <code>main</code> (<code>c5f2002</code>, décision du 21 octobre). Aucun skip D13 ni du test
+invité HTTP pour cette branche, qui modifie <code>crates/moli-api/tests/</code>.</li>
+<li>Après approbation du ticket (<code>done</code>), rebaser sur <code>main</code>, refaire le contrôle
+complet, puis fusionner localement par avance rapide. Ne pas pousser. Un
+conflit dans la logique d’un autre ticket revient au coordinateur. Les
+listes partagées gardent la version de main et reçoivent seulement les
+nouvelles entrées du pilote, à leur place alphabétique.</li>
+</ul>
+<h2 id="points-de-relecture-prioritaires">Points de relecture prioritaires</h2>
+<ol>
+<li>Netflix déjà au premier plan : cet état ne prouve pas le changement d'épisode.</li>
+<li>Free TV : l'identifiant interne de chaîne ne désigne pas son numéro de bouquet.</li>
+<li>Série et épisode : ne jamais inventer l'identifiant d'un épisode depuis celui d'une série.</li>
+<li>Appairage remplacé ou annulé : une ancienne réponse ne doit jamais activer la nouvelle session.</li>
+<li>Perte de liaison après émission : journaliser l'incertitude et ne pas rejouer l'ordre.</li>
+</ol>
+<h2 id="task-1-contrat-de-lancement-partagé">Task 1: Contrat de lancement partagé</h2>
+<p>La recherche et la résolution de catalogues sont suivies dans le ticket
+<code>0983449d-040b-4248-ba9e-aa600db39e70</code>, indépendamment des lecteurs.
+Ce lot fournit le contrat de cible et les tests des formats explicites ;
+il n'implémente aucune recherche de catalogue ni de guide TV.</p>
+<p>Fichiers : <code>crates/moli-media-target/{Cargo.toml,src/lib.rs,src/tests.rs}</code>,
+workspace et dépendances serde/URL uniquement si nécessaires au parseur.
+Cette petite crate de valeurs ne dépend ni d'Android TV ni d'un fournisseur
+réseau ; le ticket transverse pourra réutiliser ce contrat.</p>
+<p>Interface : <code>ContentRequest { service, kind, target }</code>, énumérations
+<code>Service</code> et <code>ContentKind</code>, <code>resolve(&amp;ContentRequest) -&gt; Result&lt;LaunchTarget, ContentError&gt;</code>. <code>LaunchTarget</code> porte le lien, les paquets attendus et la
+capacité visée ; le moteur n'effectue aucune requête réseau de résolution.</p>
+<ul>
+<li>[x] Écrire les contrats avec les URL attendues de la spécification :
+Netflix <code>12345678</code> → <code>/title/12345678?source=30</code> ; Crunchyroll série/épisode
+et langue ; Free TV ID <code>123</code> → <code>https://oq.ee/channel/123/play</code> ; Prime Video
+<code>B000TEST00</code> → lien <code>gti</code> ; UUID Disney+ ; lien Apple TV complet.</li>
+<li>[x] Ajouter <code>ContentKind::Replay</code> pour Free TV. Tester séparément chaîne,
+portail et programme : <code>https://oq.ee/replay/123</code> est un portail, jamais
+une preuve de lancement du replay 123 ; aucun chemin de lecture Android
+n'est fabriqué. Conserver le lien de programme explicitement fourni avec
+sa qualification, ou refuser si son type ne peut pas être établi.</li>
+<li>[x] Tester séparément les sept ouvertures d'application ; refuser la cible
+Molotov précise non qualifiée avec <code>UnsupportedTarget</code>, sans repli accueil.</li>
+<li>[x] Tester les hôtes ressemblants, userinfo, ports, caractères de contrôle,
+liens mal formés, JSON inconnu, limites 2048/4096, type de cible incompatible,
+paramètres de suivi et conservation de l'identifiant d'épisode.</li>
+<li>[x] Constater les échecs attendus, puis
+implémenter le parseur et rejouer les mêmes tests jusqu'au vert.</li>
+<li>[x] Documenter provenance et niveau de preuve de chaque format ; ne pas
+qualifier un lien Android TV par un simple HTTP 200 du site web.</li>
+</ul>
+<h2 id="task-2-appairage-polo-et-identité">Task 2: Appairage Polo et identité</h2>
+<p>Fichiers : <code>crates/moli-androidtv/src/pairing/{mod,identity,wire,tests}.rs</code>,
+<code>src/lib.rs</code>, manifestes et verrou des dépendances.</p>
+<p>Interfaces : <code>Identity::generate() -&gt; Result&lt;Identity&gt;</code>,
+<code>PairingSession::start(tls, host, identity) -&gt; Result&lt;PairingSession&gt;</code>,
+<code>finish(&amp;mut self, code: &amp;str) -&gt; Result&lt;()&gt;</code>. La session possède la socket,
+le certificat distant et son échéance absolue. Le parsing ne journalise
+jamais le code. Certificat RSA et clé sont générés hors de la boucle pilote.</p>
+<ul>
+<li>[x] Écrire les contrats de preuve SHA-256 avec clés publiques connues,
+rejet des codes invalides et des mauvais octets de vérification.</li>
+<li>[x] Préparer le faux serveur TLS : négociation complète, fragmentation,
+ordre de messages invalide, refus, mauvaise version, dépassement de taille,
+déconnexion et silence. Aucun PEM privé ajouté au dépôt.</li>
+<li>[x] Constater les échecs ; implémenter les
+échanges et la génération Rust, puis vérifier le vert ciblé.</li>
+<li>[x] Vérifier l'arrêt de chaque échange et l'expiration humaine à 120 s
+même si des réponses arrivent ; vérifier que les erreurs restent sans secrets.</li>
+</ul>
+<h2 id="task-3-transport-avec-échéance-et-résultat">Task 3: Transport avec échéance et résultat</h2>
+<p>Fichiers : <code>crates/moli-androidtv/src/{remote,cast,tracked}.rs</code>, tests associés.</p>
+<p>Interface additionnelle : <code>TrackedOrder&lt;T&gt;</code> avec charge, échéance absolue,
+prédicat d'abandon et canal de résultat ; <code>tracked_session</code> pour Remote et
+Cast. Garder les anciens <code>Order</code>, <code>Event</code> et <code>session</code> utilisables par Philips.</p>
+<ul>
+<li>[x] Tests sur écritures capturées : abandon/expiration avant le dernier
+octet d'attente = zéro émission ; résultat conservé après abandon post-envoi.</li>
+<li>[x] Tester saturation, ordre d'émission, panne et reconnexion sans rejeu,
+trame partiellement écrite et fermeture/libération de la tâche de lecture.</li>
+<li>[x] Tester Cast sans session média, erreur corrélée et réponse perdue ;
+succès sur émission seulement ne doit pas devenir « lecture confirmée ».</li>
+<li>[x] Après rouge, implémenter puis valider ces contrats et tous les
+tests <code>moli-philips</code> et protocoles préexistants dans un créneau distinct.</li>
+</ul>
+<h2 id="task-4-pilote-et-passerelle">Task 4: Pilote et passerelle</h2>
+<p>Fichiers : <code>crates/moli-androidtv-driver/{Cargo.toml,src/lib.rs,src/config.rs, src/model.rs,src/commands.rs,src/pairing.rs,src/tests.rs}</code>.</p>
+<p>Interfaces : <code>Config</code>, <code>AndroidTv::new(Config) -&gt; Result&lt;AndroidTv&gt;</code>,
+<code>AndroidTv::gateway() -&gt; PairingGateway</code>, implémentation de <code>Driver</code> pour
+<code>kind = "androidtv"</code>. Passerelle : état, démarrage, soumission et annulation
+par génération ; aucun secret renvoyé aux surfaces.</p>
+<ul>
+<li>[x] Tests de configuration hors réseau et identité <code>&lt;instance&gt;:tv</code> stable.</li>
+<li>[x] Tests du vrai hub : points et accès, file de quatre en vol compris,
+FIFO unique Remote/Cast, délais et appelants abandonnés, refus immédiat plein.</li>
+<li>[x] Tests d'état : perte de Remote = hors ligne et états inconnus ; Cast
+perdu = métadonnées inconnues ; ne pas publier « éteinte » par supposition.</li>
+<li>[x] Tests volume par observations successives et limite absolue, sourdine
+inconnue, réveil/veille distincts, réglage partiel et retour d'erreur explicite.</li>
+<li>[x] Tests de lancement : même appli déjà ouverte, refus explicite du lien,
+aucun repli accueil d'une cible précise, contenu envoyé non confirmé par Cast.</li>
+<li>[x] Tests appairage : ancienne génération, annulation puis nouveau code,
+coffre indisponible, panne de persistance, identité durable précédente conservée.</li>
+<li>[x] Après rouge, implémenter la boucle supervisée, la passerelle,
+l'entrée de coffre atomique et les traductions, puis obtenir le vert ciblé.</li>
+</ul>
+<h2 id="task-5-câblage-http-et-interface">Task 5: Câblage, HTTP et interface</h2>
+<p>Fichiers : <code>Cargo.toml</code>, <code>crates/moli-os/{Cargo.toml,src/main.rs}</code>,
+<code>crates/moli-api/{Cargo.toml,src/lib.rs,src/androidtv.rs,tests/http.rs}</code>,
+<code>web/src/maison/ui/AndroidTvPairing.svelte</code>, <code>MediaLauncher.svelte</code>,
+<code>web/src/maison/pages/{Systeme,Salon}.svelte</code>, <code>web/src/maison/lib/media.js</code>,
+<code>media.test.js</code>, <code>locales/{fr,en}/*.json</code>.</p>
+<ul>
+<li>[x] Enregistrer la construction hors réseau, les passerelles des seules
+instances actives et <code>KINDS</code> ; trier les listes partagées touchées.</li>
+<li>[x] Avant les handlers, tests HTTP pour GET/POST/PUT/DELETE selon la spec,
+PIN, invité, démo, instance inconnue/désactivée, JSON excessif ou inconnu,
+génération périmée, réseau expiré et réponses dépourvues de secret.</li>
+<li>[x] Après rouge, implémenter les routes et l'audit sans code/PEM ;
+ajouter la description dans <code>docs/components/api.md</code> et OpenAPI versionné.</li>
+<li>[x] Carte Système : état, démarrage explicite, six caractères, annulation,
+demande PIN avec mécanisme existant, erreurs et effacement de la saisie.</li>
+<li>[x] Carte Salon : sept services, type de contenu, lien/ID, favoris locaux
+avec version, maximum 50 entrées, texte 80 caractères ; commande via <code>act</code>
+et le point <code>play_media</code>, jamais un appel direct vers la télé.</li>
+<li>[x] Tests Node du stockage des favoris : version inconnue, données invalides,
+doublons, suppression, plafond ; les entrées restent propres à chaque télé.</li>
+<li>[x] Afficher uniquement les capacités de la télé sélectionnée ; aucune
+commande <code>play_media</code> envoyée à une Philips qui ne déclare pas ce point.
+Masquer Ambilight si absent. Conserver la télécommande Philips existante.</li>
+<li>[x] Vérifier lecture clavier, libellés fr/en, sortie d'erreur et absence de
+faux état « lecture démarrée ». Rejouer tests Node puis build web/i18n.</li>
+</ul>
+<h2 id="task-6-catalogue-garde-fou-et-remise">Task 6: Catalogue, garde-fou et remise</h2>
+<p>Fichiers : <code>integrations/androidtv/{integration.toml,README.md,onboarding.md, fixtures/*}</code>, <code>docs/components/pilotes.md</code>, documentation de contrat OpenAPI.</p>
+<ul>
+<li>[x] Compléter le paquet avec fixtures synthétiques, besoins <code>host</code>/coffre,
+ports, étapes humaines et restrictions par service, sans donnée de maison.</li>
+<li>[x] Expliquer comment récupérer un lien de titre/épisode/replay et un ID interne
+Free TV ; ne pas figer de catalogue de chaînes ou de correspondance personnelle.</li>
+<li>[x] Exécuter le contrôle complet natif une seule fois au tour de fusion,
+après approbation ; relever les résultats et les éventuelles exclusions.</li>
+<li>[x] Relever séparément <code>npm test</code>, <code>npm run build</code> et i18n pour l'interface,
+ainsi que le périmètre exact du contrôle de fuites (liste privée disponible ou non).</li>
+<li>[x] Vérifier qu'une instance désactivée ne démarre aucune tâche ; conserver
+la qualification et les mesures sur appareil réel pour après H1.</li>
+<li>[ ] Après H1, qualifier séparément Free TV direct, portail replay et
+programme replay sur la version Android installée ; conserver les liens
+acceptés et les refus, sans confondre les routes web et Android.</li>
+<li>[x] Présenter les fichiers, preuves, limites Molotov et liens non qualifiés
+au relecteur du ticket. Fusion locale après approbation selon la file ; aucun push.</li>
+</ul>
+<h2 id="état-de-réalisation-21-octobre">État de réalisation (21 octobre)</h2>
+<p>Implémentation des six étapes prête pour revue dans ce worktree : résolveur
+partagé, identité RSA/Polo, transports suivis, pilote et coffre, routes HTTP,
+interface traduite, câblage binaire et paquet de catalogue.</p>
+<p>Validation ciblée avant le rebase final, Rust 1.99.1 avec deux jobs : fmt et Clippy workspace stricts
+verts ; 218 tests ciblés réussis, aucun échec : bibliothèque Android TV 41,
+pilote 31, API 66 (dont 20 HTTP), cibles partagées 13, binaire 13, Philips 5,
+runtime 49 (unitaires, hub et doctest). Les tests couvrent aussi la persistance
+acceptée avant redémarrage et l’ouverture native des sept applications.
+Le client HTTP de test accepte un reset TCP après réception d’une réponse
+complète avec Content-Length ; une réponse tronquée ne passe pas.</p>
+<p>Web après rebase : 35 tests, build et traductions verts ; saisie/effacement du code,
+annulation pendant vérification et favoris vérifiés dans le navigateur sur
+réponses simulées. Aucun test sur téléviseur réel. Molotov précis et liens
+non qualifiés restent explicitement limités. Recherche transverse suivie
+séparément au ticket 0983449d.</p>
+<p>Catalogue : 32 paquets, dont le pilote Android TV, contrôle réussi avec six
+avertissements préexistants sur les fixtures des profils. Contrôle de fuites
+propre sur les motifs génériques ; aucune liste noire privée disponible.</p>
+<p>Revue corrective : les demandes en attente sont liées à leur génération
+Remote/Cast dès l’admission et avant le premier poll du job. Les régressions
+sur vrai hub refusent une Pause reçue avant/pendant une perte Cast et
+autorisent le témoin sain après reconnexion. STOP accepte un statut vide
+strictement corrélé à cette opération, conserve la connexion et ne se rejoue
+pas ; faux identifiant/source/namespace, statuts incomplets et erreurs
+restent distincts. Aucun changement du chemin Philips.</p>
+<p>Après approbation et rebase sur <code>main</code> incluant Chaleur, contrôle complet
+natif exécuté une seule fois sur les sources finales : fmt, Clippy workspace
+strict, 1 143 tests Rust réussis, aucun échec ni test ignoré. Seuls les quatre
+tests <code>moli-profile</code> de bind Linux sont filtrés ; D13 et le test invité HTTP
+sont inclus. Catalogue : 38 paquets conformes, six avertissements préexistants.
+Fuites : motifs génériques propres, aucune liste privée disponible. Le client
+HTTP corrigé et le fsync coffre de <code>main</code> sont conservés ; les fabriques de
+pilotes découpées reçoivent Android TV à sa place alphabétique.</p>
+<p>Les procédures historiques de collecteurs, octrois et manifestes ont été
+remplacées par les décisions natives du propriétaire. Aucune qualification
+sur téléviseur réel ni publication distante.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-19-androidtv.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

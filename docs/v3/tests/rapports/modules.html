@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Rapport : modules · Documentation V3</title><link rel="stylesheet" href="../../assets/lecture.css"><script defer src="../../assets/lecture.js"></script></head>
+<body data-home="../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="modules.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../README.html">Accueil</a><a href="../../synthese.html">État et cible</a><a href="../../architecture/README.html">Architecture</a><a href="../../domaines/README.html">Domaines</a><a href="../../decisions/README.html">Décisions</a><a href="../README.html">Tests et preuves</a><a href="../../reference/README.html">Référence</a><a href="../../exploitation/README.html">Exploitation</a><a href="../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#01--le-master-démarre-en-premier">01 · Le master démarre en premier</a><a class="h3" href="#1--master-minimal--processus-séparé">1 · Master minimal · processus séparé</a><a class="h3" href="#2--groupe-confort">2 · Groupe confort</a><a class="h3" href="#3--groupe-médias">3 · Groupe médias</a><a class="h3" href="#transport-mqtt-entre-groupes">Transport MQTT entre groupes</a><a class="h3" href="#binaire-master-sur-disque">Binaire master sur disque</a><a class="h3" href="#rss-master-observée">RSS master observée</a><a class="h3" href="#code-métier-dans-le-master">Code métier dans le master</a><a class="h2" href="#02--les-modules-sont-sélectionnés-au-démarrage">02 · Les modules sont sélectionnés au démarrage</a><a class="h2" href="#03--mesurer-les-processus-et-le-coût-logique-des-modules">03 · Mesurer les processus et le coût logique des modules</a><a class="h3" href="#inventaire-logique-dans-le-cas-fusionné">Inventaire logique dans le cas fusionné</a><a class="h3" href="#optimisations-présentes-et-limites">Optimisations présentes et limites</a><a class="h2" href="#04--description-retained-états-différentiels-et-générations">04 · Description retained, états différentiels et générations</a><a class="h2" href="#05--le-premier-chemin-audio-natif-fonctionne">05 · Le premier chemin audio natif fonctionne</a><a class="h3" href="#essai-autonome-null--wav">Essai autonome Null / WAV</a><a class="h3" href="#essai-par-mqtt">Essai par MQTT</a><a class="h3" href="#file-pcm-bornée-du-moteur">File PCM bornée du moteur</a><a class="h2" href="#06--ce-que-les-essais-prouvent">06 · Ce que les essais prouvent</a><a class="h3" href="#deux-régressions-reproduites-puis-corrigées">Deux régressions reproduites puis corrigées</a><a class="h3" href="#étapes-encore-nécessaires">Étapes encore nécessaires</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="rapport--modules">Rapport : modules</h1>
+<blockquote>
+<p>Résultat daté repris ; lire son environnement, ses limites et son protocole. Aucun banc rejoué pour cette reprise.</p>
+</blockquote>
+<p><a id="master"></a></p>
+<h2 id="01--le-master-démarre-en-premier">01 · Le master démarre en premier</h2>
+<p>Prototype vérifié</p>
+<p>Son port HTTP loopback est ouvert avant la planification et les enfants. Le master appelle un exécutable adjacent connu pour obtenir les IDs des groupes, puis lance le broker et les hôtes. Il surveille disponibilité de processus, heartbeat, RSS et CPU. Il reste séparé même lorsque tous les modules sont fusionnés.</p>
+<h3 id="1--master-minimal--processus-séparé">1 · Master minimal · processus séparé</h3>
+<p>HTTP GET /health et /status → plan → lancement → surveillance → arrêt des enfants.</p>
+<h3 id="2--groupe-confort">2 · Groupe confort</h3>
+<p>TaHoma + Ariston + météo/soleil. Tas et connexion MQTT du processus partagés.</p>
+<h3 id="3--groupe-médias">3 · Groupe médias</h3>
+<p>Apple TV + moteur musical local. Peut être séparé davantage au démarrage.</p>
+<h3 id="transport-mqtt-entre-groupes">Transport MQTT entre groupes</h3>
+<p>Broker dans un autre enfant ; en mode fusionné, broker et modules partagent le même enfant. Le master ne traite pas leurs états.</p>
+<p><strong>Surface bornée :</strong> trois routes GET, aucun corps de requête, 16 connexions, en-têtes de 8 Kio et délai de 2 s. Ni API d’écriture, ni téléchargement de plugins, ni interface de commande. La configuration et le binaire adjacent restent des fichiers locaux de confiance.</p>
+<h3 id="binaire-master-sur-disque">Binaire master sur disque</h3>
+<p><strong>1,10 Mio</strong></p>
+<p>Taille du fichier release ; ce n’est pas sa RAM.</p>
+<h3 id="rss-master-observée">RSS master observée</h3>
+<p><strong>2,48–2,72 Mio</strong></p>
+<p>Échantillons du master seul pendant les essais ; aucune borne OS imposée.</p>
+<h3 id="code-métier-dans-le-master">Code métier dans le master</h3>
+<p><strong>Absent</strong></p>
+<p>Code séparé et recherche de symboles : Ariston, Overkiz, MQTT et codecs audio absents de cet exécutable.</p>
+<p>Une configuration incorrecte ou un enfant mort laisse le HTTP du master disponible. SIGINT/SIGTERM annulent le démarrage, arrêtent et récoltent ses enfants. Ce lot ne remplace pas encore le démarrage de production de Moli ; un superviseur système doit aussi couvrir le master lui-même.</p>
+<p><a id="modules"></a></p>
+<h2 id="02--les-modules-sont-sélectionnés-au-démarrage">02 · Les modules sont sélectionnés au démarrage</h2>
+<p>Un même module conserve ses identifiants d’appareils, points et topics lorsqu’il change de groupe. Le plan refuse les doubles propriétaires d’une même source, les affectations ambiguës et les modules actifs sans groupe. Un module désactivé ne construit pas son adaptateur.</p>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Répartition</th>
+<th>Processus avec master · quatre modules</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fusionné</td>
+<td>Master + un enfant avec modules et broker</td>
+<td>2</td>
+</tr>
+<tr>
+<td>Par groupes</td>
+<td>Master + broker + confort + médias</td>
+<td>4</td>
+</tr>
+<tr>
+<td>Isolé</td>
+<td>Master + broker + quatre hôtes</td>
+<td>6</td>
+</tr>
+<tr>
+<td>Tous désactivés</td>
+<td>Master seul ; aucun broker</td>
+<td>1</td>
+</tr>
+</tbody>
+</table>
+<p>Un groupe est ici un <strong>processus</strong>, avec son tas et son allocateur. Ce POC ne crée pas de conteneur OCI, de sandbox ou de mémoire partagée entre processus. La mémoire commune dans un groupe est un tas ordinaire ; un IPC ou mmap pourra être ajouté après mesure du besoin.</p>
+<table>
+<thead>
+<tr>
+<th>Adaptateur</th>
+<th>Ce qui est exécuté et exposé</th>
+<th>Ce qui reste à raccorder</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TaHoma</td>
+<td>Modèle natif Overkiz ; états multicanaux ; ouvrir/fermer/stop/my selon capacités</td>
+<td>Transport box ; pas de position RTS inventée</td>
+</tr>
+<tr>
+<td>Ariston</td>
+<td>Modèle natif ; 13 points ; mode manuel/programme converti en enum compacte</td>
+<td>Authentification et transport cloud</td>
+</tr>
+<tr>
+<td>Météo / soleil</td>
+<td>14 conditions fictives + 24 points solaires : aubes, lever/coucher, crépuscules, angles, prochains événements</td>
+<td>Fournisseur météo et horloge réelle ; précision solaire à confronter à un éphéméride</td>
+</tr>
+<tr>
+<td>Apple TV</td>
+<td>11 valeurs observables et deux points de commande ; source/application distinctes ; titre, artiste, album, durée et position</td>
+<td>Transport Apple TV et raccord HA vivant</td>
+</tr>
+<tr>
+<td>Musique</td>
+<td>Décodage Rust de WAV locaux synthétiques vers NullSink ; sélection/état/position via MQTT</td>
+<td>Fournisseurs musicaux, lecteurs physiques, DSP et synchronisation</td>
+</tr>
+</tbody>
+</table>
+<p>Température et humidité sont toujours deux valeurs indépendantes. Un titre principal de carte ne supprime aucun canal secondaire. L’Apple TV préserve les champs absents d’un instantané partiel ; un null explicite signifie inconnu. Les noms d’applications et choix sont dans les catalogues froids. <a href="../../preuves/documents/proposition/analyse/v6/sources-solaire.md.html">Méthode et limites du soleil</a>.</p>
+<p><a id="mesures"></a></p>
+<h2 id="03--mesurer-les-processus-et-le-coût-logique-des-modules">03 · Mesurer les processus et le coût logique des modules</h2>
+<p>Le petit scénario comporte 66 valeurs observées et trois commandes simulées. Le cas musique ajoute huit valeurs observées et une commande. Les modes sont comparés à description et valeurs initiales identiques ; ce scénario est distinct de la charge de vingt maisons.</p>
+<table>
+<thead>
+<tr>
+<th>Scénario</th>
+<th>Modules</th>
+<th>Processus du banc</th>
+<th>Somme des pics RSS échantillonnés</th>
+<th>CPU cumulé · un cœur</th>
+<th>Résultat</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>merged</td>
+<td>4</td>
+<td>1</td>
+<td>7,34 Mio</td>
+<td>0,58 %</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>grouped</td>
+<td>4</td>
+<td>3</td>
+<td>13,77 Mio</td>
+<td>1,38 %</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>isolated</td>
+<td>4</td>
+<td>5</td>
+<td>22,75 Mio</td>
+<td>1,94 %</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>Désactivés</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+<td>PASS</td>
+</tr>
+<tr>
+<td>with-music</td>
+<td>5</td>
+<td>3</td>
+<td>14,17 Mio</td>
+<td>1,58 %</td>
+<td>PASS</td>
+</tr>
+</tbody>
+</table>
+<p>Le banc de topologie comprend un parent broker/observateur, pas le master. Les nombres de processus diffèrent donc du tableau de démarrage. Les pics ne sont pas nécessairement simultanés ; leur somme n’est ni une mesure de pages physiques uniques ni une limite mémoire. Les mesures CPU reposent sur des compteurs ps par centième de seconde et une fenêtre de quelques secondes : 0,00 % peut signifier une activité sous leur résolution. Le coût des processus ps utilisés pour mesurer n’est pas compris ; il faudra mesurer la supervision elle-même sur la cible de déploiement.</p>
+<h3 id="inventaire-logique-dans-le-cas-fusionné">Inventaire logique dans le cas fusionné</h3>
+<table>
+<thead>
+<tr>
+<th>Module</th>
+<th>Appareils</th>
+<th>Points déclarés</th>
+<th>Valeurs courantes</th>
+<th>Tables enum · capacité en octets</th>
+<th>Conteneurs Value · octets</th>
+<th>Traitement moyen</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>tahoma</td>
+<td>6</td>
+<td>8</td>
+<td>4</td>
+<td>427</td>
+<td>96</td>
+<td>28631 ns</td>
+</tr>
+<tr>
+<td>ariston</td>
+<td>1</td>
+<td>13</td>
+<td>13</td>
+<td>163</td>
+<td>312</td>
+<td>23250 ns</td>
+</tr>
+<tr>
+<td>weather</td>
+<td>2</td>
+<td>38</td>
+<td>38</td>
+<td>729</td>
+<td>912</td>
+<td>48440 ns</td>
+</tr>
+<tr>
+<td>apple-tv</td>
+<td>1</td>
+<td>13</td>
+<td>11</td>
+<td>639</td>
+<td>264</td>
+<td>18595 ns</td>
+</tr>
+</tbody>
+</table>
+<p>Les temps moyens incluent observation, validation, comparaison et sérialisation des deltas du module. Ils excluent le transport et ne sont pas des délais de réponse d’un appareil. Les conteneurs Value excluent les clés, index, métadonnées et annexes de texte. Les capacités de tables excluent les en-têtes d’allocateur et Arc. Aucune RSS par module n’est inventée dans un tas partagé.</p>
+<h3 id="optimisations-présentes-et-limites">Optimisations présentes et limites</h3>
+<p>Les tables enum sont compactes à la frontière ; l’état conserve un code numérique. Les descriptions sont transférées depuis l’adaptateur une fois. Les états sont comparés et publiés seulement lorsqu’ils changent, avec une sérialisation qui emprunte leur contenu. Un groupe partage sa connexion MQTT et son runtime ; les séparer augmente les ressources répétées, mais réduit le périmètre d’une panne.</p>
+<p>Les textes courants, les dernières valeurs et les schémas de cet outil sont encore en mémoire. Il ne démontre pas encore la politique disque du serveur 1414, un layout inline de production, ni l’élimination des allocations JSON de l’ancien pont HA. Les 114 Mio et les buffers de l’analyse précédente restent attachés à leur campagne : aucun gain de ces nouvelles petites fixtures ne leur est soustrait.</p>
+<p><a id="contrat"></a></p>
+<h2 id="04--description-retained-états-différentiels-et-générations">04 · Description retained, états différentiels et générations</h2>
+<pre><code class="language-text">moli-probe/module/&lt;id&gt;/config
+moli-probe/module/&lt;id&gt;/state/&lt;PointId&gt;
+moli-probe/module/&lt;id&gt;/availability
+moli-probe/module/&lt;id&gt;/simulate
+moli-probe/module/&lt;id&gt;/command-result
+</code></pre>
+<p>Le catalogue indique code, valeur native, libellé et version. L’état transporte valeur, qualité, séquence, génération d’instance et révision de description. Un client attend la bonne description avant d’interpréter un code. Une nouvelle génération invalide les valeurs et la disponibilité de l’ancienne ; les observations arrivées avant la description attendent dans un tampon borné.</p>
+<p>Les commandes d’essai sont non retained, à génération exacte, identité bornée, expiration maximale de cinq secondes et déduplication bornée. L’enveloppe est limitée à 1 024 octets, le corps natif à 256. Une surcharge avant admission est comptée et ne bloque pas la boucle réseau. Cela ne constitue pas encore le raccord à la garde du moteur de production.</p>
+<p>Les textes libres sont acceptés jusqu’à 4 096 octets UTF-8 ; un dépassement est refusé, sans troncature. Cette borne est un contrat d’essai, pas la décision finale entre texte inline et annexe. Les grands catalogues musicaux devront être paginés et rester hors des états retained courants.</p>
+<p>Le master publie ici ses mesures par HTTP. Sa télémétrie complète n’est pas encore republiée sur MQTT. Une mort brutale est visible dans le master, mais les appareils nécessitent encore un bail de fraîcheur MQTT ; un heartbeat de processus ne prouve pas la fraîcheur de leurs données.</p>
+<p><a id="musique"></a></p>
+<h2 id="05--le-premier-chemin-audio-natif-fonctionne">05 · Le premier chemin audio natif fonctionne</h2>
+<p>Le moteur local fourni par l’agent Music est une bibliothèque Rust autonome. Son chemin vérifié est : catalogue de deux pistes synthétiques → file révisionnée → décodeur Rust → sortie Null ou WAV. Il se construit et se restaure à l’arrêt. Play/pause/resume/seek/stop et la fin de fichier sont testés.</p>
+<h3 id="essai-autonome-null--wav">Essai autonome Null / WAV</h3>
+<p><strong>9600 frames</strong></p>
+<p>48 kHz, stéréo ; contenu PCM et empreinte identiques entre les sorties ; WAV de 38 444 octets.</p>
+<h3 id="essai-par-mqtt">Essai par MQTT</h3>
+<p><strong>5824 frames</strong></p>
+<p>11648 échantillons effectivement décodés vers NullSink après play ; aucune sortie physique.</p>
+<h3 id="file-pcm-bornée-du-moteur">File PCM bornée du moteur</h3>
+<p><strong>16 Kio</strong></p>
+<p>4 slots au maximum ; consommateur lent sans avancement de lecture ni croissance sans borne.</p>
+<p>Le PCM circule par blocs, jamais en JSON ni en MQTT. Le banc modulaire rend un bloc par tick d’essai ; il vérifie le raccord de contrôle et le décodage, pas la cadence audio temps réel. Le fichier WAV canonique PCM16 stéréo 48 kHz est le seul format qualifié dans ce T0 ; le FLAC reste refusé.</p>
+<p><strong>La cible reste un moteur complet comparable fonctionnellement à Music Assistant.</strong> Bibliothèque durable, fournisseurs, flux autorisés, DSP, gapless, vrais Cast/AirPlay/Alexa et horloges multiroom restent à développer et à qualifier séparément. Le travail fournisseur/lecteurs de l’agent Music dans tests/experiments/music-poc est distinct ; il n’est pas présenté ici comme une sortie matérielle validée. <a href="../../../../tests/experiments/music-engine-poc/README.md">API et bornes du moteur</a>.</p>
+<p><a id="validation"></a></p>
+<h2 id="06--ce-que-les-essais-prouvent">06 · Ce que les essais prouvent</h2>
+<p><strong>46 tests d’hôtes/master, 81 tests des bibliothèques métier et 21 tests du moteur musical</strong>, chacun dans son périmètre. Les suites réutilisent des contrats broker et enum : leurs nombres ne représentent pas autant de fonctions nouvelles. Fmt et Clippy stricts sont contrôlés par le banc.</p>
+<table>
+<thead>
+<tr>
+<th>Essai du master</th>
+<th>Résultat</th>
+<th>Enfants récoltés</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>merged</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>grouped</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>isolated-fault</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>disabled</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>with-music</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>invalid-config</td>
+<td>PASS</td>
+<td>—</td>
+</tr>
+<tr>
+<td>closed-stdout-planner</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>heartbeat-without-ready</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+<tr>
+<td>closed-stdout-planner-cancel</td>
+<td>PASS</td>
+<td>Oui</td>
+</tr>
+</tbody>
+</table>
+<p>Les cinq scénarios de topologie réussissent. Les trois modes actifs de base ont une empreinte sémantique initiale identique. L’essai isolé arrête uniquement son enfant Apple TV et conserve les autres groupes ainsi que la santé du master.</p>
+<h3 id="deux-régressions-reproduites-puis-corrigées">Deux régressions reproduites puis corrigées</h3>
+<ul>
+<li>
+<p>Un groupe de 32 modules météo bloquait l’initialisation MQTT : le test expirait après six secondes. Les notifications inutiles sont filtrées et la file d’admission ne bloque plus la boucle réseau ; le même test passe avec 1 216 valeurs.</p>
+</li>
+<li>
+<p>Le changement de génération conservait des valeurs et une disponibilité de l’ancienne instance. Le test échouait sur la présence d’une ancienne valeur ; ces observations sont maintenant purgées avant le rejeu correspondant à la nouvelle description.</p>
+</li>
+</ul>
+<h3 id="étapes-encore-nécessaires">Étapes encore nécessaires</h3>
+<p>Raccorder les transports réels derrière les codecs déjà réutilisés ; brancher les commandes sur le Hub et sa garde ; exposer la télémétrie complète en MQTT ; définir les baux de fraîcheur et le redémarrage contrôlé ; qualifier le démarrage système, les plafonds OS, la mémoire partagée éventuelle et Linux/musl. Ensuite rejouer une charge comparable sur les vraies descriptions, puis qualifier le moteur musical par sortie et fournisseur. Le serveur 1414 est indépendant de ces essais.</p>
+<p><a href="../../../../tests/experiments/module-host-poc/README.md">Reproduire et configurer</a> · <a href="../../preuves/documents/proposition/analyse/v6/modules-resultats.json">Résultats</a> · <a href="../../preuves/documents/proposition/analyse/v6/modules-preuves.json">Empreintes des sources et résultats</a></p>
+<footer>Édition V3 · Sources et preuves datées · <a href="modules.md">Source Markdown</a> · <a href="../../README.html">Accueil</a></footer></main></div></body></html>

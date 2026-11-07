@@ -1,0 +1,1078 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : agent/windows/moli-agent.ps1</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="moli-agent.ps1">Code brut</a></p><h1>agent/windows/moli-agent.ps1</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>349272cb938381bdf402ec9ef20e75a4a2fa5402fd0f75c5c48fae82666073a9</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> #requires -Version 7.2</span>
+<span id="L2" class="line"><a href="#L2">2</a> &lt;#</span>
+<span id="L3" class="line"><a href="#L3">3</a> .SYNOPSIS</span>
+<span id="L4" class="line"><a href="#L4">4</a>     Moli OS agent for Windows: reports this PC&#x27;s state to Moli and runs Moli&#x27;s orders.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> .DESCRIPTION</span>
+<span id="L7" class="line"><a href="#L7">7</a>     Every few seconds (the interval Moli asks for, 5 s by default) the agent:</span>
+<span id="L8" class="line"><a href="#L8">8</a>       1. measures the machine without administrator rights (processor, memory, graphics card,</span>
+<span id="L9" class="line"><a href="#L9">9</a>          disks, network, busiest processes, processor temperature when LibreHardwareMonitor runs);</span>
+<span id="L10" class="line"><a href="#L10">10</a>       2. POSTs the report to {moli}/api/machines/{id}/report with the agent token;</span>
+<span id="L11" class="line"><a href="#L11">11</a>       3. runs the orders Moli answers with: shutdown, restart, cancel_shutdown, sleep, remote.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a>     « remote » (and, by default, the start of the Windows session): the Claude and Codex desktop</span>
+<span id="L14" class="line"><a href="#L14">14</a>     apps are opened if they are not running, so the phone reaches them (Claude&#x27;s sessions connect</span>
+<span id="L15" class="line"><a href="#L15">15</a>     to Remote Control, Codex&#x27;s app runs its exec-server towards Codex Cloud). The need: wake</span>
+<span id="L16" class="line"><a href="#L16">16</a>     the PC from the phone and find one&#x27;s agents there, nothing more.</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a>     Files, next to the configuration (%LOCALAPPDATA%\MoliAgent by default, never synchronised):</span>
+<span id="L19" class="line"><a href="#L19">19</a>       config.json   {&quot;moli&quot;: &quot;http://192.168.1.x:8790&quot;, &quot;id&quot;: &quot;pc-bureau&quot;, &quot;remote_at_start&quot;: true}</span>
+<span id="L20" class="line"><a href="#L20">20</a>       token.dpapi   agent token, DPAPI-encrypted for the current Windows account (install.ps1 writes it)</span>
+<span id="L21" class="line"><a href="#L21">21</a>       state.json    order ids already handled: no order ever runs twice, even across a reboot</span>
+<span id="L22" class="line"><a href="#L22">22</a>       agent.log     log (1 MB, one rotation); never contains the token</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> .PARAMETER ConfigPath</span>
+<span id="L25" class="line"><a href="#L25">25</a>     Configuration file; its folder also holds the token, the state and the log.</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> .PARAMETER Once</span>
+<span id="L28" class="line"><a href="#L28">28</a>     A single cycle (measure, report, orders), then exit.</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> .PARAMETER DryRun</span>
+<span id="L31" class="line"><a href="#L31">31</a>     Never contacts Moli. With -Once, prints the report as JSON on stdout; power orders are only</span>
+<span id="L32" class="line"><a href="#L32">32</a>     logged, never executed. Writes nothing unless -ConfigPath is given.</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> .PARAMETER Order</span>
+<span id="L35" class="line"><a href="#L35">35</a>     Orders (JSON object or array) handled as if Moli had sent them. For tests, with -DryRun.</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> .EXAMPLE</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pwsh -NoProfile -File moli-agent.ps1 -Once -DryRun</span>
+<span id="L39" class="line"><a href="#L39">39</a> #&gt;</span>
+<span id="L40" class="line"><a href="#L40">40</a> [CmdletBinding()]</span>
+<span id="L41" class="line"><a href="#L41">41</a> param(</span>
+<span id="L42" class="line"><a href="#L42">42</a>     [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA &#x27;MoliAgent\config.json&#x27;),</span>
+<span id="L43" class="line"><a href="#L43">43</a>     [switch]$Once,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     [switch]$DryRun,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     [string[]]$Order</span>
+<span id="L46" class="line"><a href="#L46">46</a> )</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> Set-StrictMode -Version 3.0</span>
+<span id="L49" class="line"><a href="#L49">49</a> $ErrorActionPreference = &#x27;Stop&#x27;</span>
+<span id="L50" class="line"><a href="#L50">50</a> $ProgressPreference = &#x27;SilentlyContinue&#x27;</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> if ($Order -and -not $DryRun) { throw &#x27;-Order ne sert qu&#x27;&#x27;aux essais : ajouter -DryRun.&#x27; }</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L55" class="line"><a href="#L55">55</a> # Constants</span>
+<span id="L56" class="line"><a href="#L56">56</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L57" class="line"><a href="#L57">57</a> $ReportVersion  = 1</span>
+<span id="L58" class="line"><a href="#L58">58</a> $ProcessEvery   = 10        # seconds between two measurements of the processes</span>
+<span id="L59" class="line"><a href="#L59">59</a> $AppsEvery      = 30        # seconds between two looks at the Claude and Codex apps</span>
+<span id="L60" class="line"><a href="#L60">60</a> $RemoteDelay    = 20        # after the session starts, before opening the apps (Windows settles)</span>
+<span id="L61" class="line"><a href="#L61">61</a> $DefaultEvery   = 5</span>
+<span id="L62" class="line"><a href="#L62">62</a> $MaxBackoff     = 60</span>
+<span id="L63" class="line"><a href="#L63">63</a> $AuthRetry      = 60</span>
+<span id="L64" class="line"><a href="#L64">64</a> $KeptOrderIds   = 500</span>
+<span id="L65" class="line"><a href="#L65">65</a> $StatsEvery     = if ($DryRun) { 60 } else { 3600 }</span>
+<span id="L66" class="line"><a href="#L66">66</a> $LhmUrl         = &#x27;http://127.0.0.1:8085/data.json&#x27;</span>
+<span id="L67" class="line"><a href="#L67">67</a> $VirtualNic     = &#x27;Virtual|Hyper-V|vEthernet|VPN|TAP-|WireGuard|Wintun|Loopback|Bluetooth|WAN Miniport|Npcap|VMware|VirtualBox&#x27;</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> $ConfigPath = [IO.Path]::GetFullPath($ConfigPath)</span>
+<span id="L70" class="line"><a href="#L70">70</a> $DataDir    = Split-Path -Parent $ConfigPath</span>
+<span id="L71" class="line"><a href="#L71">71</a> $Persist    = (-not $DryRun) -or $PSBoundParameters.ContainsKey(&#x27;ConfigPath&#x27;)</span>
+<span id="L72" class="line"><a href="#L72">72</a> $Echo       = $DryRun -or $Once</span>
+<span id="L73" class="line"><a href="#L73">73</a> $LogPath    = Join-Path $DataDir &#x27;agent.log&#x27;</span>
+<span id="L74" class="line"><a href="#L74">74</a> $StatePath  = Join-Path $DataDir &#x27;state.json&#x27;</span>
+<span id="L75" class="line"><a href="#L75">75</a> $TokenPath  = Join-Path $DataDir &#x27;token.dpapi&#x27;</span>
+<span id="L76" class="line"><a href="#L76">76</a> $Utf8       = [Text.UTF8Encoding]::new($false)</span>
+<span id="L77" class="line"><a href="#L77">77</a> $Clock      = [Diagnostics.Stopwatch]::StartNew()</span>
+<span id="L78" class="line"><a href="#L78">78</a> $Self       = [Diagnostics.Process]::GetCurrentProcess()</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> # Native helpers, compiled once at start (~0.3 s):</span>
+<span id="L81" class="line"><a href="#L81">81</a> #  - KillJob: a Windows job object; closing or terminating it kills every process it holds, so a</span>
+<span id="L82" class="line"><a href="#L82">82</a> #    run (and whatever it spawned) never outlives a cancellation or the agent itself;</span>
+<span id="L83" class="line"><a href="#L83">83</a> #  - ProcessSampler: every process&#x27;s processor time and memory in one system call, protected</span>
+<span id="L84" class="line"><a href="#L84">84</a> #    processes included (Defender, System), for ~1 ms instead of ~60 ms through Process objects.</span>
+<span id="L85" class="line"><a href="#L85">85</a> $NativeSource = @&#x27;</span>
+<span id="L86" class="line"><a href="#L86">86</a> using System;</span>
+<span id="L87" class="line"><a href="#L87">87</a> using System.Collections.Generic;</span>
+<span id="L88" class="line"><a href="#L88">88</a> using System.ComponentModel;</span>
+<span id="L89" class="line"><a href="#L89">89</a> using System.Diagnostics;</span>
+<span id="L90" class="line"><a href="#L90">90</a> using System.Linq;</span>
+<span id="L91" class="line"><a href="#L91">91</a> using System.Runtime.InteropServices;</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> namespace MoliAgent</span>
+<span id="L94" class="line"><a href="#L94">94</a> {</span>
+<span id="L95" class="line"><a href="#L95">95</a>     public sealed class ProcessRow</span>
+<span id="L96" class="line"><a href="#L96">96</a>     {</span>
+<span id="L97" class="line"><a href="#L97">97</a>         public string Name;</span>
+<span id="L98" class="line"><a href="#L98">98</a>         public double Cpu;</span>
+<span id="L99" class="line"><a href="#L99">99</a>         public long Memory;</span>
+<span id="L100" class="line"><a href="#L100">100</a>         public int Count;</span>
+<span id="L101" class="line"><a href="#L101">101</a>         internal long Ticks;</span>
+<span id="L102" class="line"><a href="#L102">102</a>     }</span>
+<span id="L103" class="line"><a href="#L103">103</a> </span>
+<span id="L104" class="line"><a href="#L104">104</a>     public sealed class ProcessSampler</span>
+<span id="L105" class="line"><a href="#L105">105</a>     {</span>
+<span id="L106" class="line"><a href="#L106">106</a>         [DllImport(&quot;ntdll.dll&quot;)]</span>
+<span id="L107" class="line"><a href="#L107">107</a>         private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int returnLength);</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a>         private const int SystemProcessInformation = 5;</span>
+<span id="L110" class="line"><a href="#L110">110</a>         private const int InfoLengthMismatch = unchecked((int)0xC0000004);</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a>         // SYSTEM_PROCESS_INFORMATION offsets, 64-bit.</span>
+<span id="L113" class="line"><a href="#L113">113</a>         private const int CreateTimeOffset = 32, UserTimeOffset = 40, KernelTimeOffset = 48;</span>
+<span id="L114" class="line"><a href="#L114">114</a>         private const int NameLengthOffset = 56, NameBufferOffset = 64, ProcessIdOffset = 80, WorkingSetOffset = 144;</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a>         private Dictionary&lt;(long, long), long&gt; previous;</span>
+<span id="L117" class="line"><a href="#L117">117</a>         private long previousAt;</span>
+<span id="L118" class="line"><a href="#L118">118</a>         private int bufferSize = 2 &lt;&lt; 20;</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a>         // Processor use since the previous call, summed per program name, in % of all logical</span>
+<span id="L121" class="line"><a href="#L121">121</a>         // cores. Returns null on the first call (no interval yet).</span>
+<span id="L122" class="line"><a href="#L122">122</a>         public ProcessRow[] Sample(int top)</span>
+<span id="L123" class="line"><a href="#L123">123</a>         {</span>
+<span id="L124" class="line"><a href="#L124">124</a>             if (IntPtr.Size != 8) throw new PlatformNotSupportedException(&quot;64-bit only&quot;);</span>
+<span id="L125" class="line"><a href="#L125">125</a>             IntPtr buffer = IntPtr.Zero;</span>
+<span id="L126" class="line"><a href="#L126">126</a>             try</span>
+<span id="L127" class="line"><a href="#L127">127</a>             {</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 while (true)</span>
+<span id="L129" class="line"><a href="#L129">129</a>                 {</span>
+<span id="L130" class="line"><a href="#L130">130</a>                     buffer = Marshal.AllocHGlobal(bufferSize);</span>
+<span id="L131" class="line"><a href="#L131">131</a>                     int needed;</span>
+<span id="L132" class="line"><a href="#L132">132</a>                     int status = NtQuerySystemInformation(SystemProcessInformation, buffer, bufferSize, out needed);</span>
+<span id="L133" class="line"><a href="#L133">133</a>                     if (status == InfoLengthMismatch)</span>
+<span id="L134" class="line"><a href="#L134">134</a>                     {</span>
+<span id="L135" class="line"><a href="#L135">135</a>                         Marshal.FreeHGlobal(buffer);</span>
+<span id="L136" class="line"><a href="#L136">136</a>                         buffer = IntPtr.Zero;</span>
+<span id="L137" class="line"><a href="#L137">137</a>                         bufferSize = Math.Max(bufferSize * 2, needed + (1 &lt;&lt; 16));</span>
+<span id="L138" class="line"><a href="#L138">138</a>                         continue;</span>
+<span id="L139" class="line"><a href="#L139">139</a>                     }</span>
+<span id="L140" class="line"><a href="#L140">140</a>                     if (status &lt; 0) throw new InvalidOperationException(&quot;NtQuerySystemInformation 0x&quot; + status.ToString(&quot;X8&quot;));</span>
+<span id="L141" class="line"><a href="#L141">141</a>                     break;</span>
+<span id="L142" class="line"><a href="#L142">142</a>                 }</span>
+<span id="L143" class="line"><a href="#L143">143</a>                 long now = Stopwatch.GetTimestamp();</span>
+<span id="L144" class="line"><a href="#L144">144</a>                 var current = new Dictionary&lt;(long, long), long&gt;(previous == null ? 1024 : previous.Count + 64);</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 var byName = new Dictionary&lt;string, ProcessRow&gt;(StringComparer.OrdinalIgnoreCase);</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 int offset = 0;</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 while (true)</span>
+<span id="L148" class="line"><a href="#L148">148</a>                 {</span>
+<span id="L149" class="line"><a href="#L149">149</a>                     IntPtr entry = IntPtr.Add(buffer, offset);</span>
+<span id="L150" class="line"><a href="#L150">150</a>                     long pid = Marshal.ReadIntPtr(entry, ProcessIdOffset).ToInt64();</span>
+<span id="L151" class="line"><a href="#L151">151</a>                     if (pid != 0)</span>
+<span id="L152" class="line"><a href="#L152">152</a>                     {</span>
+<span id="L153" class="line"><a href="#L153">153</a>                         int nameLength = (ushort)Marshal.ReadInt16(entry, NameLengthOffset);</span>
+<span id="L154" class="line"><a href="#L154">154</a>                         IntPtr nameBuffer = Marshal.ReadIntPtr(entry, NameBufferOffset);</span>
+<span id="L155" class="line"><a href="#L155">155</a>                         string name = nameBuffer == IntPtr.Zero || nameLength == 0 ? &quot;System&quot; : Marshal.PtrToStringUni(nameBuffer, nameLength / 2);</span>
+<span id="L156" class="line"><a href="#L156">156</a>                         if (name.EndsWith(&quot;.exe&quot;, StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4);</span>
+<span id="L157" class="line"><a href="#L157">157</a>                         var key = (pid, Marshal.ReadInt64(entry, CreateTimeOffset));</span>
+<span id="L158" class="line"><a href="#L158">158</a>                         long ticks = Marshal.ReadInt64(entry, UserTimeOffset) + Marshal.ReadInt64(entry, KernelTimeOffset);</span>
+<span id="L159" class="line"><a href="#L159">159</a>                         long delta = 0, before;</span>
+<span id="L160" class="line"><a href="#L160">160</a>                         if (previous != null) delta = previous.TryGetValue(key, out before) ? Math.Max(0, ticks - before) : ticks;</span>
+<span id="L161" class="line"><a href="#L161">161</a>                         current[key] = ticks;</span>
+<span id="L162" class="line"><a href="#L162">162</a>                         ProcessRow row;</span>
+<span id="L163" class="line"><a href="#L163">163</a>                         if (!byName.TryGetValue(name, out row)) { row = new ProcessRow { Name = name }; byName[name] = row; }</span>
+<span id="L164" class="line"><a href="#L164">164</a>                         row.Ticks += delta;</span>
+<span id="L165" class="line"><a href="#L165">165</a>                         row.Memory += Marshal.ReadIntPtr(entry, WorkingSetOffset).ToInt64();</span>
+<span id="L166" class="line"><a href="#L166">166</a>                         row.Count++;</span>
+<span id="L167" class="line"><a href="#L167">167</a>                     }</span>
+<span id="L168" class="line"><a href="#L168">168</a>                     int next = Marshal.ReadInt32(entry, 0);</span>
+<span id="L169" class="line"><a href="#L169">169</a>                     if (next == 0) break;</span>
+<span id="L170" class="line"><a href="#L170">170</a>                     offset += next;</span>
+<span id="L171" class="line"><a href="#L171">171</a>                 }</span>
+<span id="L172" class="line"><a href="#L172">172</a>                 bool first = previous == null;</span>
+<span id="L173" class="line"><a href="#L173">173</a>                 double seconds = (now - previousAt) / (double)Stopwatch.Frequency;</span>
+<span id="L174" class="line"><a href="#L174">174</a>                 previous = current;</span>
+<span id="L175" class="line"><a href="#L175">175</a>                 previousAt = now;</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 if (first || seconds &lt;= 0) return null;</span>
+<span id="L177" class="line"><a href="#L177">177</a>                 double capacity = seconds * TimeSpan.TicksPerSecond * Environment.ProcessorCount;</span>
+<span id="L178" class="line"><a href="#L178">178</a>                 var rows = byName.Values.OrderByDescending(r =&gt; r.Ticks).ThenByDescending(r =&gt; r.Memory).Take(top).ToArray();</span>
+<span id="L179" class="line"><a href="#L179">179</a>                 foreach (var row in rows) row.Cpu = Math.Round(row.Ticks / capacity * 100, 1);</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 return rows;</span>
+<span id="L181" class="line"><a href="#L181">181</a>             }</span>
+<span id="L182" class="line"><a href="#L182">182</a>             finally</span>
+<span id="L183" class="line"><a href="#L183">183</a>             {</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);</span>
+<span id="L185" class="line"><a href="#L185">185</a>             }</span>
+<span id="L186" class="line"><a href="#L186">186</a>         }</span>
+<span id="L187" class="line"><a href="#L187">187</a>     }</span>
+<span id="L188" class="line"><a href="#L188">188</a> </span>
+<span id="L189" class="line"><a href="#L189">189</a>     public sealed class KillJob : IDisposable</span>
+<span id="L190" class="line"><a href="#L190">190</a>     {</span>
+<span id="L191" class="line"><a href="#L191">191</a>         [StructLayout(LayoutKind.Sequential)]</span>
+<span id="L192" class="line"><a href="#L192">192</a>         private struct BasicLimits</span>
+<span id="L193" class="line"><a href="#L193">193</a>         {</span>
+<span id="L194" class="line"><a href="#L194">194</a>             public long PerProcessUserTimeLimit;</span>
+<span id="L195" class="line"><a href="#L195">195</a>             public long PerJobUserTimeLimit;</span>
+<span id="L196" class="line"><a href="#L196">196</a>             public uint LimitFlags;</span>
+<span id="L197" class="line"><a href="#L197">197</a>             public UIntPtr MinimumWorkingSetSize;</span>
+<span id="L198" class="line"><a href="#L198">198</a>             public UIntPtr MaximumWorkingSetSize;</span>
+<span id="L199" class="line"><a href="#L199">199</a>             public uint ActiveProcessLimit;</span>
+<span id="L200" class="line"><a href="#L200">200</a>             public UIntPtr Affinity;</span>
+<span id="L201" class="line"><a href="#L201">201</a>             public uint PriorityClass;</span>
+<span id="L202" class="line"><a href="#L202">202</a>             public uint SchedulingClass;</span>
+<span id="L203" class="line"><a href="#L203">203</a>         }</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a>         [StructLayout(LayoutKind.Sequential)]</span>
+<span id="L206" class="line"><a href="#L206">206</a>         private struct IoCounters</span>
+<span id="L207" class="line"><a href="#L207">207</a>         {</span>
+<span id="L208" class="line"><a href="#L208">208</a>             public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;</span>
+<span id="L209" class="line"><a href="#L209">209</a>             public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;</span>
+<span id="L210" class="line"><a href="#L210">210</a>         }</span>
+<span id="L211" class="line"><a href="#L211">211</a> </span>
+<span id="L212" class="line"><a href="#L212">212</a>         [StructLayout(LayoutKind.Sequential)]</span>
+<span id="L213" class="line"><a href="#L213">213</a>         private struct ExtendedLimits</span>
+<span id="L214" class="line"><a href="#L214">214</a>         {</span>
+<span id="L215" class="line"><a href="#L215">215</a>             public BasicLimits Basic;</span>
+<span id="L216" class="line"><a href="#L216">216</a>             public IoCounters Io;</span>
+<span id="L217" class="line"><a href="#L217">217</a>             public UIntPtr ProcessMemoryLimit;</span>
+<span id="L218" class="line"><a href="#L218">218</a>             public UIntPtr JobMemoryLimit;</span>
+<span id="L219" class="line"><a href="#L219">219</a>             public UIntPtr PeakProcessMemoryUsed;</span>
+<span id="L220" class="line"><a href="#L220">220</a>             public UIntPtr PeakJobMemoryUsed;</span>
+<span id="L221" class="line"><a href="#L221">221</a>         }</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a>         private const int ExtendedLimitInformation = 9;</span>
+<span id="L224" class="line"><a href="#L224">224</a>         private const uint KillOnJobClose = 0x2000;</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a>         [DllImport(&quot;kernel32.dll&quot;, SetLastError = true, CharSet = CharSet.Unicode)]</span>
+<span id="L227" class="line"><a href="#L227">227</a>         private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a>         [DllImport(&quot;kernel32.dll&quot;, SetLastError = true)]</span>
+<span id="L230" class="line"><a href="#L230">230</a>         private static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, uint length);</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a>         [DllImport(&quot;kernel32.dll&quot;, SetLastError = true)]</span>
+<span id="L233" class="line"><a href="#L233">233</a>         private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a>         [DllImport(&quot;kernel32.dll&quot;, SetLastError = true)]</span>
+<span id="L236" class="line"><a href="#L236">236</a>         private static extern bool TerminateJobObject(IntPtr job, uint exitCode);</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a>         [DllImport(&quot;kernel32.dll&quot;, SetLastError = true)]</span>
+<span id="L239" class="line"><a href="#L239">239</a>         private static extern bool CloseHandle(IntPtr handle);</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a>         private IntPtr handle;</span>
+<span id="L242" class="line"><a href="#L242">242</a> </span>
+<span id="L243" class="line"><a href="#L243">243</a>         public KillJob()</span>
+<span id="L244" class="line"><a href="#L244">244</a>         {</span>
+<span id="L245" class="line"><a href="#L245">245</a>             handle = CreateJobObjectW(IntPtr.Zero, null);</span>
+<span id="L246" class="line"><a href="#L246">246</a>             if (handle == IntPtr.Zero) throw new Win32Exception();</span>
+<span id="L247" class="line"><a href="#L247">247</a>             var info = new ExtendedLimits();</span>
+<span id="L248" class="line"><a href="#L248">248</a>             info.Basic.LimitFlags = KillOnJobClose;</span>
+<span id="L249" class="line"><a href="#L249">249</a>             if (!SetInformationJobObject(handle, ExtendedLimitInformation, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimits))))</span>
+<span id="L250" class="line"><a href="#L250">250</a>             {</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 var error = new Win32Exception();</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 CloseHandle(handle);</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 handle = IntPtr.Zero;</span>
+<span id="L254" class="line"><a href="#L254">254</a>                 throw error;</span>
+<span id="L255" class="line"><a href="#L255">255</a>             }</span>
+<span id="L256" class="line"><a href="#L256">256</a>         }</span>
+<span id="L257" class="line"><a href="#L257">257</a> </span>
+<span id="L258" class="line"><a href="#L258">258</a>         public void Add(Process process)</span>
+<span id="L259" class="line"><a href="#L259">259</a>         {</span>
+<span id="L260" class="line"><a href="#L260">260</a>             if (!AssignProcessToJobObject(handle, process.Handle)) throw new Win32Exception();</span>
+<span id="L261" class="line"><a href="#L261">261</a>         }</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a>         public void Terminate()</span>
+<span id="L264" class="line"><a href="#L264">264</a>         {</span>
+<span id="L265" class="line"><a href="#L265">265</a>             if (handle != IntPtr.Zero) TerminateJobObject(handle, 1);</span>
+<span id="L266" class="line"><a href="#L266">266</a>         }</span>
+<span id="L267" class="line"><a href="#L267">267</a> </span>
+<span id="L268" class="line"><a href="#L268">268</a>         public void Dispose()</span>
+<span id="L269" class="line"><a href="#L269">269</a>         {</span>
+<span id="L270" class="line"><a href="#L270">270</a>             if (handle != IntPtr.Zero)</span>
+<span id="L271" class="line"><a href="#L271">271</a>             {</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 CloseHandle(handle);</span>
+<span id="L273" class="line"><a href="#L273">273</a>                 handle = IntPtr.Zero;</span>
+<span id="L274" class="line"><a href="#L274">274</a>             }</span>
+<span id="L275" class="line"><a href="#L275">275</a>         }</span>
+<span id="L276" class="line"><a href="#L276">276</a>     }</span>
+<span id="L277" class="line"><a href="#L277">277</a> }</span>
+<span id="L278" class="line"><a href="#L278">278</a> &#x27;@</span>
+<span id="L279" class="line"><a href="#L279">279</a> </span>
+<span id="L280" class="line"><a href="#L280">280</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L281" class="line"><a href="#L281">281</a> # Helpers</span>
+<span id="L282" class="line"><a href="#L282">282</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L283" class="line"><a href="#L283">283</a> function Get-Elapsed { $script:Clock.Elapsed.TotalSeconds }</span>
+<span id="L284" class="line"><a href="#L284">284</a> </span>
+<span id="L285" class="line"><a href="#L285">285</a> function Get-UnixMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a> function Write-Log {</span>
+<span id="L288" class="line"><a href="#L288">288</a>     param([string]$Message, [ValidateSet(&#x27;INFO&#x27;, &#x27;WARN&#x27;, &#x27;ERROR&#x27;)][string]$Level = &#x27;INFO&#x27;)</span>
+<span id="L289" class="line"><a href="#L289">289</a>     # Safety net: the token must never reach the log, whatever an exception message contains.</span>
+<span id="L290" class="line"><a href="#L290">290</a>     if ($script:Token -and $Message.Contains($script:Token)) { $Message = $Message.Replace($script:Token, &#x27;***&#x27;) }</span>
+<span id="L291" class="line"><a href="#L291">291</a>     $line = &#x27;{0} {1,-5} {2}&#x27; -f (Get-Date -Format &#x27;yyyy-MM-dd HH:mm:ss&#x27;), $Level, $Message</span>
+<span id="L292" class="line"><a href="#L292">292</a>     if ($script:Echo) { try { [Console]::Error.WriteLine($line) } catch { } }</span>
+<span id="L293" class="line"><a href="#L293">293</a>     if (-not $script:Persist) { return }</span>
+<span id="L294" class="line"><a href="#L294">294</a>     try {</span>
+<span id="L295" class="line"><a href="#L295">295</a>         if (-not [IO.Directory]::Exists($script:DataDir)) { $null = [IO.Directory]::CreateDirectory($script:DataDir) }</span>
+<span id="L296" class="line"><a href="#L296">296</a>         $file = [IO.FileInfo]::new($script:LogPath)</span>
+<span id="L297" class="line"><a href="#L297">297</a>         if ($file.Exists -and $file.Length -gt 1MB) { [IO.File]::Move($script:LogPath, &quot;$($script:LogPath).1&quot;, $true) }</span>
+<span id="L298" class="line"><a href="#L298">298</a>         [IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $script:Utf8)</span>
+<span id="L299" class="line"><a href="#L299">299</a>     } catch { }</span>
+<span id="L300" class="line"><a href="#L300">300</a> }</span>
+<span id="L301" class="line"><a href="#L301">301</a> </span>
+<span id="L302" class="line"><a href="#L302">302</a> function Get-Field($Object, [string]$Name) {</span>
+<span id="L303" class="line"><a href="#L303">303</a>     if ($null -eq $Object) { return $null }</span>
+<span id="L304" class="line"><a href="#L304">304</a>     if ($Object -is [Collections.IDictionary]) { return $Object[$Name] }</span>
+<span id="L305" class="line"><a href="#L305">305</a>     $property = $Object.PSObject.Properties[$Name]</span>
+<span id="L306" class="line"><a href="#L306">306</a>     if ($null -eq $property) { return $null }</span>
+<span id="L307" class="line"><a href="#L307">307</a>     return $property.Value</span>
+<span id="L308" class="line"><a href="#L308">308</a> }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a> function Limit-Text([string]$Text, [int]$Max, [switch]$Tail) {</span>
+<span id="L311" class="line"><a href="#L311">311</a>     if ([string]::IsNullOrEmpty($Text) -or $Text.Length -le $Max) { return $Text }</span>
+<span id="L312" class="line"><a href="#L312">312</a>     if ($Tail) { return &#x27;…&#x27; + $Text.Substring($Text.Length - ($Max - 1)) }</span>
+<span id="L313" class="line"><a href="#L313">313</a>     return $Text.Substring(0, $Max - 1) + &#x27;…&#x27;</span>
+<span id="L314" class="line"><a href="#L314">314</a> }</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a> function Get-FirstText {</span>
+<span id="L317" class="line"><a href="#L317">317</a>     foreach ($text in $args) { if (-not [string]::IsNullOrWhiteSpace($text)) { return $text.Trim() } }</span>
+<span id="L318" class="line"><a href="#L318">318</a>     return &#x27;&#x27;</span>
+<span id="L319" class="line"><a href="#L319">319</a> }</span>
+<span id="L320" class="line"><a href="#L320">320</a> </span>
+<span id="L321" class="line"><a href="#L321">321</a> function Save-Json([string]$Path, $Value) {</span>
+<span id="L322" class="line"><a href="#L322">322</a>     if (-not $script:Persist) { return }</span>
+<span id="L323" class="line"><a href="#L323">323</a>     try {</span>
+<span id="L324" class="line"><a href="#L324">324</a>         if (-not [IO.Directory]::Exists($script:DataDir)) { $null = [IO.Directory]::CreateDirectory($script:DataDir) }</span>
+<span id="L325" class="line"><a href="#L325">325</a>         $temporary = &quot;$Path.tmp&quot;</span>
+<span id="L326" class="line"><a href="#L326">326</a>         [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $Value -Depth 8), $script:Utf8)</span>
+<span id="L327" class="line"><a href="#L327">327</a>         [IO.File]::Move($temporary, $Path, $true)</span>
+<span id="L328" class="line"><a href="#L328">328</a>     } catch { Write-Log &quot;Écriture impossible de $Path : $($_.Exception.Message)&quot; &#x27;WARN&#x27; }</span>
+<span id="L329" class="line"><a href="#L329">329</a> }</span>
+<span id="L330" class="line"><a href="#L330">330</a> </span>
+<span id="L331" class="line"><a href="#L331">331</a> function Read-Json([string]$Path) {</span>
+<span id="L332" class="line"><a href="#L332">332</a>     if (-not [IO.File]::Exists($Path)) { return $null }</span>
+<span id="L333" class="line"><a href="#L333">333</a>     try { return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable) }</span>
+<span id="L334" class="line"><a href="#L334">334</a>     catch { Write-Log &quot;Fichier illisible ignoré : $Path ($($_.Exception.Message))&quot; &#x27;WARN&#x27;; return $null }</span>
+<span id="L335" class="line"><a href="#L335">335</a> }</span>
+<span id="L336" class="line"><a href="#L336">336</a> </span>
+<span id="L337" class="line"><a href="#L337">337</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L338" class="line"><a href="#L338">338</a> # Configuration, token, persisted state</span>
+<span id="L339" class="line"><a href="#L339">339</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L340" class="line"><a href="#L340">340</a> function New-DefaultConfig {</span>
+<span id="L341" class="line"><a href="#L341">341</a>     @{ moli = $null; id = $env:COMPUTERNAME.ToLowerInvariant(); remote_at_start = $true }</span>
+<span id="L342" class="line"><a href="#L342">342</a> }</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> function Read-Config {</span>
+<span id="L345" class="line"><a href="#L345">345</a>     $config = New-DefaultConfig</span>
+<span id="L346" class="line"><a href="#L346">346</a>     if (-not [IO.File]::Exists($script:ConfigPath)) { return $config }</span>
+<span id="L347" class="line"><a href="#L347">347</a>     $raw = [IO.File]::ReadAllText($script:ConfigPath) | ConvertFrom-Json</span>
+<span id="L348" class="line"><a href="#L348">348</a>     $moli = Get-Field $raw &#x27;moli&#x27;</span>
+<span id="L349" class="line"><a href="#L349">349</a>     if ($moli -is [string] -and $moli -match &#x27;^https?://[^\s/]+&#x27;) { $config.moli = $moli.TrimEnd(&#x27;/&#x27;) }</span>
+<span id="L350" class="line"><a href="#L350">350</a>     elseif ($null -ne $moli) { Write-Log &#x27;config.json : adresse de Moli invalide (http://… attendu).&#x27; &#x27;WARN&#x27; }</span>
+<span id="L351" class="line"><a href="#L351">351</a>     $id = Get-Field $raw &#x27;id&#x27;</span>
+<span id="L352" class="line"><a href="#L352">352</a>     if ($id -is [string] -and $id -match &#x27;^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$&#x27;) { $config.id = $id }</span>
+<span id="L353" class="line"><a href="#L353">353</a>     elseif ($null -ne $id) { Write-Log &#x27;config.json : identifiant de machine invalide, nom du PC utilisé.&#x27; &#x27;WARN&#x27; }</span>
+<span id="L354" class="line"><a href="#L354">354</a>     $atStart = Get-Field $raw &#x27;remote_at_start&#x27;</span>
+<span id="L355" class="line"><a href="#L355">355</a>     if ($atStart -is [bool]) { $config.remote_at_start = $atStart }</span>
+<span id="L356" class="line"><a href="#L356">356</a>     return $config</span>
+<span id="L357" class="line"><a href="#L357">357</a> }</span>
+<span id="L358" class="line"><a href="#L358">358</a> </span>
+<span id="L359" class="line"><a href="#L359">359</a> function Update-Config([switch]$Force) {</span>
+<span id="L360" class="line"><a href="#L360">360</a>     $stamp = [datetime]::MinValue</span>
+<span id="L361" class="line"><a href="#L361">361</a>     if ([IO.File]::Exists($script:ConfigPath)) { $stamp = [IO.File]::GetLastWriteTimeUtc($script:ConfigPath) }</span>
+<span id="L362" class="line"><a href="#L362">362</a>     if (-not $Force -and $stamp -eq $script:ConfigStamp) { return }</span>
+<span id="L363" class="line"><a href="#L363">363</a>     $script:ConfigStamp = $stamp</span>
+<span id="L364" class="line"><a href="#L364">364</a>     try {</span>
+<span id="L365" class="line"><a href="#L365">365</a>         $script:Config = Read-Config</span>
+<span id="L366" class="line"><a href="#L366">366</a>         $address = if ($script:Config.moli) { $script:Config.moli } else { &#x27;adresse non renseignée&#x27; }</span>
+<span id="L367" class="line"><a href="#L367">367</a>         Write-Log (&#x27;Configuration : Moli {0}, machine « {1} », mode à distance au démarrage : {2}.&#x27; -f $address, $script:Config.id, $(if ($script:Config.remote_at_start) { &#x27;oui&#x27; } else { &#x27;non&#x27; }))</span>
+<span id="L368" class="line"><a href="#L368">368</a>     } catch { Write-Log &quot;config.json illisible, configuration précédente conservée : $($_.Exception.Message)&quot; &#x27;ERROR&#x27; }</span>
+<span id="L369" class="line"><a href="#L369">369</a> }</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a> function Update-Token {</span>
+<span id="L372" class="line"><a href="#L372">372</a>     $script:TokenCheckedAt = Get-Elapsed</span>
+<span id="L373" class="line"><a href="#L373">373</a>     $script:Token = $null</span>
+<span id="L374" class="line"><a href="#L374">374</a>     if (-not [IO.File]::Exists($script:TokenPath)) { return }</span>
+<span id="L375" class="line"><a href="#L375">375</a>     try {</span>
+<span id="L376" class="line"><a href="#L376">376</a>         $secure = ConvertTo-SecureString -String ([IO.File]::ReadAllText($script:TokenPath).Trim())</span>
+<span id="L377" class="line"><a href="#L377">377</a>         $plain = [Net.NetworkCredential]::new(&#x27;&#x27;, $secure).Password</span>
+<span id="L378" class="line"><a href="#L378">378</a>         if (-not [string]::IsNullOrWhiteSpace($plain)) { $script:Token = $plain.Trim() }</span>
+<span id="L379" class="line"><a href="#L379">379</a>     } catch {</span>
+<span id="L380" class="line"><a href="#L380">380</a>         Write-Log &#x27;Jeton illisible (chiffré pour un autre compte Windows ?) : relancer install.ps1 avec le jeton.&#x27; &#x27;ERROR&#x27;</span>
+<span id="L381" class="line"><a href="#L381">381</a>     }</span>
+<span id="L382" class="line"><a href="#L382">382</a> }</span>
+<span id="L383" class="line"><a href="#L383">383</a> </span>
+<span id="L384" class="line"><a href="#L384">384</a> function Read-State {</span>
+<span id="L385" class="line"><a href="#L385">385</a>     $script:Handled = [Collections.Generic.Dictionary[string, long]]::new()</span>
+<span id="L386" class="line"><a href="#L386">386</a>     $script:PendingDone = [Collections.Generic.List[string]]::new()</span>
+<span id="L387" class="line"><a href="#L387">387</a>     $state = Read-Json $script:StatePath</span>
+<span id="L388" class="line"><a href="#L388">388</a>     if ($null -eq $state) { return }</span>
+<span id="L389" class="line"><a href="#L389">389</a>     $handled = $state[&#x27;handled&#x27;]</span>
+<span id="L390" class="line"><a href="#L390">390</a>     if ($handled -is [Collections.IDictionary]) {</span>
+<span id="L391" class="line"><a href="#L391">391</a>         foreach ($key in $handled.Keys) { try { $script:Handled[[string]$key] = [long]$handled[$key] } catch { } }</span>
+<span id="L392" class="line"><a href="#L392">392</a>     }</span>
+<span id="L393" class="line"><a href="#L393">393</a>     foreach ($id in @($state[&#x27;done&#x27;])) {</span>
+<span id="L394" class="line"><a href="#L394">394</a>         if ($id -is [string] -and -not $script:PendingDone.Contains($id)) { $script:PendingDone.Add($id) }</span>
+<span id="L395" class="line"><a href="#L395">395</a>     }</span>
+<span id="L396" class="line"><a href="#L396">396</a> }</span>
+<span id="L397" class="line"><a href="#L397">397</a> </span>
+<span id="L398" class="line"><a href="#L398">398</a> function Save-State {</span>
+<span id="L399" class="line"><a href="#L399">399</a>     if ($script:Handled.Count -gt $KeptOrderIds) {</span>
+<span id="L400" class="line"><a href="#L400">400</a>         $newest = @($script:Handled.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First $KeptOrderIds)</span>
+<span id="L401" class="line"><a href="#L401">401</a>         $script:Handled.Clear()</span>
+<span id="L402" class="line"><a href="#L402">402</a>         foreach ($entry in $newest) { $script:Handled[$entry.Key] = $entry.Value }</span>
+<span id="L403" class="line"><a href="#L403">403</a>     }</span>
+<span id="L404" class="line"><a href="#L404">404</a>     Save-Json $script:StatePath ([ordered]@{ handled = $script:Handled; done = $script:PendingDone })</span>
+<span id="L405" class="line"><a href="#L405">405</a> }</span>
+<span id="L406" class="line"><a href="#L406">406</a> </span>
+<span id="L407" class="line"><a href="#L407">407</a> </span>
+<span id="L408" class="line"><a href="#L408">408</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L409" class="line"><a href="#L409">409</a> # Child processes</span>
+<span id="L410" class="line"><a href="#L410">410</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L411" class="line"><a href="#L411">411</a> function Initialize-Native {</span>
+<span id="L412" class="line"><a href="#L412">412</a>     $script:JobsReady = $false</span>
+<span id="L413" class="line"><a href="#L413">413</a>     $script:Sampler = $null</span>
+<span id="L414" class="line"><a href="#L414">414</a>     try {</span>
+<span id="L415" class="line"><a href="#L415">415</a>         if (-not (&#x27;MoliAgent.KillJob&#x27; -as [type])) { Add-Type -TypeDefinition $NativeSource -Language CSharp }</span>
+<span id="L416" class="line"><a href="#L416">416</a>         $script:JobsReady = $true</span>
+<span id="L417" class="line"><a href="#L417">417</a>         $script:Sampler = [MoliAgent.ProcessSampler]::new()</span>
+<span id="L418" class="line"><a href="#L418">418</a>     } catch {</span>
+<span id="L419" class="line"><a href="#L419">419</a>         Write-Log &quot;Aides natives indisponibles (processus non mesurés) : $($_.Exception.Message)&quot; &#x27;WARN&#x27;</span>
+<span id="L420" class="line"><a href="#L420">420</a>     }</span>
+<span id="L421" class="line"><a href="#L421">421</a> }</span>
+<span id="L422" class="line"><a href="#L422">422</a> </span>
+<span id="L423" class="line"><a href="#L423">423</a> function New-KillJob([Diagnostics.Process]$Process) {</span>
+<span id="L424" class="line"><a href="#L424">424</a>     # The agent&#x27;s own helper (nvidia-smi) dies with the agent, never left behind.</span>
+<span id="L425" class="line"><a href="#L425">425</a>     if (-not $script:JobsReady) { return $null }</span>
+<span id="L426" class="line"><a href="#L426">426</a>     $job = $null</span>
+<span id="L427" class="line"><a href="#L427">427</a>     try {</span>
+<span id="L428" class="line"><a href="#L428">428</a>         $job = [MoliAgent.KillJob]::new()</span>
+<span id="L429" class="line"><a href="#L429">429</a>         $job.Add($Process)</span>
+<span id="L430" class="line"><a href="#L430">430</a>         return $job</span>
+<span id="L431" class="line"><a href="#L431">431</a>     } catch {</span>
+<span id="L432" class="line"><a href="#L432">432</a>         if ($null -ne $job) { $job.Dispose() }</span>
+<span id="L433" class="line"><a href="#L433">433</a>         Write-Log &quot;Rattachement du processus $($Process.Id) à un job impossible : $($_.Exception.Message)&quot; &#x27;WARN&#x27;</span>
+<span id="L434" class="line"><a href="#L434">434</a>         return $null</span>
+<span id="L435" class="line"><a href="#L435">435</a>     }</span>
+<span id="L436" class="line"><a href="#L436">436</a> }</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a> </span>
+<span id="L439" class="line"><a href="#L439">439</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L440" class="line"><a href="#L440">440</a> # Measurements</span>
+<span id="L441" class="line"><a href="#L441">441</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L442" class="line"><a href="#L442">442</a> function Initialize-Sensors {</span>
+<span id="L443" class="line"><a href="#L443">443</a>     # Processor: the counter Task Manager shows. Read through PerformanceCounter, which costs</span>
+<span id="L444" class="line"><a href="#L444">444</a>     # nothing per sample, whereas a WMI query on the same counter costs ~70 ms each time.</span>
+<span id="L445" class="line"><a href="#L445">445</a>     $script:CpuCounter = $null</span>
+<span id="L446" class="line"><a href="#L446">446</a>     foreach ($counter in &#x27;% Processor Utility&#x27;, &#x27;% Processor Time&#x27;) {</span>
+<span id="L447" class="line"><a href="#L447">447</a>         try {</span>
+<span id="L448" class="line"><a href="#L448">448</a>             $candidate = [Diagnostics.PerformanceCounter]::new(&#x27;Processor Information&#x27;, $counter, &#x27;_Total&#x27;, $true)</span>
+<span id="L449" class="line"><a href="#L449">449</a>             $null = $candidate.NextValue()</span>
+<span id="L450" class="line"><a href="#L450">450</a>             $script:CpuCounter = $candidate</span>
+<span id="L451" class="line"><a href="#L451">451</a>             break</span>
+<span id="L452" class="line"><a href="#L452">452</a>         } catch { }</span>
+<span id="L453" class="line"><a href="#L453">453</a>     }</span>
+<span id="L454" class="line"><a href="#L454">454</a>     $script:MemCounter = $null</span>
+<span id="L455" class="line"><a href="#L455">455</a>     try {</span>
+<span id="L456" class="line"><a href="#L456">456</a>         $candidate = [Diagnostics.PerformanceCounter]::new(&#x27;Memory&#x27;, &#x27;Available Bytes&#x27;, &#x27;&#x27;, $true)</span>
+<span id="L457" class="line"><a href="#L457">457</a>         $null = $candidate.RawValue</span>
+<span id="L458" class="line"><a href="#L458">458</a>         $script:MemCounter = $candidate</span>
+<span id="L459" class="line"><a href="#L459">459</a>     } catch { }</span>
+<span id="L460" class="line"><a href="#L460">460</a>     $script:MemTotal = [double][GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes</span>
+<span id="L461" class="line"><a href="#L461">461</a> </span>
+<span id="L462" class="line"><a href="#L462">462</a>     $script:Gpu = @{ Exe = Find-NvidiaSmi; Proc = $null; Job = $null; Pending = $null; Last = $null; LastAt = 0.0; NextStart = 0.0 }</span>
+<span id="L463" class="line"><a href="#L463">463</a>     if ($script:Gpu.Exe) { try { Start-GpuWatch } catch { Write-Log &quot;nvidia-smi ne démarre pas : $($_.Exception.Message)&quot; &#x27;WARN&#x27; } }</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a>     $lhmClient = [Net.Http.HttpClient]::new()</span>
+<span id="L466" class="line"><a href="#L466">466</a>     $lhmClient.Timeout = [TimeSpan]::FromSeconds(3)</span>
+<span id="L467" class="line"><a href="#L467">467</a>     $script:Lhm = @{ Client = $lhmClient; Task = $null; Value = $null; ValueAt = 0.0; Next = 0.0 }</span>
+<span id="L468" class="line"><a href="#L468">468</a>     $null = Get-CpuTemperature</span>
+<span id="L469" class="line"><a href="#L469">469</a> </span>
+<span id="L470" class="line"><a href="#L470">470</a>     $script:Net = @{ Nics = $null; NicsAt = 0.0; NicsSignature = &#x27;&#x27;; Physical = $null; PhysicalAt = 0.0; Bytes = $null; BytesAt = 0.0; Signature = &#x27;&#x27;; Down = $null; Up = $null }</span>
+<span id="L471" class="line"><a href="#L471">471</a>     $null = Get-NetRates</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a>     $script:TopProcesses = $null</span>
+<span id="L474" class="line"><a href="#L474">474</a>     $script:ProcPrev = $null</span>
+<span id="L475" class="line"><a href="#L475">475</a>     $script:ProcAt = 0.0</span>
+<span id="L476" class="line"><a href="#L476">476</a>     Measure-Processes</span>
+<span id="L477" class="line"><a href="#L477">477</a> }</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a> function Wait-Sensors {</span>
+<span id="L480" class="line"><a href="#L480">480</a>     # -Once: give the background readers (nvidia-smi, LibreHardwareMonitor) time to answer.</span>
+<span id="L481" class="line"><a href="#L481">481</a>     $gpu = $script:Gpu</span>
+<span id="L482" class="line"><a href="#L482">482</a>     if ($null -ne $gpu.Pending -and $null -eq $gpu.Last) { try { $null = $gpu.Pending.Wait(2000) } catch { } }</span>
+<span id="L483" class="line"><a href="#L483">483</a>     if ($null -ne $script:Lhm.Task) { try { $null = $script:Lhm.Task.Wait(3500) } catch { } }</span>
+<span id="L484" class="line"><a href="#L484">484</a> }</span>
+<span id="L485" class="line"><a href="#L485">485</a> </span>
+<span id="L486" class="line"><a href="#L486">486</a> function Get-CpuLoad {</span>
+<span id="L487" class="line"><a href="#L487">487</a>     $value = $null</span>
+<span id="L488" class="line"><a href="#L488">488</a>     if ($null -ne $script:CpuCounter) {</span>
+<span id="L489" class="line"><a href="#L489">489</a>         try { $value = [double]$script:CpuCounter.NextValue() } catch { $script:CpuCounter = $null }</span>
+<span id="L490" class="line"><a href="#L490">490</a>     }</span>
+<span id="L491" class="line"><a href="#L491">491</a>     if ($null -eq $value) {</span>
+<span id="L492" class="line"><a href="#L492">492</a>         try {</span>
+<span id="L493" class="line"><a href="#L493">493</a>             $sample = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ProcessorInformation -Filter &quot;Name=&#x27;_Total&#x27;&quot; -Property PercentProcessorUtility, PercentProcessorTime</span>
+<span id="L494" class="line"><a href="#L494">494</a>             $value = if ($null -ne $sample.PercentProcessorUtility) { [double]$sample.PercentProcessorUtility } else { [double]$sample.PercentProcessorTime }</span>
+<span id="L495" class="line"><a href="#L495">495</a>         } catch { return $null }</span>
+<span id="L496" class="line"><a href="#L496">496</a>     }</span>
+<span id="L497" class="line"><a href="#L497">497</a>     return [math]::Round([math]::Min(100.0, [math]::Max(0.0, $value)), 1)</span>
+<span id="L498" class="line"><a href="#L498">498</a> }</span>
+<span id="L499" class="line"><a href="#L499">499</a> </span>
+<span id="L500" class="line"><a href="#L500">500</a> function Get-Memory {</span>
+<span id="L501" class="line"><a href="#L501">501</a>     $total = $script:MemTotal</span>
+<span id="L502" class="line"><a href="#L502">502</a>     $available = $null</span>
+<span id="L503" class="line"><a href="#L503">503</a>     if ($null -ne $script:MemCounter) {</span>
+<span id="L504" class="line"><a href="#L504">504</a>         try { $available = [double]$script:MemCounter.RawValue } catch { $script:MemCounter = $null }</span>
+<span id="L505" class="line"><a href="#L505">505</a>     }</span>
+<span id="L506" class="line"><a href="#L506">506</a>     if ($null -eq $available -or $total -le 0) {</span>
+<span id="L507" class="line"><a href="#L507">507</a>         $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory, TotalVisibleMemorySize</span>
+<span id="L508" class="line"><a href="#L508">508</a>         $available = [double]$os.FreePhysicalMemory * 1KB</span>
+<span id="L509" class="line"><a href="#L509">509</a>         $total = [double]$os.TotalVisibleMemorySize * 1KB</span>
+<span id="L510" class="line"><a href="#L510">510</a>     }</span>
+<span id="L511" class="line"><a href="#L511">511</a>     $used = [math]::Max(0.0, $total - $available)</span>
+<span id="L512" class="line"><a href="#L512">512</a>     return @{</span>
+<span id="L513" class="line"><a href="#L513">513</a>         ram       = [math]::Round($used / $total * 100, 1)</span>
+<span id="L514" class="line"><a href="#L514">514</a>         ram_used  = [math]::Round($used / 1GB, 1)</span>
+<span id="L515" class="line"><a href="#L515">515</a>         ram_total = [math]::Round($total / 1GB, 1)</span>
+<span id="L516" class="line"><a href="#L516">516</a>     }</span>
+<span id="L517" class="line"><a href="#L517">517</a> }</span>
+<span id="L518" class="line"><a href="#L518">518</a> </span>
+<span id="L519" class="line"><a href="#L519">519</a> function Find-NvidiaSmi {</span>
+<span id="L520" class="line"><a href="#L520">520</a>     $command = Get-Command -Name nvidia-smi.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1</span>
+<span id="L521" class="line"><a href="#L521">521</a>     if ($command) { return $command.Source }</span>
+<span id="L522" class="line"><a href="#L522">522</a>     $path = Join-Path $env:WINDIR &#x27;System32\nvidia-smi.exe&#x27;</span>
+<span id="L523" class="line"><a href="#L523">523</a>     if ([IO.File]::Exists($path)) { return $path }</span>
+<span id="L524" class="line"><a href="#L524">524</a>     return $null</span>
+<span id="L525" class="line"><a href="#L525">525</a> }</span>
+<span id="L526" class="line"><a href="#L526">526</a> </span>
+<span id="L527" class="line"><a href="#L527">527</a> function Start-GpuWatch {</span>
+<span id="L528" class="line"><a href="#L528">528</a>     # One long-lived nvidia-smi printing a line every 2 s: ~0 CPU per sample, where starting</span>
+<span id="L529" class="line"><a href="#L529">529</a>     # nvidia-smi for each report would cost ~40 ms of processor time every time.</span>
+<span id="L530" class="line"><a href="#L530">530</a>     $gpu = $script:Gpu</span>
+<span id="L531" class="line"><a href="#L531">531</a>     $gpu.NextStart = (Get-Elapsed) + 60</span>
+<span id="L532" class="line"><a href="#L532">532</a>     $info = [Diagnostics.ProcessStartInfo]::new($gpu.Exe)</span>
+<span id="L533" class="line"><a href="#L533">533</a>     foreach ($argument in &#x27;--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw&#x27;,</span>
+<span id="L534" class="line"><a href="#L534">534</a>         &#x27;--format=csv,noheader,nounits&#x27;, &#x27;-lms&#x27;, &#x27;2000&#x27;) { $info.ArgumentList.Add($argument) }</span>
+<span id="L535" class="line"><a href="#L535">535</a>     $info.UseShellExecute = $false</span>
+<span id="L536" class="line"><a href="#L536">536</a>     $info.CreateNoWindow = $true</span>
+<span id="L537" class="line"><a href="#L537">537</a>     $info.RedirectStandardOutput = $true</span>
+<span id="L538" class="line"><a href="#L538">538</a>     $info.StandardOutputEncoding = $script:Utf8</span>
+<span id="L539" class="line"><a href="#L539">539</a>     $process = [Diagnostics.Process]::Start($info)</span>
+<span id="L540" class="line"><a href="#L540">540</a>     $gpu.Job = New-KillJob $process</span>
+<span id="L541" class="line"><a href="#L541">541</a>     $gpu.Proc = $process</span>
+<span id="L542" class="line"><a href="#L542">542</a>     $gpu.Pending = $process.StandardOutput.ReadLineAsync()</span>
+<span id="L543" class="line"><a href="#L543">543</a> }</span>
+<span id="L544" class="line"><a href="#L544">544</a> </span>
+<span id="L545" class="line"><a href="#L545">545</a> function Stop-GpuWatch {</span>
+<span id="L546" class="line"><a href="#L546">546</a>     $gpu = $script:Gpu</span>
+<span id="L547" class="line"><a href="#L547">547</a>     if ($null -eq $gpu -or $null -eq $gpu.Proc) { return }</span>
+<span id="L548" class="line"><a href="#L548">548</a>     try { if (-not $gpu.Proc.HasExited) { $gpu.Proc.Kill() } } catch { }</span>
+<span id="L549" class="line"><a href="#L549">549</a>     if ($null -ne $gpu.Job) { $gpu.Job.Dispose() }</span>
+<span id="L550" class="line"><a href="#L550">550</a>     try { $gpu.Proc.Dispose() } catch { }</span>
+<span id="L551" class="line"><a href="#L551">551</a>     $gpu.Proc = $null</span>
+<span id="L552" class="line"><a href="#L552">552</a>     $gpu.Job = $null</span>
+<span id="L553" class="line"><a href="#L553">553</a>     $gpu.Pending = $null</span>
+<span id="L554" class="line"><a href="#L554">554</a> }</span>
+<span id="L555" class="line"><a href="#L555">555</a> </span>
+<span id="L556" class="line"><a href="#L556">556</a> function ConvertTo-Number([string]$Text) {</span>
+<span id="L557" class="line"><a href="#L557">557</a>     $number = 0.0</span>
+<span id="L558" class="line"><a href="#L558">558</a>     if ([double]::TryParse($Text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) { return $number }</span>
+<span id="L559" class="line"><a href="#L559">559</a>     return $null</span>
+<span id="L560" class="line"><a href="#L560">560</a> }</span>
+<span id="L561" class="line"><a href="#L561">561</a> </span>
+<span id="L562" class="line"><a href="#L562">562</a> function ConvertFrom-NvidiaSmi([string]$Line) {</span>
+<span id="L563" class="line"><a href="#L563">563</a>     $fields = $Line.Split(&#x27;,&#x27;).Trim()</span>
+<span id="L564" class="line"><a href="#L564">564</a>     if ($fields.Count -lt 6) { return $null }</span>
+<span id="L565" class="line"><a href="#L565">565</a>     $n = $fields.Count</span>
+<span id="L566" class="line"><a href="#L566">566</a>     $load = ConvertTo-Number $fields[$n - 5]</span>
+<span id="L567" class="line"><a href="#L567">567</a>     $temperature = ConvertTo-Number $fields[$n - 4]</span>
+<span id="L568" class="line"><a href="#L568">568</a>     $memoryUsed = ConvertTo-Number $fields[$n - 3]</span>
+<span id="L569" class="line"><a href="#L569">569</a>     $memoryTotal = ConvertTo-Number $fields[$n - 2]</span>
+<span id="L570" class="line"><a href="#L570">570</a>     $power = ConvertTo-Number $fields[$n - 1]</span>
+<span id="L571" class="line"><a href="#L571">571</a>     $gpu = [ordered]@{ name = ($fields[0..($n - 6)] -join &#x27;, &#x27;) }</span>
+<span id="L572" class="line"><a href="#L572">572</a>     $gpu.load = if ($null -ne $load) { [int]$load } else { $null }</span>
+<span id="L573" class="line"><a href="#L573">573</a>     $gpu.temperature = if ($null -ne $temperature) { [int]$temperature } else { $null }</span>
+<span id="L574" class="line"><a href="#L574">574</a>     $gpu.memory_used = if ($null -ne $memoryUsed) { [math]::Round($memoryUsed / 1024, 1) } else { $null }</span>
+<span id="L575" class="line"><a href="#L575">575</a>     $gpu.memory_total = if ($null -ne $memoryTotal) { [math]::Round($memoryTotal / 1024, 1) } else { $null }</span>
+<span id="L576" class="line"><a href="#L576">576</a>     $gpu.power = if ($null -ne $power) { [math]::Round($power, 1) } else { $null }</span>
+<span id="L577" class="line"><a href="#L577">577</a>     return $gpu</span>
+<span id="L578" class="line"><a href="#L578">578</a> }</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a> function Get-GpuInfo {</span>
+<span id="L581" class="line"><a href="#L581">581</a>     $gpu = $script:Gpu</span>
+<span id="L582" class="line"><a href="#L582">582</a>     if (-not $gpu.Exe) { return $null }</span>
+<span id="L583" class="line"><a href="#L583">583</a>     if (($null -eq $gpu.Proc -or ($null -eq $gpu.Pending -and $gpu.Proc.HasExited)) -and (Get-Elapsed) -ge $gpu.NextStart) {</span>
+<span id="L584" class="line"><a href="#L584">584</a>         try { Stop-GpuWatch; Start-GpuWatch } catch { Write-Log &quot;nvidia-smi ne redémarre pas : $($_.Exception.Message)&quot; &#x27;WARN&#x27; }</span>
+<span id="L585" class="line"><a href="#L585">585</a>     }</span>
+<span id="L586" class="line"><a href="#L586">586</a>     $line = $null</span>
+<span id="L587" class="line"><a href="#L587">587</a>     while ($null -ne $gpu.Pending -and $gpu.Pending.IsCompleted) {</span>
+<span id="L588" class="line"><a href="#L588">588</a>         $next = $null</span>
+<span id="L589" class="line"><a href="#L589">589</a>         try { $next = $gpu.Pending.Result } catch { }</span>
+<span id="L590" class="line"><a href="#L590">590</a>         if ($null -eq $next) { $gpu.Pending = $null; break }   # end of output: nvidia-smi stopped</span>
+<span id="L591" class="line"><a href="#L591">591</a>         $line = $next</span>
+<span id="L592" class="line"><a href="#L592">592</a>         $gpu.Pending = $gpu.Proc.StandardOutput.ReadLineAsync()</span>
+<span id="L593" class="line"><a href="#L593">593</a>     }</span>
+<span id="L594" class="line"><a href="#L594">594</a>     if ($null -ne $line) {</span>
+<span id="L595" class="line"><a href="#L595">595</a>         $parsed = ConvertFrom-NvidiaSmi $line</span>
+<span id="L596" class="line"><a href="#L596">596</a>         if ($null -ne $parsed) { $gpu.Last = $parsed; $gpu.LastAt = Get-Elapsed }</span>
+<span id="L597" class="line"><a href="#L597">597</a>     }</span>
+<span id="L598" class="line"><a href="#L598">598</a>     if ($null -ne $gpu.Last -and (Get-Elapsed) - $gpu.LastAt -lt 30) { return $gpu.Last }</span>
+<span id="L599" class="line"><a href="#L599">599</a>     return $null</span>
+<span id="L600" class="line"><a href="#L600">600</a> }</span>
+<span id="L601" class="line"><a href="#L601">601</a> </span>
+<span id="L602" class="line"><a href="#L602">602</a> function ConvertFrom-LhmTemperature([string]$Json) {</span>
+<span id="L603" class="line"><a href="#L603">603</a>     # Sensors are flat JSON objects; take &quot;Core (Tctl/Tdie)&quot; (AMD) or &quot;CPU Package&quot; (Intel).</span>
+<span id="L604" class="line"><a href="#L604">604</a>     $best = $null</span>
+<span id="L605" class="line"><a href="#L605">605</a>     $bestRank = 9</span>
+<span id="L606" class="line"><a href="#L606">606</a>     $pattern = &#x27;&quot;Text&quot;\s*:\s*&quot;(?&lt;text&gt;[^&quot;]*(?:Tctl/Tdie|CPU Package)[^&quot;]*)&quot;[^{}]*?&quot;Value&quot;\s*:\s*&quot;(?&lt;value&gt;[^&quot;]*)&quot;&#x27;</span>
+<span id="L607" class="line"><a href="#L607">607</a>     foreach ($match in [regex]::Matches($Json, $pattern)) {</span>
+<span id="L608" class="line"><a href="#L608">608</a>         $value = [regex]::Match($match.Groups[&#x27;value&#x27;].Value, &#x27;(-?\d+(?:[.,]\d+)?)\s*(?:°|\\u00b0)?\s*C&#x27;)</span>
+<span id="L609" class="line"><a href="#L609">609</a>         if (-not $value.Success) { continue }</span>
+<span id="L610" class="line"><a href="#L610">610</a>         $rank = if ($match.Groups[&#x27;text&#x27;].Value -match &#x27;Tctl/Tdie&#x27;) { 0 } else { 1 }</span>
+<span id="L611" class="line"><a href="#L611">611</a>         if ($rank -lt $bestRank) {</span>
+<span id="L612" class="line"><a href="#L612">612</a>             $best = ConvertTo-Number ($value.Groups[1].Value.Replace(&#x27;,&#x27;, &#x27;.&#x27;))</span>
+<span id="L613" class="line"><a href="#L613">613</a>             $bestRank = $rank</span>
+<span id="L614" class="line"><a href="#L614">614</a>         }</span>
+<span id="L615" class="line"><a href="#L615">615</a>     }</span>
+<span id="L616" class="line"><a href="#L616">616</a>     if ($null -eq $best) { return $null }</span>
+<span id="L617" class="line"><a href="#L617">617</a>     return [math]::Round($best, 1)</span>
+<span id="L618" class="line"><a href="#L618">618</a> }</span>
+<span id="L619" class="line"><a href="#L619">619</a> </span>
+<span id="L620" class="line"><a href="#L620">620</a> function Get-CpuTemperature {</span>
+<span id="L621" class="line"><a href="#L621">621</a>     # LibreHardwareMonitor&#x27;s web server, read in the background so a closed port never blocks</span>
+<span id="L622" class="line"><a href="#L622">622</a>     # the loop; when it is not running, try again once a minute only.</span>
+<span id="L623" class="line"><a href="#L623">623</a>     $lhm = $script:Lhm</span>
+<span id="L624" class="line"><a href="#L624">624</a>     if ($null -ne $lhm.Task -and $lhm.Task.IsCompleted) {</span>
+<span id="L625" class="line"><a href="#L625">625</a>         try {</span>
+<span id="L626" class="line"><a href="#L626">626</a>             $value = ConvertFrom-LhmTemperature $lhm.Task.Result</span>
+<span id="L627" class="line"><a href="#L627">627</a>             $lhm.Value = $value</span>
+<span id="L628" class="line"><a href="#L628">628</a>             $lhm.ValueAt = Get-Elapsed</span>
+<span id="L629" class="line"><a href="#L629">629</a>             $lhm.Next = if ($null -ne $value) { 0.0 } else { (Get-Elapsed) + 60 }</span>
+<span id="L630" class="line"><a href="#L630">630</a>         } catch {</span>
+<span id="L631" class="line"><a href="#L631">631</a>             $lhm.Value = $null</span>
+<span id="L632" class="line"><a href="#L632">632</a>             $lhm.Next = (Get-Elapsed) + 60</span>
+<span id="L633" class="line"><a href="#L633">633</a>         }</span>
+<span id="L634" class="line"><a href="#L634">634</a>         $lhm.Task = $null</span>
+<span id="L635" class="line"><a href="#L635">635</a>     }</span>
+<span id="L636" class="line"><a href="#L636">636</a>     if ($null -eq $lhm.Task -and (Get-Elapsed) -ge $lhm.Next) {</span>
+<span id="L637" class="line"><a href="#L637">637</a>         try { $lhm.Task = $lhm.Client.GetStringAsync($LhmUrl) } catch { $lhm.Next = (Get-Elapsed) + 60 }</span>
+<span id="L638" class="line"><a href="#L638">638</a>     }</span>
+<span id="L639" class="line"><a href="#L639">639</a>     if ($null -ne $lhm.Value -and (Get-Elapsed) - $lhm.ValueAt -lt 30) { return $lhm.Value }</span>
+<span id="L640" class="line"><a href="#L640">640</a>     return $null</span>
+<span id="L641" class="line"><a href="#L641">641</a> }</span>
+<span id="L642" class="line"><a href="#L642">642</a> </span>
+<span id="L643" class="line"><a href="#L643">643</a> function Get-Disks {</span>
+<span id="L644" class="line"><a href="#L644">644</a>     $disks = [Collections.Generic.List[object]]::new()</span>
+<span id="L645" class="line"><a href="#L645">645</a>     foreach ($drive in [IO.DriveInfo]::GetDrives()) {</span>
+<span id="L646" class="line"><a href="#L646">646</a>         try {</span>
+<span id="L647" class="line"><a href="#L647">647</a>             if ($drive.DriveType -ne [IO.DriveType]::Fixed -or -not $drive.IsReady) { continue }</span>
+<span id="L648" class="line"><a href="#L648">648</a>             $total = $drive.TotalSize</span>
+<span id="L649" class="line"><a href="#L649">649</a>             $disks.Add([ordered]@{</span>
+<span id="L650" class="line"><a href="#L650">650</a>                     name  = $drive.Name.TrimEnd(&#x27;\&#x27;)</span>
+<span id="L651" class="line"><a href="#L651">651</a>                     label = $drive.VolumeLabel</span>
+<span id="L652" class="line"><a href="#L652">652</a>                     used  = $total - $drive.TotalFreeSpace</span>
+<span id="L653" class="line"><a href="#L653">653</a>                     total = $total</span>
+<span id="L654" class="line"><a href="#L654">654</a>                 })</span>
+<span id="L655" class="line"><a href="#L655">655</a>         } catch { }</span>
+<span id="L656" class="line"><a href="#L656">656</a>     }</span>
+<span id="L657" class="line"><a href="#L657">657</a>     return , $disks</span>
+<span id="L658" class="line"><a href="#L658">658</a> }</span>
+<span id="L659" class="line"><a href="#L659">659</a> </span>
+<span id="L660" class="line"><a href="#L660">660</a> function Update-Nics {</span>
+<span id="L661" class="line"><a href="#L661">661</a>     $net = $script:Net</span>
+<span id="L662" class="line"><a href="#L662">662</a>     if ((Get-Elapsed) -ge $net.PhysicalAt) {</span>
+<span id="L663" class="line"><a href="#L663">663</a>         # Physical adapters only (no Hyper-V, VPN or WSL switch counted twice), refreshed every 10 min.</span>
+<span id="L664" class="line"><a href="#L664">664</a>         try {</span>
+<span id="L665" class="line"><a href="#L665">665</a>             $physical = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)</span>
+<span id="L666" class="line"><a href="#L666">666</a>             foreach ($adapter in Get-NetAdapter -Physical -ErrorAction Stop) { $null = $physical.Add([string]$adapter.InterfaceGuid) }</span>
+<span id="L667" class="line"><a href="#L667">667</a>             $net.Physical = $physical</span>
+<span id="L668" class="line"><a href="#L668">668</a>         } catch { $net.Physical = $null }</span>
+<span id="L669" class="line"><a href="#L669">669</a>         $net.PhysicalAt = (Get-Elapsed) + 600</span>
+<span id="L670" class="line"><a href="#L670">670</a>     }</span>
+<span id="L671" class="line"><a href="#L671">671</a>     $nics = [Collections.Generic.List[object]]::new()</span>
+<span id="L672" class="line"><a href="#L672">672</a>     foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {</span>
+<span id="L673" class="line"><a href="#L673">673</a>         if ($nic.OperationalStatus -ne [Net.NetworkInformation.OperationalStatus]::Up) { continue }</span>
+<span id="L674" class="line"><a href="#L674">674</a>         if ($null -ne $net.Physical) {</span>
+<span id="L675" class="line"><a href="#L675">675</a>             if (-not $net.Physical.Contains($nic.Id)) { continue }</span>
+<span id="L676" class="line"><a href="#L676">676</a>         } elseif ($nic.NetworkInterfaceType -in &#x27;Loopback&#x27;, &#x27;Tunnel&#x27; -or $nic.Description -match $VirtualNic) { continue }</span>
+<span id="L677" class="line"><a href="#L677">677</a>         $nics.Add($nic)</span>
+<span id="L678" class="line"><a href="#L678">678</a>     }</span>
+<span id="L679" class="line"><a href="#L679">679</a>     $net.Nics = $nics</span>
+<span id="L680" class="line"><a href="#L680">680</a>     $net.NicsSignature = ($nics | ForEach-Object { $_.Id }) -join &#x27;,&#x27;</span>
+<span id="L681" class="line"><a href="#L681">681</a>     $net.NicsAt = (Get-Elapsed) + 60</span>
+<span id="L682" class="line"><a href="#L682">682</a> }</span>
+<span id="L683" class="line"><a href="#L683">683</a> </span>
+<span id="L684" class="line"><a href="#L684">684</a> function Get-NetRates {</span>
+<span id="L685" class="line"><a href="#L685">685</a>     $net = $script:Net</span>
+<span id="L686" class="line"><a href="#L686">686</a>     if ((Get-Elapsed) -ge $net.NicsAt) { Update-Nics }</span>
+<span id="L687" class="line"><a href="#L687">687</a>     [long]$received = 0</span>
+<span id="L688" class="line"><a href="#L688">688</a>     [long]$sent = 0</span>
+<span id="L689" class="line"><a href="#L689">689</a>     foreach ($nic in $net.Nics) {</span>
+<span id="L690" class="line"><a href="#L690">690</a>         try {</span>
+<span id="L691" class="line"><a href="#L691">691</a>             $statistics = $nic.GetIPStatistics()</span>
+<span id="L692" class="line"><a href="#L692">692</a>             $received += $statistics.BytesReceived</span>
+<span id="L693" class="line"><a href="#L693">693</a>             $sent += $statistics.BytesSent</span>
+<span id="L694" class="line"><a href="#L694">694</a>         } catch { }</span>
+<span id="L695" class="line"><a href="#L695">695</a>     }</span>
+<span id="L696" class="line"><a href="#L696">696</a>     $now = Get-Elapsed</span>
+<span id="L697" class="line"><a href="#L697">697</a>     $signature = $net.NicsSignature   # a counter added or removed is not traffic</span>
+<span id="L698" class="line"><a href="#L698">698</a>     if ($null -ne $net.Bytes -and $signature -eq $net.Signature -and $now - $net.BytesAt -gt 0.2) {</span>
+<span id="L699" class="line"><a href="#L699">699</a>         $seconds = $now - $net.BytesAt</span>
+<span id="L700" class="line"><a href="#L700">700</a>         $net.Down = [math]::Round([math]::Max(0, $received - $net.Bytes[0]) * 8 / 1e6 / $seconds, 2)</span>
+<span id="L701" class="line"><a href="#L701">701</a>         $net.Up = [math]::Round([math]::Max(0, $sent - $net.Bytes[1]) * 8 / 1e6 / $seconds, 2)</span>
+<span id="L702" class="line"><a href="#L702">702</a>     }</span>
+<span id="L703" class="line"><a href="#L703">703</a>     $net.Bytes = @($received, $sent)</span>
+<span id="L704" class="line"><a href="#L704">704</a>     $net.BytesAt = $now</span>
+<span id="L705" class="line"><a href="#L705">705</a>     $net.Signature = $signature</span>
+<span id="L706" class="line"><a href="#L706">706</a>     return @{ down = $net.Down; up = $net.Up }</span>
+<span id="L707" class="line"><a href="#L707">707</a> }</span>
+<span id="L708" class="line"><a href="#L708">708</a> </span>
+<span id="L709" class="line"><a href="#L709">709</a> function Measure-Processes {</span>
+<span id="L710" class="line"><a href="#L710">710</a>     # The 8 busiest programs since the previous measurement (processes summed per name, like</span>
+<span id="L711" class="line"><a href="#L711">711</a>     # Task Manager groups them); cpu in % of the whole machine, memory = working set in bytes.</span>
+<span id="L712" class="line"><a href="#L712">712</a>     $script:ProcAt = Get-Elapsed</span>
+<span id="L713" class="line"><a href="#L713">713</a>     if ($null -eq $script:Sampler) { return }</span>
+<span id="L714" class="line"><a href="#L714">714</a>     $rows = $null</span>
+<span id="L715" class="line"><a href="#L715">715</a>     try { $rows = $script:Sampler.Sample(8) }</span>
+<span id="L716" class="line"><a href="#L716">716</a>     catch {</span>
+<span id="L717" class="line"><a href="#L717">717</a>         Write-Log &quot;Mesure des processus impossible, abandonnée : $($_.Exception.Message)&quot; &#x27;WARN&#x27;</span>
+<span id="L718" class="line"><a href="#L718">718</a>         $script:Sampler = $null</span>
+<span id="L719" class="line"><a href="#L719">719</a>         return</span>
+<span id="L720" class="line"><a href="#L720">720</a>     }</span>
+<span id="L721" class="line"><a href="#L721">721</a>     if ($null -eq $rows) { return }   # first sample: no interval yet</span>
+<span id="L722" class="line"><a href="#L722">722</a>     $top = [Collections.Generic.List[object]]::new()</span>
+<span id="L723" class="line"><a href="#L723">723</a>     foreach ($row in $rows) { $top.Add([ordered]@{ name = $row.Name; cpu = $row.Cpu; memory = $row.Memory; count = $row.Count }) }</span>
+<span id="L724" class="line"><a href="#L724">724</a>     $script:TopProcesses = $top</span>
+<span id="L725" class="line"><a href="#L725">725</a> }</span>
+<span id="L726" class="line"><a href="#L726">726</a> </span>
+<span id="L727" class="line"><a href="#L727">727</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L728" class="line"><a href="#L728">728</a> # Remote mode: the Claude and Codex desktop apps open, so the phone reaches them</span>
+<span id="L729" class="line"><a href="#L729">729</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L730" class="line"><a href="#L730">730</a> # Claude: its sessions connect to Remote Control (the app&#x27;s own setting) and the phone&#x27;s Claude</span>
+<span id="L731" class="line"><a href="#L731">731</a> # app takes them over. Codex: the app runs its exec-server towards Codex Cloud and the phone&#x27;s</span>
+<span id="L732" class="line"><a href="#L732">732</a> # ChatGPT app drives it. Both only need the app open in the Windows session. The ids are the</span>
+<span id="L733" class="line"><a href="#L733">733</a> # Start menu&#x27;s (Get-StartApps): the package family names do not change with updates.</span>
+<span id="L734" class="line"><a href="#L734">734</a> $RemoteApps = [ordered]@{</span>
+<span id="L735" class="line"><a href="#L735">735</a>     claude = @{ AppId = &#x27;Claude_pzs8sxrjxfjjc!Claude&#x27;; Process = &#x27;claude&#x27;; Package = &#x27;\WindowsApps\Claude_&#x27; }</span>
+<span id="L736" class="line"><a href="#L736">736</a>     codex  = @{ AppId = &#x27;OpenAI.Codex_2p2nqsd0c76g0!App&#x27;; Process = &#x27;ChatGPT&#x27;; Package = &#x27;\WindowsApps\OpenAI.Codex_&#x27; }</span>
+<span id="L737" class="line"><a href="#L737">737</a> }</span>
+<span id="L738" class="line"><a href="#L738">738</a> </span>
+<span id="L739" class="line"><a href="#L739">739</a> function Test-AppRunning([hashtable]$App) {</span>
+<span id="L740" class="line"><a href="#L740">740</a>     # The desktop app itself, not Claude Code&#x27;s own claude.exe (elsewhere on disk).</span>
+<span id="L741" class="line"><a href="#L741">741</a>     foreach ($process in [Diagnostics.Process]::GetProcessesByName($App.Process)) {</span>
+<span id="L742" class="line"><a href="#L742">742</a>         try {</span>
+<span id="L743" class="line"><a href="#L743">743</a>             if ($process.Path -like &quot;*$($App.Package)*&quot;) { return $true }</span>
+<span id="L744" class="line"><a href="#L744">744</a>         } catch { } finally { $process.Dispose() }</span>
+<span id="L745" class="line"><a href="#L745">745</a>     }</span>
+<span id="L746" class="line"><a href="#L746">746</a>     return $false</span>
+<span id="L747" class="line"><a href="#L747">747</a> }</span>
+<span id="L748" class="line"><a href="#L748">748</a> </span>
+<span id="L749" class="line"><a href="#L749">749</a> function Update-Apps {</span>
+<span id="L750" class="line"><a href="#L750">750</a>     $script:AppsAt = Get-Elapsed</span>
+<span id="L751" class="line"><a href="#L751">751</a>     $apps = [ordered]@{}</span>
+<span id="L752" class="line"><a href="#L752">752</a>     foreach ($name in $RemoteApps.Keys) { $apps[$name] = Test-AppRunning $RemoteApps[$name] }</span>
+<span id="L753" class="line"><a href="#L753">753</a>     $script:AppsState = $apps</span>
+<span id="L754" class="line"><a href="#L754">754</a> }</span>
+<span id="L755" class="line"><a href="#L755">755</a> </span>
+<span id="L756" class="line"><a href="#L756">756</a> function Start-Remote([string]$Why) {</span>
+<span id="L757" class="line"><a href="#L757">757</a>     foreach ($name in $RemoteApps.Keys) {</span>
+<span id="L758" class="line"><a href="#L758">758</a>         $app = $RemoteApps[$name]</span>
+<span id="L759" class="line"><a href="#L759">759</a>         if (Test-AppRunning $app) { continue }</span>
+<span id="L760" class="line"><a href="#L760">760</a>         if ($DryRun) { Write-Log &quot;Essai à blanc : ouverture de $name simulée ($Why).&quot;; continue }</span>
+<span id="L761" class="line"><a href="#L761">761</a>         try {</span>
+<span id="L762" class="line"><a href="#L762">762</a>             Start-Process -FilePath &quot;shell:AppsFolder\$($app.AppId)&quot;</span>
+<span id="L763" class="line"><a href="#L763">763</a>             Write-Log &quot;Mode à distance ($Why) : $name ouvert.&quot;</span>
+<span id="L764" class="line"><a href="#L764">764</a>         } catch { Write-Log &quot;Ouverture de $name impossible : $($_.Exception.Message)&quot; &#x27;WARN&#x27; }</span>
+<span id="L765" class="line"><a href="#L765">765</a>     }</span>
+<span id="L766" class="line"><a href="#L766">766</a>     # Looked at again at the next report (an app takes a few seconds to start).</span>
+<span id="L767" class="line"><a href="#L767">767</a>     $script:AppsAt = -1e9</span>
+<span id="L768" class="line"><a href="#L768">768</a> }</span>
+<span id="L769" class="line"><a href="#L769">769</a> </span>
+<span id="L770" class="line"><a href="#L770">770</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L771" class="line"><a href="#L771">771</a> # Orders</span>
+<span id="L772" class="line"><a href="#L772">772</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L773" class="line"><a href="#L773">773</a> function Invoke-Shutdown([string[]]$Arguments, [string]$What) {</span>
+<span id="L774" class="line"><a href="#L774">774</a>     if ($DryRun) { Write-Log &quot;Essai à blanc : $What simulé (shutdown.exe $($Arguments -join &#x27; &#x27;)).&quot;; return }</span>
+<span id="L775" class="line"><a href="#L775">775</a>     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:WINDIR &#x27;System32\shutdown.exe&#x27;))</span>
+<span id="L776" class="line"><a href="#L776">776</a>     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }</span>
+<span id="L777" class="line"><a href="#L777">777</a>     $info.UseShellExecute = $false</span>
+<span id="L778" class="line"><a href="#L778">778</a>     $info.CreateNoWindow = $true</span>
+<span id="L779" class="line"><a href="#L779">779</a>     $process = [Diagnostics.Process]::Start($info)</span>
+<span id="L780" class="line"><a href="#L780">780</a>     try {</span>
+<span id="L781" class="line"><a href="#L781">781</a>         if (-not $process.WaitForExit(15000)) { Write-Log &quot;$What : shutdown.exe ne répond pas.&quot; &#x27;WARN&#x27;; return }</span>
+<span id="L782" class="line"><a href="#L782">782</a>         switch ($process.ExitCode) {</span>
+<span id="L783" class="line"><a href="#L783">783</a>             0 { Write-Log &quot;$What : fait.&quot; }</span>
+<span id="L784" class="line"><a href="#L784">784</a>             1190 { Write-Log &quot;$What : une extinction est déjà programmée.&quot; &#x27;WARN&#x27; }</span>
+<span id="L785" class="line"><a href="#L785">785</a>             1116 { Write-Log &quot;$What : aucune extinction à annuler.&quot; }</span>
+<span id="L786" class="line"><a href="#L786">786</a>             default { Write-Log &quot;$What : shutdown.exe a répondu $($process.ExitCode).&quot; &#x27;WARN&#x27; }</span>
+<span id="L787" class="line"><a href="#L787">787</a>         }</span>
+<span id="L788" class="line"><a href="#L788">788</a>     } finally { $process.Dispose() }</span>
+<span id="L789" class="line"><a href="#L789">789</a> }</span>
+<span id="L790" class="line"><a href="#L790">790</a> </span>
+<span id="L791" class="line"><a href="#L791">791</a> function Invoke-Sleep {</span>
+<span id="L792" class="line"><a href="#L792">792</a>     Write-Log &#x27;Mise en veille demandée par Moli.&#x27;</span>
+<span id="L793" class="line"><a href="#L793">793</a>     Add-Type -AssemblyName System.Windows.Forms</span>
+<span id="L794" class="line"><a href="#L794">794</a>     $slept = [Windows.Forms.Application]::SetSuspendState([Windows.Forms.PowerState]::Suspend, $false, $false)</span>
+<span id="L795" class="line"><a href="#L795">795</a>     if ($slept) { Write-Log &#x27;Sortie de veille.&#x27; } else { Write-Log &#x27;Windows a refusé la mise en veille.&#x27; &#x27;WARN&#x27; }</span>
+<span id="L796" class="line"><a href="#L796">796</a> }</span>
+<span id="L797" class="line"><a href="#L797">797</a> </span>
+<span id="L798" class="line"><a href="#L798">798</a> function Add-Done([string]$Id) {</span>
+<span id="L799" class="line"><a href="#L799">799</a>     if (-not $script:PendingDone.Contains($Id)) { $script:PendingDone.Add($Id) }</span>
+<span id="L800" class="line"><a href="#L800">800</a> }</span>
+<span id="L801" class="line"><a href="#L801">801</a> </span>
+<span id="L802" class="line"><a href="#L802">802</a> function Invoke-Orders($Orders) {</span>
+<span id="L803" class="line"><a href="#L803">803</a>     foreach ($order in @($Orders)) {</span>
+<span id="L804" class="line"><a href="#L804">804</a>         if ($null -eq $order) { continue }</span>
+<span id="L805" class="line"><a href="#L805">805</a>         $rawId = Get-Field $order &#x27;id&#x27;</span>
+<span id="L806" class="line"><a href="#L806">806</a>         if ($null -eq $rawId -or &quot;$rawId&quot; -eq &#x27;&#x27; -or ($rawId -isnot [string] -and $rawId -isnot [ValueType])) {</span>
+<span id="L807" class="line"><a href="#L807">807</a>             Write-Log &#x27;Ordre sans identifiant ignoré.&#x27; &#x27;WARN&#x27;</span>
+<span id="L808" class="line"><a href="#L808">808</a>             continue</span>
+<span id="L809" class="line"><a href="#L809">809</a>         }</span>
+<span id="L810" class="line"><a href="#L810">810</a>         $id = [string]$rawId</span>
+<span id="L811" class="line"><a href="#L811">811</a>         if ($script:Handled.ContainsKey($id)) {</span>
+<span id="L812" class="line"><a href="#L812">812</a>             # Already handled (Moli resends until it reads the id in &quot;done&quot;): acknowledge again only.</span>
+<span id="L813" class="line"><a href="#L813">813</a>             Add-Done $id</span>
+<span id="L814" class="line"><a href="#L814">814</a>             continue</span>
+<span id="L815" class="line"><a href="#L815">815</a>         }</span>
+<span id="L816" class="line"><a href="#L816">816</a>         $kind = [string](Get-Field $order &#x27;kind&#x27;)</span>
+<span id="L817" class="line"><a href="#L817">817</a>         # Recorded before running it: an order runs at most once, even if the PC restarts meanwhile.</span>
+<span id="L818" class="line"><a href="#L818">818</a>         $script:Handled[$id] = Get-UnixMs</span>
+<span id="L819" class="line"><a href="#L819">819</a>         Add-Done $id</span>
+<span id="L820" class="line"><a href="#L820">820</a>         Save-State</span>
+<span id="L821" class="line"><a href="#L821">821</a>         Write-Log &quot;Ordre $id : $kind.&quot;</span>
+<span id="L822" class="line"><a href="#L822">822</a>         try {</span>
+<span id="L823" class="line"><a href="#L823">823</a>             switch -Exact ($kind) {</span>
+<span id="L824" class="line"><a href="#L824">824</a>                 &#x27;shutdown&#x27; { Invoke-Shutdown @(&#x27;/s&#x27;, &#x27;/t&#x27;, &#x27;30&#x27;, &#x27;/c&#x27;, &#x27;Moli : extinction demandée depuis le tableau de bord&#x27;) &#x27;Extinction dans 30 s&#x27; }</span>
+<span id="L825" class="line"><a href="#L825">825</a>                 &#x27;restart&#x27; { Invoke-Shutdown @(&#x27;/r&#x27;, &#x27;/t&#x27;, &#x27;30&#x27;, &#x27;/c&#x27;, &#x27;Moli : redémarrage demandé depuis le tableau de bord&#x27;) &#x27;Redémarrage dans 30 s&#x27; }</span>
+<span id="L826" class="line"><a href="#L826">826</a>                 &#x27;cancel_shutdown&#x27; { Invoke-Shutdown @(&#x27;/a&#x27;) &#x27;Annulation de l&#x27;&#x27;extinction&#x27; }</span>
+<span id="L827" class="line"><a href="#L827">827</a>                 &#x27;sleep&#x27; {</span>
+<span id="L828" class="line"><a href="#L828">828</a>                     if ($DryRun) { Write-Log &#x27;Essai à blanc : mise en veille simulée.&#x27; }</span>
+<span id="L829" class="line"><a href="#L829">829</a>                     else { $script:SleepPending = $true }   # after the next report, so Moli knows first</span>
+<span id="L830" class="line"><a href="#L830">830</a>                 }</span>
+<span id="L831" class="line"><a href="#L831">831</a>                 &#x27;remote&#x27; { Start-Remote &#x27;demandé depuis Moli&#x27; }</span>
+<span id="L832" class="line"><a href="#L832">832</a>                 default { Write-Log &quot;Ordre $id refusé : type inconnu « $kind ».&quot; &#x27;WARN&#x27; }</span>
+<span id="L833" class="line"><a href="#L833">833</a>             }</span>
+<span id="L834" class="line"><a href="#L834">834</a>         } catch { Write-Log &quot;Ordre $id ($kind) en échec : $($_.Exception.Message)&quot; &#x27;ERROR&#x27; }</span>
+<span id="L835" class="line"><a href="#L835">835</a>     }</span>
+<span id="L836" class="line"><a href="#L836">836</a>     if ($script:PendingDone.Count -gt 0) { $script:NextReport = [math]::Min($script:NextReport, (Get-Elapsed) + 1) }</span>
+<span id="L837" class="line"><a href="#L837">837</a> }</span>
+<span id="L838" class="line"><a href="#L838">838</a> </span>
+<span id="L839" class="line"><a href="#L839">839</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L840" class="line"><a href="#L840">840</a> # Report</span>
+<span id="L841" class="line"><a href="#L841">841</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L842" class="line"><a href="#L842">842</a> function New-Report {</span>
+<span id="L843" class="line"><a href="#L843">843</a>     $memory = Get-Memory</span>
+<span id="L844" class="line"><a href="#L844">844</a>     $report = [ordered]@{</span>
+<span id="L845" class="line"><a href="#L845">845</a>         version         = $ReportVersion</span>
+<span id="L846" class="line"><a href="#L846">846</a>         user            = [Environment]::UserName</span>
+<span id="L847" class="line"><a href="#L847">847</a>         uptime          = [long][math]::Floor([Environment]::TickCount64 / 1000)</span>
+<span id="L848" class="line"><a href="#L848">848</a>         cpu             = Get-CpuLoad</span>
+<span id="L849" class="line"><a href="#L849">849</a>         cpu_temperature = Get-CpuTemperature</span>
+<span id="L850" class="line"><a href="#L850">850</a>         ram             = $memory.ram</span>
+<span id="L851" class="line"><a href="#L851">851</a>         ram_used        = $memory.ram_used</span>
+<span id="L852" class="line"><a href="#L852">852</a>         ram_total       = $memory.ram_total</span>
+<span id="L853" class="line"><a href="#L853">853</a>     }</span>
+<span id="L854" class="line"><a href="#L854">854</a>     $gpu = Get-GpuInfo</span>
+<span id="L855" class="line"><a href="#L855">855</a>     if ($null -ne $gpu) { $report.gpu = $gpu }</span>
+<span id="L856" class="line"><a href="#L856">856</a>     $report.disks = Get-Disks</span>
+<span id="L857" class="line"><a href="#L857">857</a>     $net = Get-NetRates</span>
+<span id="L858" class="line"><a href="#L858">858</a>     $report.net_down = $net.down</span>
+<span id="L859" class="line"><a href="#L859">859</a>     $report.net_up = $net.up</span>
+<span id="L860" class="line"><a href="#L860">860</a>     if ($null -eq $script:TopProcesses -or (Get-Elapsed) - $script:ProcAt -ge $ProcessEvery) { Measure-Processes }</span>
+<span id="L861" class="line"><a href="#L861">861</a>     $processes = $script:TopProcesses</span>
+<span id="L862" class="line"><a href="#L862">862</a>     if ($null -eq $processes) { $processes = [Collections.Generic.List[object]]::new() }</span>
+<span id="L863" class="line"><a href="#L863">863</a>     $report.processes = $processes</span>
+<span id="L864" class="line"><a href="#L864">864</a>     if ((Get-Elapsed) - $script:AppsAt -ge $AppsEvery) { Update-Apps }</span>
+<span id="L865" class="line"><a href="#L865">865</a>     $report.apps = $script:AppsState</span>
+<span id="L866" class="line"><a href="#L866">866</a>     $report.done = [Collections.Generic.List[string]]::new($script:PendingDone)</span>
+<span id="L867" class="line"><a href="#L867">867</a>     return $report</span>
+<span id="L868" class="line"><a href="#L868">868</a> }</span>
+<span id="L869" class="line"><a href="#L869">869</a> </span>
+<span id="L870" class="line"><a href="#L870">870</a> function Send-Report([string]$Body) {</span>
+<span id="L871" class="line"><a href="#L871">871</a>     $url = &#x27;{0}/api/machines/{1}/report&#x27; -f $script:Config.moli, [Uri]::EscapeDataString($script:Config.id)</span>
+<span id="L872" class="line"><a href="#L872">872</a>     $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, $url)</span>
+<span id="L873" class="line"><a href="#L873">873</a>     try {</span>
+<span id="L874" class="line"><a href="#L874">874</a>         $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new(&#x27;Bearer&#x27;, $script:Token)</span>
+<span id="L875" class="line"><a href="#L875">875</a>         $request.Content = [Net.Http.StringContent]::new($Body, $script:Utf8, &#x27;application/json&#x27;)</span>
+<span id="L876" class="line"><a href="#L876">876</a>         $response = $script:Http.SendAsync($request).GetAwaiter().GetResult()</span>
+<span id="L877" class="line"><a href="#L877">877</a>         try { return @{ status = [int]$response.StatusCode; body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } }</span>
+<span id="L878" class="line"><a href="#L878">878</a>         finally { $response.Dispose() }</span>
+<span id="L879" class="line"><a href="#L879">879</a>     } catch {</span>
+<span id="L880" class="line"><a href="#L880">880</a>         $exception = $_.Exception</span>
+<span id="L881" class="line"><a href="#L881">881</a>         while ($null -ne $exception.InnerException) { $exception = $exception.InnerException }</span>
+<span id="L882" class="line"><a href="#L882">882</a>         return @{ status = 0; error = $exception.Message }</span>
+<span id="L883" class="line"><a href="#L883">883</a>     } finally { $request.Dispose() }</span>
+<span id="L884" class="line"><a href="#L884">884</a> }</span>
+<span id="L885" class="line"><a href="#L885">885</a> </span>
+<span id="L886" class="line"><a href="#L886">886</a> function Invoke-Report {</span>
+<span id="L887" class="line"><a href="#L887">887</a>     # One exchange with Moli. Returns $true when Moli accepted the report.</span>
+<span id="L888" class="line"><a href="#L888">888</a>     if (-not $script:Config.moli) {</span>
+<span id="L889" class="line"><a href="#L889">889</a>         if (-not $script:WarnedConfig) { Write-Log &quot;Adresse de Moli absente ($script:ConfigPath) : nouvel essai toutes les minutes.&quot; &#x27;WARN&#x27;; $script:WarnedConfig = $true }</span>
+<span id="L890" class="line"><a href="#L890">890</a>         $script:NextReport = (Get-Elapsed) + 60</span>
+<span id="L891" class="line"><a href="#L891">891</a>         return $false</span>
+<span id="L892" class="line"><a href="#L892">892</a>     }</span>
+<span id="L893" class="line"><a href="#L893">893</a>     $script:WarnedConfig = $false</span>
+<span id="L894" class="line"><a href="#L894">894</a>     if (-not $script:Token -and (Get-Elapsed) - $script:TokenCheckedAt -ge $AuthRetry) { Update-Token }</span>
+<span id="L895" class="line"><a href="#L895">895</a>     if (-not $script:Token) {</span>
+<span id="L896" class="line"><a href="#L896">896</a>         if (-not $script:WarnedToken) { Write-Log &#x27;Aucun jeton : lancer install.ps1 avec le jeton sur l&#x27;&#x27;entrée standard. Nouvel essai toutes les minutes.&#x27; &#x27;WARN&#x27;; $script:WarnedToken = $true }</span>
+<span id="L897" class="line"><a href="#L897">897</a>         $script:NextReport = (Get-Elapsed) + $AuthRetry</span>
+<span id="L898" class="line"><a href="#L898">898</a>         return $false</span>
+<span id="L899" class="line"><a href="#L899">899</a>     }</span>
+<span id="L900" class="line"><a href="#L900">900</a>     $script:WarnedToken = $false</span>
+<span id="L901" class="line"><a href="#L901">901</a>     $report = New-Report</span>
+<span id="L902" class="line"><a href="#L902">902</a>     $sentDone = [string[]]$report.done</span>
+<span id="L903" class="line"><a href="#L903">903</a>     $answer = Send-Report (ConvertTo-Json -InputObject $report -Depth 8 -Compress)</span>
+<span id="L904" class="line"><a href="#L904">904</a>     $status = $answer.status</span>
+<span id="L905" class="line"><a href="#L905">905</a>     if ($status -ge 200 -and $status -lt 300) {</span>
+<span id="L906" class="line"><a href="#L906">906</a>         if ($script:Failures -gt 0) { Write-Log &quot;Moli joignable de nouveau ($($script:Failures) échec(s) avant).&quot; }</span>
+<span id="L907" class="line"><a href="#L907">907</a>         if ($script:AuthRefused) { Write-Log &#x27;Jeton accepté par Moli.&#x27; }</span>
+<span id="L908" class="line"><a href="#L908">908</a>         $script:Failures = 0</span>
+<span id="L909" class="line"><a href="#L909">909</a>         $script:AuthRefused = $false</span>
+<span id="L910" class="line"><a href="#L910">910</a>         if ($sentDone.Count -gt 0) {</span>
+<span id="L911" class="line"><a href="#L911">911</a>             foreach ($id in $sentDone) { $null = $script:PendingDone.Remove($id) }</span>
+<span id="L912" class="line"><a href="#L912">912</a>             Save-State</span>
+<span id="L913" class="line"><a href="#L913">913</a>         }</span>
+<span id="L914" class="line"><a href="#L914">914</a>         $json = $null</span>
+<span id="L915" class="line"><a href="#L915">915</a>         if (-not [string]::IsNullOrWhiteSpace($answer.body)) {</span>
+<span id="L916" class="line"><a href="#L916">916</a>             try { $json = $answer.body | ConvertFrom-Json } catch { Write-Log &#x27;Réponse de Moli illisible (JSON attendu).&#x27; &#x27;WARN&#x27; }</span>
+<span id="L917" class="line"><a href="#L917">917</a>         }</span>
+<span id="L918" class="line"><a href="#L918">918</a>         $every = Get-Field $json &#x27;every&#x27;</span>
+<span id="L919" class="line"><a href="#L919">919</a>         if ($every -is [ValueType]) { try { $script:Every = [math]::Min(300.0, [math]::Max(2.0, [double]$every)) } catch { } }</span>
+<span id="L920" class="line"><a href="#L920">920</a>         $script:NextReport = (Get-Elapsed) + $script:Every</span>
+<span id="L921" class="line"><a href="#L921">921</a>         $orders = Get-Field $json &#x27;orders&#x27;</span>
+<span id="L922" class="line"><a href="#L922">922</a>         if ($null -ne $orders) { Invoke-Orders $orders }</span>
+<span id="L923" class="line"><a href="#L923">923</a>         return $true</span>
+<span id="L924" class="line"><a href="#L924">924</a>     }</span>
+<span id="L925" class="line"><a href="#L925">925</a>     if ($status -eq 401 -or $status -eq 403) {</span>
+<span id="L926" class="line"><a href="#L926">926</a>         if (-not $script:AuthRefused) { Write-Log &quot;Jeton refusé par Moli (HTTP $status) : nouvel essai dans $AuthRetry s.&quot; &#x27;ERROR&#x27;; $script:AuthRefused = $true }</span>
+<span id="L927" class="line"><a href="#L927">927</a>         Update-Token</span>
+<span id="L928" class="line"><a href="#L928">928</a>         $script:NextReport = (Get-Elapsed) + $AuthRetry</span>
+<span id="L929" class="line"><a href="#L929">929</a>         return $false</span>
+<span id="L930" class="line"><a href="#L930">930</a>     }</span>
+<span id="L931" class="line"><a href="#L931">931</a>     $script:Failures++</span>
+<span id="L932" class="line"><a href="#L932">932</a>     $delay = [math]::Min($MaxBackoff, 5 * [math]::Pow(2, $script:Failures - 1))</span>
+<span id="L933" class="line"><a href="#L933">933</a>     $reason = if ($status -eq 0) { $answer.error } else { &quot;HTTP $status&quot; }</span>
+<span id="L934" class="line"><a href="#L934">934</a>     if ($script:Failures -eq 1 -or (Get-Elapsed) - $script:FailureLoggedAt -ge 600) {</span>
+<span id="L935" class="line"><a href="#L935">935</a>         Write-Log (&#x27;Moli injoignable ({0}) : nouvel essai dans {1} s{2}.&#x27; -f $reason, $delay, $(if ($script:Failures -gt 1) { &quot;, $($script:Failures) échecs d&#x27;affilée&quot; } else { &#x27;&#x27; })) &#x27;WARN&#x27;</span>
+<span id="L936" class="line"><a href="#L936">936</a>         $script:FailureLoggedAt = Get-Elapsed</span>
+<span id="L937" class="line"><a href="#L937">937</a>     }</span>
+<span id="L938" class="line"><a href="#L938">938</a>     $script:NextReport = (Get-Elapsed) + $delay</span>
+<span id="L939" class="line"><a href="#L939">939</a>     return $false</span>
+<span id="L940" class="line"><a href="#L940">940</a> }</span>
+<span id="L941" class="line"><a href="#L941">941</a> </span>
+<span id="L942" class="line"><a href="#L942">942</a> function Write-Summary($Report) {</span>
+<span id="L943" class="line"><a href="#L943">943</a>     $gpu = if ($Report.Contains(&#x27;gpu&#x27;)) { &#x27;gpu {0} % {1} °C&#x27; -f $Report.gpu.load, $Report.gpu.temperature } else { &#x27;pas de gpu&#x27; }</span>
+<span id="L944" class="line"><a href="#L944">944</a>     $top = ($Report.processes | Select-Object -First 3 | ForEach-Object { &#x27;{0} {1} %&#x27; -f $_.name, $_.cpu }) -join &#x27;, &#x27;</span>
+<span id="L945" class="line"><a href="#L945">945</a>     try {</span>
+<span id="L946" class="line"><a href="#L946">946</a>         [Console]::Error.WriteLine((&#x27;{0} cpu {1} % | ram {2} % | {3} | réseau {4}/{5} Mbit/s | {6}&#x27; -f (Get-Date -Format &#x27;HH:mm:ss&#x27;),</span>
+<span id="L947" class="line"><a href="#L947">947</a>                 $Report.cpu, $Report.ram, $gpu, $Report.net_down, $Report.net_up, $top))</span>
+<span id="L948" class="line"><a href="#L948">948</a>     } catch { }</span>
+<span id="L949" class="line"><a href="#L949">949</a> }</span>
+<span id="L950" class="line"><a href="#L950">950</a> </span>
+<span id="L951" class="line"><a href="#L951">951</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L952" class="line"><a href="#L952">952</a> # Main</span>
+<span id="L953" class="line"><a href="#L953">953</a> # ---------------------------------------------------------------------------------------------</span>
+<span id="L954" class="line"><a href="#L954">954</a> $script:Config = New-DefaultConfig</span>
+<span id="L955" class="line"><a href="#L955">955</a> $script:ConfigStamp = [datetime]::MinValue</span>
+<span id="L956" class="line"><a href="#L956">956</a> $script:Token = $null</span>
+<span id="L957" class="line"><a href="#L957">957</a> $script:TokenCheckedAt = -1e9</span>
+<span id="L958" class="line"><a href="#L958">958</a> $script:AppsState = [ordered]@{}</span>
+<span id="L959" class="line"><a href="#L959">959</a> $script:AppsAt = -1e9</span>
+<span id="L960" class="line"><a href="#L960">960</a> $script:RemoteAt = $null</span>
+<span id="L961" class="line"><a href="#L961">961</a> $script:Gpu = $null</span>
+<span id="L962" class="line"><a href="#L962">962</a> $script:NextReport = 0.0</span>
+<span id="L963" class="line"><a href="#L963">963</a> $script:Every = [double]$DefaultEvery</span>
+<span id="L964" class="line"><a href="#L964">964</a> $script:Failures = 0</span>
+<span id="L965" class="line"><a href="#L965">965</a> $script:FailureLoggedAt = 0.0</span>
+<span id="L966" class="line"><a href="#L966">966</a> $script:AuthRefused = $false</span>
+<span id="L967" class="line"><a href="#L967">967</a> $script:WarnedConfig = $false</span>
+<span id="L968" class="line"><a href="#L968">968</a> $script:WarnedToken = $false</span>
+<span id="L969" class="line"><a href="#L969">969</a> $script:SleepPending = $false</span>
+<span id="L970" class="line"><a href="#L970">970</a> $exitCode = 0</span>
+<span id="L971" class="line"><a href="#L971">971</a> </span>
+<span id="L972" class="line"><a href="#L972">972</a> $mutex = $null</span>
+<span id="L973" class="line"><a href="#L973">973</a> if (-not $DryRun) {</span>
+<span id="L974" class="line"><a href="#L974">974</a>     try { $mutex = [Threading.Mutex]::new($false, &#x27;Global\MoliAgent&#x27;) }</span>
+<span id="L975" class="line"><a href="#L975">975</a>     catch [UnauthorizedAccessException] { $mutex = [Threading.Mutex]::new($false, &#x27;Local\MoliAgent&#x27;) }</span>
+<span id="L976" class="line"><a href="#L976">976</a>     $owned = $false</span>
+<span id="L977" class="line"><a href="#L977">977</a>     try { $owned = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $owned = $true }</span>
+<span id="L978" class="line"><a href="#L978">978</a>     if (-not $owned) {</span>
+<span id="L979" class="line"><a href="#L979">979</a>         Write-Log &#x27;Un autre agent Moli tourne déjà sur ce PC : arrêt de celui-ci.&#x27; &#x27;WARN&#x27;</span>
+<span id="L980" class="line"><a href="#L980">980</a>         exit 0</span>
+<span id="L981" class="line"><a href="#L981">981</a>     }</span>
+<span id="L982" class="line"><a href="#L982">982</a> }</span>
+<span id="L983" class="line"><a href="#L983">983</a> </span>
+<span id="L984" class="line"><a href="#L984">984</a> $handler = [Net.Http.SocketsHttpHandler]::new()</span>
+<span id="L985" class="line"><a href="#L985">985</a> $handler.ConnectTimeout = [TimeSpan]::FromSeconds(5)</span>
+<span id="L986" class="line"><a href="#L986">986</a> $handler.PooledConnectionLifetime = [TimeSpan]::FromMinutes(2)</span>
+<span id="L987" class="line"><a href="#L987">987</a> $handler.UseProxy = $false</span>
+<span id="L988" class="line"><a href="#L988">988</a> $script:Http = [Net.Http.HttpClient]::new($handler)</span>
+<span id="L989" class="line"><a href="#L989">989</a> $script:Http.Timeout = [TimeSpan]::FromSeconds(15)</span>
+<span id="L990" class="line"><a href="#L990">990</a> $null = $script:Http.DefaultRequestHeaders.UserAgent.TryParseAdd(&#x27;moli-agent-windows/1&#x27;)</span>
+<span id="L991" class="line"><a href="#L991">991</a> </span>
+<span id="L992" class="line"><a href="#L992">992</a> try {</span>
+<span id="L993" class="line"><a href="#L993">993</a>     Write-Log (&#x27;Agent Moli démarré (pid {0}{1}).&#x27; -f $PID, $(if ($DryRun) { &#x27;, essai à blanc : rien n&#x27;&#x27;est envoyé&#x27; } else { &#x27;&#x27; }))</span>
+<span id="L994" class="line"><a href="#L994">994</a>     Update-Config -Force</span>
+<span id="L995" class="line"><a href="#L995">995</a>     if (-not $DryRun) { Update-Token }</span>
+<span id="L996" class="line"><a href="#L996">996</a>     Read-State</span>
+<span id="L997" class="line"><a href="#L997">997</a>     Initialize-Native</span>
+<span id="L998" class="line"><a href="#L998">998</a>     Initialize-Sensors</span>
+<span id="L999" class="line"><a href="#L999">999</a>     Update-Apps</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>     # The session just opened (a PC woken by Moli, or someone at the desk): the apps for the phone.</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>     if ($script:Config.remote_at_start -and -not $Once) { $script:RemoteAt = (Get-Elapsed) + $RemoteDelay }</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> </span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>     if ($Order) {</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>         foreach ($text in $Order) {</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>             $parsed = $null</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>             try { $parsed = $text | ConvertFrom-Json } catch { throw &quot;-Order : JSON invalide ($($_.Exception.Message))&quot; }</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a>             Invoke-Orders $parsed</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a>         }</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>     }</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> </span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>     Start-Sleep -Milliseconds 1000   # first interval for the processor, network and process rates</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> </span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>     $statCpu = $Self.TotalProcessorTime</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>     $statAt = Get-Elapsed</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>     $statCycles = 0</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>     while ($true) {</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>         try {</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>             Update-Config</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>             if ($null -ne $script:RemoteAt -and (Get-Elapsed) -ge $script:RemoteAt) {</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>                 $script:RemoteAt = $null</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a>                 Start-Remote &#x27;ouverture de la session&#x27;</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>             }</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>             if ($DryRun -and $Once) {</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>                 break</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>             } elseif ((Get-Elapsed) -ge $script:NextReport) {</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>                 if ($DryRun) {</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>                     $report = New-Report</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>                     $null = ConvertTo-Json -InputObject $report -Depth 8 -Compress   # same work as a real report</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>                     Write-Summary $report</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>                     $script:PendingDone.Clear()</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>                     $script:NextReport = (Get-Elapsed) + $script:Every</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>                 } else {</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>                     $accepted = Invoke-Report</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>                     if ($script:SleepPending) {</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>                         $script:SleepPending = $false</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>                         Invoke-Sleep</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>                     }</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>                     if ($Once) {</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>                         if (-not $accepted) { $exitCode = 1; break }</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>                         if ($script:PendingDone.Count -eq 0) { break }</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>                     }</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>                 }</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>                 $statCycles++</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>             }</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>         } catch {</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>             Write-Log &quot;Erreur inattendue : $($_.Exception.Message) (ligne $($_.InvocationInfo.ScriptLineNumber))&quot; &#x27;ERROR&#x27;</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>             $script:NextReport = (Get-Elapsed) + 5</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>         }</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a> </span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>         if ((Get-Elapsed) - $statAt -ge $StatsEvery -and $statCycles -gt 0) {</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>             $Self.Refresh()</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>             $cpuMs = ($Self.TotalProcessorTime - $statCpu).TotalMilliseconds</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>             $wall = (Get-Elapsed) - $statAt</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>             Write-Log (&#x27;Charge de l&#x27;&#x27;agent : {0:N1} ms de processeur par cycle sur {1} cycles, soit {2:N2} % d&#x27;&#x27;un cœur.&#x27; -f ($cpuMs / $statCycles), $statCycles, ($cpuMs / $wall / 10))</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>             $statCpu = $Self.TotalProcessorTime</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>             $statAt = Get-Elapsed</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a>             $statCycles = 0</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a>         }</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> </span>
+<span id="L1060" class="line"><a href="#L1060">1060</a>         $wait = if ($DryRun -and $Once) { 1.0 } else { [math]::Min([math]::Max($script:NextReport - (Get-Elapsed), 0.1), $script:Every) }</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>         Start-Sleep -Milliseconds ([int]($wait * 1000))</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>     }</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> </span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>     if ($DryRun -and $Once) {</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a>         Wait-Sensors</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>         $Self.Refresh()</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>         $before = $Self.TotalProcessorTime</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>         $report = New-Report</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>         $json = ConvertTo-Json -InputObject $report -Depth 8</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>         $Self.Refresh()</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>         Write-Log (&#x27;Coût de cette mesure complète : {0:N0} ms de processeur.&#x27; -f ($Self.TotalProcessorTime - $before).TotalMilliseconds)</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>         Write-Output $json</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>     }</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a> } finally {</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>     Stop-GpuWatch</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>     if ($null -ne $mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a> }</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a> exit $exitCode</span></pre></body></html>

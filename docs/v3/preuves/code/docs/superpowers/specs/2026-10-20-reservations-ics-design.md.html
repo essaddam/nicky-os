@@ -1,0 +1,72 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/specs/2026-10-20-reservations-ics-design.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-20-reservations-ics-design.md">Code brut</a></p><h1>docs/superpowers/specs/2026-10-20-reservations-ics-design.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>ce98d290b2db81f28275d74b1b65aded0b0e29675ef7238ecd058d3990dc8a69</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Réservations ICS : calendrier et fenêtres d’accès</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> ## But et périmètre</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> Lire le calendrier de location choisi par un humain, présenter les cinq prochaines</span>
+<span id="L6" class="line"><a href="#L6">6</a> réservations, publier les arrivées/départs réellement observés et limiter les accès</span>
+<span id="L7" class="line"><a href="#L7">7</a> invités aux fenêtres de réservation. Une réservation ne représente jamais la présence.</span>
+<span id="L8" class="line"><a href="#L8">8</a> La référence est le ticket Réservations ICS, étape distincte du pilote de serrure.</span>
+<span id="L9" class="line"><a href="#L9">9</a> Aucun appareil réel, import de données privées, déploiement ou push.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> ## Découpage</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> - `moli-reservations` : parseur et expansion bornés, calcul pur des fenêtres, client</span>
+<span id="L14" class="line"><a href="#L14">14</a>   réseau et pilote en lecture seule. Les modules de domaine ne dépendent pas du hub.</span>
+<span id="L15" class="line"><a href="#L15">15</a> - `moli-core` : fenêtre temporelle demi-ouverte, début inclus et fin exclue.</span>
+<span id="L16" class="line"><a href="#L16">16</a> - `moli-runtime` : instantané de fenêtres par instance, éphémère et limité dans le</span>
+<span id="L17" class="line"><a href="#L17">17</a>   temps. Seul le contexte du pilote propriétaire le remplace ; hors ligne ou expiré,</span>
+<span id="L18" class="line"><a href="#L18">18</a>   l’instantané ne donne aucun accès. Il n’est jamais restauré depuis un fichier.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - `moli-api` : liaison facultative d’un invité à une réservation stable, saisie sous</span>
+<span id="L20" class="line"><a href="#L20">20</a>   la même autorisation humaine que ses autres droits. Contrôle à chaque requête,</span>
+<span id="L21" class="line"><a href="#L21">21</a>   y compris avec une session déjà ouverte. Les flux cessent de livrer des données après</span>
+<span id="L22" class="line"><a href="#L22">22</a>   révocation. Un ordre encore en attente de transport ne peut pas partir après la fin</span>
+<span id="L23" class="line"><a href="#L23">23</a>   de sa fenêtre ou sa révocation ; la garde et le contrôle avant émission restent actifs.</span>
+<span id="L24" class="line"><a href="#L24">24</a>   Les invités existants gardent leur politique.</span>
+<span id="L25" class="line"><a href="#L25">25</a> - Paquet `integrations/reservations/`, registre du binaire, documentation et fr/en.</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> ## Calendrier hostile</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> L’URL est le secret `url` de l’instance, fourni par un humain ; aucune URL dans la</span>
+<span id="L30" class="line"><a href="#L30">30</a> configuration ou les outils de découverte. HTTPS public vérifié, aucun suivi de</span>
+<span id="L31" class="line"><a href="#L31">31</a> redirection, aucun chargement des liens/attachements du calendrier. Erreurs expurgées</span>
+<span id="L32" class="line"><a href="#L32">32</a> de l’URL, du corps et des identifiants du fournisseur.</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> Corps maximal 1 Mio, ligne dépliée 4096 octets, 512 événements, identifiants 512 octets,</span>
+<span id="L35" class="line"><a href="#L35">35</a> 4096 occurrences et 3660 pas d’expansion au plus. Un dépassement ou une règle temporelle</span>
+<span id="L36" class="line"><a href="#L36">36</a> inconnue invalide l’instantané entier : on ne fabrique pas une disponibilité partielle.</span>
+<span id="L37" class="line"><a href="#L37">37</a> Les titres, descriptions, participants et URL embarquées ne deviennent pas des points.</span>
+<span id="L38" class="line"><a href="#L38">38</a> Les identités publiques dérivent du hachage du UID et, pour une série, de son instance.</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> Le sous-ensemble initial comprend DTSTART/DTEND, UTC, TZID IANA et DATE ; les heures</span>
+<span id="L41" class="line"><a href="#L41">41</a> flottantes utilisent le fuseau explicitement configuré. DATE respecte les jours civils</span>
+<span id="L42" class="line"><a href="#L42">42</a> locaux, sans supposer une durée de 24 h. Les heures locales ambiguës ou inexistantes</span>
+<span id="L43" class="line"><a href="#L43">43</a> ne sont jamais corrigées silencieusement pour élargir un accès. Les bornes des dates seules restent minuit local, conformément au fichier ; aucun</span>
+<span id="L44" class="line"><a href="#L44">44</a> décalage implicite ne modifie un droit.</span>
+<span id="L45" class="line"><a href="#L45">45</a> RRULE minimal : DAILY/WEEKLY, INTERVAL, COUNT ou UNTIL, BYDAY hebdomadaire ; EXDATE,</span>
+<span id="L46" class="line"><a href="#L46">46</a> RDATE, STATUS:CANCELLED et exceptions RECURRENCE-ID. Une option non prise en charge</span>
+<span id="L47" class="line"><a href="#L47">47</a> est refusée. Référence : [RFC 5545](https://www.rfc-editor.org/rfc/rfc5545.html).</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> ## Cycle et reprise</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> Les états `no_reservation`, `awaiting_checkin`, `checked_in`, `checked_out` décrivent</span>
+<span id="L52" class="line"><a href="#L52">52</a> uniquement le calendrier. Les cinq réservations affichées ont des identités stables,</span>
+<span id="L53" class="line"><a href="#L53">53</a> des bornes et un état d’accès ; aucune création de personne ou de présence automatique.</span>
+<span id="L54" class="line"><a href="#L54">54</a> Une réservation annulée ou disparue perd sa fenêtre à la prochaine lecture valide.</span>
+<span id="L55" class="line"><a href="#L55">55</a> Un échec de lecture ferme les fenêtres ; aucune réponse périmée ne prolonge un droit.</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> Le démarrage et chaque reprise commencent par un calcul d’état sans émission d’arrivée.</span>
+<span id="L58" class="line"><a href="#L58">58</a> Les événements ne concernent qu’une borne future déjà connue qui est franchie pendant</span>
+<span id="L59" class="line"><a href="#L59">59</a> le fonctionnement observé. Un intervalle sauté pendant un arrêt n’est jamais rejoué.</span>
+<span id="L60" class="line"><a href="#L60">60</a> Un recul d’horloge ne rejoue pas une borne déjà observée. Le pilote ne possède aucun</span>
+<span id="L61" class="line"><a href="#L61">61</a> client de serrure et ne passe aucune commande au hub. Une ouverture éventuelle relève</span>
+<span id="L62" class="line"><a href="#L62">62</a> exclusivement d’un graphe validé par un humain, avec l’origine automation habituelle.</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> ## Vérification</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> Tests purs à horloge fixe pour UTC, changements d’heure, heures impossibles, dates seules,</span>
+<span id="L67" class="line"><a href="#L67">67</a> RRULE/EXDATE, annulations, chevauchements et données trop grandes. Tests du vrai hub pour</span>
+<span id="L68" class="line"><a href="#L68">68</a> la reprise sans événement, l’expiration, la révocation et l’absence de commande physique.</span>
+<span id="L69" class="line"><a href="#L69">69</a> Tests HTTP des invités avant/au début/avant/à la fin, avec une session déjà ouverte.</span>
+<span id="L70" class="line"><a href="#L70">70</a> Contrôles natifs Rust 1.99.1 en deux jobs ; avant fusion, un contrôle complet à la fois</span>
+<span id="L71" class="line"><a href="#L71">71</a> dans la file d’intégration, puis catalogue, fuites et web/i18n si touché. Les quatre cas profile propres à Linux sont facultatifs et D13 est exclu de ce lot</span>
+<span id="L72" class="line"><a href="#L72">72</a> qui ne touche pas moli-archive, conformément aux décisions du propriétaire.</span></pre></body></html>

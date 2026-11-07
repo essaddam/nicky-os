@@ -1,0 +1,1887 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-profile/src/profile.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="profile.rs">Code brut</a></p><h1>crates/moli-profile/src/profile.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>20218765f24413a53a05939845e6191527d2c761e42e63d6da059cdc3cc4975d</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! The profile format and its validation. Pure: no IO.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A profile says *where* to read (HTTP requests and their format) and</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! *what* it means (typed points, units, value maps). Validation is strict</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! and explains itself: it is the lock that lets agents write profiles</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! without being able to install a broken one.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::sync::Arc;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::time::Duration;</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use moli_core::{Access, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use serde::Deserialize;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use serde_json::Value as Json;</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> #[derive(Debug, Clone, Deserialize)]</span>
+<span id="L17" class="line"><a href="#L17">17</a> #[serde(deny_unknown_fields)]</span>
+<span id="L18" class="line"><a href="#L18">18</a> pub struct Profile {</span>
+<span id="L19" class="line"><a href="#L19">19</a>     pub profile: Meta,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     #[serde(rename = &quot;request&quot;)]</span>
+<span id="L21" class="line"><a href="#L21">21</a>     pub requests: Vec&lt;Request&gt;,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     #[serde(rename = &quot;point&quot;)]</span>
+<span id="L23" class="line"><a href="#L23">23</a>     pub points: Vec&lt;PointDef&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     #[serde(default, rename = &quot;write&quot;)]</span>
+<span id="L25" class="line"><a href="#L25">25</a>     pub writes: Vec&lt;Write&gt;,</span>
+<span id="L26" class="line"><a href="#L26">26</a> }</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> fn localized(text: &amp;str, key: Option&lt;&amp;str&gt;) -&gt; Result&lt;String, String&gt; {</span>
+<span id="L29" class="line"><a href="#L29">29</a>     let Some(key) = key else {</span>
+<span id="L30" class="line"><a href="#L30">30</a>         return Ok(text.to_owned());</span>
+<span id="L31" class="line"><a href="#L31">31</a>     };</span>
+<span id="L32" class="line"><a href="#L32">32</a>     if key.is_empty()</span>
+<span id="L33" class="line"><a href="#L33">33</a>         || key.len() &gt; 128</span>
+<span id="L34" class="line"><a href="#L34">34</a>         || !key.contains(&#x27;.&#x27;)</span>
+<span id="L35" class="line"><a href="#L35">35</a>         || !key</span>
+<span id="L36" class="line"><a href="#L36">36</a>             .bytes()</span>
+<span id="L37" class="line"><a href="#L37">37</a>             .all(|b| b.is_ascii_alphanumeric() || b&quot;._&quot;.contains(&amp;b))</span>
+<span id="L38" class="line"><a href="#L38">38</a>     {</span>
+<span id="L39" class="line"><a href="#L39">39</a>         return Err(&quot;invalid translation reference&quot;.into());</span>
+<span id="L40" class="line"><a href="#L40">40</a>     }</span>
+<span id="L41" class="line"><a href="#L41">41</a>     Ok(moli_i18n::tr!(key))</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> impl Meta {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub(crate) fn display_name(&amp;self) -&gt; String {</span>
+<span id="L46" class="line"><a href="#L46">46</a>         self.name_key</span>
+<span id="L47" class="line"><a href="#L47">47</a>             .as_ref()</span>
+<span id="L48" class="line"><a href="#L48">48</a>             .map_or_else(|| self.name.clone(), |key| moli_i18n::tr!(key))</span>
+<span id="L49" class="line"><a href="#L49">49</a>     }</span>
+<span id="L50" class="line"><a href="#L50">50</a> }</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> /// Where a profile comes from: what it may do with a secret depends on it.</span>
+<span id="L53" class="line"><a href="#L53">53</a> #[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span id="L54" class="line"><a href="#L54">54</a> pub enum Source {</span>
+<span id="L55" class="line"><a href="#L55">55</a>     /// Shipped in the binary, reviewed with it.</span>
+<span id="L56" class="line"><a href="#L56">56</a>     Builtin,</span>
+<span id="L57" class="line"><a href="#L57">57</a>     /// A file (written by an agent, downloaded…): runs once a human approved it.</span>
+<span id="L58" class="line"><a href="#L58">58</a>     File,</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> /// A declared write: the only way a profile changes a device. Each one is a</span>
+<span id="L62" class="line"><a href="#L62">62</a> /// command, so it goes through the hub (guard, journal) like any driver&#x27;s.</span>
+<span id="L63" class="line"><a href="#L63">63</a> #[derive(Debug, Clone, Deserialize)]</span>
+<span id="L64" class="line"><a href="#L64">64</a> #[serde(deny_unknown_fields)]</span>
+<span id="L65" class="line"><a href="#L65">65</a> pub struct Write {</span>
+<span id="L66" class="line"><a href="#L66">66</a>     /// The `[[point]]` key it makes writable.</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub point: String,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     /// `GET` path. `{value}`: the commanded value; `{request.path}`: a value</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// of that request&#x27;s latest answer (`{a.x|b.y}`: the first present; the</span>
+<span id="L70" class="line"><a href="#L70">70</a>     /// path may hold `{value}`, as in `{control.dt{value}}`).</span>
+<span id="L71" class="line"><a href="#L71">71</a>     pub path: String,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     /// Commanded value (as text) → text sent.</span>
+<span id="L73" class="line"><a href="#L73">73</a>     #[serde(default)]</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub map: BTreeMap&lt;String, String&gt;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     /// Request read again right after the write.</span>
+<span id="L76" class="line"><a href="#L76">76</a>     #[serde(default)]</span>
+<span id="L77" class="line"><a href="#L77">77</a>     pub refresh: Option&lt;String&gt;,</span>
+<span id="L78" class="line"><a href="#L78">78</a>     /// Decimals of a numeric value (`25.0`); default: as short as possible.</span>
+<span id="L79" class="line"><a href="#L79">79</a>     #[serde(default)]</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub decimals: Option&lt;u32&gt;,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     /// Text the answer must contain for the write to count as done (devices</span>
+<span id="L82" class="line"><a href="#L82">82</a>     /// that answer 200 to a refusal, like Daikin&#x27;s `ret=PARAM NG`).</span>
+<span id="L83" class="line"><a href="#L83">83</a>     #[serde(default)]</span>
+<span id="L84" class="line"><a href="#L84">84</a>     pub expect: Option&lt;String&gt;,</span>
+<span id="L85" class="line"><a href="#L85">85</a> }</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> #[derive(Debug, Clone, Deserialize)]</span>
+<span id="L88" class="line"><a href="#L88">88</a> #[serde(deny_unknown_fields)]</span>
+<span id="L89" class="line"><a href="#L89">89</a> pub struct Meta {</span>
+<span id="L90" class="line"><a href="#L90">90</a>     pub id: String,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     pub name: String,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     #[serde(default)]</span>
+<span id="L93" class="line"><a href="#L93">93</a>     pub name_key: Option&lt;String&gt;,</span>
+<span id="L94" class="line"><a href="#L94">94</a>     #[serde(default)]</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub manufacturer: Option&lt;String&gt;,</span>
+<span id="L96" class="line"><a href="#L96">96</a>     #[serde(default)]</span>
+<span id="L97" class="line"><a href="#L97">97</a>     pub model: Option&lt;String&gt;,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     /// Default TCP port (80, or 443 with `https`).</span>
+<span id="L99" class="line"><a href="#L99">99</a>     #[serde(default)]</span>
+<span id="L100" class="line"><a href="#L100">100</a>     pub port: Option&lt;u16&gt;,</span>
+<span id="L101" class="line"><a href="#L101">101</a>     /// HTTPS with a publicly trusted certificate (web APIs).</span>
+<span id="L102" class="line"><a href="#L102">102</a>     #[serde(default)]</span>
+<span id="L103" class="line"><a href="#L103">103</a>     pub https: bool,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// Default host (web APIs); a device&#x27;s host comes from the driver config.</span>
+<span id="L105" class="line"><a href="#L105">105</a>     #[serde(default)]</span>
+<span id="L106" class="line"><a href="#L106">106</a>     pub host: Option&lt;String&gt;,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     /// `request.path` of a value that identifies the device for good</span>
+<span id="L108" class="line"><a href="#L108">108</a>     /// (MAC, serial…). Without it, the host is the identity.</span>
+<span id="L109" class="line"><a href="#L109">109</a>     #[serde(default)]</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub identity: Option&lt;String&gt;,</span>
+<span id="L111" class="line"><a href="#L111">111</a>     /// `request.path` of the device&#x27;s own MAC address. The driver finds a</span>
+<span id="L112" class="line"><a href="#L112">112</a>     /// device whose address changed by its MAC: given here, it is known even</span>
+<span id="L113" class="line"><a href="#L113">113</a>     /// before the device answered (when it is also the identity); otherwise</span>
+<span id="L114" class="line"><a href="#L114">114</a>     /// the network&#x27;s neighbour table gives it once the device answered.</span>
+<span id="L115" class="line"><a href="#L115">115</a>     #[serde(default)]</span>
+<span id="L116" class="line"><a href="#L116">116</a>     pub mac: Option&lt;String&gt;,</span>
+<span id="L117" class="line"><a href="#L117">117</a>     /// `request.path` of the name the device gives itself.</span>
+<span id="L118" class="line"><a href="#L118">118</a>     #[serde(default)]</span>
+<span id="L119" class="line"><a href="#L119">119</a>     pub name_from: Option&lt;String&gt;,</span>
+<span id="L120" class="line"><a href="#L120">120</a>     /// Name of the secret (per driver instance, in the encrypted store)</span>
+<span id="L121" class="line"><a href="#L121">121</a>     /// a signing transport needs: `moli-os secrets set &lt;instance&gt; &lt;name&gt;`.</span>
+<span id="L122" class="line"><a href="#L122">122</a>     #[serde(default)]</span>
+<span id="L123" class="line"><a href="#L123">123</a>     pub secret: Option&lt;String&gt;,</span>
+<span id="L124" class="line"><a href="#L124">124</a>     /// Keep the human-supplied destination and require the same identity.</span>
+<span id="L125" class="line"><a href="#L125">125</a>     #[serde(default)]</span>
+<span id="L126" class="line"><a href="#L126">126</a>     pub fixed_target: bool,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     /// Minimum time between read starts; opt-in, at most five seconds.</span>
+<span id="L128" class="line"><a href="#L128">128</a>     #[serde(default)]</span>
+<span id="L129" class="line"><a href="#L129">129</a>     pub min_request_interval_ms: u64,</span>
+<span id="L130" class="line"><a href="#L130">130</a> }</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> #[derive(Debug, Clone, Deserialize)]</span>
+<span id="L133" class="line"><a href="#L133">133</a> #[serde(deny_unknown_fields)]</span>
+<span id="L134" class="line"><a href="#L134">134</a> pub struct Request {</span>
+<span id="L135" class="line"><a href="#L135">135</a>     pub id: String,</span>
+<span id="L136" class="line"><a href="#L136">136</a>     pub path: String,</span>
+<span id="L137" class="line"><a href="#L137">137</a>     pub format: Format,</span>
+<span id="L138" class="line"><a href="#L138">138</a>     /// `&quot;30s&quot;`, `&quot;5m&quot;`, `&quot;1h&quot;`.</span>
+<span id="L139" class="line"><a href="#L139">139</a>     pub every: String,</span>
+<span id="L140" class="line"><a href="#L140">140</a>     /// `get` (default) or `meross` (signed JSON POST, Meross local API).</span>
+<span id="L141" class="line"><a href="#L141">141</a>     #[serde(default)]</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub transport: Transport,</span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// Meross: message namespace (`Appliance.Control.ElectricityX`).</span>
+<span id="L144" class="line"><a href="#L144">144</a>     #[serde(default)]</span>
+<span id="L145" class="line"><a href="#L145">145</a>     pub namespace: Option&lt;String&gt;,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     /// Meross: message payload, as JSON text.</span>
+<span id="L147" class="line"><a href="#L147">147</a>     #[serde(default)]</span>
+<span id="L148" class="line"><a href="#L148">148</a>     pub payload: Option&lt;String&gt;,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     /// Extra request headers (`{ &quot;x-api-key&quot; = &quot;{secret}&quot; }`).</span>
+<span id="L150" class="line"><a href="#L150">150</a>     #[serde(default)]</span>
+<span id="L151" class="line"><a href="#L151">151</a>     pub headers: BTreeMap&lt;String, String&gt;,</span>
+<span id="L152" class="line"><a href="#L152">152</a> }</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]</span>
+<span id="L155" class="line"><a href="#L155">155</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L156" class="line"><a href="#L156">156</a> pub enum Transport {</span>
+<span id="L157" class="line"><a href="#L157">157</a>     #[default]</span>
+<span id="L158" class="line"><a href="#L158">158</a>     Get,</span>
+<span id="L159" class="line"><a href="#L159">159</a>     Meross,</span>
+<span id="L160" class="line"><a href="#L160">160</a> }</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a> #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]</span>
+<span id="L163" class="line"><a href="#L163">163</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L164" class="line"><a href="#L164">164</a> pub enum Format {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     Json,</span>
+<span id="L166" class="line"><a href="#L166">166</a>     /// `key=value,key=value` with URL-encoded values (Daikin and kin).</span>
+<span id="L167" class="line"><a href="#L167">167</a>     Kv,</span>
+<span id="L168" class="line"><a href="#L168">168</a> }</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> #[derive(Debug, Clone, Deserialize)]</span>
+<span id="L171" class="line"><a href="#L171">171</a> #[serde(deny_unknown_fields)]</span>
+<span id="L172" class="line"><a href="#L172">172</a> pub struct PointDef {</span>
+<span id="L173" class="line"><a href="#L173">173</a>     pub key: String,</span>
+<span id="L174" class="line"><a href="#L174">174</a>     pub label: String,</span>
+<span id="L175" class="line"><a href="#L175">175</a>     #[serde(default)]</span>
+<span id="L176" class="line"><a href="#L176">176</a>     pub label_key: Option&lt;String&gt;,</span>
+<span id="L177" class="line"><a href="#L177">177</a>     /// `request_id.path.in.the.answer`</span>
+<span id="L178" class="line"><a href="#L178">178</a>     pub from: String,</span>
+<span id="L179" class="line"><a href="#L179">179</a>     pub kind: String,</span>
+<span id="L180" class="line"><a href="#L180">180</a>     #[serde(default)]</span>
+<span id="L181" class="line"><a href="#L181">181</a>     pub unit: Option&lt;String&gt;,</span>
+<span id="L182" class="line"><a href="#L182">182</a>     #[serde(default)]</span>
+<span id="L183" class="line"><a href="#L183">183</a>     pub semantic: Option&lt;Semantic&gt;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>     /// Enum values (required for `kind = &quot;enum&quot;`).</span>
+<span id="L185" class="line"><a href="#L185">185</a>     #[serde(default)]</span>
+<span id="L186" class="line"><a href="#L186">186</a>     pub values: Vec&lt;String&gt;,</span>
+<span id="L187" class="line"><a href="#L187">187</a>     /// Raw value (as text) → meaning. Applied before anything else.</span>
+<span id="L188" class="line"><a href="#L188">188</a>     #[serde(default)]</span>
+<span id="L189" class="line"><a href="#L189">189</a>     pub map: BTreeMap&lt;String, toml::Value&gt;,</span>
+<span id="L190" class="line"><a href="#L190">190</a>     #[serde(default)]</span>
+<span id="L191" class="line"><a href="#L191">191</a>     pub scale: Option&lt;f64&gt;,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     /// Decimal places kept after scaling.</span>
+<span id="L193" class="line"><a href="#L193">193</a>     #[serde(default)]</span>
+<span id="L194" class="line"><a href="#L194">194</a>     pub round: Option&lt;u32&gt;,</span>
+<span id="L195" class="line"><a href="#L195">195</a>     /// Bounds a command must respect (numeric only; checked by the hub).</span>
+<span id="L196" class="line"><a href="#L196">196</a>     #[serde(default)]</span>
+<span id="L197" class="line"><a href="#L197">197</a>     pub min: Option&lt;f64&gt;,</span>
+<span id="L198" class="line"><a href="#L198">198</a>     #[serde(default)]</span>
+<span id="L199" class="line"><a href="#L199">199</a>     pub max: Option&lt;f64&gt;,</span>
+<span id="L200" class="line"><a href="#L200">200</a>     /// Increment offered to humans (numeric only).</span>
+<span id="L201" class="line"><a href="#L201">201</a>     #[serde(default)]</span>
+<span id="L202" class="line"><a href="#L202">202</a>     pub step: Option&lt;f64&gt;,</span>
+<span id="L203" class="line"><a href="#L203">203</a>     #[serde(default)]</span>
+<span id="L204" class="line"><a href="#L204">204</a>     pub missing: Missing,</span>
+<span id="L205" class="line"><a href="#L205">205</a> }</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> /// What an absent field in a successful answer means for this binding.</span>
+<span id="L208" class="line"><a href="#L208">208</a> #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]</span>
+<span id="L209" class="line"><a href="#L209">209</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L210" class="line"><a href="#L210">210</a> pub enum Missing {</span>
+<span id="L211" class="line"><a href="#L211">211</a>     #[default]</span>
+<span id="L212" class="line"><a href="#L212">212</a>     Keep,</span>
+<span id="L213" class="line"><a href="#L213">213</a>     Null,</span>
+<span id="L214" class="line"><a href="#L214">214</a> }</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a> #[derive(Debug, Clone, PartialEq, thiserror::Error)]</span>
+<span id="L217" class="line"><a href="#L217">217</a> #[error(&quot;profile {profile:?}: {message}&quot;)]</span>
+<span id="L218" class="line"><a href="#L218">218</a> pub struct ProfileError {</span>
+<span id="L219" class="line"><a href="#L219">219</a>     pub profile: String,</span>
+<span id="L220" class="line"><a href="#L220">220</a>     pub message: String,</span>
+<span id="L221" class="line"><a href="#L221">221</a> }</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a> /// Decimals `round` may keep.</span>
+<span id="L224" class="line"><a href="#L224">224</a> const MAX_ROUND: u32 = 6;</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a> /// Units accepted beyond those the core knows by name.</span>
+<span id="L227" class="line"><a href="#L227">227</a> const EXTRA_UNITS: &amp;[&amp;str] = &amp;[</span>
+<span id="L228" class="line"><a href="#L228">228</a>     &quot;mired&quot;, &quot;lqi&quot;, &quot;dBm&quot;, &quot;Hz&quot;, &quot;L&quot;, &quot;m³&quot;, &quot;µg/m³&quot;, &quot;ppb&quot;, &quot;rpm&quot;, &quot;km/h&quot;, &quot;mm&quot;, &quot;°&quot;, &quot;UV&quot;, &quot;B&quot;,</span>
+<span id="L229" class="line"><a href="#L229">229</a>     &quot;B/s&quot;, &quot;Mbit/s&quot;,</span>
+<span id="L230" class="line"><a href="#L230">230</a> ];</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> /// Raw values that mean « no reading ».</span>
+<span id="L233" class="line"><a href="#L233">233</a> const NO_READING: &amp;[&amp;str] = &amp;[&quot;&quot;, &quot;-&quot;, &quot;--&quot;, &quot;null&quot;, &quot;nan&quot;, &quot;NaN&quot;];</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> /// Read requests may carry a query only on these endpoints, with these</span>
+<span id="L236" class="line"><a href="#L236">236</a> /// parameters: a mutating `GET` (`set_control_info?pow=1`, `relay/0?turn=on`,</span>
+<span id="L237" class="line"><a href="#L237">237</a> /// `cm?cmnd=Power%20On`) cannot hide in a read polled every few seconds,</span>
+<span id="L238" class="line"><a href="#L238">238</a> /// outside the guard. List an endpoint only once its API documents it as</span>
+<span id="L239" class="line"><a href="#L239">239</a> /// read-only, and say why.</span>
+<span id="L240" class="line"><a href="#L240">240</a> const SAFE_QUERIES: &amp;[(&amp;str, &amp;[&amp;str])] = &amp;[</span>
+<span id="L241" class="line"><a href="#L241">241</a>     // Open-Meteo forecast (public, read-only API): position, fields wanted, time zone.</span>
+<span id="L242" class="line"><a href="#L242">242</a>     (</span>
+<span id="L243" class="line"><a href="#L243">243</a>         &quot;/v1/forecast&quot;,</span>
+<span id="L244" class="line"><a href="#L244">244</a>         &amp;[</span>
+<span id="L245" class="line"><a href="#L245">245</a>             &quot;latitude&quot;,</span>
+<span id="L246" class="line"><a href="#L246">246</a>             &quot;longitude&quot;,</span>
+<span id="L247" class="line"><a href="#L247">247</a>             &quot;current&quot;,</span>
+<span id="L248" class="line"><a href="#L248">248</a>             &quot;daily&quot;,</span>
+<span id="L249" class="line"><a href="#L249">249</a>             &quot;timezone&quot;,</span>
+<span id="L250" class="line"><a href="#L250">250</a>             &quot;forecast_days&quot;,</span>
+<span id="L251" class="line"><a href="#L251">251</a>         ],</span>
+<span id="L252" class="line"><a href="#L252">252</a>     ),</span>
+<span id="L253" class="line"><a href="#L253">253</a>     // Open-Meteo air quality (public, read-only API).</span>
+<span id="L254" class="line"><a href="#L254">254</a>     (</span>
+<span id="L255" class="line"><a href="#L255">255</a>         &quot;/v1/air-quality&quot;,</span>
+<span id="L256" class="line"><a href="#L256">256</a>         &amp;[&quot;latitude&quot;, &quot;longitude&quot;, &quot;current&quot;, &quot;timezone&quot;],</span>
+<span id="L257" class="line"><a href="#L257">257</a>     ),</span>
+<span id="L258" class="line"><a href="#L258">258</a>     // Moonraker: each parameter names a printer object whose status is read.</span>
+<span id="L259" class="line"><a href="#L259">259</a>     (</span>
+<span id="L260" class="line"><a href="#L260">260</a>         &quot;/printer/objects/query&quot;,</span>
+<span id="L261" class="line"><a href="#L261">261</a>         &amp;[&quot;print_stats&quot;, &quot;heater_bed&quot;, &quot;extruder&quot;, &quot;display_status&quot;],</span>
+<span id="L262" class="line"><a href="#L262">262</a>     ),</span>
+<span id="L263" class="line"><a href="#L263">263</a> ];</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> /// A validated profile, ready to run.</span>
+<span id="L266" class="line"><a href="#L266">266</a> #[derive(Debug, Clone)]</span>
+<span id="L267" class="line"><a href="#L267">267</a> pub struct Compiled {</span>
+<span id="L268" class="line"><a href="#L268">268</a>     pub meta: Meta,</span>
+<span id="L269" class="line"><a href="#L269">269</a>     pub requests: Vec&lt;CompiledRequest&gt;,</span>
+<span id="L270" class="line"><a href="#L270">270</a>     pub points: Vec&lt;CompiledPoint&gt;,</span>
+<span id="L271" class="line"><a href="#L271">271</a>     pub writes: Vec&lt;CompiledWrite&gt;,</span>
+<span id="L272" class="line"><a href="#L272">272</a>     /// Placeholders the driver configuration must fill (`vars`).</span>
+<span id="L273" class="line"><a href="#L273">273</a>     pub vars: BTreeSet&lt;String&gt;,</span>
+<span id="L274" class="line"><a href="#L274">274</a>     pub source: Source,</span>
+<span id="L275" class="line"><a href="#L275">275</a> }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> /// A validated write.</span>
+<span id="L278" class="line"><a href="#L278">278</a> #[derive(Debug, Clone)]</span>
+<span id="L279" class="line"><a href="#L279">279</a> pub struct CompiledWrite {</span>
+<span id="L280" class="line"><a href="#L280">280</a>     pub key: Arc&lt;str&gt;,</span>
+<span id="L281" class="line"><a href="#L281">281</a>     /// The template as declared: shown to humans, named in errors (never the</span>
+<span id="L282" class="line"><a href="#L282">282</a>     /// filled-in path, which may hold a secret).</span>
+<span id="L283" class="line"><a href="#L283">283</a>     pub path: String,</span>
+<span id="L284" class="line"><a href="#L284">284</a>     pieces: Vec&lt;Piece&gt;,</span>
+<span id="L285" class="line"><a href="#L285">285</a>     map: BTreeMap&lt;String, String&gt;,</span>
+<span id="L286" class="line"><a href="#L286">286</a>     decimals: Option&lt;u32&gt;,</span>
+<span id="L287" class="line"><a href="#L287">287</a>     pub expect: Option&lt;String&gt;,</span>
+<span id="L288" class="line"><a href="#L288">288</a>     /// Requests whose answers the path echoes (indexes): read again just</span>
+<span id="L289" class="line"><a href="#L289">289</a>     /// before writing, so a change made meanwhile (remote, app) is not undone.</span>
+<span id="L290" class="line"><a href="#L290">290</a>     pub reads: Vec&lt;usize&gt;,</span>
+<span id="L291" class="line"><a href="#L291">291</a>     /// Request read again right after.</span>
+<span id="L292" class="line"><a href="#L292">292</a>     pub refresh: Option&lt;usize&gt;,</span>
+<span id="L293" class="line"><a href="#L293">293</a> }</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a> /// A part of a write path.</span>
+<span id="L296" class="line"><a href="#L296">296</a> #[derive(Debug, Clone, PartialEq)]</span>
+<span id="L297" class="line"><a href="#L297">297</a> enum Piece {</span>
+<span id="L298" class="line"><a href="#L298">298</a>     Text(String),</span>
+<span id="L299" class="line"><a href="#L299">299</a>     Value,</span>
+<span id="L300" class="line"><a href="#L300">300</a>     /// `{secret}` or a var.</span>
+<span id="L301" class="line"><a href="#L301">301</a>     Name(String),</span>
+<span id="L302" class="line"><a href="#L302">302</a>     /// `(request, path)` alternatives: the first present wins. The path may</span>
+<span id="L303" class="line"><a href="#L303">303</a>     /// hold `{value}`.</span>
+<span id="L304" class="line"><a href="#L304">304</a>     Answer(Vec&lt;(String, String)&gt;),</span>
+<span id="L305" class="line"><a href="#L305">305</a> }</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> #[derive(Debug, Clone)]</span>
+<span id="L308" class="line"><a href="#L308">308</a> pub struct CompiledRequest {</span>
+<span id="L309" class="line"><a href="#L309">309</a>     pub id: String,</span>
+<span id="L310" class="line"><a href="#L310">310</a>     /// May hold `{placeholders}`: `{secret}` and the driver&#x27;s `vars`.</span>
+<span id="L311" class="line"><a href="#L311">311</a>     pub path: String,</span>
+<span id="L312" class="line"><a href="#L312">312</a>     pub headers: Vec&lt;(String, String)&gt;,</span>
+<span id="L313" class="line"><a href="#L313">313</a>     pub format: Format,</span>
+<span id="L314" class="line"><a href="#L314">314</a>     pub every: Duration,</span>
+<span id="L315" class="line"><a href="#L315">315</a>     pub call: Call,</span>
+<span id="L316" class="line"><a href="#L316">316</a> }</span>
+<span id="L317" class="line"><a href="#L317">317</a> </span>
+<span id="L318" class="line"><a href="#L318">318</a> /// How a request is made on the wire.</span>
+<span id="L319" class="line"><a href="#L319">319</a> #[derive(Debug, Clone, PartialEq)]</span>
+<span id="L320" class="line"><a href="#L320">320</a> pub enum Call {</span>
+<span id="L321" class="line"><a href="#L321">321</a>     Get,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     /// Meross local API: signed `GET` message posted as JSON.</span>
+<span id="L323" class="line"><a href="#L323">323</a>     Meross {</span>
+<span id="L324" class="line"><a href="#L324">324</a>         namespace: String,</span>
+<span id="L325" class="line"><a href="#L325">325</a>         payload: Json,</span>
+<span id="L326" class="line"><a href="#L326">326</a>     },</span>
+<span id="L327" class="line"><a href="#L327">327</a> }</span>
+<span id="L328" class="line"><a href="#L328">328</a> </span>
+<span id="L329" class="line"><a href="#L329">329</a> #[derive(Debug, Clone)]</span>
+<span id="L330" class="line"><a href="#L330">330</a> pub struct CompiledPoint {</span>
+<span id="L331" class="line"><a href="#L331">331</a>     pub spec: PointSpec,</span>
+<span id="L332" class="line"><a href="#L332">332</a>     pub request: String,</span>
+<span id="L333" class="line"><a href="#L333">333</a>     pub path: Vec&lt;String&gt;,</span>
+<span id="L334" class="line"><a href="#L334">334</a>     pub(crate) missing: Missing,</span>
+<span id="L335" class="line"><a href="#L335">335</a>     label_key: Option&lt;String&gt;,</span>
+<span id="L336" class="line"><a href="#L336">336</a>     map: BTreeMap&lt;String, Value&gt;,</span>
+<span id="L337" class="line"><a href="#L337">337</a>     scale: Option&lt;f64&gt;,</span>
+<span id="L338" class="line"><a href="#L338">338</a>     round: Option&lt;u32&gt;,</span>
+<span id="L339" class="line"><a href="#L339">339</a> }</span>
+<span id="L340" class="line"><a href="#L340">340</a> </span>
+<span id="L341" class="line"><a href="#L341">341</a> /// `&quot;30s&quot;` → 30 s. Bounded to [5 s, 1 day]: no hammering, no forgetting.</span>
+<span id="L342" class="line"><a href="#L342">342</a> pub fn parse_every(s: &amp;str) -&gt; Option&lt;Duration&gt; {</span>
+<span id="L343" class="line"><a href="#L343">343</a>     let s = s.trim();</span>
+<span id="L344" class="line"><a href="#L344">344</a>     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);</span>
+<span id="L345" class="line"><a href="#L345">345</a>     let n: u64 = n.parse().ok()?;</span>
+<span id="L346" class="line"><a href="#L346">346</a>     let secs = match unit {</span>
+<span id="L347" class="line"><a href="#L347">347</a>         &quot;s&quot; =&gt; n,</span>
+<span id="L348" class="line"><a href="#L348">348</a>         &quot;m&quot; =&gt; n * 60,</span>
+<span id="L349" class="line"><a href="#L349">349</a>         &quot;h&quot; =&gt; n * 3600,</span>
+<span id="L350" class="line"><a href="#L350">350</a>         _ =&gt; return None,</span>
+<span id="L351" class="line"><a href="#L351">351</a>     };</span>
+<span id="L352" class="line"><a href="#L352">352</a>     (5..=86_400)</span>
+<span id="L353" class="line"><a href="#L353">353</a>         .contains(&amp;secs)</span>
+<span id="L354" class="line"><a href="#L354">354</a>         .then(|| Duration::from_secs(secs))</span>
+<span id="L355" class="line"><a href="#L355">355</a> }</span>
+<span id="L356" class="line"><a href="#L356">356</a> </span>
+<span id="L357" class="line"><a href="#L357">357</a> fn toml_to_value(v: &amp;toml::Value) -&gt; Option&lt;Value&gt; {</span>
+<span id="L358" class="line"><a href="#L358">358</a>     Some(match v {</span>
+<span id="L359" class="line"><a href="#L359">359</a>         toml::Value::Boolean(b) =&gt; Value::Bool(*b),</span>
+<span id="L360" class="line"><a href="#L360">360</a>         toml::Value::Integer(i) =&gt; Value::Int(*i),</span>
+<span id="L361" class="line"><a href="#L361">361</a>         toml::Value::Float(f) =&gt; Value::Float(*f),</span>
+<span id="L362" class="line"><a href="#L362">362</a>         toml::Value::String(s) =&gt; Value::Text(s.as_str().into()),</span>
+<span id="L363" class="line"><a href="#L363">363</a>         _ =&gt; return None,</span>
+<span id="L364" class="line"><a href="#L364">364</a>     })</span>
+<span id="L365" class="line"><a href="#L365">365</a> }</span>
+<span id="L366" class="line"><a href="#L366">366</a> </span>
+<span id="L367" class="line"><a href="#L367">367</a> impl Profile {</span>
+<span id="L368" class="line"><a href="#L368">368</a>     pub fn parse(text: &amp;str) -&gt; Result&lt;Self, ProfileError&gt; {</span>
+<span id="L369" class="line"><a href="#L369">369</a>         toml::from_str(text).map_err(|e| ProfileError {</span>
+<span id="L370" class="line"><a href="#L370">370</a>             profile: &quot;?&quot;.into(),</span>
+<span id="L371" class="line"><a href="#L371">371</a>             message: e.to_string(),</span>
+<span id="L372" class="line"><a href="#L372">372</a>         })</span>
+<span id="L373" class="line"><a href="#L373">373</a>     }</span>
+<span id="L374" class="line"><a href="#L374">374</a> </span>
+<span id="L375" class="line"><a href="#L375">375</a>     /// Validates everything a running driver will rely on.</span>
+<span id="L376" class="line"><a href="#L376">376</a>     pub fn compile(self, source: Source) -&gt; Result&lt;Compiled, ProfileError&gt; {</span>
+<span id="L377" class="line"><a href="#L377">377</a>         let fail = |message: String| ProfileError {</span>
+<span id="L378" class="line"><a href="#L378">378</a>             profile: self.profile.id.clone(),</span>
+<span id="L379" class="line"><a href="#L379">379</a>             message,</span>
+<span id="L380" class="line"><a href="#L380">380</a>         };</span>
+<span id="L381" class="line"><a href="#L381">381</a>         if self.profile.id.is_empty() || self.profile.id.contains([&#x27;/&#x27;, &#x27;:&#x27;]) {</span>
+<span id="L382" class="line"><a href="#L382">382</a>             return Err(fail(&quot;id must be non-empty, without &#x27;/&#x27; or &#x27;:&#x27;&quot;.into()));</span>
+<span id="L383" class="line"><a href="#L383">383</a>         }</span>
+<span id="L384" class="line"><a href="#L384">384</a>         if self.requests.is_empty() {</span>
+<span id="L385" class="line"><a href="#L385">385</a>             return Err(fail(&quot;at least one [[request]] is required&quot;.into()));</span>
+<span id="L386" class="line"><a href="#L386">386</a>         }</span>
+<span id="L387" class="line"><a href="#L387">387</a>         if self.profile.min_request_interval_ms &gt; 5000 {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             return Err(fail(&quot;min_request_interval_ms must be in 0..5000&quot;.into()));</span>
+<span id="L389" class="line"><a href="#L389">389</a>         }</span>
+<span id="L390" class="line"><a href="#L390">390</a>         if self.profile.fixed_target &amp;&amp; self.profile.identity.is_none() {</span>
+<span id="L391" class="line"><a href="#L391">391</a>             return Err(fail(&quot;fixed_target requires identity&quot;.into()));</span>
+<span id="L392" class="line"><a href="#L392">392</a>         }</span>
+<span id="L393" class="line"><a href="#L393">393</a>         localized(&amp;self.profile.name, self.profile.name_key.as_deref()).map_err(fail)?;</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let secrets = Secrets {</span>
+<span id="L395" class="line"><a href="#L395">395</a>             declared: self.profile.secret.is_some(),</span>
+<span id="L396" class="line"><a href="#L396">396</a>             https: self.profile.https,</span>
+<span id="L397" class="line"><a href="#L397">397</a>         };</span>
+<span id="L398" class="line"><a href="#L398">398</a>         let mut requests = Vec::new();</span>
+<span id="L399" class="line"><a href="#L399">399</a>         let mut vars = BTreeSet::new();</span>
+<span id="L400" class="line"><a href="#L400">400</a>         for r in &amp;self.requests {</span>
+<span id="L401" class="line"><a href="#L401">401</a>             if requests</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 .iter()</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 .any(|known: &amp;CompiledRequest| known.id == r.id)</span>
+<span id="L404" class="line"><a href="#L404">404</a>             {</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 return Err(fail(format!(&quot;duplicate request id {:?}&quot;, r.id)));</span>
+<span id="L406" class="line"><a href="#L406">406</a>             }</span>
+<span id="L407" class="line"><a href="#L407">407</a>             let request = compile_request(r, secrets, &amp;mut vars)</span>
+<span id="L408" class="line"><a href="#L408">408</a>                 .map_err(|e| fail(format!(&quot;request {:?}: {e}&quot;, r.id)))?;</span>
+<span id="L409" class="line"><a href="#L409">409</a>             requests.push(request);</span>
+<span id="L410" class="line"><a href="#L410">410</a>         }</span>
+<span id="L411" class="line"><a href="#L411">411</a>         let answers = Answers(&amp;requests);</span>
+<span id="L412" class="line"><a href="#L412">412</a>         for (what, path) in [</span>
+<span id="L413" class="line"><a href="#L413">413</a>             (&quot;identity&quot;, &amp;self.profile.identity),</span>
+<span id="L414" class="line"><a href="#L414">414</a>             (&quot;mac&quot;, &amp;self.profile.mac),</span>
+<span id="L415" class="line"><a href="#L415">415</a>             (&quot;name_from&quot;, &amp;self.profile.name_from),</span>
+<span id="L416" class="line"><a href="#L416">416</a>         ] {</span>
+<span id="L417" class="line"><a href="#L417">417</a>             if let Some(path) = path {</span>
+<span id="L418" class="line"><a href="#L418">418</a>                 answers.reference(what, path).map_err(fail)?;</span>
+<span id="L419" class="line"><a href="#L419">419</a>             }</span>
+<span id="L420" class="line"><a href="#L420">420</a>         }</span>
+<span id="L421" class="line"><a href="#L421">421</a>         if self.points.is_empty() {</span>
+<span id="L422" class="line"><a href="#L422">422</a>             return Err(fail(&quot;at least one [[point]] is required&quot;.into()));</span>
+<span id="L423" class="line"><a href="#L423">423</a>         }</span>
+<span id="L424" class="line"><a href="#L424">424</a>         let mut keys = HashSet::new();</span>
+<span id="L425" class="line"><a href="#L425">425</a>         let mut points = Vec::new();</span>
+<span id="L426" class="line"><a href="#L426">426</a>         for p in &amp;self.points {</span>
+<span id="L427" class="line"><a href="#L427">427</a>             if p.key.is_empty() || p.key.contains(&#x27;/&#x27;) || !keys.insert(p.key.as_str()) {</span>
+<span id="L428" class="line"><a href="#L428">428</a>                 return Err(fail(format!(</span>
+<span id="L429" class="line"><a href="#L429">429</a>                     &quot;point key {:?} must be unique, non-empty, without &#x27;/&#x27;&quot;,</span>
+<span id="L430" class="line"><a href="#L430">430</a>                     p.key</span>
+<span id="L431" class="line"><a href="#L431">431</a>                 )));</span>
+<span id="L432" class="line"><a href="#L432">432</a>             }</span>
+<span id="L433" class="line"><a href="#L433">433</a>             let (request, path) = answers</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 .reference(&amp;format!(&quot;point {:?}: from&quot;, p.key), &amp;p.from)</span>
+<span id="L435" class="line"><a href="#L435">435</a>                 .map_err(fail)?;</span>
+<span id="L436" class="line"><a href="#L436">436</a>             let point = compile_point(p, request, path)</span>
+<span id="L437" class="line"><a href="#L437">437</a>                 .map_err(|e| fail(format!(&quot;point {:?}: {e}&quot;, p.key)))?;</span>
+<span id="L438" class="line"><a href="#L438">438</a>             points.push(point);</span>
+<span id="L439" class="line"><a href="#L439">439</a>         }</span>
+<span id="L440" class="line"><a href="#L440">440</a>         let mut writes: Vec&lt;CompiledWrite&gt; = Vec::new();</span>
+<span id="L441" class="line"><a href="#L441">441</a>         for w in &amp;self.writes {</span>
+<span id="L442" class="line"><a href="#L442">442</a>             let point = points</span>
+<span id="L443" class="line"><a href="#L443">443</a>                 .iter_mut()</span>
+<span id="L444" class="line"><a href="#L444">444</a>                 .find(|p| *p.spec.key == *w.point)</span>
+<span id="L445" class="line"><a href="#L445">445</a>                 .ok_or_else(|| fail(format!(&quot;write: unknown point {:?}&quot;, w.point)))?;</span>
+<span id="L446" class="line"><a href="#L446">446</a>             if writes.iter().any(|known| *known.key == *w.point) {</span>
+<span id="L447" class="line"><a href="#L447">447</a>                 return Err(fail(format!(&quot;two [[write]] for point {:?}&quot;, w.point)));</span>
+<span id="L448" class="line"><a href="#L448">448</a>             }</span>
+<span id="L449" class="line"><a href="#L449">449</a>             let write = compile_write(w, &amp;point.spec, &amp;answers, secrets, &amp;mut vars)</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 .map_err(|e| fail(format!(&quot;write {:?}: {e}&quot;, w.point)))?;</span>
+<span id="L451" class="line"><a href="#L451">451</a>             point.spec.access.write = true;</span>
+<span id="L452" class="line"><a href="#L452">452</a>             writes.push(write);</span>
+<span id="L453" class="line"><a href="#L453">453</a>         }</span>
+<span id="L454" class="line"><a href="#L454">454</a>         // Without a host of its own, a secret goes wherever the instance</span>
+<span id="L455" class="line"><a href="#L455">455</a>         // points: acceptable for a reviewed built-in (a LAN device keyed per</span>
+<span id="L456" class="line"><a href="#L456">456</a>         // device, like Meross), never for a file.</span>
+<span id="L457" class="line"><a href="#L457">457</a>         if self.profile.secret.is_some() &amp;&amp; self.profile.host.is_none() &amp;&amp; source == Source::File {</span>
+<span id="L458" class="line"><a href="#L458">458</a>             return Err(fail(</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 &quot;a profile file with a secret must declare [profile] host: the only place the secret may go&quot;.into(),</span>
+<span id="L460" class="line"><a href="#L460">460</a>             ));</span>
+<span id="L461" class="line"><a href="#L461">461</a>         }</span>
+<span id="L462" class="line"><a href="#L462">462</a>         Ok(Compiled {</span>
+<span id="L463" class="line"><a href="#L463">463</a>             meta: self.profile,</span>
+<span id="L464" class="line"><a href="#L464">464</a>             requests,</span>
+<span id="L465" class="line"><a href="#L465">465</a>             points,</span>
+<span id="L466" class="line"><a href="#L466">466</a>             writes,</span>
+<span id="L467" class="line"><a href="#L467">467</a>             vars,</span>
+<span id="L468" class="line"><a href="#L468">468</a>             source,</span>
+<span id="L469" class="line"><a href="#L469">469</a>         })</span>
+<span id="L470" class="line"><a href="#L470">470</a>     }</span>
+<span id="L471" class="line"><a href="#L471">471</a> }</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a> /// What a profile may do with its secret.</span>
+<span id="L474" class="line"><a href="#L474">474</a> #[derive(Debug, Clone, Copy)]</span>
+<span id="L475" class="line"><a href="#L475">475</a> struct Secrets {</span>
+<span id="L476" class="line"><a href="#L476">476</a>     declared: bool,</span>
+<span id="L477" class="line"><a href="#L477">477</a>     https: bool,</span>
+<span id="L478" class="line"><a href="#L478">478</a> }</span>
+<span id="L479" class="line"><a href="#L479">479</a> </span>
+<span id="L480" class="line"><a href="#L480">480</a> impl Secrets {</span>
+<span id="L481" class="line"><a href="#L481">481</a>     /// `{secret}` or a var (collected into `vars`).</span>
+<span id="L482" class="line"><a href="#L482">482</a>     fn check(self, name: &amp;str, vars: &amp;mut BTreeSet&lt;String&gt;) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L483" class="line"><a href="#L483">483</a>         if name != &quot;secret&quot; {</span>
+<span id="L484" class="line"><a href="#L484">484</a>             vars.insert(name.to_owned());</span>
+<span id="L485" class="line"><a href="#L485">485</a>         } else if !self.https {</span>
+<span id="L486" class="line"><a href="#L486">486</a>             return Err(&quot;{secret} travels only over https&quot;.into());</span>
+<span id="L487" class="line"><a href="#L487">487</a>         } else if !self.declared {</span>
+<span id="L488" class="line"><a href="#L488">488</a>             return Err(&quot;{secret} needs [profile] secret = \&quot;&lt;name&gt;\&quot;&quot;.into());</span>
+<span id="L489" class="line"><a href="#L489">489</a>         }</span>
+<span id="L490" class="line"><a href="#L490">490</a>         Ok(())</span>
+<span id="L491" class="line"><a href="#L491">491</a>     }</span>
+<span id="L492" class="line"><a href="#L492">492</a> }</span>
+<span id="L493" class="line"><a href="#L493">493</a> </span>
+<span id="L494" class="line"><a href="#L494">494</a> /// The requests of a profile, as references into their answers see them.</span>
+<span id="L495" class="line"><a href="#L495">495</a> struct Answers&lt;&#x27;a&gt;(&amp;&#x27;a [CompiledRequest]);</span>
+<span id="L496" class="line"><a href="#L496">496</a> </span>
+<span id="L497" class="line"><a href="#L497">497</a> impl Answers&lt;&#x27;_&gt; {</span>
+<span id="L498" class="line"><a href="#L498">498</a>     fn index(&amp;self, request: &amp;str) -&gt; Option&lt;usize&gt; {</span>
+<span id="L499" class="line"><a href="#L499">499</a>         self.0.iter().position(|r| r.id == request)</span>
+<span id="L500" class="line"><a href="#L500">500</a>     }</span>
+<span id="L501" class="line"><a href="#L501">501</a> </span>
+<span id="L502" class="line"><a href="#L502">502</a>     /// `&lt;request&gt;.&lt;path&gt;`, checked: known request, no empty segment, valid</span>
+<span id="L503" class="line"><a href="#L503">503</a>     /// selectors, one level in a key=value answer.</span>
+<span id="L504" class="line"><a href="#L504">504</a>     fn reference(&amp;self, what: &amp;str, path: &amp;str) -&gt; Result&lt;(String, Vec&lt;String&gt;), String&gt; {</span>
+<span id="L505" class="line"><a href="#L505">505</a>         let mut parts = path.split(&#x27;.&#x27;).map(str::to_owned);</span>
+<span id="L506" class="line"><a href="#L506">506</a>         let request = parts.next().unwrap_or_default();</span>
+<span id="L507" class="line"><a href="#L507">507</a>         let rest: Vec&lt;String&gt; = parts.collect();</span>
+<span id="L508" class="line"><a href="#L508">508</a>         let Some(index) = self.index(&amp;request) else {</span>
+<span id="L509" class="line"><a href="#L509">509</a>             return Err(format!(</span>
+<span id="L510" class="line"><a href="#L510">510</a>                 &quot;{what} {path:?} must be &lt;request id&gt;.&lt;path&gt; without empty segments&quot;</span>
+<span id="L511" class="line"><a href="#L511">511</a>             ));</span>
+<span id="L512" class="line"><a href="#L512">512</a>         };</span>
+<span id="L513" class="line"><a href="#L513">513</a>         if rest.is_empty() || rest.iter().any(String::is_empty) {</span>
+<span id="L514" class="line"><a href="#L514">514</a>             return Err(format!(</span>
+<span id="L515" class="line"><a href="#L515">515</a>                 &quot;{what} {path:?} must be &lt;request id&gt;.&lt;path&gt; without empty segments&quot;</span>
+<span id="L516" class="line"><a href="#L516">516</a>             ));</span>
+<span id="L517" class="line"><a href="#L517">517</a>         }</span>
+<span id="L518" class="line"><a href="#L518">518</a>         if let Some(bad) = rest</span>
+<span id="L519" class="line"><a href="#L519">519</a>             .iter()</span>
+<span id="L520" class="line"><a href="#L520">520</a>             .find(|seg| (seg.starts_with(&#x27;[&#x27;) || seg.ends_with(&#x27;]&#x27;)) &amp;&amp; selector(seg).is_none())</span>
+<span id="L521" class="line"><a href="#L521">521</a>         {</span>
+<span id="L522" class="line"><a href="#L522">522</a>             return Err(format!(</span>
+<span id="L523" class="line"><a href="#L523">523</a>                 &quot;{what} {path:?}: {bad:?} is not a selector; write [field=value]&quot;</span>
+<span id="L524" class="line"><a href="#L524">524</a>             ));</span>
+<span id="L525" class="line"><a href="#L525">525</a>         }</span>
+<span id="L526" class="line"><a href="#L526">526</a>         if self.0[index].format == Format::Kv &amp;&amp; rest.len() != 1 {</span>
+<span id="L527" class="line"><a href="#L527">527</a>             return Err(format!(</span>
+<span id="L528" class="line"><a href="#L528">528</a>                 &quot;{what} {path:?}: a key=value answer has a single level (&lt;request&gt;.&lt;key&gt;)&quot;</span>
+<span id="L529" class="line"><a href="#L529">529</a>             ));</span>
+<span id="L530" class="line"><a href="#L530">530</a>         }</span>
+<span id="L531" class="line"><a href="#L531">531</a>         Ok((request, rest))</span>
+<span id="L532" class="line"><a href="#L532">532</a>     }</span>
+<span id="L533" class="line"><a href="#L533">533</a> }</span>
+<span id="L534" class="line"><a href="#L534">534</a> </span>
+<span id="L535" class="line"><a href="#L535">535</a> /// One request: a clean URI path, a sane pace, a coherent transport.</span>
+<span id="L536" class="line"><a href="#L536">536</a> /// The `{name}` placeholders of a template, checked.</span>
+<span id="L537" class="line"><a href="#L537">537</a> pub fn placeholders(template: &amp;str) -&gt; Result&lt;Vec&lt;String&gt;, String&gt; {</span>
+<span id="L538" class="line"><a href="#L538">538</a>     let mut names = Vec::new();</span>
+<span id="L539" class="line"><a href="#L539">539</a>     let mut rest = template;</span>
+<span id="L540" class="line"><a href="#L540">540</a>     while let Some(open) = rest.find(&#x27;{&#x27;) {</span>
+<span id="L541" class="line"><a href="#L541">541</a>         let close = rest[open..]</span>
+<span id="L542" class="line"><a href="#L542">542</a>             .find(&#x27;}&#x27;)</span>
+<span id="L543" class="line"><a href="#L543">543</a>             .ok_or_else(|| format!(&quot;unclosed {{ in {template:?}&quot;))?;</span>
+<span id="L544" class="line"><a href="#L544">544</a>         let name = &amp;rest[open + 1..open + close];</span>
+<span id="L545" class="line"><a href="#L545">545</a>         if name.is_empty()</span>
+<span id="L546" class="line"><a href="#L546">546</a>             || !name</span>
+<span id="L547" class="line"><a href="#L547">547</a>                 .chars()</span>
+<span id="L548" class="line"><a href="#L548">548</a>                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == &#x27;_&#x27;)</span>
+<span id="L549" class="line"><a href="#L549">549</a>         {</span>
+<span id="L550" class="line"><a href="#L550">550</a>             return Err(format!(</span>
+<span id="L551" class="line"><a href="#L551">551</a>                 &quot;placeholder {{{name}}}: lowercase letters, digits and _ only&quot;</span>
+<span id="L552" class="line"><a href="#L552">552</a>             ));</span>
+<span id="L553" class="line"><a href="#L553">553</a>         }</span>
+<span id="L554" class="line"><a href="#L554">554</a>         names.push(name.to_owned());</span>
+<span id="L555" class="line"><a href="#L555">555</a>         rest = &amp;rest[open + close + 1..];</span>
+<span id="L556" class="line"><a href="#L556">556</a>     }</span>
+<span id="L557" class="line"><a href="#L557">557</a>     if rest.contains(&#x27;}&#x27;) {</span>
+<span id="L558" class="line"><a href="#L558">558</a>         return Err(format!(&quot;stray }} in {template:?}&quot;));</span>
+<span id="L559" class="line"><a href="#L559">559</a>     }</span>
+<span id="L560" class="line"><a href="#L560">560</a>     Ok(names)</span>
+<span id="L561" class="line"><a href="#L561">561</a> }</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a> /// A template with its placeholders filled in. Values are percent-encoded</span>
+<span id="L564" class="line"><a href="#L564">564</a> /// for paths (`encode`), raw for headers.</span>
+<span id="L565" class="line"><a href="#L565">565</a> #[must_use]</span>
+<span id="L566" class="line"><a href="#L566">566</a> pub fn expand(template: &amp;str, value: impl Fn(&amp;str) -&gt; Option&lt;String&gt;, encode: bool) -&gt; String {</span>
+<span id="L567" class="line"><a href="#L567">567</a>     let mut out = String::with_capacity(template.len());</span>
+<span id="L568" class="line"><a href="#L568">568</a>     let mut rest = template;</span>
+<span id="L569" class="line"><a href="#L569">569</a>     while let Some(open) = rest.find(&#x27;{&#x27;) {</span>
+<span id="L570" class="line"><a href="#L570">570</a>         let Some(close) = rest[open..].find(&#x27;}&#x27;) else {</span>
+<span id="L571" class="line"><a href="#L571">571</a>             break;</span>
+<span id="L572" class="line"><a href="#L572">572</a>         };</span>
+<span id="L573" class="line"><a href="#L573">573</a>         out.push_str(&amp;rest[..open]);</span>
+<span id="L574" class="line"><a href="#L574">574</a>         let raw = value(&amp;rest[open + 1..open + close]).unwrap_or_default();</span>
+<span id="L575" class="line"><a href="#L575">575</a>         if encode {</span>
+<span id="L576" class="line"><a href="#L576">576</a>             push_encoded(&amp;mut out, &amp;raw);</span>
+<span id="L577" class="line"><a href="#L577">577</a>         } else {</span>
+<span id="L578" class="line"><a href="#L578">578</a>             out.push_str(&amp;raw);</span>
+<span id="L579" class="line"><a href="#L579">579</a>         }</span>
+<span id="L580" class="line"><a href="#L580">580</a>         rest = &amp;rest[open + close + 1..];</span>
+<span id="L581" class="line"><a href="#L581">581</a>     }</span>
+<span id="L582" class="line"><a href="#L582">582</a>     out.push_str(rest);</span>
+<span id="L583" class="line"><a href="#L583">583</a>     out</span>
+<span id="L584" class="line"><a href="#L584">584</a> }</span>
+<span id="L585" class="line"><a href="#L585">585</a> </span>
+<span id="L586" class="line"><a href="#L586">586</a> /// Percent-encodes everything but unreserved characters: a value can never</span>
+<span id="L587" class="line"><a href="#L587">587</a> /// add a parameter (`&amp;`), a segment (`/`) or a query (`?`).</span>
+<span id="L588" class="line"><a href="#L588">588</a> fn push_encoded(out: &amp;mut String, raw: &amp;str) {</span>
+<span id="L589" class="line"><a href="#L589">589</a>     for b in raw.bytes() {</span>
+<span id="L590" class="line"><a href="#L590">590</a>         if b.is_ascii_alphanumeric() || b&quot;-._~&quot;.contains(&amp;b) {</span>
+<span id="L591" class="line"><a href="#L591">591</a>             out.push(char::from(b));</span>
+<span id="L592" class="line"><a href="#L592">592</a>         } else {</span>
+<span id="L593" class="line"><a href="#L593">593</a>             let _ = std::fmt::Write::write_fmt(out, format_args!(&quot;%{b:02X}&quot;));</span>
+<span id="L594" class="line"><a href="#L594">594</a>         }</span>
+<span id="L595" class="line"><a href="#L595">595</a>     }</span>
+<span id="L596" class="line"><a href="#L596">596</a> }</span>
+<span id="L597" class="line"><a href="#L597">597</a> </span>
+<span id="L598" class="line"><a href="#L598">598</a> /// Headers the engine sets itself, and method overrides (a read must stay a</span>
+<span id="L599" class="line"><a href="#L599">599</a> /// read).</span>
+<span id="L600" class="line"><a href="#L600">600</a> const RESERVED_HEADERS: &amp;[&amp;str] = &amp;[</span>
+<span id="L601" class="line"><a href="#L601">601</a>     &quot;host&quot;,</span>
+<span id="L602" class="line"><a href="#L602">602</a>     &quot;cookie&quot;,</span>
+<span id="L603" class="line"><a href="#L603">603</a>     &quot;content-length&quot;,</span>
+<span id="L604" class="line"><a href="#L604">604</a>     &quot;content-type&quot;,</span>
+<span id="L605" class="line"><a href="#L605">605</a>     &quot;transfer-encoding&quot;,</span>
+<span id="L606" class="line"><a href="#L606">606</a>     &quot;connection&quot;,</span>
+<span id="L607" class="line"><a href="#L607">607</a>     &quot;accept&quot;,</span>
+<span id="L608" class="line"><a href="#L608">608</a>     &quot;x-http-method-override&quot;,</span>
+<span id="L609" class="line"><a href="#L609">609</a>     &quot;x-http-method&quot;,</span>
+<span id="L610" class="line"><a href="#L610">610</a>     &quot;x-method-override&quot;,</span>
+<span id="L611" class="line"><a href="#L611">611</a> ];</span>
+<span id="L612" class="line"><a href="#L612">612</a> </span>
+<span id="L613" class="line"><a href="#L613">613</a> /// A path with its placeholders filled in must be a clean URI path.</span>
+<span id="L614" class="line"><a href="#L614">614</a> fn check_shape(shape: &amp;str) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L615" class="line"><a href="#L615">615</a>     let printable = shape.bytes().all(|b| b.is_ascii_graphic());</span>
+<span id="L616" class="line"><a href="#L616">616</a>     let valid = shape.parse::&lt;http::uri::PathAndQuery&gt;().is_ok();</span>
+<span id="L617" class="line"><a href="#L617">617</a>     if !shape.starts_with(&#x27;/&#x27;) || shape.starts_with(&quot;//&quot;) || !printable || !valid {</span>
+<span id="L618" class="line"><a href="#L618">618</a>         return Err(</span>
+<span id="L619" class="line"><a href="#L619">619</a>             &quot;path must be a URI path starting with a single &#x27;/&#x27;, printable ASCII only (encode spaces and accents)&quot;</span>
+<span id="L620" class="line"><a href="#L620">620</a>                 .into(),</span>
+<span id="L621" class="line"><a href="#L621">621</a>         );</span>
+<span id="L622" class="line"><a href="#L622">622</a>     }</span>
+<span id="L623" class="line"><a href="#L623">623</a>     Ok(())</span>
+<span id="L624" class="line"><a href="#L624">624</a> }</span>
+<span id="L625" class="line"><a href="#L625">625</a> </span>
+<span id="L626" class="line"><a href="#L626">626</a> /// A read&#x27;s query: only on an endpoint listed in [`SAFE_QUERIES`], with its</span>
+<span id="L627" class="line"><a href="#L627">627</a> /// listed parameters, and inert values (letters, digits, `_.,-`, vars).</span>
+<span id="L628" class="line"><a href="#L628">628</a> fn check_read_query(path: &amp;str) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L629" class="line"><a href="#L629">629</a>     let Some((endpoint, query)) = path.split_once(&#x27;?&#x27;) else {</span>
+<span id="L630" class="line"><a href="#L630">630</a>         return Ok(());</span>
+<span id="L631" class="line"><a href="#L631">631</a>     };</span>
+<span id="L632" class="line"><a href="#L632">632</a>     let Some((_, allowed)) = SAFE_QUERIES.iter().find(|(e, _)| *e == endpoint) else {</span>
+<span id="L633" class="line"><a href="#L633">633</a>         return Err(format!(</span>
+<span id="L634" class="line"><a href="#L634">634</a>             &quot;a read cannot carry a query on {endpoint} (a GET with parameters can change the device): declare a [[write]], or have {endpoint} listed as read-only in SAFE_QUERIES&quot;</span>
+<span id="L635" class="line"><a href="#L635">635</a>         ));</span>
+<span id="L636" class="line"><a href="#L636">636</a>     };</span>
+<span id="L637" class="line"><a href="#L637">637</a>     for item in query.split(&#x27;&amp;&#x27;) {</span>
+<span id="L638" class="line"><a href="#L638">638</a>         let (name, value) = item.split_once(&#x27;=&#x27;).unwrap_or((item, &quot;&quot;));</span>
+<span id="L639" class="line"><a href="#L639">639</a>         if !allowed.contains(&amp;name) {</span>
+<span id="L640" class="line"><a href="#L640">640</a>             return Err(format!(</span>
+<span id="L641" class="line"><a href="#L641">641</a>                 &quot;query parameter {name:?} is not listed as safe for {endpoint}&quot;</span>
+<span id="L642" class="line"><a href="#L642">642</a>             ));</span>
+<span id="L643" class="line"><a href="#L643">643</a>         }</span>
+<span id="L644" class="line"><a href="#L644">644</a>         let literal = expand(value, |_| Some(String::new()), false);</span>
+<span id="L645" class="line"><a href="#L645">645</a>         if !literal</span>
+<span id="L646" class="line"><a href="#L646">646</a>             .bytes()</span>
+<span id="L647" class="line"><a href="#L647">647</a>             .all(|b| b.is_ascii_alphanumeric() || b&quot;_.,-&quot;.contains(&amp;b))</span>
+<span id="L648" class="line"><a href="#L648">648</a>         {</span>
+<span id="L649" class="line"><a href="#L649">649</a>             return Err(format!(</span>
+<span id="L650" class="line"><a href="#L650">650</a>                 &quot;query parameter {name:?}: letters, digits, _ . , - and {{vars}} only&quot;</span>
+<span id="L651" class="line"><a href="#L651">651</a>             ));</span>
+<span id="L652" class="line"><a href="#L652">652</a>         }</span>
+<span id="L653" class="line"><a href="#L653">653</a>     }</span>
+<span id="L654" class="line"><a href="#L654">654</a>     Ok(())</span>
+<span id="L655" class="line"><a href="#L655">655</a> }</span>
+<span id="L656" class="line"><a href="#L656">656</a> </span>
+<span id="L657" class="line"><a href="#L657">657</a> fn compile_request(</span>
+<span id="L658" class="line"><a href="#L658">658</a>     r: &amp;Request,</span>
+<span id="L659" class="line"><a href="#L659">659</a>     secrets: Secrets,</span>
+<span id="L660" class="line"><a href="#L660">660</a>     vars: &amp;mut BTreeSet&lt;String&gt;,</span>
+<span id="L661" class="line"><a href="#L661">661</a> ) -&gt; Result&lt;CompiledRequest, String&gt; {</span>
+<span id="L662" class="line"><a href="#L662">662</a>     let mut names = placeholders(&amp;r.path)?;</span>
+<span id="L663" class="line"><a href="#L663">663</a>     for (name, value) in &amp;r.headers {</span>
+<span id="L664" class="line"><a href="#L664">664</a>         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b&#x27;-&#x27;) {</span>
+<span id="L665" class="line"><a href="#L665">665</a>             return Err(format!(&quot;header name {name:?}: letters, digits and - only&quot;));</span>
+<span id="L666" class="line"><a href="#L666">666</a>         }</span>
+<span id="L667" class="line"><a href="#L667">667</a>         if RESERVED_HEADERS.contains(&amp;name.to_ascii_lowercase().as_str()) {</span>
+<span id="L668" class="line"><a href="#L668">668</a>             return Err(format!(</span>
+<span id="L669" class="line"><a href="#L669">669</a>                 &quot;header {name} is reserved (set by the engine, or a method override)&quot;</span>
+<span id="L670" class="line"><a href="#L670">670</a>             ));</span>
+<span id="L671" class="line"><a href="#L671">671</a>         }</span>
+<span id="L672" class="line"><a href="#L672">672</a>         if !value.bytes().all(|b| b.is_ascii_graphic() || b == b&#x27; &#x27;) {</span>
+<span id="L673" class="line"><a href="#L673">673</a>             return Err(format!(&quot;header {name}: printable ASCII only&quot;));</span>
+<span id="L674" class="line"><a href="#L674">674</a>         }</span>
+<span id="L675" class="line"><a href="#L675">675</a>         names.extend(placeholders(value)?);</span>
+<span id="L676" class="line"><a href="#L676">676</a>     }</span>
+<span id="L677" class="line"><a href="#L677">677</a>     for name in names {</span>
+<span id="L678" class="line"><a href="#L678">678</a>         secrets.check(&amp;name, vars)?;</span>
+<span id="L679" class="line"><a href="#L679">679</a>     }</span>
+<span id="L680" class="line"><a href="#L680">680</a>     check_shape(&amp;expand(&amp;r.path, |_| Some(&quot;x&quot;.into()), true))?;</span>
+<span id="L681" class="line"><a href="#L681">681</a>     check_read_query(&amp;r.path)?;</span>
+<span id="L682" class="line"><a href="#L682">682</a>     let every = parse_every(&amp;r.every).ok_or_else(|| {</span>
+<span id="L683" class="line"><a href="#L683">683</a>         format!(</span>
+<span id="L684" class="line"><a href="#L684">684</a>             &quot;every {:?} must be like 30s, 5m, 1h (5 s to 1 day)&quot;,</span>
+<span id="L685" class="line"><a href="#L685">685</a>             r.every</span>
+<span id="L686" class="line"><a href="#L686">686</a>         )</span>
+<span id="L687" class="line"><a href="#L687">687</a>     })?;</span>
+<span id="L688" class="line"><a href="#L688">688</a>     let call = match r.transport {</span>
+<span id="L689" class="line"><a href="#L689">689</a>         Transport::Get if r.namespace.is_none() &amp;&amp; r.payload.is_none() =&gt; Call::Get,</span>
+<span id="L690" class="line"><a href="#L690">690</a>         Transport::Get =&gt; {</span>
+<span id="L691" class="line"><a href="#L691">691</a>             return Err(&quot;namespace/payload only apply to transport = \&quot;meross\&quot;&quot;.into());</span>
+<span id="L692" class="line"><a href="#L692">692</a>         }</span>
+<span id="L693" class="line"><a href="#L693">693</a>         Transport::Meross =&gt; {</span>
+<span id="L694" class="line"><a href="#L694">694</a>             let namespace = r</span>
+<span id="L695" class="line"><a href="#L695">695</a>                 .namespace</span>
+<span id="L696" class="line"><a href="#L696">696</a>                 .clone()</span>
+<span id="L697" class="line"><a href="#L697">697</a>                 .filter(|n| {</span>
+<span id="L698" class="line"><a href="#L698">698</a>                     !n.is_empty() &amp;&amp; n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b&#x27;.&#x27;)</span>
+<span id="L699" class="line"><a href="#L699">699</a>                 })</span>
+<span id="L700" class="line"><a href="#L700">700</a>                 .ok_or(&quot;meross needs a namespace like Appliance.System.All&quot;)?;</span>
+<span id="L701" class="line"><a href="#L701">701</a>             let payload: Json = serde_json::from_str(r.payload.as_deref().unwrap_or(&quot;{}&quot;))</span>
+<span id="L702" class="line"><a href="#L702">702</a>                 .ok()</span>
+<span id="L703" class="line"><a href="#L703">703</a>                 .filter(Json::is_object)</span>
+<span id="L704" class="line"><a href="#L704">704</a>                 .ok_or(&quot;payload must be a JSON object&quot;)?;</span>
+<span id="L705" class="line"><a href="#L705">705</a>             if r.format != Format::Json {</span>
+<span id="L706" class="line"><a href="#L706">706</a>                 return Err(&quot;meross answers are json&quot;.into());</span>
+<span id="L707" class="line"><a href="#L707">707</a>             }</span>
+<span id="L708" class="line"><a href="#L708">708</a>             if !secrets.declared {</span>
+<span id="L709" class="line"><a href="#L709">709</a>                 return Err(&quot;transport meross needs [profile] secret = \&quot;&lt;name&gt;\&quot;&quot;.into());</span>
+<span id="L710" class="line"><a href="#L710">710</a>             }</span>
+<span id="L711" class="line"><a href="#L711">711</a>             Call::Meross { namespace, payload }</span>
+<span id="L712" class="line"><a href="#L712">712</a>         }</span>
+<span id="L713" class="line"><a href="#L713">713</a>     };</span>
+<span id="L714" class="line"><a href="#L714">714</a>     Ok(CompiledRequest {</span>
+<span id="L715" class="line"><a href="#L715">715</a>         id: r.id.clone(),</span>
+<span id="L716" class="line"><a href="#L716">716</a>         path: r.path.clone(),</span>
+<span id="L717" class="line"><a href="#L717">717</a>         headers: r.headers.clone().into_iter().collect(),</span>
+<span id="L718" class="line"><a href="#L718">718</a>         format: r.format,</span>
+<span id="L719" class="line"><a href="#L719">719</a>         every,</span>
+<span id="L720" class="line"><a href="#L720">720</a>         call,</span>
+<span id="L721" class="line"><a href="#L721">721</a>     })</span>
+<span id="L722" class="line"><a href="#L722">722</a> }</span>
+<span id="L723" class="line"><a href="#L723">723</a> </span>
+<span id="L724" class="line"><a href="#L724">724</a> /// One point: its kind, value map, unit and meaning, checked together.</span>
+<span id="L725" class="line"><a href="#L725">725</a> fn compile_point(</span>
+<span id="L726" class="line"><a href="#L726">726</a>     p: &amp;PointDef,</span>
+<span id="L727" class="line"><a href="#L727">727</a>     request: String,</span>
+<span id="L728" class="line"><a href="#L728">728</a>     path: Vec&lt;String&gt;,</span>
+<span id="L729" class="line"><a href="#L729">729</a> ) -&gt; Result&lt;CompiledPoint, String&gt; {</span>
+<span id="L730" class="line"><a href="#L730">730</a>     if p.label.trim().is_empty() {</span>
+<span id="L731" class="line"><a href="#L731">731</a>         return Err(&quot;label must not be empty&quot;.into());</span>
+<span id="L732" class="line"><a href="#L732">732</a>     }</span>
+<span id="L733" class="line"><a href="#L733">733</a>     let distinct: HashSet&lt;&amp;str&gt; = p.values.iter().map(String::as_str).collect();</span>
+<span id="L734" class="line"><a href="#L734">734</a>     if distinct.len() != p.values.len() || p.values.iter().any(|v| v.trim().is_empty()) {</span>
+<span id="L735" class="line"><a href="#L735">735</a>         return Err(&quot;values must be distinct and non-empty&quot;.into());</span>
+<span id="L736" class="line"><a href="#L736">736</a>     }</span>
+<span id="L737" class="line"><a href="#L737">737</a>     let bounds = [p.min, p.max, p.step];</span>
+<span id="L738" class="line"><a href="#L738">738</a>     if bounds.iter().flatten().any(|b| !b.is_finite())</span>
+<span id="L739" class="line"><a href="#L739">739</a>         || p.min.zip(p.max).is_some_and(|(min, max)| min &gt;= max)</span>
+<span id="L740" class="line"><a href="#L740">740</a>         || p.step.is_some_and(|s| s &lt;= 0.0)</span>
+<span id="L741" class="line"><a href="#L741">741</a>     {</span>
+<span id="L742" class="line"><a href="#L742">742</a>         return Err(&quot;min &lt; max, step &gt; 0, all finite&quot;.into());</span>
+<span id="L743" class="line"><a href="#L743">743</a>     }</span>
+<span id="L744" class="line"><a href="#L744">744</a>     if bounds.iter().any(Option::is_some) &amp;&amp; p.kind != &quot;numeric&quot; {</span>
+<span id="L745" class="line"><a href="#L745">745</a>         return Err(&quot;min/max/step only apply to numeric points&quot;.into());</span>
+<span id="L746" class="line"><a href="#L746">746</a>     }</span>
+<span id="L747" class="line"><a href="#L747">747</a>     let kind = match p.kind.as_str() {</span>
+<span id="L748" class="line"><a href="#L748">748</a>         &quot;binary&quot; =&gt; Kind::Binary,</span>
+<span id="L749" class="line"><a href="#L749">749</a>         &quot;numeric&quot; =&gt; Kind::Numeric {</span>
+<span id="L750" class="line"><a href="#L750">750</a>             min: p.min,</span>
+<span id="L751" class="line"><a href="#L751">751</a>             max: p.max,</span>
+<span id="L752" class="line"><a href="#L752">752</a>             step: p.step,</span>
+<span id="L753" class="line"><a href="#L753">753</a>         },</span>
+<span id="L754" class="line"><a href="#L754">754</a>         &quot;text&quot; =&gt; Kind::Text,</span>
+<span id="L755" class="line"><a href="#L755">755</a>         &quot;enum&quot; if !p.values.is_empty() =&gt; Kind::Enum {</span>
+<span id="L756" class="line"><a href="#L756">756</a>             values: p.values.iter().map(|v| v.as_str().into()).collect(),</span>
+<span id="L757" class="line"><a href="#L757">757</a>         },</span>
+<span id="L758" class="line"><a href="#L758">758</a>         &quot;enum&quot; =&gt; return Err(&quot;enum needs values&quot;.into()),</span>
+<span id="L759" class="line"><a href="#L759">759</a>         other =&gt; return Err(format!(&quot;unknown kind {other:?}&quot;)),</span>
+<span id="L760" class="line"><a href="#L760">760</a>     };</span>
+<span id="L761" class="line"><a href="#L761">761</a>     if p.scale</span>
+<span id="L762" class="line"><a href="#L762">762</a>         .is_some_and(|s| !s.is_finite() || s == 0.0 || s.abs() &gt; 1e9)</span>
+<span id="L763" class="line"><a href="#L763">763</a>     {</span>
+<span id="L764" class="line"><a href="#L764">764</a>         return Err(&quot;scale must be finite, non-zero and reasonable&quot;.into());</span>
+<span id="L765" class="line"><a href="#L765">765</a>     }</span>
+<span id="L766" class="line"><a href="#L766">766</a>     if p.round.is_some_and(|r| r &gt; MAX_ROUND) {</span>
+<span id="L767" class="line"><a href="#L767">767</a>         return Err(format!(&quot;round keeps at most {MAX_ROUND} decimals&quot;));</span>
+<span id="L768" class="line"><a href="#L768">768</a>     }</span>
+<span id="L769" class="line"><a href="#L769">769</a>     let mut map = BTreeMap::new();</span>
+<span id="L770" class="line"><a href="#L770">770</a>     for (raw, meaning) in &amp;p.map {</span>
+<span id="L771" class="line"><a href="#L771">771</a>         let value = toml_to_value(meaning)</span>
+<span id="L772" class="line"><a href="#L772">772</a>             .ok_or_else(|| format!(&quot;map value for {raw:?} must be a scalar&quot;))?;</span>
+<span id="L773" class="line"><a href="#L773">773</a>         if moli_core::validate(&amp;kind, &amp;value).is_err() {</span>
+<span id="L774" class="line"><a href="#L774">774</a>             return Err(format!(&quot;map value {meaning} does not fit kind {}&quot;, p.kind));</span>
+<span id="L775" class="line"><a href="#L775">775</a>         }</span>
+<span id="L776" class="line"><a href="#L776">776</a>         map.insert(raw.clone(), value);</span>
+<span id="L777" class="line"><a href="#L777">777</a>     }</span>
+<span id="L778" class="line"><a href="#L778">778</a>     if (p.scale.is_some() || p.round.is_some()) &amp;&amp; !matches!(kind, Kind::Numeric { .. }) {</span>
+<span id="L779" class="line"><a href="#L779">779</a>         return Err(&quot;scale/round only apply to numeric points&quot;.into());</span>
+<span id="L780" class="line"><a href="#L780">780</a>     }</span>
+<span id="L781" class="line"><a href="#L781">781</a>     let unit = p.unit.as_deref().and_then(Unit::parse);</span>
+<span id="L782" class="line"><a href="#L782">782</a>     // A typo (« °c », « mn ») must not silently become an unknown unit.</span>
+<span id="L783" class="line"><a href="#L783">783</a>     if let Some(Unit::Other(symbol)) = &amp;unit</span>
+<span id="L784" class="line"><a href="#L784">784</a>         &amp;&amp; !EXTRA_UNITS.contains(&amp;&amp;**symbol)</span>
+<span id="L785" class="line"><a href="#L785">785</a>     {</span>
+<span id="L786" class="line"><a href="#L786">786</a>         return Err(format!(</span>
+<span id="L787" class="line"><a href="#L787">787</a>             &quot;unknown unit {symbol:?} (known: W kWh Wh VA V mV A °C % lx hPa dB ppm s min h, or {})&quot;,</span>
+<span id="L788" class="line"><a href="#L788">788</a>             EXTRA_UNITS.join(&quot; &quot;)</span>
+<span id="L789" class="line"><a href="#L789">789</a>         ));</span>
+<span id="L790" class="line"><a href="#L790">790</a>     }</span>
+<span id="L791" class="line"><a href="#L791">791</a>     let semantic = p</span>
+<span id="L792" class="line"><a href="#L792">792</a>         .semantic</span>
+<span id="L793" class="line"><a href="#L793">793</a>         .unwrap_or_else(|| Semantic::infer(&amp;p.key, unit.as_ref()));</span>
+<span id="L794" class="line"><a href="#L794">794</a>     Ok(CompiledPoint {</span>
+<span id="L795" class="line"><a href="#L795">795</a>         spec: PointSpec {</span>
+<span id="L796" class="line"><a href="#L796">796</a>             key: p.key.as_str().into(),</span>
+<span id="L797" class="line"><a href="#L797">797</a>             label: localized(&amp;p.label, p.label_key.as_deref())?.into(),</span>
+<span id="L798" class="line"><a href="#L798">798</a>             kind,</span>
+<span id="L799" class="line"><a href="#L799">799</a>             // Writable only through a declared [[write]].</span>
+<span id="L800" class="line"><a href="#L800">800</a>             access: Access {</span>
+<span id="L801" class="line"><a href="#L801">801</a>                 read: true,</span>
+<span id="L802" class="line"><a href="#L802">802</a>                 write: false,</span>
+<span id="L803" class="line"><a href="#L803">803</a>             },</span>
+<span id="L804" class="line"><a href="#L804">804</a>             unit,</span>
+<span id="L805" class="line"><a href="#L805">805</a>             semantic,</span>
+<span id="L806" class="line"><a href="#L806">806</a>         },</span>
+<span id="L807" class="line"><a href="#L807">807</a>         request,</span>
+<span id="L808" class="line"><a href="#L808">808</a>         path,</span>
+<span id="L809" class="line"><a href="#L809">809</a>         missing: p.missing,</span>
+<span id="L810" class="line"><a href="#L810">810</a>         label_key: p.label_key.clone(),</span>
+<span id="L811" class="line"><a href="#L811">811</a>         map,</span>
+<span id="L812" class="line"><a href="#L812">812</a>         scale: p.scale,</span>
+<span id="L813" class="line"><a href="#L813">813</a>         round: p.round,</span>
+<span id="L814" class="line"><a href="#L814">814</a>     })</span>
+<span id="L815" class="line"><a href="#L815">815</a> }</span>
+<span id="L816" class="line"><a href="#L816">816</a> </span>
+<span id="L817" class="line"><a href="#L817">817</a> /// One write: a path that sends `{value}`, references that resolve, a map</span>
+<span id="L818" class="line"><a href="#L818">818</a> /// that fits the point.</span>
+<span id="L819" class="line"><a href="#L819">819</a> fn compile_write(</span>
+<span id="L820" class="line"><a href="#L820">820</a>     w: &amp;Write,</span>
+<span id="L821" class="line"><a href="#L821">821</a>     spec: &amp;PointSpec,</span>
+<span id="L822" class="line"><a href="#L822">822</a>     answers: &amp;Answers,</span>
+<span id="L823" class="line"><a href="#L823">823</a>     secrets: Secrets,</span>
+<span id="L824" class="line"><a href="#L824">824</a>     vars: &amp;mut BTreeSet&lt;String&gt;,</span>
+<span id="L825" class="line"><a href="#L825">825</a> ) -&gt; Result&lt;CompiledWrite, String&gt; {</span>
+<span id="L826" class="line"><a href="#L826">826</a>     let pieces = write_template(&amp;w.path)?;</span>
+<span id="L827" class="line"><a href="#L827">827</a>     if !pieces.contains(&amp;Piece::Value) {</span>
+<span id="L828" class="line"><a href="#L828">828</a>         return Err(&quot;path must send {value}&quot;.into());</span>
+<span id="L829" class="line"><a href="#L829">829</a>     }</span>
+<span id="L830" class="line"><a href="#L830">830</a>     let mut reads = Vec::new();</span>
+<span id="L831" class="line"><a href="#L831">831</a>     for piece in &amp;pieces {</span>
+<span id="L832" class="line"><a href="#L832">832</a>         match piece {</span>
+<span id="L833" class="line"><a href="#L833">833</a>             Piece::Name(name) =&gt; secrets.check(name, vars)?,</span>
+<span id="L834" class="line"><a href="#L834">834</a>             Piece::Answer(alternatives) =&gt; {</span>
+<span id="L835" class="line"><a href="#L835">835</a>                 for (request, path) in alternatives {</span>
+<span id="L836" class="line"><a href="#L836">836</a>                     let reference = format!(&quot;{request}.{}&quot;, path.replace(&quot;{value}&quot;, &quot;x&quot;));</span>
+<span id="L837" class="line"><a href="#L837">837</a>                     answers.reference(&quot;reference&quot;, &amp;reference)?;</span>
+<span id="L838" class="line"><a href="#L838">838</a>                     reads.extend(answers.index(request));</span>
+<span id="L839" class="line"><a href="#L839">839</a>                 }</span>
+<span id="L840" class="line"><a href="#L840">840</a>             }</span>
+<span id="L841" class="line"><a href="#L841">841</a>             Piece::Text(_) | Piece::Value =&gt; {}</span>
+<span id="L842" class="line"><a href="#L842">842</a>         }</span>
+<span id="L843" class="line"><a href="#L843">843</a>     }</span>
+<span id="L844" class="line"><a href="#L844">844</a>     reads.sort_unstable();</span>
+<span id="L845" class="line"><a href="#L845">845</a>     reads.dedup();</span>
+<span id="L846" class="line"><a href="#L846">846</a>     let shape: String = pieces</span>
+<span id="L847" class="line"><a href="#L847">847</a>         .iter()</span>
+<span id="L848" class="line"><a href="#L848">848</a>         .map(|p| match p {</span>
+<span id="L849" class="line"><a href="#L849">849</a>             Piece::Text(text) =&gt; text.as_str(),</span>
+<span id="L850" class="line"><a href="#L850">850</a>             _ =&gt; &quot;x&quot;,</span>
+<span id="L851" class="line"><a href="#L851">851</a>         })</span>
+<span id="L852" class="line"><a href="#L852">852</a>         .collect();</span>
+<span id="L853" class="line"><a href="#L853">853</a>     check_shape(&amp;shape)?;</span>
+<span id="L854" class="line"><a href="#L854">854</a>     let refresh = w</span>
+<span id="L855" class="line"><a href="#L855">855</a>         .refresh</span>
+<span id="L856" class="line"><a href="#L856">856</a>         .as_deref()</span>
+<span id="L857" class="line"><a href="#L857">857</a>         .map(|r| {</span>
+<span id="L858" class="line"><a href="#L858">858</a>             answers</span>
+<span id="L859" class="line"><a href="#L859">859</a>                 .index(r)</span>
+<span id="L860" class="line"><a href="#L860">860</a>                 .ok_or_else(|| format!(&quot;refresh: unknown request {r:?}&quot;))</span>
+<span id="L861" class="line"><a href="#L861">861</a>         })</span>
+<span id="L862" class="line"><a href="#L862">862</a>         .transpose()?;</span>
+<span id="L863" class="line"><a href="#L863">863</a>     let numeric = matches!(spec.kind, Kind::Numeric { .. });</span>
+<span id="L864" class="line"><a href="#L864">864</a>     if w.decimals.is_some_and(|d| d &gt; MAX_ROUND || !numeric) {</span>
+<span id="L865" class="line"><a href="#L865">865</a>         return Err(format!(</span>
+<span id="L866" class="line"><a href="#L866">866</a>             &quot;decimals apply to numeric points, {MAX_ROUND} at most&quot;</span>
+<span id="L867" class="line"><a href="#L867">867</a>         ));</span>
+<span id="L868" class="line"><a href="#L868">868</a>     }</span>
+<span id="L869" class="line"><a href="#L869">869</a>     check_write_map(&amp;w.map, &amp;spec.kind)?;</span>
+<span id="L870" class="line"><a href="#L870">870</a>     if w.expect.as_deref().is_some_and(str::is_empty) {</span>
+<span id="L871" class="line"><a href="#L871">871</a>         return Err(&quot;expect must not be empty&quot;.into());</span>
+<span id="L872" class="line"><a href="#L872">872</a>     }</span>
+<span id="L873" class="line"><a href="#L873">873</a>     Ok(CompiledWrite {</span>
+<span id="L874" class="line"><a href="#L874">874</a>         key: spec.key.clone(),</span>
+<span id="L875" class="line"><a href="#L875">875</a>         path: w.path.clone(),</span>
+<span id="L876" class="line"><a href="#L876">876</a>         pieces,</span>
+<span id="L877" class="line"><a href="#L877">877</a>         map: w.map.clone(),</span>
+<span id="L878" class="line"><a href="#L878">878</a>         decimals: w.decimals,</span>
+<span id="L879" class="line"><a href="#L879">879</a>         expect: w.expect.clone(),</span>
+<span id="L880" class="line"><a href="#L880">880</a>         reads,</span>
+<span id="L881" class="line"><a href="#L881">881</a>         refresh,</span>
+<span id="L882" class="line"><a href="#L882">882</a>     })</span>
+<span id="L883" class="line"><a href="#L883">883</a> }</span>
+<span id="L884" class="line"><a href="#L884">884</a> </span>
+<span id="L885" class="line"><a href="#L885">885</a> /// When a write map names some values, it must name them all: a forgotten</span>
+<span id="L886" class="line"><a href="#L886">886</a> /// one would send the human label (`froid`) to the device.</span>
+<span id="L887" class="line"><a href="#L887">887</a> fn check_write_map(map: &amp;BTreeMap&lt;String, String&gt;, kind: &amp;Kind) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L888" class="line"><a href="#L888">888</a>     if map.is_empty() {</span>
+<span id="L889" class="line"><a href="#L889">889</a>         return Ok(());</span>
+<span id="L890" class="line"><a href="#L890">890</a>     }</span>
+<span id="L891" class="line"><a href="#L891">891</a>     let expected: Vec&lt;String&gt; = match kind {</span>
+<span id="L892" class="line"><a href="#L892">892</a>         Kind::Binary =&gt; vec![&quot;true&quot;.into(), &quot;false&quot;.into()],</span>
+<span id="L893" class="line"><a href="#L893">893</a>         Kind::Enum { values } =&gt; values.iter().map(ToString::to_string).collect(),</span>
+<span id="L894" class="line"><a href="#L894">894</a>         Kind::Numeric { .. } =&gt; {</span>
+<span id="L895" class="line"><a href="#L895">895</a>             if let Some(bad) = map.keys().find(|k| k.parse::&lt;f64&gt;().is_err()) {</span>
+<span id="L896" class="line"><a href="#L896">896</a>                 return Err(format!(&quot;map key {bad:?} is not a number&quot;));</span>
+<span id="L897" class="line"><a href="#L897">897</a>             }</span>
+<span id="L898" class="line"><a href="#L898">898</a>             return Ok(());</span>
+<span id="L899" class="line"><a href="#L899">899</a>         }</span>
+<span id="L900" class="line"><a href="#L900">900</a>         Kind::Text =&gt; return Ok(()),</span>
+<span id="L901" class="line"><a href="#L901">901</a>         Kind::EnumCode { .. } =&gt; return Err(&quot;enum code requires a catalogue-aware adapter&quot;.into()),</span>
+<span id="L902" class="line"><a href="#L902">902</a>         Kind::Computed</span>
+<span id="L903" class="line"><a href="#L903">903</a>         | Kind::Schedule</span>
+<span id="L904" class="line"><a href="#L904">904</a>         | Kind::Button</span>
+<span id="L905" class="line"><a href="#L905">905</a>         | Kind::CounterCommand { .. }</span>
+<span id="L906" class="line"><a href="#L906">906</a>         | Kind::Counter { .. }</span>
+<span id="L907" class="line"><a href="#L907">907</a>         | Kind::Timer { .. }</span>
+<span id="L908" class="line"><a href="#L908">908</a>         | Kind::TimerCommand { .. }</span>
+<span id="L909" class="line"><a href="#L909">909</a>         | Kind::Temporal { .. } =&gt; {</span>
+<span id="L910" class="line"><a href="#L910">910</a>             return Err(&quot;business point is not a mapped state&quot;.into());</span>
+<span id="L911" class="line"><a href="#L911">911</a>         }</span>
+<span id="L912" class="line"><a href="#L912">912</a>     };</span>
+<span id="L913" class="line"><a href="#L913">913</a>     if let Some(bad) = map.keys().find(|k| !expected.contains(k)) {</span>
+<span id="L914" class="line"><a href="#L914">914</a>         return Err(format!(&quot;map key {bad:?} is not a value of the point&quot;));</span>
+<span id="L915" class="line"><a href="#L915">915</a>     }</span>
+<span id="L916" class="line"><a href="#L916">916</a>     if let Some(missing) = expected.iter().find(|v| !map.contains_key(*v)) {</span>
+<span id="L917" class="line"><a href="#L917">917</a>         return Err(format!(&quot;map misses the value {missing:?}&quot;));</span>
+<span id="L918" class="line"><a href="#L918">918</a>     }</span>
+<span id="L919" class="line"><a href="#L919">919</a>     Ok(())</span>
+<span id="L920" class="line"><a href="#L920">920</a> }</span>
+<span id="L921" class="line"><a href="#L921">921</a> </span>
+<span id="L922" class="line"><a href="#L922">922</a> /// A write path cut into pieces. Only `{value}` may nest, inside a reference.</span>
+<span id="L923" class="line"><a href="#L923">923</a> fn write_template(template: &amp;str) -&gt; Result&lt;Vec&lt;Piece&gt;, String&gt; {</span>
+<span id="L924" class="line"><a href="#L924">924</a>     const VALUE: &amp;str = &quot;{value}&quot;;</span>
+<span id="L925" class="line"><a href="#L925">925</a>     let mut pieces = Vec::new();</span>
+<span id="L926" class="line"><a href="#L926">926</a>     let mut rest = template;</span>
+<span id="L927" class="line"><a href="#L927">927</a>     while let Some(open) = rest.find(&#x27;{&#x27;) {</span>
+<span id="L928" class="line"><a href="#L928">928</a>         if open &gt; 0 {</span>
+<span id="L929" class="line"><a href="#L929">929</a>             pieces.push(Piece::Text(rest[..open].to_owned()));</span>
+<span id="L930" class="line"><a href="#L930">930</a>         }</span>
+<span id="L931" class="line"><a href="#L931">931</a>         let inner = &amp;rest[open + 1..];</span>
+<span id="L932" class="line"><a href="#L932">932</a>         let mut end = 0;</span>
+<span id="L933" class="line"><a href="#L933">933</a>         loop {</span>
+<span id="L934" class="line"><a href="#L934">934</a>             match inner[end..].find([&#x27;{&#x27;, &#x27;}&#x27;]) {</span>
+<span id="L935" class="line"><a href="#L935">935</a>                 None =&gt; return Err(format!(&quot;unclosed {{ in {template:?}&quot;)),</span>
+<span id="L936" class="line"><a href="#L936">936</a>                 Some(i) if inner[end + i..].starts_with(VALUE) =&gt; end += i + VALUE.len(),</span>
+<span id="L937" class="line"><a href="#L937">937</a>                 Some(i) if inner[end + i..].starts_with(&#x27;}&#x27;) =&gt; {</span>
+<span id="L938" class="line"><a href="#L938">938</a>                     end += i;</span>
+<span id="L939" class="line"><a href="#L939">939</a>                     break;</span>
+<span id="L940" class="line"><a href="#L940">940</a>                 }</span>
+<span id="L941" class="line"><a href="#L941">941</a>                 Some(_) =&gt; {</span>
+<span id="L942" class="line"><a href="#L942">942</a>                     return Err(format!(</span>
+<span id="L943" class="line"><a href="#L943">943</a>                         &quot;only {{value}} may appear inside a placeholder ({template:?})&quot;</span>
+<span id="L944" class="line"><a href="#L944">944</a>                     ));</span>
+<span id="L945" class="line"><a href="#L945">945</a>                 }</span>
+<span id="L946" class="line"><a href="#L946">946</a>             }</span>
+<span id="L947" class="line"><a href="#L947">947</a>         }</span>
+<span id="L948" class="line"><a href="#L948">948</a>         pieces.push(piece(&amp;inner[..end])?);</span>
+<span id="L949" class="line"><a href="#L949">949</a>         rest = &amp;inner[end + 1..];</span>
+<span id="L950" class="line"><a href="#L950">950</a>     }</span>
+<span id="L951" class="line"><a href="#L951">951</a>     if rest.contains(&#x27;}&#x27;) {</span>
+<span id="L952" class="line"><a href="#L952">952</a>         return Err(format!(&quot;stray }} in {template:?}&quot;));</span>
+<span id="L953" class="line"><a href="#L953">953</a>     }</span>
+<span id="L954" class="line"><a href="#L954">954</a>     if !rest.is_empty() {</span>
+<span id="L955" class="line"><a href="#L955">955</a>         pieces.push(Piece::Text(rest.to_owned()));</span>
+<span id="L956" class="line"><a href="#L956">956</a>     }</span>
+<span id="L957" class="line"><a href="#L957">957</a>     Ok(pieces)</span>
+<span id="L958" class="line"><a href="#L958">958</a> }</span>
+<span id="L959" class="line"><a href="#L959">959</a> </span>
+<span id="L960" class="line"><a href="#L960">960</a> /// `value`, a var or `secret`, or `request.path|request.path`.</span>
+<span id="L961" class="line"><a href="#L961">961</a> fn piece(inner: &amp;str) -&gt; Result&lt;Piece, String&gt; {</span>
+<span id="L962" class="line"><a href="#L962">962</a>     if inner == &quot;value&quot; {</span>
+<span id="L963" class="line"><a href="#L963">963</a>         return Ok(Piece::Value);</span>
+<span id="L964" class="line"><a href="#L964">964</a>     }</span>
+<span id="L965" class="line"><a href="#L965">965</a>     if !inner.contains(&#x27;.&#x27;) {</span>
+<span id="L966" class="line"><a href="#L966">966</a>         if inner.is_empty()</span>
+<span id="L967" class="line"><a href="#L967">967</a>             || !inner</span>
+<span id="L968" class="line"><a href="#L968">968</a>                 .chars()</span>
+<span id="L969" class="line"><a href="#L969">969</a>                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == &#x27;_&#x27;)</span>
+<span id="L970" class="line"><a href="#L970">970</a>         {</span>
+<span id="L971" class="line"><a href="#L971">971</a>             return Err(format!(</span>
+<span id="L972" class="line"><a href="#L972">972</a>                 &quot;placeholder {{{inner}}}: lowercase letters, digits and _ only&quot;</span>
+<span id="L973" class="line"><a href="#L973">973</a>             ));</span>
+<span id="L974" class="line"><a href="#L974">974</a>         }</span>
+<span id="L975" class="line"><a href="#L975">975</a>         return Ok(Piece::Name(inner.to_owned()));</span>
+<span id="L976" class="line"><a href="#L976">976</a>     }</span>
+<span id="L977" class="line"><a href="#L977">977</a>     inner</span>
+<span id="L978" class="line"><a href="#L978">978</a>         .split(&#x27;|&#x27;)</span>
+<span id="L979" class="line"><a href="#L979">979</a>         .map(|alternative| {</span>
+<span id="L980" class="line"><a href="#L980">980</a>             alternative</span>
+<span id="L981" class="line"><a href="#L981">981</a>                 .split_once(&#x27;.&#x27;)</span>
+<span id="L982" class="line"><a href="#L982">982</a>                 .map(|(request, path)| (request.to_owned(), path.to_owned()))</span>
+<span id="L983" class="line"><a href="#L983">983</a>                 .ok_or_else(|| format!(&quot;{{{inner}}}: each alternative is &lt;request&gt;.&lt;path&gt;&quot;))</span>
+<span id="L984" class="line"><a href="#L984">984</a>         })</span>
+<span id="L985" class="line"><a href="#L985">985</a>         .collect::&lt;Result&lt;_, _&gt;&gt;()</span>
+<span id="L986" class="line"><a href="#L986">986</a>         .map(Piece::Answer)</span>
+<span id="L987" class="line"><a href="#L987">987</a> }</span>
+<span id="L988" class="line"><a href="#L988">988</a> </span>
+<span id="L989" class="line"><a href="#L989">989</a> impl CompiledWrite {</span>
+<span id="L990" class="line"><a href="#L990">990</a>     /// The text `{value}` stands for: through `map`, numbers with `decimals`.</span>
+<span id="L991" class="line"><a href="#L991">991</a>     pub fn value_text(&amp;self, value: &amp;Value) -&gt; Result&lt;String, String&gt; {</span>
+<span id="L992" class="line"><a href="#L992">992</a>         let raw = match value {</span>
+<span id="L993" class="line"><a href="#L993">993</a>             Value::Null | Value::EnumCode(_) =&gt; {</span>
+<span id="L994" class="line"><a href="#L994">994</a>                 return Err(moli_i18n::tr!(&quot;pilotes.profile.aucune_valeur&quot;));</span>
+<span id="L995" class="line"><a href="#L995">995</a>             }</span>
+<span id="L996" class="line"><a href="#L996">996</a>             Value::Bool(b) =&gt; b.to_string(),</span>
+<span id="L997" class="line"><a href="#L997">997</a>             Value::Text(text) =&gt; text.to_string(),</span>
+<span id="L998" class="line"><a href="#L998">998</a>             Value::Int(_) | Value::Float(_) =&gt; {</span>
+<span id="L999" class="line"><a href="#L999">999</a>                 let n = value.as_f64().unwrap_or_default();</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>                 match self.decimals {</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>                     Some(d) =&gt; format!(&quot;{n:.prec$}&quot;, prec = usize::try_from(d).unwrap_or(0)),</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a>                     None =&gt; n.to_string(),</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>                 }</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>             }</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>         };</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>         Ok(self.map.get(&amp;raw).cloned().unwrap_or(raw))</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a>     }</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> </span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>     /// The path to send, percent-encoded: `{value}`, vars and the latest</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a>     /// answers filled in. Refuses rather than send a partial order.</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>     pub fn render(</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a>         &amp;self,</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>         value: &amp;Value,</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>         answers: &amp;HashMap&lt;String, Answer&gt;,</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>         name: impl Fn(&amp;str) -&gt; Option&lt;String&gt;,</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>     ) -&gt; Result&lt;String, String&gt; {</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>         let value = self.value_text(value)?;</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>         let mut out = String::new();</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>         for piece in &amp;self.pieces {</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>             match piece {</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a>                 Piece::Text(text) =&gt; out.push_str(text),</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>                 Piece::Value =&gt; push_encoded(&amp;mut out, &amp;value),</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>                 Piece::Name(n) =&gt; {</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>                     let filled = name(n).ok_or_else(|| {</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>                         moli_i18n::tr!(&quot;pilotes.profile.sans_valeur&quot;, name = format!(&quot;{{{n}}}&quot;))</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>                     })?;</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>                     push_encoded(&amp;mut out, &amp;filled);</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>                 }</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>                 Piece::Answer(alternatives) =&gt; {</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>                     let found = alternatives</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>                         .iter()</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>                         .find_map(|(request, path)| {</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>                             let path: Vec&lt;String&gt; = path</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>                                 .replace(&quot;{value}&quot;, &amp;value)</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>                                 .split(&#x27;.&#x27;)</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>                                 .map(str::to_owned)</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>                                 .collect();</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>                             answers.get(request)?.raw(&amp;path)</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>                         })</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>                         .ok_or_else(|| {</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>                             let names: Vec&lt;String&gt; = alternatives</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>                                 .iter()</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>                                 .map(|(r, p)| format!(&quot;{r}.{p}&quot;))</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>                                 .collect();</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>                             moli_i18n::tr!(</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>                                 &quot;pilotes.profile.absent_reponse&quot;,</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>                                 names = names.join(&quot; | &quot;)</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>                             )</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>                         })?;</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>                     push_encoded(&amp;mut out, &amp;found);</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>                 }</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>             }</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         }</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>         Ok(out)</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>     }</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a> }</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> </span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> /// A fetched answer, uniformly navigable.</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> #[derive(Debug, Clone)]</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> pub enum Answer {</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>     Json(Json),</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>     Kv(BTreeMap&lt;String, String&gt;),</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> }</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a> </span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> /// `%53%61%6c%6f%6e` → `Salon`.</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a> fn percent_decode(s: &amp;str) -&gt; String {</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>     let bytes = s.as_bytes();</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>     let mut out = Vec::with_capacity(bytes.len());</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>     let mut i = 0;</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>     while i &lt; bytes.len() {</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>         if bytes[i] == b&#x27;%&#x27;</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>             &amp;&amp; i + 2 &lt; bytes.len() + 1</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>             &amp;&amp; let Some(hex) = s.get(i + 1..i + 3)</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a>             &amp;&amp; let Ok(b) = u8::from_str_radix(hex, 16)</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>         {</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>             out.push(b);</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>             i += 3;</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>         } else {</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a>             out.push(bytes[i]);</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a>             i += 1;</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a>         }</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a>     }</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a>     String::from_utf8_lossy(&amp;out).into_owned()</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a> }</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> </span>
+<span id="L1086" class="line"><a href="#L1086">1086</a> impl Answer {</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a>     pub fn parse(format: Format, body: &amp;[u8]) -&gt; Option&lt;Self&gt; {</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a>         match format {</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a>             Format::Json =&gt; serde_json::from_slice(body).ok().map(Self::Json),</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a>             Format::Kv =&gt; {</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>                 let text = String::from_utf8_lossy(body);</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>                 let map: BTreeMap&lt;String, String&gt; = text</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a>                     .trim()</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a>                     .split(&#x27;,&#x27;)</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a>                     .filter_map(|kv| kv.split_once(&#x27;=&#x27;))</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a>                     .map(|(k, v)| (k.trim().to_owned(), percent_decode(v.trim())))</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a>                     .collect();</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a>                 (!map.is_empty()).then_some(Self::Kv(map))</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a>             }</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a>         }</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a>     }</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a> </span>
+<span id="L1103" class="line"><a href="#L1103">1103</a>     /// The raw JSON at `path` (kv answers are one level deep).</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a>     fn lookup(&amp;self, path: &amp;[String]) -&gt; Option&lt;Json&gt; {</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a>         match self {</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a>             // In an array, `[channel=1]` picks the element whose field has</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a>             // that value (robust to reordering); a number picks by position.</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a>             Self::Json(json) =&gt; path</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a>                 .iter()</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a>                 .try_fold(json, |j, k| match (j, selector(k), k.parse::&lt;usize&gt;()) {</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a>                     (Json::Array(items), Some((field, want)), _) =&gt; {</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a>                         items.iter().find(|item| matches(item.get(field), want))</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a>                     }</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a>                     (Json::Array(items), None, Ok(i)) =&gt; items.get(i),</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a>                     _ =&gt; j.get(k),</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a>                 })</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a>                 .cloned(),</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a>             Self::Kv(map) =&gt; {</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a>                 (path.len() == 1).then(|| map.get(&amp;path[0]).cloned().map(Json::String))?</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a>             }</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a>         }</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a>     }</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a> </span>
+<span id="L1124" class="line"><a href="#L1124">1124</a>     /// The value at `path` exactly as the device gave it (echoed by writes).</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a>     pub fn raw(&amp;self, path: &amp;[String]) -&gt; Option&lt;String&gt; {</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a>         match self.lookup(path)? {</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a>             Json::String(s) =&gt; Some(s),</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>             Json::Number(n) =&gt; Some(n.to_string()),</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a>             Json::Bool(b) =&gt; Some(b.to_string()),</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a>             _ =&gt; None,</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a>         }</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a>     }</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a> </span>
+<span id="L1134" class="line"><a href="#L1134">1134</a>     /// A fixed identity is a string exactly as supplied, without coercion.</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>     pub(crate) fn identity_text(&amp;self, path: &amp;[String]) -&gt; Option&lt;String&gt; {</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a>         match self.lookup(path)? {</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>             Json::String(s) if !s.is_empty() =&gt; Some(s),</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>             _ =&gt; None,</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a>         }</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a>     }</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a> </span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>     /// The text at `path` (identity, names).</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a>     pub fn text(&amp;self, path: &amp;[String]) -&gt; Option&lt;String&gt; {</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a>         match self.lookup(path)? {</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a>             Json::String(s) if !s.trim().is_empty() =&gt; Some(s.trim().to_owned()),</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a>             Json::Number(n) =&gt; Some(n.to_string()),</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>             _ =&gt; None,</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a>         }</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>     }</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a> }</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a> </span>
+<span id="L1152" class="line"><a href="#L1152">1152</a> /// `[field=value]` → `(field, value)`.</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a> fn selector(segment: &amp;str) -&gt; Option&lt;(&amp;str, &amp;str)&gt; {</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a>     let (field, want) = segment</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a>         .strip_prefix(&#x27;[&#x27;)?</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a>         .strip_suffix(&#x27;]&#x27;)?</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a>         .split_once(&#x27;=&#x27;)?;</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>     (!field.is_empty() &amp;&amp; !want.is_empty()).then_some((field, want))</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a> }</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a> </span>
+<span id="L1161" class="line"><a href="#L1161">1161</a> /// Whether a field&#x27;s JSON value is the selector&#x27;s text (`1` matches 1 and &quot;1&quot;).</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a> fn matches(field: Option&lt;&amp;Json&gt;, want: &amp;str) -&gt; bool {</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a>     match field {</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a>         Some(Json::String(s)) =&gt; s == want,</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a>         Some(Json::Number(n)) =&gt; n.to_string() == want,</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a>         Some(Json::Bool(b)) =&gt; b.to_string() == want,</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a>         _ =&gt; false,</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>     }</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a> }</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a> </span>
+<span id="L1171" class="line"><a href="#L1171">1171</a> impl CompiledPoint {</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>     pub(crate) fn localized_spec(&amp;self) -&gt; PointSpec {</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a>         let mut spec = self.spec.clone();</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a>         if let Some(key) = &amp;self.label_key {</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a>             spec.label = moli_i18n::tr!(key).into();</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a>         }</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a>         spec</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a>     }</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a>     /// Converts the raw answer into this point&#x27;s typed value. `None` when</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a>     /// the answer does not contain it at all.</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a>     #[must_use]</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a>     pub fn read(&amp;self, answer: &amp;Answer) -&gt; Option&lt;Value&gt; {</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a>         let Some(raw) = answer.lookup(&amp;self.path) else {</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a>             return (self.missing == Missing::Null).then_some(Value::Null);</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a>         };</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a>         let as_text = match &amp;raw {</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a>             Json::String(s) =&gt; s.clone(),</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a>             Json::Null =&gt; String::new(),</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a>             other =&gt; other.to_string(),</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a>         };</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a>         if let Some(mapped) = self.map.get(&amp;as_text) {</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a>             return Some(mapped.clone());</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a>         }</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a>         if NO_READING.contains(&amp;as_text.trim()) {</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a>             return Some(Value::Null);</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a>         }</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a>         Some(match &amp;self.spec.kind {</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a>             Kind::Numeric { .. } =&gt; {</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a>                 let n = raw.as_f64().or_else(|| as_text.trim().parse::&lt;f64&gt;().ok());</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a>                 match n.filter(|n| n.is_finite()) {</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a>                     Some(n) =&gt; {</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a>                         let n = n * self.scale.unwrap_or(1.0);</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a>                         let n = self.round.map_or(n, |d| {</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a>                             let f = 10f64.powi(i32::try_from(d).unwrap_or(0));</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a>                             (n * f).round() / f</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a>                         });</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a>                         // Never publish NaN or infinity, whatever the input.</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a>                         if n.is_finite() {</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a>                             Value::Float(n)</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a>                         } else {</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a>                             Value::Null</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a>                         }</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a>                     }</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a>                     None =&gt; Value::Null,</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a>                 }</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a>             }</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a>             Kind::Binary =&gt; match raw {</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a>                 Json::Bool(b) =&gt; Value::Bool(b),</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a>                 _ =&gt; match as_text.trim() {</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a>                     &quot;1&quot; | &quot;true&quot; | &quot;on&quot; | &quot;ON&quot; =&gt; Value::Bool(true),</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a>                     &quot;0&quot; | &quot;false&quot; | &quot;off&quot; | &quot;OFF&quot; =&gt; Value::Bool(false),</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a>                     _ =&gt; Value::Null,</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a>                 },</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a>             },</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a>             // An enum never leaves its declared values: an unknown code (new</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a>             // firmware mode…) reads as « unknown », and is logged.</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a>             Kind::Enum { values } =&gt; {</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a>                 if values.iter().any(|v| **v == *as_text) {</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a>                     Value::Text(as_text.into())</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a>                 } else {</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a>                     tracing::warn!(point = %self.spec.key, raw = %as_text, &quot;value outside the profile&#x27;s enum&quot;);</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a>                     Value::Null</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a>                 }</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a>             }</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a>             Kind::Text =&gt; Value::Text(as_text.into()),</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a>             Kind::EnumCode { .. }</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a>             | Kind::Computed</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a>             | Kind::Schedule</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a>             | Kind::Button</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a>             | Kind::CounterCommand { .. }</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a>             | Kind::Counter { .. }</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a>             | Kind::Timer { .. }</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a>             | Kind::TimerCommand { .. }</span>
+<span id="L1244" class="line"><a href="#L1244">1244</a>             | Kind::Temporal { .. } =&gt; return None,</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a>         })</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a>     }</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a> }</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a> </span>
+<span id="L1249" class="line"><a href="#L1249">1249</a> /// Built-in profiles, shipped in the binary.</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a> #[must_use]</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a> pub fn builtin(id: &amp;str) -&gt; Option&lt;&amp;&#x27;static str&gt; {</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a>     BUILTIN</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a>         .iter()</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a>         .find(|(name, _)| *name == id)</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a>         .map(|(_, text)| *text)</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a> }</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a> </span>
+<span id="L1258" class="line"><a href="#L1258">1258</a> /// `(id, text)` of each listed package&#x27;s `integrations/&lt;id&gt;/profile.toml`:</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a> /// the id names the file, they cannot drift apart.</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a> macro_rules! catalogue {</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a>     ($($id:literal),* $(,)?) =&gt; {</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a>         &amp;[$(($id, include_str!(concat!(&quot;../../../integrations/&quot;, $id, &quot;/profile.toml&quot;)))),*]</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a>     };</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a> }</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a> </span>
+<span id="L1266" class="line"><a href="#L1266">1266</a> /// The profile packages of the catalogue (`integrations/*/profile.toml`).</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a> /// Listed by hand: a built-in profile runs without `profile trust`, so</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a> /// shipping one is a reviewed line, not a file dropped in a folder. A test</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a> /// checks the list against the folder both ways.</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a> pub const BUILTIN: &amp;[(&amp;str, &amp;str)] = catalogue![</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a>     &quot;daikin-brp069&quot;,</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a>     &quot;iopool&quot;,</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a>     &quot;meross-em06&quot;,</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a>     &quot;moonraker&quot;,</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a>     &quot;open-meteo&quot;,</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a>     &quot;open-meteo-air&quot;,</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a>     &quot;smlight&quot;,</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a>     &quot;tempo&quot;,</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a> ];</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a> </span>
+<span id="L1281" class="line"><a href="#L1281">1281</a> #[cfg(test)]</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a> mod tests {</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a>     use super::*;</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a> </span>
+<span id="L1285" class="line"><a href="#L1285">1285</a>     fn compile(id: &amp;str) -&gt; Compiled {</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a>         Profile::parse(builtin(id).unwrap())</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a>             .unwrap()</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a>             .compile(Source::Builtin)</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a>             .unwrap()</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a>     }</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a> </span>
+<span id="L1292" class="line"><a href="#L1292">1292</a>     fn try_compile(text: &amp;str) -&gt; Result&lt;Compiled, ProfileError&gt; {</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a>         Profile::parse(text).and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1294" class="line"><a href="#L1294">1294</a>     }</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a> </span>
+<span id="L1296" class="line"><a href="#L1296">1296</a>     #[test]</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a>     fn enum_codes_are_not_rendered_as_native_numbers_without_a_catalogue_adapter() {</span>
+<span id="L1298" class="line"><a href="#L1298">1298</a>         let compiled = compile(&quot;daikin-brp069&quot;);</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a>         assert!(!compiled.writes.is_empty());</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a>         for write in &amp;compiled.writes {</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a>             assert!(write.value_text(&amp;Value::EnumCode(7)).is_err());</span>
+<span id="L1302" class="line"><a href="#L1302">1302</a>         }</span>
+<span id="L1303" class="line"><a href="#L1303">1303</a>         let mut codes = moli_core::EnumCodes::empty();</span>
+<span id="L1304" class="line"><a href="#L1304">1304</a>         codes.insert(7);</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a>         let kind = Kind::EnumCode {</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a>             catalogue: 1,</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a>             version: 1,</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a>             codes,</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a>         };</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a>         assert!(check_write_map(&amp;[(&quot;7&quot;.into(), &quot;heat&quot;.into())].into(), &amp;kind).is_err());</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a>     }</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a> </span>
+<span id="L1313" class="line"><a href="#L1313">1313</a>     #[test]</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a>     fn builtin_profiles_are_valid() {</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a>         for (id, _) in BUILTIN {</span>
+<span id="L1316" class="line"><a href="#L1316">1316</a>             let c = compile(id);</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a>             assert_eq!(c.meta.id, *id);</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a>             let writable: Vec&lt;&amp;str&gt; = c</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a>                 .points</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a>                 .iter()</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a>                 .filter(|p| p.spec.access.write)</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a>                 .map(|p| &amp;*p.spec.key)</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a>                 .collect();</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a>             let declared: &amp;[&amp;str] = if *id == &quot;daikin-brp069&quot; {</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a>                 &amp;[&quot;on&quot;, &quot;mode&quot;, &quot;target_temperature&quot;, &quot;fan&quot;]</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a>             } else {</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a>                 &amp;[]</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a>             };</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a>             assert_eq!(writable, declared, &quot;{id}: only declared writes&quot;);</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a>             assert_eq!(c.writes.len(), declared.len());</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a>         }</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a>     }</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a> </span>
+<span id="L1334" class="line"><a href="#L1334">1334</a>     #[test]</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a>     fn builtin_is_every_profile_of_the_catalogue() {</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a>         let dir = std::path::Path::new(env!(&quot;CARGO_MANIFEST_DIR&quot;)).join(&quot;../../integrations&quot;);</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a>         let mut on_disk: Vec&lt;String&gt; = std::fs::read_dir(&amp;dir)</span>
+<span id="L1338" class="line"><a href="#L1338">1338</a>             .unwrap()</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a>             .map(|entry| entry.unwrap().path())</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a>             .filter(|package| package.join(&quot;profile.toml&quot;).is_file())</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a>             .map(|package| package.file_name().unwrap().to_string_lossy().into_owned())</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a>             .collect();</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a>         on_disk.sort();</span>
+<span id="L1344" class="line"><a href="#L1344">1344</a>         let mut listed: Vec&lt;&amp;str&gt; = BUILTIN.iter().map(|(id, _)| *id).collect();</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a>         listed.sort_unstable();</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a>         assert_eq!(on_disk, listed, &quot;BUILTIN lists integrations/*/profile.toml&quot;);</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a>         for (id, text) in BUILTIN {</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a>             let file = std::fs::read_to_string(dir.join(id).join(&quot;profile.toml&quot;)).unwrap();</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a>             assert_eq!(file, *text, &quot;{id}&quot;);</span>
+<span id="L1350" class="line"><a href="#L1350">1350</a>         }</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a>     }</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a> </span>
+<span id="L1353" class="line"><a href="#L1353">1353</a>     /// A Daikin-like profile with one write, for broken variants.</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a>     const WRITABLE: &amp;str = r#&quot;[profile]</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a> id = &quot;w&quot;</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a> name = &quot;W&quot;</span>
+<span id="L1357" class="line"><a href="#L1357">1357</a> </span>
+<span id="L1358" class="line"><a href="#L1358">1358</a> [[request]]</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a> id = &quot;control&quot;</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a> path = &quot;/aircon/get_control_info&quot;</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a> format = &quot;kv&quot;</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a> every = &quot;30s&quot;</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a> </span>
+<span id="L1364" class="line"><a href="#L1364">1364</a> [[point]]</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a> key = &quot;on&quot;</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a> label = &quot;Marche&quot;</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a> from = &quot;control.pow&quot;</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a> kind = &quot;binary&quot;</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a> </span>
+<span id="L1370" class="line"><a href="#L1370">1370</a> [[point]]</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a> key = &quot;mode&quot;</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a> label = &quot;Mode&quot;</span>
+<span id="L1373" class="line"><a href="#L1373">1373</a> from = &quot;control.mode&quot;</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a> kind = &quot;enum&quot;</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a> values = [&quot;froid&quot;, &quot;chaud&quot;]</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a> </span>
+<span id="L1377" class="line"><a href="#L1377">1377</a> [[write]]</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a> point = &quot;on&quot;</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a> path = &quot;/aircon/set_control_info?pow={value}&amp;mode={control.mode}&quot;</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a> map = { true = &quot;1&quot;, false = &quot;0&quot; }</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a> refresh = &quot;control&quot;</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a> &quot;#;</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a> </span>
+<span id="L1384" class="line"><a href="#L1384">1384</a>     #[test]</span>
+<span id="L1385" class="line"><a href="#L1385">1385</a>     fn writes_are_declared_and_checked() {</span>
+<span id="L1386" class="line"><a href="#L1386">1386</a>         let c = try_compile(WRITABLE).unwrap();</span>
+<span id="L1387" class="line"><a href="#L1387">1387</a>         let access = |key: &amp;str| {</span>
+<span id="L1388" class="line"><a href="#L1388">1388</a>             c.points</span>
+<span id="L1389" class="line"><a href="#L1389">1389</a>                 .iter()</span>
+<span id="L1390" class="line"><a href="#L1390">1390</a>                 .find(|p| &amp;*p.spec.key == key)</span>
+<span id="L1391" class="line"><a href="#L1391">1391</a>                 .unwrap()</span>
+<span id="L1392" class="line"><a href="#L1392">1392</a>                 .spec</span>
+<span id="L1393" class="line"><a href="#L1393">1393</a>                 .access</span>
+<span id="L1394" class="line"><a href="#L1394">1394</a>         };</span>
+<span id="L1395" class="line"><a href="#L1395">1395</a>         assert!(access(&quot;on&quot;).write, &quot;a [[write]] makes its point writable&quot;);</span>
+<span id="L1396" class="line"><a href="#L1396">1396</a>         assert!(!access(&quot;mode&quot;).write, &quot;the others stay read-only&quot;);</span>
+<span id="L1397" class="line"><a href="#L1397">1397</a>         assert_eq!(c.writes[0].reads, [0]);</span>
+<span id="L1398" class="line"><a href="#L1398">1398</a>         assert_eq!(c.writes[0].refresh, Some(0));</span>
+<span id="L1399" class="line"><a href="#L1399">1399</a> </span>
+<span id="L1400" class="line"><a href="#L1400">1400</a>         let mode_write = &quot;\n[[write]]\npoint = \&quot;mode\&quot;\npath = \&quot;/s?mode={value}\&quot;\n&quot;;</span>
+<span id="L1401" class="line"><a href="#L1401">1401</a>         for (broken, expect) in [</span>
+<span id="L1402" class="line"><a href="#L1402">1402</a>             (</span>
+<span id="L1403" class="line"><a href="#L1403">1403</a>                 WRITABLE.replace(&quot;pow={value}&quot;, &quot;pow=1&quot;),</span>
+<span id="L1404" class="line"><a href="#L1404">1404</a>                 &quot;must send {value}&quot;,</span>
+<span id="L1405" class="line"><a href="#L1405">1405</a>             ),</span>
+<span id="L1406" class="line"><a href="#L1406">1406</a>             (</span>
+<span id="L1407" class="line"><a href="#L1407">1407</a>                 WRITABLE.replace(&quot;point = \&quot;on\&quot;&quot;, &quot;point = \&quot;power\&quot;&quot;),</span>
+<span id="L1408" class="line"><a href="#L1408">1408</a>                 &quot;unknown point&quot;,</span>
+<span id="L1409" class="line"><a href="#L1409">1409</a>             ),</span>
+<span id="L1410" class="line"><a href="#L1410">1410</a>             (</span>
+<span id="L1411" class="line"><a href="#L1411">1411</a>                 WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{status.mode}&quot;),</span>
+<span id="L1412" class="line"><a href="#L1412">1412</a>                 &quot;must be &lt;request id&gt;&quot;,</span>
+<span id="L1413" class="line"><a href="#L1413">1413</a>             ),</span>
+<span id="L1414" class="line"><a href="#L1414">1414</a>             (</span>
+<span id="L1415" class="line"><a href="#L1415">1415</a>                 WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{control.mode.x}&quot;),</span>
+<span id="L1416" class="line"><a href="#L1416">1416</a>                 &quot;single level&quot;,</span>
+<span id="L1417" class="line"><a href="#L1417">1417</a>             ),</span>
+<span id="L1418" class="line"><a href="#L1418">1418</a>             (</span>
+<span id="L1419" class="line"><a href="#L1419">1419</a>                 WRITABLE.replace(&quot;refresh = \&quot;control\&quot;&quot;, &quot;refresh = \&quot;status\&quot;&quot;),</span>
+<span id="L1420" class="line"><a href="#L1420">1420</a>                 &quot;refresh: unknown request&quot;,</span>
+<span id="L1421" class="line"><a href="#L1421">1421</a>             ),</span>
+<span id="L1422" class="line"><a href="#L1422">1422</a>             (</span>
+<span id="L1423" class="line"><a href="#L1423">1423</a>                 WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{control.dt{mode}}&quot;),</span>
+<span id="L1424" class="line"><a href="#L1424">1424</a>                 &quot;only {value}&quot;,</span>
+<span id="L1425" class="line"><a href="#L1425">1425</a>             ),</span>
+<span id="L1426" class="line"><a href="#L1426">1426</a>             (</span>
+<span id="L1427" class="line"><a href="#L1427">1427</a>                 WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{control.mode&quot;),</span>
+<span id="L1428" class="line"><a href="#L1428">1428</a>                 &quot;unclosed&quot;,</span>
+<span id="L1429" class="line"><a href="#L1429">1429</a>             ),</span>
+<span id="L1430" class="line"><a href="#L1430">1430</a>             (</span>
+<span id="L1431" class="line"><a href="#L1431">1431</a>                 WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{control.mode|x}&quot;),</span>
+<span id="L1432" class="line"><a href="#L1432">1432</a>                 &quot;&lt;request&gt;.&lt;path&gt;&quot;,</span>
+<span id="L1433" class="line"><a href="#L1433">1433</a>             ),</span>
+<span id="L1434" class="line"><a href="#L1434">1434</a>             (WRITABLE.replace(&quot;{control.mode}&quot;, &quot;{secret}&quot;), &quot;https&quot;),</span>
+<span id="L1435" class="line"><a href="#L1435">1435</a>             (WRITABLE.replace(&quot;, false = \&quot;0\&quot;&quot;, &quot;&quot;), &quot;misses the value&quot;),</span>
+<span id="L1436" class="line"><a href="#L1436">1436</a>             (</span>
+<span id="L1437" class="line"><a href="#L1437">1437</a>                 WRITABLE.replace(&quot;refresh = &quot;, &quot;decimals = 1\nrefresh = &quot;),</span>
+<span id="L1438" class="line"><a href="#L1438">1438</a>                 &quot;decimals&quot;,</span>
+<span id="L1439" class="line"><a href="#L1439">1439</a>             ),</span>
+<span id="L1440" class="line"><a href="#L1440">1440</a>             (WRITABLE.replace(&quot;pow={value}&quot;, &quot;pow={value} x&quot;), &quot;URI path&quot;),</span>
+<span id="L1441" class="line"><a href="#L1441">1441</a>             (</span>
+<span id="L1442" class="line"><a href="#L1442">1442</a>                 format!(&quot;{WRITABLE}\n[[write]]\npoint = \&quot;on\&quot;\npath = \&quot;/s?pow={{value}}\&quot;\n&quot;),</span>
+<span id="L1443" class="line"><a href="#L1443">1443</a>                 &quot;two [[write]]&quot;,</span>
+<span id="L1444" class="line"><a href="#L1444">1444</a>             ),</span>
+<span id="L1445" class="line"><a href="#L1445">1445</a>             (</span>
+<span id="L1446" class="line"><a href="#L1446">1446</a>                 format!(&quot;{WRITABLE}{mode_write}map = {{ froid = \&quot;3\&quot; }}\n&quot;),</span>
+<span id="L1447" class="line"><a href="#L1447">1447</a>                 &quot;misses the value \&quot;chaud\&quot;&quot;,</span>
+<span id="L1448" class="line"><a href="#L1448">1448</a>             ),</span>
+<span id="L1449" class="line"><a href="#L1449">1449</a>             (</span>
+<span id="L1450" class="line"><a href="#L1450">1450</a>                 format!(</span>
+<span id="L1451" class="line"><a href="#L1451">1451</a>                     &quot;{WRITABLE}{mode_write}map = {{ froid = \&quot;3\&quot;, \&quot;tiède\&quot; = \&quot;5\&quot;, chaud = \&quot;4\&quot; }}\n&quot;</span>
+<span id="L1452" class="line"><a href="#L1452">1452</a>                 ),</span>
+<span id="L1453" class="line"><a href="#L1453">1453</a>                 &quot;not a value of the point&quot;,</span>
+<span id="L1454" class="line"><a href="#L1454">1454</a>             ),</span>
+<span id="L1455" class="line"><a href="#L1455">1455</a>         ] {</span>
+<span id="L1456" class="line"><a href="#L1456">1456</a>             let err = try_compile(&amp;broken).unwrap_err();</span>
+<span id="L1457" class="line"><a href="#L1457">1457</a>             assert!(err.to_string().contains(expect), &quot;{expect}: {err}&quot;);</span>
+<span id="L1458" class="line"><a href="#L1458">1458</a>         }</span>
+<span id="L1459" class="line"><a href="#L1459">1459</a>     }</span>
+<span id="L1460" class="line"><a href="#L1460">1460</a> </span>
+<span id="L1461" class="line"><a href="#L1461">1461</a>     #[test]</span>
+<span id="L1462" class="line"><a href="#L1462">1462</a>     fn write_templates_cut_into_pieces() {</span>
+<span id="L1463" class="line"><a href="#L1463">1463</a>         assert_eq!(</span>
+<span id="L1464" class="line"><a href="#L1464">1464</a>             write_template(&quot;/s?v={value}&amp;m={c.dt{value}|c.m}&amp;k={secret}&quot;).unwrap(),</span>
+<span id="L1465" class="line"><a href="#L1465">1465</a>             [</span>
+<span id="L1466" class="line"><a href="#L1466">1466</a>                 Piece::Text(&quot;/s?v=&quot;.into()),</span>
+<span id="L1467" class="line"><a href="#L1467">1467</a>                 Piece::Value,</span>
+<span id="L1468" class="line"><a href="#L1468">1468</a>                 Piece::Text(&quot;&amp;m=&quot;.into()),</span>
+<span id="L1469" class="line"><a href="#L1469">1469</a>                 Piece::Answer(vec![</span>
+<span id="L1470" class="line"><a href="#L1470">1470</a>                     (&quot;c&quot;.into(), &quot;dt{value}&quot;.into()),</span>
+<span id="L1471" class="line"><a href="#L1471">1471</a>                     (&quot;c&quot;.into(), &quot;m&quot;.into())</span>
+<span id="L1472" class="line"><a href="#L1472">1472</a>                 ]),</span>
+<span id="L1473" class="line"><a href="#L1473">1473</a>                 Piece::Text(&quot;&amp;k=&quot;.into()),</span>
+<span id="L1474" class="line"><a href="#L1474">1474</a>                 Piece::Name(&quot;secret&quot;.into()),</span>
+<span id="L1475" class="line"><a href="#L1475">1475</a>             ]</span>
+<span id="L1476" class="line"><a href="#L1476">1476</a>         );</span>
+<span id="L1477" class="line"><a href="#L1477">1477</a>         for bad in [</span>
+<span id="L1478" class="line"><a href="#L1478">1478</a>             &quot;/s?v={value&quot;,</span>
+<span id="L1479" class="line"><a href="#L1479">1479</a>             &quot;/s?v=value}&quot;,</span>
+<span id="L1480" class="line"><a href="#L1480">1480</a>             &quot;/s?v={c.{x}}&quot;,</span>
+<span id="L1481" class="line"><a href="#L1481">1481</a>             &quot;/s?v={Lat}&quot;,</span>
+<span id="L1482" class="line"><a href="#L1482">1482</a>             &quot;/s?v={}&quot;,</span>
+<span id="L1483" class="line"><a href="#L1483">1483</a>         ] {</span>
+<span id="L1484" class="line"><a href="#L1484">1484</a>             assert!(write_template(bad).is_err(), &quot;{bad}&quot;);</span>
+<span id="L1485" class="line"><a href="#L1485">1485</a>         }</span>
+<span id="L1486" class="line"><a href="#L1486">1486</a>         // A commanded text can never add a parameter.</span>
+<span id="L1487" class="line"><a href="#L1487">1487</a>         let c = try_compile(&amp;format!(</span>
+<span id="L1488" class="line"><a href="#L1488">1488</a>             &quot;{WRITABLE}\n[[point]]\nkey = \&quot;label\&quot;\nlabel = \&quot;L\&quot;\nfrom = \&quot;control.name\&quot;\nkind = \&quot;text\&quot;\n[[write]]\npoint = \&quot;label\&quot;\npath = \&quot;/s?name={{value}}\&quot;\n&quot;</span>
+<span id="L1489" class="line"><a href="#L1489">1489</a>         ))</span>
+<span id="L1490" class="line"><a href="#L1490">1490</a>         .unwrap();</span>
+<span id="L1491" class="line"><a href="#L1491">1491</a>         let write = c.writes.iter().find(|w| &amp;*w.key == &quot;label&quot;).unwrap();</span>
+<span id="L1492" class="line"><a href="#L1492">1492</a>         assert_eq!(</span>
+<span id="L1493" class="line"><a href="#L1493">1493</a>             write</span>
+<span id="L1494" class="line"><a href="#L1494">1494</a>                 .render(&amp;Value::from(&quot;a&amp;pow=1 é&quot;), &amp;HashMap::new(), |_| None)</span>
+<span id="L1495" class="line"><a href="#L1495">1495</a>                 .unwrap(),</span>
+<span id="L1496" class="line"><a href="#L1496">1496</a>             &quot;/s?name=a%26pow%3D1%20%C3%A9&quot;</span>
+<span id="L1497" class="line"><a href="#L1497">1497</a>         );</span>
+<span id="L1498" class="line"><a href="#L1498">1498</a>     }</span>
+<span id="L1499" class="line"><a href="#L1499">1499</a> </span>
+<span id="L1500" class="line"><a href="#L1500">1500</a>     #[test]</span>
+<span id="L1501" class="line"><a href="#L1501">1501</a>     fn reads_cannot_hide_a_write() {</span>
+<span id="L1502" class="line"><a href="#L1502">1502</a>         let base = builtin(&quot;daikin-brp069&quot;).unwrap();</span>
+<span id="L1503" class="line"><a href="#L1503">1503</a>         for (path, expect) in [</span>
+<span id="L1504" class="line"><a href="#L1504">1504</a>             (&quot;/aircon/set_control_info?pow=1&quot;, &quot;cannot carry a query&quot;),</span>
+<span id="L1505" class="line"><a href="#L1505">1505</a>             (&quot;/relay/0?turn=on&quot;, &quot;cannot carry a query&quot;),</span>
+<span id="L1506" class="line"><a href="#L1506">1506</a>             (&quot;/cm?cmnd=Power%20On&quot;, &quot;cannot carry a query&quot;),</span>
+<span id="L1507" class="line"><a href="#L1507">1507</a>             (&quot;/v1/forecast?latitude=1&amp;turn=on&quot;, &quot;\&quot;turn\&quot; is not listed&quot;),</span>
+<span id="L1508" class="line"><a href="#L1508">1508</a>             (&quot;/v1/forecast?latitude=1;turn=on&quot;, &quot;letters, digits&quot;),</span>
+<span id="L1509" class="line"><a href="#L1509">1509</a>             (&quot;/v1/forecast?latitude=1&amp;&quot;, &quot;\&quot;\&quot; is not listed&quot;),</span>
+<span id="L1510" class="line"><a href="#L1510">1510</a>         ] {</span>
+<span id="L1511" class="line"><a href="#L1511">1511</a>             let broken = base.replace(&quot;/aircon/get_sensor_info&quot;, path);</span>
+<span id="L1512" class="line"><a href="#L1512">1512</a>             let err = try_compile(&amp;broken).unwrap_err();</span>
+<span id="L1513" class="line"><a href="#L1513">1513</a>             assert!(err.to_string().contains(expect), &quot;{path}: {err}&quot;);</span>
+<span id="L1514" class="line"><a href="#L1514">1514</a>         }</span>
+<span id="L1515" class="line"><a href="#L1515">1515</a>         let iopool = builtin(&quot;iopool&quot;).unwrap().replace(</span>
+<span id="L1516" class="line"><a href="#L1516">1516</a>             &quot;headers = { \&quot;x-api-key\&quot; = \&quot;{secret}\&quot; }&quot;,</span>
+<span id="L1517" class="line"><a href="#L1517">1517</a>             &quot;headers = { \&quot;x-api-key\&quot; = \&quot;{secret}\&quot;, \&quot;X-HTTP-Method-Override\&quot; = \&quot;PUT\&quot; }&quot;,</span>
+<span id="L1518" class="line"><a href="#L1518">1518</a>         );</span>
+<span id="L1519" class="line"><a href="#L1519">1519</a>         let err = try_compile(&amp;iopool).unwrap_err();</span>
+<span id="L1520" class="line"><a href="#L1520">1520</a>         assert!(err.to_string().contains(&quot;reserved&quot;), &quot;{err}&quot;);</span>
+<span id="L1521" class="line"><a href="#L1521">1521</a>     }</span>
+<span id="L1522" class="line"><a href="#L1522">1522</a> </span>
+<span id="L1523" class="line"><a href="#L1523">1523</a>     #[test]</span>
+<span id="L1524" class="line"><a href="#L1524">1524</a>     fn a_profile_file_sends_its_secret_only_to_its_own_host() {</span>
+<span id="L1525" class="line"><a href="#L1525">1525</a>         let file = |text: &amp;str| Profile::parse(text).and_then(|p| p.compile(Source::File));</span>
+<span id="L1526" class="line"><a href="#L1526">1526</a>         let iopool = builtin(&quot;iopool&quot;).unwrap();</span>
+<span id="L1527" class="line"><a href="#L1527">1527</a>         let meross = builtin(&quot;meross-em06&quot;).unwrap();</span>
+<span id="L1528" class="line"><a href="#L1528">1528</a>         assert!(file(iopool).is_ok(), &quot;a host of its own: fine&quot;);</span>
+<span id="L1529" class="line"><a href="#L1529">1529</a>         for text in [</span>
+<span id="L1530" class="line"><a href="#L1530">1530</a>             iopool.replace(&quot;host = \&quot;api.iopool.com\&quot;\n&quot;, &quot;&quot;),</span>
+<span id="L1531" class="line"><a href="#L1531">1531</a>             meross.into(),</span>
+<span id="L1532" class="line"><a href="#L1532">1532</a>         ] {</span>
+<span id="L1533" class="line"><a href="#L1533">1533</a>             let err = file(&amp;text).unwrap_err();</span>
+<span id="L1534" class="line"><a href="#L1534">1534</a>             assert!(</span>
+<span id="L1535" class="line"><a href="#L1535">1535</a>                 err.to_string().contains(&quot;must declare [profile] host&quot;),</span>
+<span id="L1536" class="line"><a href="#L1536">1536</a>                 &quot;{err}&quot;</span>
+<span id="L1537" class="line"><a href="#L1537">1537</a>             );</span>
+<span id="L1538" class="line"><a href="#L1538">1538</a>         }</span>
+<span id="L1539" class="line"><a href="#L1539">1539</a>         assert!(</span>
+<span id="L1540" class="line"><a href="#L1540">1540</a>             try_compile(meross).is_ok(),</span>
+<span id="L1541" class="line"><a href="#L1541">1541</a>             &quot;built in: the secret goes to the instance&#x27;s own device&quot;</span>
+<span id="L1542" class="line"><a href="#L1542">1542</a>         );</span>
+<span id="L1543" class="line"><a href="#L1543">1543</a>     }</span>
+<span id="L1544" class="line"><a href="#L1544">1544</a> </span>
+<span id="L1545" class="line"><a href="#L1545">1545</a>     #[test]</span>
+<span id="L1546" class="line"><a href="#L1546">1546</a>     fn daikin_answers_decode() {</span>
+<span id="L1547" class="line"><a href="#L1547">1547</a>         let c = compile(&quot;daikin-brp069&quot;);</span>
+<span id="L1548" class="line"><a href="#L1548">1548</a>         let control =</span>
+<span id="L1549" class="line"><a href="#L1549">1549</a>             Answer::parse(Format::Kv, b&quot;ret=OK,pow=1,mode=2,stemp=25.0,f_rate=A,err=0&quot;).unwrap();</span>
+<span id="L1550" class="line"><a href="#L1550">1550</a>         let sensor = Answer::parse(</span>
+<span id="L1551" class="line"><a href="#L1551">1551</a>             Format::Kv,</span>
+<span id="L1552" class="line"><a href="#L1552">1552</a>             include_bytes!(&quot;../../../integrations/daikin-brp069/fixtures/sensor_info.kv&quot;),</span>
+<span id="L1553" class="line"><a href="#L1553">1553</a>         )</span>
+<span id="L1554" class="line"><a href="#L1554">1554</a>         .unwrap();</span>
+<span id="L1555" class="line"><a href="#L1555">1555</a>         let basic = Answer::parse(</span>
+<span id="L1556" class="line"><a href="#L1556">1556</a>             Format::Kv,</span>
+<span id="L1557" class="line"><a href="#L1557">1557</a>             include_bytes!(&quot;../../../integrations/daikin-brp069/fixtures/basic_info.kv&quot;),</span>
+<span id="L1558" class="line"><a href="#L1558">1558</a>         )</span>
+<span id="L1559" class="line"><a href="#L1559">1559</a>         .unwrap();</span>
+<span id="L1560" class="line"><a href="#L1560">1560</a>         let get = |key: &amp;str, answer: &amp;Answer| {</span>
+<span id="L1561" class="line"><a href="#L1561">1561</a>             c.points</span>
+<span id="L1562" class="line"><a href="#L1562">1562</a>                 .iter()</span>
+<span id="L1563" class="line"><a href="#L1563">1563</a>                 .find(|p| &amp;*p.spec.key == key)</span>
+<span id="L1564" class="line"><a href="#L1564">1564</a>                 .unwrap()</span>
+<span id="L1565" class="line"><a href="#L1565">1565</a>                 .read(answer)</span>
+<span id="L1566" class="line"><a href="#L1566">1566</a>         };</span>
+<span id="L1567" class="line"><a href="#L1567">1567</a>         assert_eq!(get(&quot;on&quot;, &amp;control), Some(Value::Bool(true)));</span>
+<span id="L1568" class="line"><a href="#L1568">1568</a>         assert_eq!(</span>
+<span id="L1569" class="line"><a href="#L1569">1569</a>             get(&quot;mode&quot;, &amp;control),</span>
+<span id="L1570" class="line"><a href="#L1570">1570</a>             Some(Value::from(&quot;déshumidification&quot;))</span>
+<span id="L1571" class="line"><a href="#L1571">1571</a>         );</span>
+<span id="L1572" class="line"><a href="#L1572">1572</a>         assert_eq!(</span>
+<span id="L1573" class="line"><a href="#L1573">1573</a>             get(&quot;target_temperature&quot;, &amp;control),</span>
+<span id="L1574" class="line"><a href="#L1574">1574</a>             Some(Value::Float(25.0))</span>
+<span id="L1575" class="line"><a href="#L1575">1575</a>         );</span>
+<span id="L1576" class="line"><a href="#L1576">1576</a>         assert_eq!(get(&quot;fan&quot;, &amp;control), Some(Value::from(&quot;auto&quot;)));</span>
+<span id="L1577" class="line"><a href="#L1577">1577</a>         assert_eq!(get(&quot;temperature&quot;, &amp;sensor), Some(Value::Float(23.0)));</span>
+<span id="L1578" class="line"><a href="#L1578">1578</a>         assert_eq!(</span>
+<span id="L1579" class="line"><a href="#L1579">1579</a>             get(&quot;humidity&quot;, &amp;sensor),</span>
+<span id="L1580" class="line"><a href="#L1580">1580</a>             Some(Value::Null),</span>
+<span id="L1581" class="line"><a href="#L1581">1581</a>             &quot;&#x27;-&#x27; means no reading&quot;</span>
+<span id="L1582" class="line"><a href="#L1582">1582</a>         );</span>
+<span id="L1583" class="line"><a href="#L1583">1583</a>         assert_eq!(basic.text(&amp;[&quot;name&quot;.into()]).as_deref(), Some(&quot;Chambre&quot;));</span>
+<span id="L1584" class="line"><a href="#L1584">1584</a>         assert_eq!(basic.text(&amp;[&quot;mac&quot;.into()]).as_deref(), Some(&quot;020000000003&quot;));</span>
+<span id="L1585" class="line"><a href="#L1585">1585</a>     }</span>
+<span id="L1586" class="line"><a href="#L1586">1586</a> </span>
+<span id="L1587" class="line"><a href="#L1587">1587</a>     #[test]</span>
+<span id="L1588" class="line"><a href="#L1588">1588</a>     fn moonraker_answers_decode() {</span>
+<span id="L1589" class="line"><a href="#L1589">1589</a>         let c = compile(&quot;moonraker&quot;);</span>
+<span id="L1590" class="line"><a href="#L1590">1590</a>         let q = Answer::parse(</span>
+<span id="L1591" class="line"><a href="#L1591">1591</a>             Format::Json,</span>
+<span id="L1592" class="line"><a href="#L1592">1592</a>             include_bytes!(&quot;../../../integrations/moonraker/fixtures/objects_query.json&quot;),</span>
+<span id="L1593" class="line"><a href="#L1593">1593</a>         )</span>
+<span id="L1594" class="line"><a href="#L1594">1594</a>         .unwrap();</span>
+<span id="L1595" class="line"><a href="#L1595">1595</a>         let get = |key: &amp;str| {</span>
+<span id="L1596" class="line"><a href="#L1596">1596</a>             c.points</span>
+<span id="L1597" class="line"><a href="#L1597">1597</a>                 .iter()</span>
+<span id="L1598" class="line"><a href="#L1598">1598</a>                 .find(|p| &amp;*p.spec.key == key)</span>
+<span id="L1599" class="line"><a href="#L1599">1599</a>                 .unwrap()</span>
+<span id="L1600" class="line"><a href="#L1600">1600</a>                 .read(&amp;q)</span>
+<span id="L1601" class="line"><a href="#L1601">1601</a>         };</span>
+<span id="L1602" class="line"><a href="#L1602">1602</a>         assert_eq!(get(&quot;state&quot;), Some(Value::from(&quot;complete&quot;)));</span>
+<span id="L1603" class="line"><a href="#L1603">1603</a>         assert_eq!(get(&quot;progress&quot;), Some(Value::Float(45.7)));</span>
+<span id="L1604" class="line"><a href="#L1604">1604</a>         assert_eq!(get(&quot;print_duration&quot;), Some(Value::Float(462.0)));</span>
+<span id="L1605" class="line"><a href="#L1605">1605</a>         assert_eq!(get(&quot;nozzle_temperature&quot;), Some(Value::Float(29.0)));</span>
+<span id="L1606" class="line"><a href="#L1606">1606</a>         assert_eq!(get(&quot;file&quot;), Some(Value::from(&quot;a.gcode&quot;)));</span>
+<span id="L1607" class="line"><a href="#L1607">1607</a>     }</span>
+<span id="L1608" class="line"><a href="#L1608">1608</a> </span>
+<span id="L1609" class="line"><a href="#L1609">1609</a>     #[test]</span>
+<span id="L1610" class="line"><a href="#L1610">1610</a>     fn broken_profiles_are_explained() {</span>
+<span id="L1611" class="line"><a href="#L1611">1611</a>         let base = builtin(&quot;moonraker&quot;).unwrap();</span>
+<span id="L1612" class="line"><a href="#L1612">1612</a>         for (broken, expect) in [</span>
+<span id="L1613" class="line"><a href="#L1613">1613</a>             (base.replace(&quot;every = \&quot;15s\&quot;&quot;, &quot;every = \&quot;1s\&quot;&quot;), &quot;every&quot;),</span>
+<span id="L1614" class="line"><a href="#L1614">1614</a>             (</span>
+<span id="L1615" class="line"><a href="#L1615">1615</a>                 base.replace(</span>
+<span id="L1616" class="line"><a href="#L1616">1616</a>                     &quot;from = \&quot;q.result.status.print_stats.state\&quot;&quot;,</span>
+<span id="L1617" class="line"><a href="#L1617">1617</a>                     &quot;from = \&quot;nope.x\&quot;&quot;,</span>
+<span id="L1618" class="line"><a href="#L1618">1618</a>                 ),</span>
+<span id="L1619" class="line"><a href="#L1619">1619</a>                 &quot;must be &lt;request id&gt;&quot;,</span>
+<span id="L1620" class="line"><a href="#L1620">1620</a>             ),</span>
+<span id="L1621" class="line"><a href="#L1621">1621</a>             (</span>
+<span id="L1622" class="line"><a href="#L1622">1622</a>                 base.replace(&quot;kind = \&quot;text\&quot;&quot;, &quot;kind = \&quot;blob\&quot;&quot;),</span>
+<span id="L1623" class="line"><a href="#L1623">1623</a>                 &quot;unknown kind&quot;,</span>
+<span id="L1624" class="line"><a href="#L1624">1624</a>             ),</span>
+<span id="L1625" class="line"><a href="#L1625">1625</a>             (base.replace(&quot;key = \&quot;file\&quot;&quot;, &quot;key = \&quot;state\&quot;&quot;), &quot;unique&quot;),</span>
+<span id="L1626" class="line"><a href="#L1626">1626</a>             (</span>
+<span id="L1627" class="line"><a href="#L1627">1627</a>                 base.replace(&quot;round = 0&quot;, &quot;round = 0\nbogus = 1&quot;),</span>
+<span id="L1628" class="line"><a href="#L1628">1628</a>                 &quot;unknown field&quot;,</span>
+<span id="L1629" class="line"><a href="#L1629">1629</a>             ),</span>
+<span id="L1630" class="line"><a href="#L1630">1630</a>             (base.replace(&quot;round = 0&quot;, &quot;round = 400&quot;), &quot;decimals&quot;),</span>
+<span id="L1631" class="line"><a href="#L1631">1631</a>             (</span>
+<span id="L1632" class="line"><a href="#L1632">1632</a>                 base.replace(&quot;round = 0&quot;, &quot;round = 0\nmin = 5.0\nmax = 1.0&quot;),</span>
+<span id="L1633" class="line"><a href="#L1633">1633</a>                 &quot;min &lt; max&quot;,</span>
+<span id="L1634" class="line"><a href="#L1634">1634</a>             ),</span>
+<span id="L1635" class="line"><a href="#L1635">1635</a>             (</span>
+<span id="L1636" class="line"><a href="#L1636">1636</a>                 base.replace(&quot;kind = \&quot;text\&quot;&quot;, &quot;kind = \&quot;text\&quot;\nmax = 1.0&quot;),</span>
+<span id="L1637" class="line"><a href="#L1637">1637</a>                 &quot;numeric points&quot;,</span>
+<span id="L1638" class="line"><a href="#L1638">1638</a>             ),</span>
+<span id="L1639" class="line"><a href="#L1639">1639</a>             (base.replace(&quot;scale = 100.0&quot;, &quot;scale = nan&quot;), &quot;scale&quot;),</span>
+<span id="L1640" class="line"><a href="#L1640">1640</a>             (base.replace(&quot;/printer/info&quot;, &quot;/printer info&quot;), &quot;URI path&quot;),</span>
+<span id="L1641" class="line"><a href="#L1641">1641</a>             (base.replace(&quot;/printer/info&quot;, &quot;//evil/x&quot;), &quot;URI path&quot;),</span>
+<span id="L1642" class="line"><a href="#L1642">1642</a>             (</span>
+<span id="L1643" class="line"><a href="#L1643">1643</a>                 base.replace(&quot;unit = \&quot;min\&quot;&quot;, &quot;unit = \&quot;mn\&quot;&quot;),</span>
+<span id="L1644" class="line"><a href="#L1644">1644</a>                 &quot;unknown unit&quot;,</span>
+<span id="L1645" class="line"><a href="#L1645">1645</a>             ),</span>
+<span id="L1646" class="line"><a href="#L1646">1646</a>             (base.replace(&quot;label = \&quot;Fichier\&quot;&quot;, &quot;label = \&quot;\&quot;&quot;), &quot;label&quot;),</span>
+<span id="L1647" class="line"><a href="#L1647">1647</a>             (</span>
+<span id="L1648" class="line"><a href="#L1648">1648</a>                 base.replace(&quot;q.result.status.print_stats.state&quot;, &quot;q.result..state&quot;),</span>
+<span id="L1649" class="line"><a href="#L1649">1649</a>                 &quot;empty segments&quot;,</span>
+<span id="L1650" class="line"><a href="#L1650">1650</a>             ),</span>
+<span id="L1651" class="line"><a href="#L1651">1651</a>         ] {</span>
+<span id="L1652" class="line"><a href="#L1652">1652</a>             let err = Profile::parse(&amp;broken)</span>
+<span id="L1653" class="line"><a href="#L1653">1653</a>                 .and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1654" class="line"><a href="#L1654">1654</a>                 .unwrap_err();</span>
+<span id="L1655" class="line"><a href="#L1655">1655</a>             assert!(err.to_string().contains(expect), &quot;{err}&quot;);</span>
+<span id="L1656" class="line"><a href="#L1656">1656</a>         }</span>
+<span id="L1657" class="line"><a href="#L1657">1657</a>     }</span>
+<span id="L1658" class="line"><a href="#L1658">1658</a> </span>
+<span id="L1659" class="line"><a href="#L1659">1659</a>     #[test]</span>
+<span id="L1660" class="line"><a href="#L1660">1660</a>     fn kv_paths_are_one_level_and_unknown_enum_codes_read_as_unknown() {</span>
+<span id="L1661" class="line"><a href="#L1661">1661</a>         let base = builtin(&quot;daikin-brp069&quot;).unwrap();</span>
+<span id="L1662" class="line"><a href="#L1662">1662</a>         let deep = base.replace(&quot;from = \&quot;control.pow\&quot;&quot;, &quot;from = \&quot;control.pow.x\&quot;&quot;);</span>
+<span id="L1663" class="line"><a href="#L1663">1663</a>         let err = Profile::parse(&amp;deep)</span>
+<span id="L1664" class="line"><a href="#L1664">1664</a>             .and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1665" class="line"><a href="#L1665">1665</a>             .unwrap_err();</span>
+<span id="L1666" class="line"><a href="#L1666">1666</a>         assert!(err.to_string().contains(&quot;single level&quot;), &quot;{err}&quot;);</span>
+<span id="L1667" class="line"><a href="#L1667">1667</a> </span>
+<span id="L1668" class="line"><a href="#L1668">1668</a>         let c = compile(&quot;daikin-brp069&quot;);</span>
+<span id="L1669" class="line"><a href="#L1669">1669</a>         let new_firmware = Answer::parse(Format::Kv, b&quot;mode=9,pow=1&quot;).unwrap();</span>
+<span id="L1670" class="line"><a href="#L1670">1670</a>         let mode = c.points.iter().find(|p| &amp;*p.spec.key == &quot;mode&quot;).unwrap();</span>
+<span id="L1671" class="line"><a href="#L1671">1671</a>         assert_eq!(mode.read(&amp;new_firmware), Some(Value::Null));</span>
+<span id="L1672" class="line"><a href="#L1672">1672</a>     }</span>
+<span id="L1673" class="line"><a href="#L1673">1673</a> </span>
+<span id="L1674" class="line"><a href="#L1674">1674</a>     #[test]</span>
+<span id="L1675" class="line"><a href="#L1675">1675</a>     fn meross_em06_answers_decode_with_array_indexes() {</span>
+<span id="L1676" class="line"><a href="#L1676">1676</a>         let c = compile(&quot;meross-em06&quot;);</span>
+<span id="L1677" class="line"><a href="#L1677">1677</a>         assert!(matches!(c.requests[0].call, Call::Meross { .. }));</span>
+<span id="L1678" class="line"><a href="#L1678">1678</a>         // Captured from the real monitor (channel 1 and 2 shortened).</span>
+<span id="L1679" class="line"><a href="#L1679">1679</a>         let e = Answer::parse(</span>
+<span id="L1680" class="line"><a href="#L1680">1680</a>             Format::Json,</span>
+<span id="L1681" class="line"><a href="#L1681">1681</a>             include_bytes!(&quot;../../../integrations/meross-em06/fixtures/electricity.json&quot;),</span>
+<span id="L1682" class="line"><a href="#L1682">1682</a>         )</span>
+<span id="L1683" class="line"><a href="#L1683">1683</a>         .unwrap();</span>
+<span id="L1684" class="line"><a href="#L1684">1684</a>         let get = |key: &amp;str| {</span>
+<span id="L1685" class="line"><a href="#L1685">1685</a>             c.points</span>
+<span id="L1686" class="line"><a href="#L1686">1686</a>                 .iter()</span>
+<span id="L1687" class="line"><a href="#L1687">1687</a>                 .find(|p| &amp;*p.spec.key == key)</span>
+<span id="L1688" class="line"><a href="#L1688">1688</a>                 .unwrap()</span>
+<span id="L1689" class="line"><a href="#L1689">1689</a>                 .read(&amp;e)</span>
+<span id="L1690" class="line"><a href="#L1690">1690</a>         };</span>
+<span id="L1691" class="line"><a href="#L1691">1691</a>         assert_eq!(get(&quot;power_1&quot;), Some(Value::Float(560.2)));</span>
+<span id="L1692" class="line"><a href="#L1692">1692</a>         assert_eq!(get(&quot;current_1&quot;), Some(Value::Float(3.486)));</span>
+<span id="L1693" class="line"><a href="#L1693">1693</a>         assert_eq!(get(&quot;voltage_1&quot;), Some(Value::Float(233.2)));</span>
+<span id="L1694" class="line"><a href="#L1694">1694</a>         assert_eq!(get(&quot;power_factor_1&quot;), Some(Value::Float(0.69)));</span>
+<span id="L1695" class="line"><a href="#L1695">1695</a>         assert_eq!(get(&quot;energy_month_2&quot;), Some(Value::Float(7829.0)));</span>
+<span id="L1696" class="line"><a href="#L1696">1696</a>         assert_eq!(</span>
+<span id="L1697" class="line"><a href="#L1697">1697</a>             get(&quot;power_6&quot;),</span>
+<span id="L1698" class="line"><a href="#L1698">1698</a>             None,</span>
+<span id="L1699" class="line"><a href="#L1699">1699</a>             &quot;absent channel reads as missing, not zero&quot;</span>
+<span id="L1700" class="line"><a href="#L1700">1700</a>         );</span>
+<span id="L1701" class="line"><a href="#L1701">1701</a>         // Channels picked by number, not position: a reordered answer</span>
+<span id="L1702" class="line"><a href="#L1702">1702</a>         // still lands on the right circuits.</span>
+<span id="L1703" class="line"><a href="#L1703">1703</a>         let swapped = Answer::parse(</span>
+<span id="L1704" class="line"><a href="#L1704">1704</a>             Format::Json,</span>
+<span id="L1705" class="line"><a href="#L1705">1705</a>             br#&quot;{&quot;payload&quot;:{&quot;electricity&quot;:[</span>
+<span id="L1706" class="line"><a href="#L1706">1706</a>                 {&quot;channel&quot;:2,&quot;power&quot;:893},{&quot;channel&quot;:1,&quot;power&quot;:560202}]}}&quot;#,</span>
+<span id="L1707" class="line"><a href="#L1707">1707</a>         )</span>
+<span id="L1708" class="line"><a href="#L1708">1708</a>         .unwrap();</span>
+<span id="L1709" class="line"><a href="#L1709">1709</a>         let get = |key: &amp;str| {</span>
+<span id="L1710" class="line"><a href="#L1710">1710</a>             c.points</span>
+<span id="L1711" class="line"><a href="#L1711">1711</a>                 .iter()</span>
+<span id="L1712" class="line"><a href="#L1712">1712</a>                 .find(|p| &amp;*p.spec.key == key)</span>
+<span id="L1713" class="line"><a href="#L1713">1713</a>                 .unwrap()</span>
+<span id="L1714" class="line"><a href="#L1714">1714</a>                 .read(&amp;swapped)</span>
+<span id="L1715" class="line"><a href="#L1715">1715</a>         };</span>
+<span id="L1716" class="line"><a href="#L1716">1716</a>         assert_eq!(get(&quot;power_1&quot;), Some(Value::Float(560.2)));</span>
+<span id="L1717" class="line"><a href="#L1717">1717</a>         assert_eq!(get(&quot;power_2&quot;), Some(Value::Float(0.9)));</span>
+<span id="L1718" class="line"><a href="#L1718">1718</a>     }</span>
+<span id="L1719" class="line"><a href="#L1719">1719</a> </span>
+<span id="L1720" class="line"><a href="#L1720">1720</a>     #[test]</span>
+<span id="L1721" class="line"><a href="#L1721">1721</a>     fn malformed_selectors_are_refused() {</span>
+<span id="L1722" class="line"><a href="#L1722">1722</a>         for bad in [&quot;[channel]&quot;, &quot;[=1]&quot;, &quot;channel=1]&quot;, &quot;[channel=1&quot;] {</span>
+<span id="L1723" class="line"><a href="#L1723">1723</a>             let toml = builtin(&quot;meross-em06&quot;).unwrap().replace(</span>
+<span id="L1724" class="line"><a href="#L1724">1724</a>                 &quot;electricity.[channel=1].power&quot;,</span>
+<span id="L1725" class="line"><a href="#L1725">1725</a>                 &amp;format!(&quot;electricity.{bad}.power&quot;),</span>
+<span id="L1726" class="line"><a href="#L1726">1726</a>             );</span>
+<span id="L1727" class="line"><a href="#L1727">1727</a>             assert!(try_compile(&amp;toml).is_err(), &quot;{bad}&quot;);</span>
+<span id="L1728" class="line"><a href="#L1728">1728</a>         }</span>
+<span id="L1729" class="line"><a href="#L1729">1729</a>     }</span>
+<span id="L1730" class="line"><a href="#L1730">1730</a> </span>
+<span id="L1731" class="line"><a href="#L1731">1731</a>     #[test]</span>
+<span id="L1732" class="line"><a href="#L1732">1732</a>     fn templates_fill_encode_and_check_their_placeholders() {</span>
+<span id="L1733" class="line"><a href="#L1733">1733</a>         assert_eq!(</span>
+<span id="L1734" class="line"><a href="#L1734">1734</a>             placeholders(&quot;/v1?lat={lat}&amp;k={secret}&quot;).unwrap(),</span>
+<span id="L1735" class="line"><a href="#L1735">1735</a>             [&quot;lat&quot;, &quot;secret&quot;]</span>
+<span id="L1736" class="line"><a href="#L1736">1736</a>         );</span>
+<span id="L1737" class="line"><a href="#L1737">1737</a>         assert!(placeholders(&quot;/v1?lat={lat&quot;).is_err());</span>
+<span id="L1738" class="line"><a href="#L1738">1738</a>         assert!(placeholders(&quot;/v1?lat=}&quot;).is_err());</span>
+<span id="L1739" class="line"><a href="#L1739">1739</a>         assert!(placeholders(&quot;/v1?x={Lat}&quot;).is_err());</span>
+<span id="L1740" class="line"><a href="#L1740">1740</a>         let value = |n: &amp;str| match n {</span>
+<span id="L1741" class="line"><a href="#L1741">1741</a>             &quot;lat&quot; =&gt; Some(&quot;42.7&quot;.into()),</span>
+<span id="L1742" class="line"><a href="#L1742">1742</a>             &quot;secret&quot; =&gt; Some(&quot;a&amp;b c&quot;.into()),</span>
+<span id="L1743" class="line"><a href="#L1743">1743</a>             _ =&gt; None,</span>
+<span id="L1744" class="line"><a href="#L1744">1744</a>         };</span>
+<span id="L1745" class="line"><a href="#L1745">1745</a>         assert_eq!(</span>
+<span id="L1746" class="line"><a href="#L1746">1746</a>             expand(&quot;/v1?lat={lat}&amp;k={secret}&quot;, value, true),</span>
+<span id="L1747" class="line"><a href="#L1747">1747</a>             &quot;/v1?lat=42.7&amp;k=a%26b%20c&quot;</span>
+<span id="L1748" class="line"><a href="#L1748">1748</a>         );</span>
+<span id="L1749" class="line"><a href="#L1749">1749</a>         assert_eq!(expand(&quot;Bearer {secret}&quot;, value, false), &quot;Bearer a&amp;b c&quot;);</span>
+<span id="L1750" class="line"><a href="#L1750">1750</a>         // {secret} without a declared secret is refused; vars are collected.</span>
+<span id="L1751" class="line"><a href="#L1751">1751</a>         let toml = |path: &amp;str, secret: bool| {</span>
+<span id="L1752" class="line"><a href="#L1752">1752</a>             format!(</span>
+<span id="L1753" class="line"><a href="#L1753">1753</a>                 &quot;[profile]</span>
+<span id="L1754" class="line"><a href="#L1754">1754</a> id = \&quot;t\&quot;</span>
+<span id="L1755" class="line"><a href="#L1755">1755</a> name = \&quot;T\&quot;</span>
+<span id="L1756" class="line"><a href="#L1756">1756</a> {}[[request]]</span>
+<span id="L1757" class="line"><a href="#L1757">1757</a> id = \&quot;r\&quot;</span>
+<span id="L1758" class="line"><a href="#L1758">1758</a> path = \&quot;{path}\&quot;</span>
+<span id="L1759" class="line"><a href="#L1759">1759</a> format = \&quot;json\&quot;</span>
+<span id="L1760" class="line"><a href="#L1760">1760</a> every = \&quot;1m\&quot;</span>
+<span id="L1761" class="line"><a href="#L1761">1761</a> [[point]]</span>
+<span id="L1762" class="line"><a href="#L1762">1762</a> key = \&quot;v\&quot;</span>
+<span id="L1763" class="line"><a href="#L1763">1763</a> label = \&quot;V\&quot;</span>
+<span id="L1764" class="line"><a href="#L1764">1764</a> from = \&quot;r.v\&quot;</span>
+<span id="L1765" class="line"><a href="#L1765">1765</a> kind = \&quot;numeric\&quot;</span>
+<span id="L1766" class="line"><a href="#L1766">1766</a> &quot;,</span>
+<span id="L1767" class="line"><a href="#L1767">1767</a>                 if secret {</span>
+<span id="L1768" class="line"><a href="#L1768">1768</a>                     &quot;secret = \&quot;key\&quot;\nhttps = true\n&quot;</span>
+<span id="L1769" class="line"><a href="#L1769">1769</a>                 } else {</span>
+<span id="L1770" class="line"><a href="#L1770">1770</a>                     &quot;&quot;</span>
+<span id="L1771" class="line"><a href="#L1771">1771</a>                 }</span>
+<span id="L1772" class="line"><a href="#L1772">1772</a>             )</span>
+<span id="L1773" class="line"><a href="#L1773">1773</a>         };</span>
+<span id="L1774" class="line"><a href="#L1774">1774</a>         assert!(</span>
+<span id="L1775" class="line"><a href="#L1775">1775</a>             Profile::parse(&amp;toml(&quot;/x/{secret}&quot;, false))</span>
+<span id="L1776" class="line"><a href="#L1776">1776</a>                 .and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1777" class="line"><a href="#L1777">1777</a>                 .is_err()</span>
+<span id="L1778" class="line"><a href="#L1778">1778</a>         );</span>
+<span id="L1779" class="line"><a href="#L1779">1779</a>         let ok = Profile::parse(&amp;toml(&quot;/x/{secret}/{lat}&quot;, true))</span>
+<span id="L1780" class="line"><a href="#L1780">1780</a>             .and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1781" class="line"><a href="#L1781">1781</a>             .unwrap();</span>
+<span id="L1782" class="line"><a href="#L1782">1782</a>         assert!(ok.vars.contains(&quot;lat&quot;) &amp;&amp; !ok.vars.contains(&quot;secret&quot;));</span>
+<span id="L1783" class="line"><a href="#L1783">1783</a>     }</span>
+<span id="L1784" class="line"><a href="#L1784">1784</a> </span>
+<span id="L1785" class="line"><a href="#L1785">1785</a>     #[test]</span>
+<span id="L1786" class="line"><a href="#L1786">1786</a>     fn signing_transports_need_a_secret_and_valid_messages() {</span>
+<span id="L1787" class="line"><a href="#L1787">1787</a>         let base = builtin(&quot;meross-em06&quot;).unwrap();</span>
+<span id="L1788" class="line"><a href="#L1788">1788</a>         for (broken, expect) in [</span>
+<span id="L1789" class="line"><a href="#L1789">1789</a>             (</span>
+<span id="L1790" class="line"><a href="#L1790">1790</a>                 base.replace(&quot;secret = \&quot;key\&quot;\n&quot;, &quot;&quot;),</span>
+<span id="L1791" class="line"><a href="#L1791">1791</a>                 &quot;needs [profile] secret&quot;,</span>
+<span id="L1792" class="line"><a href="#L1792">1792</a>             ),</span>
+<span id="L1793" class="line"><a href="#L1793">1793</a>             (</span>
+<span id="L1794" class="line"><a href="#L1794">1794</a>                 base.replace(&quot;payload = \&quot;{}\&quot;&quot;, &quot;payload = \&quot;[1]\&quot;&quot;),</span>
+<span id="L1795" class="line"><a href="#L1795">1795</a>                 &quot;JSON object&quot;,</span>
+<span id="L1796" class="line"><a href="#L1796">1796</a>             ),</span>
+<span id="L1797" class="line"><a href="#L1797">1797</a>             (</span>
+<span id="L1798" class="line"><a href="#L1798">1798</a>                 base.replace(</span>
+<span id="L1799" class="line"><a href="#L1799">1799</a>                     &quot;namespace = \&quot;Appliance.System.All\&quot;&quot;,</span>
+<span id="L1800" class="line"><a href="#L1800">1800</a>                     &quot;namespace = \&quot;a b\&quot;&quot;,</span>
+<span id="L1801" class="line"><a href="#L1801">1801</a>                 ),</span>
+<span id="L1802" class="line"><a href="#L1802">1802</a>                 &quot;namespace&quot;,</span>
+<span id="L1803" class="line"><a href="#L1803">1803</a>             ),</span>
+<span id="L1804" class="line"><a href="#L1804">1804</a>         ] {</span>
+<span id="L1805" class="line"><a href="#L1805">1805</a>             let err = Profile::parse(&amp;broken)</span>
+<span id="L1806" class="line"><a href="#L1806">1806</a>                 .and_then(|p| p.compile(Source::Builtin))</span>
+<span id="L1807" class="line"><a href="#L1807">1807</a>                 .unwrap_err();</span>
+<span id="L1808" class="line"><a href="#L1808">1808</a>             assert!(err.to_string().contains(expect), &quot;{err}&quot;);</span>
+<span id="L1809" class="line"><a href="#L1809">1809</a>         }</span>
+<span id="L1810" class="line"><a href="#L1810">1810</a>     }</span>
+<span id="L1811" class="line"><a href="#L1811">1811</a> </span>
+<span id="L1812" class="line"><a href="#L1812">1812</a>     #[test]</span>
+<span id="L1813" class="line"><a href="#L1813">1813</a>     fn every_bounds() {</span>
+<span id="L1814" class="line"><a href="#L1814">1814</a>         assert_eq!(parse_every(&quot;30s&quot;), Some(Duration::from_secs(30)));</span>
+<span id="L1815" class="line"><a href="#L1815">1815</a>         assert_eq!(parse_every(&quot;5m&quot;), Some(Duration::from_secs(300)));</span>
+<span id="L1816" class="line"><a href="#L1816">1816</a>         assert_eq!(parse_every(&quot;1h&quot;), Some(Duration::from_secs(3600)));</span>
+<span id="L1817" class="line"><a href="#L1817">1817</a>         assert_eq!(parse_every(&quot;2s&quot;), None);</span>
+<span id="L1818" class="line"><a href="#L1818">1818</a>         assert_eq!(parse_every(&quot;2d&quot;), None);</span>
+<span id="L1819" class="line"><a href="#L1819">1819</a>     }</span>
+<span id="L1820" class="line"><a href="#L1820">1820</a> </span>
+<span id="L1821" class="line"><a href="#L1821">1821</a>     fn n0_profile(unit: &amp;str, semantic: Option&lt;&amp;str&gt;) -&gt; Result&lt;Compiled, ProfileError&gt; {</span>
+<span id="L1822" class="line"><a href="#L1822">1822</a>         let meaning = semantic.map_or_else(String::new, |s| format!(&quot;semantic = \&quot;{s}\&quot;&quot;));</span>
+<span id="L1823" class="line"><a href="#L1823">1823</a>         try_compile(&amp;format!(</span>
+<span id="L1824" class="line"><a href="#L1824">1824</a>             r#&quot;</span>
+<span id="L1825" class="line"><a href="#L1825">1825</a>             [profile]</span>
+<span id="L1826" class="line"><a href="#L1826">1826</a>             id = &quot;n0&quot;</span>
+<span id="L1827" class="line"><a href="#L1827">1827</a>             name = &quot;Telemetry&quot;</span>
+<span id="L1828" class="line"><a href="#L1828">1828</a>             [[request]]</span>
+<span id="L1829" class="line"><a href="#L1829">1829</a>             id = &quot;q&quot;</span>
+<span id="L1830" class="line"><a href="#L1830">1830</a>             path = &quot;/readings&quot;</span>
+<span id="L1831" class="line"><a href="#L1831">1831</a>             format = &quot;json&quot;</span>
+<span id="L1832" class="line"><a href="#L1832">1832</a>             every = &quot;60s&quot;</span>
+<span id="L1833" class="line"><a href="#L1833">1833</a>             [[point]]</span>
+<span id="L1834" class="line"><a href="#L1834">1834</a>             key = &quot;rx_bytes&quot;</span>
+<span id="L1835" class="line"><a href="#L1835">1835</a>             label = &quot;Traffic&quot;</span>
+<span id="L1836" class="line"><a href="#L1836">1836</a>             from = &quot;q.value&quot;</span>
+<span id="L1837" class="line"><a href="#L1837">1837</a>             kind = &quot;numeric&quot;</span>
+<span id="L1838" class="line"><a href="#L1838">1838</a>             unit = &quot;{unit}&quot;</span>
+<span id="L1839" class="line"><a href="#L1839">1839</a>             {meaning}</span>
+<span id="L1840" class="line"><a href="#L1840">1840</a>         &quot;#</span>
+<span id="L1841" class="line"><a href="#L1841">1841</a>         ))</span>
+<span id="L1842" class="line"><a href="#L1842">1842</a>     }</span>
+<span id="L1843" class="line"><a href="#L1843">1843</a> </span>
+<span id="L1844" class="line"><a href="#L1844">1844</a>     #[test]</span>
+<span id="L1845" class="line"><a href="#L1845">1845</a>     fn n0_network_units_remain_other_without_an_explicit_semantic() {</span>
+<span id="L1846" class="line"><a href="#L1846">1846</a>         let answer = Answer::parse(Format::Json, br#&quot;{&quot;value&quot;:123.5}&quot;#).unwrap();</span>
+<span id="L1847" class="line"><a href="#L1847">1847</a>         for unit in [&quot;B&quot;, &quot;B/s&quot;, &quot;Mbit/s&quot;] {</span>
+<span id="L1848" class="line"><a href="#L1848">1848</a>             let compiled = n0_profile(unit, None).unwrap();</span>
+<span id="L1849" class="line"><a href="#L1849">1849</a>             let point = &amp;compiled.points[0];</span>
+<span id="L1850" class="line"><a href="#L1850">1850</a>             assert_eq!(point.spec.unit, Some(Unit::Other(unit.into())));</span>
+<span id="L1851" class="line"><a href="#L1851">1851</a>             assert_eq!(point.spec.semantic, Semantic::Other);</span>
+<span id="L1852" class="line"><a href="#L1852">1852</a>             assert_eq!(point.read(&amp;answer), Some(Value::Float(123.5)));</span>
+<span id="L1853" class="line"><a href="#L1853">1853</a>         }</span>
+<span id="L1854" class="line"><a href="#L1854">1854</a>     }</span>
+<span id="L1855" class="line"><a href="#L1855">1855</a> </span>
+<span id="L1856" class="line"><a href="#L1856">1856</a>     #[test]</span>
+<span id="L1857" class="line"><a href="#L1857">1857</a>     fn n0_diagnostic_profiles_decode_without_writes() {</span>
+<span id="L1858" class="line"><a href="#L1858">1858</a>         let diagnostic: Semantic = serde_json::from_str(&quot;\&quot;diagnostic\&quot;&quot;).unwrap();</span>
+<span id="L1859" class="line"><a href="#L1859">1859</a>         let answer = Answer::parse(Format::Json, br#&quot;{&quot;value&quot;:123.5}&quot;#).unwrap();</span>
+<span id="L1860" class="line"><a href="#L1860">1860</a>         let absent = Answer::parse(Format::Json, br#&quot;{&quot;value&quot;:null}&quot;#).unwrap();</span>
+<span id="L1861" class="line"><a href="#L1861">1861</a>         for unit in [&quot;B&quot;, &quot;B/s&quot;, &quot;Mbit/s&quot;] {</span>
+<span id="L1862" class="line"><a href="#L1862">1862</a>             let compiled = n0_profile(unit, Some(&quot;diagnostic&quot;)).unwrap();</span>
+<span id="L1863" class="line"><a href="#L1863">1863</a>             assert!(compiled.writes.is_empty());</span>
+<span id="L1864" class="line"><a href="#L1864">1864</a>             let point = &amp;compiled.points[0];</span>
+<span id="L1865" class="line"><a href="#L1865">1865</a>             assert_eq!(point.spec.semantic, diagnostic);</span>
+<span id="L1866" class="line"><a href="#L1866">1866</a>             assert_eq!(point.spec.unit, Some(Unit::Other(unit.into())));</span>
+<span id="L1867" class="line"><a href="#L1867">1867</a>             assert!(point.spec.access.read);</span>
+<span id="L1868" class="line"><a href="#L1868">1868</a>             assert!(!point.spec.access.write);</span>
+<span id="L1869" class="line"><a href="#L1869">1869</a>             assert_eq!(point.read(&amp;answer), Some(Value::Float(123.5)));</span>
+<span id="L1870" class="line"><a href="#L1870">1870</a>             assert_eq!(point.read(&amp;absent), Some(Value::Null));</span>
+<span id="L1871" class="line"><a href="#L1871">1871</a>         }</span>
+<span id="L1872" class="line"><a href="#L1872">1872</a>         for typo in [&quot;Mb/s&quot;, &quot;B/sec&quot;, &quot;byte&quot;] {</span>
+<span id="L1873" class="line"><a href="#L1873">1873</a>             assert!(</span>
+<span id="L1874" class="line"><a href="#L1874">1874</a>                 n0_profile(typo, None)</span>
+<span id="L1875" class="line"><a href="#L1875">1875</a>                     .unwrap_err()</span>
+<span id="L1876" class="line"><a href="#L1876">1876</a>                     .to_string()</span>
+<span id="L1877" class="line"><a href="#L1877">1877</a>                     .contains(&quot;unknown unit&quot;)</span>
+<span id="L1878" class="line"><a href="#L1878">1878</a>             );</span>
+<span id="L1879" class="line"><a href="#L1879">1879</a>         }</span>
+<span id="L1880" class="line"><a href="#L1880">1880</a>         assert!(</span>
+<span id="L1881" class="line"><a href="#L1881">1881</a>             n0_profile(&quot;B&quot;, Some(&quot;diagnostics&quot;))</span>
+<span id="L1882" class="line"><a href="#L1882">1882</a>                 .unwrap_err()</span>
+<span id="L1883" class="line"><a href="#L1883">1883</a>                 .to_string()</span>
+<span id="L1884" class="line"><a href="#L1884">1884</a>                 .contains(&quot;unknown variant&quot;)</span>
+<span id="L1885" class="line"><a href="#L1885">1885</a>         );</span>
+<span id="L1886" class="line"><a href="#L1886">1886</a>     }</span>
+<span id="L1887" class="line"><a href="#L1887">1887</a> }</span></pre></body></html>

@@ -1,0 +1,1234 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/isolation-reactivite-runtime.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="isolation-reactivite-runtime.md">Code brut</a></p><h1>docs/proposition/isolation-reactivite-runtime.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6b50669308608ada1b3db641a8424ffd5d2f2a7dae66370afadd7ba2a1e276a0</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Analyse — Isolation des pannes, réactivité et optimisation Rust du runtime</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Date : 21 octobre 2026. Statut : **analyse, aucune modification du code**.</span>
+<span id="L4" class="line"><a href="#L4">4</a> Base analysée : `main` au commit `d0ce806`. Les exemples sont fictifs.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> Périmètre : 57 crates, environ 125 000 lignes de Rust hors tests (160 000 avec).</span>
+<span id="L7" class="line"><a href="#L7">7</a> Le cœur (`moli-runtime`, `moli-os`, `moli-api`, `moli-automation`, `moli-history`,</span>
+<span id="L8" class="line"><a href="#L8">8</a> `moli-net`) a été lu en détail. Les 45 crates de pilotes et de briques ont été lues selon</span>
+<span id="L9" class="line"><a href="#L9">9</a> une même grille (trois relectures parallèles), et chaque constat de gravité élevée a été</span>
+<span id="L10" class="line"><a href="#L10">10</a> revérifié dans le code. Huit expériences ont été exécutées contre le vrai `moli-runtime`</span>
+<span id="L11" class="line"><a href="#L11">11</a> et la vraie version de `roxmltree`, dans des crates jetables hors du dépôt</span>
+<span id="L12" class="line"><a href="#L12">12</a> ([annexe A](#annexe-a--preuves-exécutables)). Les décisions de</span>
+<span id="L13" class="line"><a href="#L13">13</a> l&#x27;[architecture](../ARCHITECTURE.md) (D0 à D13) sont tenues pour acquises.</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> ## 1. Réponse courte</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> **Oui pour les paniques des pilotes, pas encore pour le reste.** Le cœur sépare bien les</span>
+<span id="L18" class="line"><a href="#L18">18</a> pilotes entre eux : un pilote qui panique est capturé, relancé avec une attente croissante,</span>
+<span id="L19" class="line"><a href="#L19">19</a> ses ordres en attente sont refusés et ses appareils passent hors ligne ; le reste de la</span>
+<span id="L20" class="line"><a href="#L20">20</a> maison ne voit rien (E1 : 3 paniques en 3,5 s, 156 ordres sur 156 servis pendant ce temps,</span>
+<span id="L21" class="line"><a href="#L21">21</a> médiane 0,06 ms).</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> Mais « planter » prend plusieurs formes, et le superviseur n&#x27;en attrape qu&#x27;une :</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> | Défaillance d&#x27;un module | Effet aujourd&#x27;hui | Preuve | Gravité |</span>
+<span id="L26" class="line"><a href="#L26">26</a> |---|---|---|---|</span>
+<span id="L27" class="line"><a href="#L27">27</a> | Panique dans `Driver::run` | Isolée, relancée (1 s → 60 s), statut public | E1 | Maîtrisé |</span>
+<span id="L28" class="line"><a href="#L28">28</a> | Appel bloquant ou calcul long sur un worker | Un seul : absorbé par le second worker. Deux : toute la maison avance par pas de ~200 ms. Une réponse XML hostile de 1 Mio occupe un worker 96,6 s | E2, E8 | **Élevé** |</span>
+<span id="L29" class="line"><a href="#L29">29</a> | Pilote figé, ou « prêt » avant d&#x27;être connecté | Reste `running` pour toujours ; chaque ordre échoue au bout de 5 s ; jamais relancé | E3 | **Élevé** |</span>
+<span id="L30" class="line"><a href="#L30">30</a> | Panique dans une brique (moteur d&#x27;automatismes, historique, énergie, horloges) | La brique meurt en silence, rien ne la relance, `/api/health` reste vert | E4 | **Élevé** |</span>
+<span id="L31" class="line"><a href="#L31">31</a> | Appareil lent derrière un pilote qui traite tout à la file | Les autres ordres du pilote expirent ; pour le pilote des luminaires, toutes les lumières de la maison attendent | lecture du code | **Élevé** (luminaires), Moyen ailleurs |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | Ordre émis après que l&#x27;appelant a renoncé | L&#x27;appelant lit « délai dépassé », l&#x27;appareil agit quand même, et après l&#x27;échéance le journal dit aussi « délai dépassé » (9 pilotes) | lecture du code | Moyen |</span>
+<span id="L33" class="line"><a href="#L33">33</a> | Faute de processus (débordement de pile, mémoire, `abort`) | Tout le processus s&#x27;arrête (code 134) ; Docker relance ; boucle possible si l&#x27;entrée fautive persiste | E7 | Moyen (aucun cas trouvé) |</span>
+<span id="L34" class="line"><a href="#L34">34</a> | Erreur à la construction d&#x27;un pilote (fichier de données illisible) | Toute la maison refuse de démarrer | lecture du code | Moyen |</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> **Réactivité.** Le cœur est très rapide et bien découplé : environ 100 000 ordres</span>
+<span id="L37" class="line"><a href="#L37">37</a> aller-retour par seconde sur la machine de test, un abonné lent ne freine personne (E5),</span>
+<span id="L38" class="line"><a href="#L38">38</a> le verrou global du modèle n&#x27;est pas un goulot à l&#x27;échelle d&#x27;une maison (E6). Les risques de</span>
+<span id="L39" class="line"><a href="#L39">39</a> latence sont aux bords : deux workers seulement, des pilotes qui font leurs entrées-sorties</span>
+<span id="L40" class="line"><a href="#L40">40</a> dans leur boucle de commandes, et un moteur d&#x27;automatismes qui traite tous les événements à</span>
+<span id="L41" class="line"><a href="#L41">41</a> la file, écritures disque synchronisées comprises.</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> **Pilotes et services tiers.** La grille est rassurante sur l&#x27;essentiel : aucun</span>
+<span id="L44" class="line"><a href="#L44">44</a> `std::thread::sleep`, aucun `std::net` synchrone, aucun canal non borné, des tampons</span>
+<span id="L45" class="line"><a href="#L45">45</a> toujours plafonnés, des décodeurs qui vérifient avant d&#x27;indexer, pas de récursion sur des</span>
+<span id="L46" class="line"><a href="#L46">46</a> données réseau. Les défauts sont des défauts de forme, répétés : entrées-sorties dans la</span>
+<span id="L47" class="line"><a href="#L47">47</a> boucle de commandes, garde d&#x27;abandon pas toujours appliquée, quelques sous-tâches lâchées,</span>
+<span id="L48" class="line"><a href="#L48">48</a> deux pilotes qui se déclarent prêts avant d&#x27;être connectés, un décodeur XML au coût</span>
+<span id="L49" class="line"><a href="#L49">49</a> quadratique.</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> **Optimisation Rust.** La base est saine et sobre : identifiants `Arc&lt;str&gt;`, bus `broadcast`</span>
+<span id="L52" class="line"><a href="#L52">52</a> à valeurs partagées, files bornées, SQLite hors des workers, `unsafe` interdit dans les</span>
+<span id="L53" class="line"><a href="#L53">53</a> 57 crates, LTO complète. Les gains restants sont petits et localisés : allocations</span>
+<span id="L54" class="line"><a href="#L54">54</a> évitables sur le chemin le plus chaud du hub, balayages linéaires et horloge à 1 Hz dans le</span>
+<span id="L55" class="line"><a href="#L55">55</a> moteur d&#x27;automatismes, images de caméra copiées trois ou quatre fois.</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> ## 2. Ce qui protège déjà la maison</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> ### 2.1 Le superviseur des pilotes</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> - Chaque pilote tourne dans sa tâche ; `catch_unwind` enveloppe `run`</span>
+<span id="L62" class="line"><a href="#L62">62</a>   (`crates/moli-runtime/src/supervisor.rs:38`). Un retour `Ok` ou `Err` est traité comme une</span>
+<span id="L63" class="line"><a href="#L63">63</a>   panne.</span>
+<span id="L64" class="line"><a href="#L64">64</a> - Attente de 1 s doublée jusqu&#x27;à 60 s, remise à 1 s après 60 s de bon fonctionnement</span>
+<span id="L65" class="line"><a href="#L65">65</a>   (`supervisor.rs:16-19`, `45-47`).</span>
+<span id="L66" class="line"><a href="#L66">66</a> - À chaque panne : file d&#x27;ordres vidée (`drain`, l. 50), appareils hors ligne (l. 51),</span>
+<span id="L67" class="line"><a href="#L67">67</a>   statut `Backoff { error, retry_in_ms }` publié sur le bus (l. 53-59).</span>
+<span id="L68" class="line"><a href="#L68">68</a> - Le même `DriverCtx` survit aux relances (l. 28-29) : la file n&#x27;est jamais recréée, aucun</span>
+<span id="L69" class="line"><a href="#L69">69</a>   ordre ne tombe dans un trou pendant le redémarrage.</span>
+<span id="L70" class="line"><a href="#L70">70</a> - `panic = &quot;unwind&quot;` est gardé volontairement en release (`Cargo.toml:129`) : sans lui,</span>
+<span id="L71" class="line"><a href="#L71">71</a>   `catch_unwind` ne servirait à rien.</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> ### 2.2 Le contrat d&#x27;un ordre</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a> - File par pilote bornée à 64 ordres (`hub.rs:59`), remplie par `try_send` : une file pleine</span>
+<span id="L76" class="line"><a href="#L76">76</a>   répond `Busy` tout de suite, l&#x27;appelant n&#x27;attend jamais (`hub.rs:1807-1825`).</span>
+<span id="L77" class="line"><a href="#L77">77</a> - Échéance de 5 s portée par l&#x27;ordre (`hub.rs:115`, `1806`). Un ordre périmé n&#x27;est jamais</span>
+<span id="L78" class="line"><a href="#L78">78</a>   remis au pilote (`driver.rs:574-586`) ; le pilote peut revérifier juste avant l&#x27;émission</span>
+<span id="L79" class="line"><a href="#L79">79</a>   (`CommandRequest::abandoned`, `SendPermit::begin_send`, `driver.rs:136-190`).</span>
+<span id="L80" class="line"><a href="#L80">80</a> - Prise ou abandon tranchés par un seul `compare_exchange` sur un `AtomicU8`</span>
+<span id="L81" class="line"><a href="#L81">81</a>   (`driver.rs:96-108`) : un ordre est pris ou abandonné, jamais les deux.</span>
+<span id="L82" class="line"><a href="#L82">82</a> - Exactement une ligne de journal par ordre, même si l&#x27;appelant disparaît (`Observer`,</span>
+<span id="L83" class="line"><a href="#L83">83</a>   `Delivery` et leurs `Drop`, `hub.rs:354-424`).</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> ### 2.3 Le bus et le modèle</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> - Bus `tokio::sync::broadcast` de 1 024 événements (`hub.rs:114`, `583`). Un abonné lent</span>
+<span id="L88" class="line"><a href="#L88">88</a>   reçoit `Lagged(n)` au lieu de freiner les autres ; le SSE et l&#x27;historique se</span>
+<span id="L89" class="line"><a href="#L89">89</a>   resynchronisent par un instantané (`moli-api/src/sse.rs:128-131`,</span>
+<span id="L90" class="line"><a href="#L90">90</a>   `moli-history/src/lib.rs:343-352`).</span>
+<span id="L91" class="line"><a href="#L91">91</a> - Un état n&#x27;est émis que s&#x27;il change (`hub.rs:2416`).</span>
+<span id="L92" class="line"><a href="#L92">92</a> - Identités et valeurs partagées à coût constant : `DeviceId` et `PointId` sont des</span>
+<span id="L93" class="line"><a href="#L93">93</a>   `Arc&lt;str&gt;` (`moli-core/src/id.rs:11-20`), `Value::Text` porte un `Arc&lt;str&gt;`, les appareils</span>
+<span id="L94" class="line"><a href="#L94">94</a>   et les lignes de journal sont des `Arc`. Diffuser un événement à N abonnés coûte</span>
+<span id="L95" class="line"><a href="#L95">95</a>   N incréments de compteur, pas N copies.</span>
+<span id="L96" class="line"><a href="#L96">96</a> - Verrous tolérants à l&#x27;empoisonnement (`unwrap_or_else(PoisonError::into_inner)`,</span>
+<span id="L97" class="line"><a href="#L97">97</a>   `hub.rs:2794-2800`) : une panique sous verrou ne condamne pas le hub.</span>
+<span id="L98" class="line"><a href="#L98">98</a> - Aucun verrou `std` n&#x27;est tenu à travers un `.await` : pour un futur `Send` (tous ceux des</span>
+<span id="L99" class="line"><a href="#L99">99</a>   pilotes et de `tokio::spawn`), le compilateur le refuse. Cette garantie vient du système</span>
+<span id="L100" class="line"><a href="#L100">100</a>   de types, pas d&#x27;une relecture.</span>
+<span id="L101" class="line"><a href="#L101">101</a> - L&#x27;ordre de prise des verrous est documenté (`computed/mod.rs:1-2`, mise en garde de</span>
+<span id="L102" class="line"><a href="#L102">102</a>   [coeur.md](../components/coeur.md)). Une recherche automatique sur les 39 méthodes qui</span>
+<span id="L103" class="line"><a href="#L103">103</a>   prennent le verrou du modèle n&#x27;a trouvé aucune reprise de ce verrou déjà tenu.</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a> ### 2.4 Entrées et sorties</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> - SQLite toujours hors des workers (`spawn_blocking`, `moli-history/src/lib.rs:258-264`,</span>
+<span id="L108" class="line"><a href="#L108">108</a>   `moli-energy/src/lib.rs:447-453`). Trois connexions séparées pour l&#x27;historique : écrivain,</span>
+<span id="L109" class="line"><a href="#L109">109</a>   lecteur, agents (`store.rs:190-192`). WAL et `synchronous = NORMAL` (`store.rs:278-279`),</span>
+<span id="L110" class="line"><a href="#L110">110</a>   écritures par lots de 2 s ou 1 000 lignes (`lib.rs:39-41`), compactage borné quand</span>
+<span id="L111" class="line"><a href="#L111">111</a>   l&#x27;écrivain sature (`lib.rs:389-414`). Le SQL des agents est en lecture seule, limité en</span>
+<span id="L112" class="line"><a href="#L112">112</a>   taille et coupé à 2 s par un `progress_handler` (`store.rs:294-306`, `915-920`). La purge</span>
+<span id="L113" class="line"><a href="#L113">113</a>   tourne hors des workers, par lots de 5 000 lignes avec une pause de 2 ms</span>
+<span id="L114" class="line"><a href="#L114">114</a>   (`retention.rs:36-38`).</span>
+<span id="L115" class="line"><a href="#L115">115</a> - Journal d&#x27;audit écrit par un thread dédié (`journal_log.rs:55-59`) : enregistrer une ligne</span>
+<span id="L116" class="line"><a href="#L116">116</a>   ne touche jamais au disque depuis un worker.</span>
+<span id="L117" class="line"><a href="#L117">117</a> - États métier écrits par `tokio::fs`, avec fsync du fichier, renommage et fsync du dossier</span>
+<span id="L118" class="line"><a href="#L118">118</a>   (`state_file.rs`).</span>
+<span id="L119" class="line"><a href="#L119">119</a> - Réseau commun (`moli-net`) : délai de 4 s par étape (`lib.rs:45`), corps bornés à 4 Mio et</span>
+<span id="L120" class="line"><a href="#L120">120</a>   16 Mio (`lib.rs:53-56`, `76-86`), keepalive TCP 60 s puis 15 s contre les appareils</span>
+<span id="L121" class="line"><a href="#L121">121</a>   débranchés sans bruit (`lib.rs:400-404`), TLS épinglé, connexion réutilisée pour les</span>
+<span id="L122" class="line"><a href="#L122">122</a>   images de caméra, `AbortOnDrop` sur la tâche de connexion des requêtes uniques</span>
+<span id="L123" class="line"><a href="#L123">123</a>   (`once.rs:111-117`).</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> ### 2.5 Surfaces</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> - Corps limités à 256 Kio par défaut, 4 Mio pour la voix et les imports</span>
+<span id="L128" class="line"><a href="#L128">128</a>   (`moli-api/src/lib.rs:62-64`, `383`). Quotas d&#x27;écriture par appelant et par classe</span>
+<span id="L129" class="line"><a href="#L129">129</a>   (`limit.rs`). Flux SSE comptés : 8 par appelant, 64 au total (`sse.rs:30-32`).</span>
+<span id="L130" class="line"><a href="#L130">130</a> - Une panique dans un handler HTTP ne coûte que la connexion concernée (tâche hyper).</span>
+<span id="L131" class="line"><a href="#L131">131</a> - Les appels au LLM sont bornés (45 s pour une conversation, 10 à 30 s pour le reste :</span>
+<span id="L132" class="line"><a href="#L132">132</a>   `moli-assistant/src/llm.rs:12-19`) et ne sont jamais sur le chemin d&#x27;un ordre.</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> ### 2.6 Sûreté et sobriété</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> - `unsafe_code = &quot;forbid&quot;` hérité par les 57 crates (`Cargo.toml:109`) : un pilote ne peut</span>
+<span id="L137" class="line"><a href="#L137">137</a>   pas corrompre la mémoire d&#x27;un autre (les dépendances mises à part).</span>
+<span id="L138" class="line"><a href="#L138">138</a> - Briques dormantes tant qu&#x27;elles ne sont pas configurées (D1), pilotes à l&#x27;écoute plutôt</span>
+<span id="L139" class="line"><a href="#L139">139</a>   qu&#x27;en sondage quand l&#x27;appareil le permet, release `opt-level = &quot;s&quot;`, `lto = &quot;fat&quot;`,</span>
+<span id="L140" class="line"><a href="#L140">140</a>   `codegen-units = 1`, binaire musl statique sur `scratch`.</span>
+<span id="L141" class="line"><a href="#L141">141</a> - Le service d&#x27;archive (D13) tourne déjà dans un processus séparé : un précédent utile.</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> ### 2.7 Les bons modèles de pilote, déjà dans le dépôt</span>
+<span id="L144" class="line"><a href="#L144">144</a> </span>
+<span id="L145" class="line"><a href="#L145">145</a> | Modèle | Où | Ce qu&#x27;il fait bien |</span>
+<span id="L146" class="line"><a href="#L146">146</a> |---|---|---|</span>
+<span id="L147" class="line"><a href="#L147">147</a> | Acteur + `JoinSet` | `moli-ariston/src/lib.rs:122-141`, `299-303`, Voltalis, Overkiz | entrées-sorties hors de la boucle ; une panique de tâche remonte par `join_next` ; sortie propre par `abort_all` |</span>
+<span id="L148" class="line"><a href="#L148">148</a> | File d&#x27;un ordre en vol | `moli-samsung/src/queue.rs:1-116` | file de 4, sondage sous `timeout(12 s)`, ordres bornés par `timeout_at(deadline)`, garde `OfflineOnDrop` |</span>
+<span id="L149" class="line"><a href="#L149">149</a> | Tâche de fond surveillée | `moli-androidtv-driver/src/driver.rs:178`, `moli-androidtv/src/tracked.rs:13-32` | `background.join_next()` relance le pilote si une tâche meurt ; lecteur `abort-on-drop` |</span>
+<span id="L150" class="line"><a href="#L150">150</a> | Client déplacé dans la tâche | `moli-twinkly/src/runtime.rs:131-302` | aucun verrou pendant l&#x27;E/S, paniques propagées, file de 8 |</span>
+<span id="L151" class="line"><a href="#L151">151</a> | Décodeur borné | `moli-cast/src/dns.rs:19,58-71`, `moli-tuya/src/protocol.rs:299-368`, `moli-asuswrt/src/json.rs:7-26` | longueur, profondeur et nombre d&#x27;éléments plafonnés avant toute indexation |</span>
+<span id="L152" class="line"><a href="#L152">152</a> </span>
+<span id="L153" class="line"><a href="#L153">153</a> ## 3. Les façons dont un module atteint encore la maison</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> ### 3.1 Gel par appel bloquant ou calcul long — Élevé</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> Le runtime n&#x27;a que deux workers par défaut (`moli-os/src/config.rs:179-181`,</span>
+<span id="L158" class="line"><a href="#L158">158</a> `moli.example.toml:8`). Tokio ne préempte pas : une tâche qui ne rend pas la main garde son</span>
+<span id="L159" class="line"><a href="#L159">159</a> worker. Un `catch_unwind` n&#x27;y peut rien, il n&#x27;y a pas de panique ; un `timeout` non plus, il</span>
+<span id="L160" class="line"><a href="#L160">160</a> ne s&#x27;applique qu&#x27;aux points d&#x27;attente.</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a> Mesure E2 (machine de test, 2 workers, un pilote sain recevant un ordre toutes les 20 ms) :</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a> | Situation | Ordres servis en 2 s | Médiane | Pire | Retard max d&#x27;une minuterie de 10 ms |</span>
+<span id="L165" class="line"><a href="#L165">165</a> |---|---|---|---|---|</span>
+<span id="L166" class="line"><a href="#L166">166</a> | Référence | 89 à 91 | 0,05 ms | 0,1 à 6 ms | 4 à 8 ms |</span>
+<span id="L167" class="line"><a href="#L167">167</a> | 1 pilote bloquant (200 ms sans rendre la main) | 90 à 91 | 0,04 ms | 0,1 à 4 ms | 4 à 8 ms |</span>
+<span id="L168" class="line"><a href="#L168">168</a> | 2 pilotes bloquants | **10** | **27 à 46 ms** | **34 à 58 ms** | **200 à 374 ms** |</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> Un appel bloquant est absorbé par le vol de tâches de Tokio ; deux suffisent à geler toute la</span>
+<span id="L171" class="line"><a href="#L171">171</a> maison : API, SSE, moteur d&#x27;automatismes, horloges et tous les autres pilotes partagent ces</span>
+<span id="L172" class="line"><a href="#L172">172</a> deux workers.</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> Le cœur est presque propre : SQLite, journal et états métier sont hors des workers ; seule</span>
+<span id="L175" class="line"><a href="#L175">175</a> exception, le coffre relit son petit fichier en `std::fs` avant d&#x27;écrire</span>
+<span id="L176" class="line"><a href="#L176">176</a> (`moli-runtime/src/secrets.rs:163`). Les sources trouvées sont dans les pilotes et quelques</span>
+<span id="L177" class="line"><a href="#L177">177</a> calculs faits sur place :</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> | Source | Où | Coût |</span>
+<span id="L180" class="line"><a href="#L180">180</a> |---|---|---|</span>
+<span id="L181" class="line"><a href="#L181">181</a> | Décodage XML au coût quadratique en nombre d&#x27;attributs (`roxmltree` 0.21.1 cherche les doublons par balayage), fait en ligne dans l&#x27;async, plafonné à 1 Mio mais pas en attributs | `moli-netgear/src/xml.rs:16-34`, `moli-huawei-lte/src/xml.rs:14-26` | **mesuré (E8) : 0,16 s pour 64 Kio, 2,75 s pour 256 Kio, 96,6 s pour 1 Mio**, à chaque cycle de 60 s si la réponse hostile revient ; le délai de 30 s du cycle ne peut pas l&#x27;interrompre |</span>
+<span id="L182" class="line"><a href="#L182">182</a> | Rééchantillonnage FIR (63 coefficients) d&#x27;une phrase entière avant de la dire par la sonnette | `moli-reolink/src/talk.rs:37-40`, `moli-audio/src/pcm.rs:35-48` | estimé 30 à 100 ms pour 10 s de voix sur la machine de test, davantage sur le Pi |</span>
+<span id="L183" class="line"><a href="#L183">183</a> | Encodage FLAC d&#x27;une réponse vocale entière | `moli-assistant/src/satellite.rs:283-292` | quelques ms à dizaines de ms selon la durée |</span>
+<span id="L184" class="line"><a href="#L184">184</a> | Lectures `/proc` et `/sys` en `std::fs` dans la boucle | `moli-host/src/lib.rs:179-213`, `638-704` | microsecondes en général, dizaines de ms pour certains capteurs (`drivetemp`, `nvme` ; estimé) |</span>
+<span id="L185" class="line"><a href="#L185">185</a> | `std::fs::write` sous `Mutex` std depuis des handlers async | `moli-phones/src/lib.rs:195-199` | sensible sur carte SD |</span>
+<span id="L186" class="line"><a href="#L186">186</a> | Gros JSON (2 à 4 Mio) parsés en ligne | Z2M `lib.rs:148`, Overkiz `/setup/devices`, carte météo | 10 à 40 ms, rarement |</span>
+<span id="L187" class="line"><a href="#L187">187</a> | Agrégation d&#x27;un rapport d&#x27;énergie sur toute la plage | `moli-energy/src/lib.rs:323-339`, `report.rs:119-161` | proportionnel à la plage demandée |</span>
+<span id="L188" class="line"><a href="#L188">188</a> </span>
+<span id="L189" class="line"><a href="#L189">189</a> Options étudiées :</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> | Option | Effet | Coût |</span>
+<span id="L192" class="line"><a href="#L192">192</a> |---|---|---|</span>
+<span id="L193" class="line"><a href="#L193">193</a> | A. Lint `clippy::disallowed_methods` (`std::fs::*`, `std::thread::sleep`, `std::net::*`) dans les crates async, exceptions annotées | Empêche à la compilation | Faible |</span>
+<span id="L194" class="line"><a href="#L194">194</a> | B. Détecteur de gel : une tâche mesure le retard d&#x27;une minuterie de 100 ms, journalise au-delà de 50 ms et publie le pire retard dans `/api/health` | Détecte en production, y compris un interblocage | Faible |</span>
+<span id="L195" class="line"><a href="#L195">195</a> | C. Décodages et calculs lourds en `spawn_blocking`, avec un pré-contrôle bon marché (nombre d&#x27;attributs, taille) | Supprime les sources connues | Faible |</span>
+<span id="L196" class="line"><a href="#L196">196</a> | D. Passer à 3 ou 4 workers sur un Pi Zero 2 W (4 cœurs) | Plus de marge ; un worker inactif est parqué et ne coûte rien au repos | Faible, à mesurer (RSS) |</span>
+<span id="L197" class="line"><a href="#L197">197</a> | E. `tokio-metrics` par tâche supervisée (D8, décidée mais absente de `Cargo.lock`) | Attribue le temps de worker à chaque pilote | Moyen |</span>
+<span id="L198" class="line"><a href="#L198">198</a> </span>
+<span id="L199" class="line"><a href="#L199">199</a> Choix : A, B et C tout de suite (C en premier pour le XML), D après mesure sur le matériel</span>
+<span id="L200" class="line"><a href="#L200">200</a> cible, E avec la page Système.</span>
+<span id="L201" class="line"><a href="#L201">201</a> </span>
+<span id="L202" class="line"><a href="#L202">202</a> ### 3.2 Pilote figé, ou qui se dit prêt trop tôt — Élevé</span>
+<span id="L203" class="line"><a href="#L203">203</a> </span>
+<span id="L204" class="line"><a href="#L204">204</a> Le superviseur ne réagit qu&#x27;au retour ou à la panique de `run` (`supervisor.rs:36-44`). Un</span>
+<span id="L205" class="line"><a href="#L205">205</a> pilote qui attend indéfiniment reste `running` : chaque ordre échoue au bout de 5 s, la file</span>
+<span id="L206" class="line"><a href="#L206">206</a> finit pleine (`Busy`), et rien ne le relance (E3 : ordre en `Timeout` après 5,0 s, statut</span>
+<span id="L207" class="line"><a href="#L207">207</a> toujours `running` 10 s plus tard). Aucun indicateur de dernière activité n&#x27;est exposé.</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a> La grille a trouvé des variantes de ce silence :</span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a> - **Prêt avant d&#x27;être connecté** : ESPHome (`moli-esphome/src/lib.rs:227`) et Frigate</span>
+<span id="L212" class="line"><a href="#L212">212</a>   (`moli-frigate/src/lib.rs:365`) appellent `ctx.ready()` avant toute connexion et gèrent</span>
+<span id="L213" class="line"><a href="#L213">213</a>   leurs reconnexions en interne ; la panne du broker de Frigate n&#x27;est journalisée qu&#x27;en</span>
+<span id="L214" class="line"><a href="#L214">214</a>   `debug` (`lib.rs:438`). Le superviseur ne voit jamais l&#x27;échec.</span>
+<span id="L215" class="line"><a href="#L215">215</a> - **Parqué pour de bon** : une seule réponse `Invalid` (une page HTML servie pendant un</span>
+<span id="L216" class="line"><a href="#L216">216</a>   redémarrage du modem, par exemple) met ASUSWRT et Huawei LTE en attente d&#x27;un humain</span>
+<span id="L217" class="line"><a href="#L217">217</a>   jusqu&#x27;au prochain redémarrage (`moli-asuswrt/src/runtime.rs:166-173`,</span>
+<span id="L218" class="line"><a href="#L218">218</a>   `moli-huawei-lte/src/runtime.rs:176-192`) ; Netgear, lui, repart avec attente croissante.</span>
+<span id="L219" class="line"><a href="#L219">219</a> - **Connexion à moitié ouverte** : le keepalive TCP n&#x27;est posé que par</span>
+<span id="L220" class="line"><a href="#L220">220</a>   `PinnedHttps::connect` (`moli-net/src/lib.rs:400`), pas par `PinnedTls::connect`</span>
+<span id="L221" class="line"><a href="#L221">221</a>   (l. 286-303) ni `WebSocket::open` (`ws.rs:67-83`). Le WebSocket cloud de Tuya envoie un</span>
+<span id="L222" class="line"><a href="#L222">222</a>   ping mais n&#x27;attend pas le pong (`moli-tuya/src/cloud.rs:423-426`) : une connexion morte</span>
+<span id="L223" class="line"><a href="#L223">223</a>   n&#x27;est vue qu&#x27;à la fin des retransmissions TCP (de l&#x27;ordre du quart d&#x27;heure), et les</span>
+<span id="L224" class="line"><a href="#L224">224</a>   capteurs endormis (fuite, porte) restent muets jusqu&#x27;à la resynchronisation de 30 min.</span>
+<span id="L225" class="line"><a href="#L225">225</a> - **Adresse figée** : Roborock résout l&#x27;hôte une seule fois et ne retourne jamais</span>
+<span id="L226" class="line"><a href="#L226">226</a>   (`moli-roborock/src/lib.rs:103`) ; une adresse DHCP qui change le laisse injoignable sans</span>
+<span id="L227" class="line"><a href="#L227">227</a>   relance.</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a> Options étudiées :</span>
+<span id="L230" class="line"><a href="#L230">230</a> </span>
+<span id="L231" class="line"><a href="#L231">231</a> | Option | Effet | Coût |</span>
+<span id="L232" class="line"><a href="#L232">232</a> |---|---|---|</span>
+<span id="L233" class="line"><a href="#L233">233</a> | A. Vivacité gérée par le superviseur : `DriverCtx` note la dernière progression (événement publié, ordre pris, `ready`) dans un `AtomicU64` ; chaque pilote déclare un silence maximal ; le `select!` du superviseur gagne une branche qui abandonne `run` et relance | Attrape aussi les cas inconnus | Moyen |</span>
+<span id="L234" class="line"><a href="#L234">234</a> | B. Règles de revue : `ready()` seulement après la première réponse ; toute attente réseau sous délai ou keepalive (keepalive ajouté à `PinnedTls` et `WebSocket`) ; ping/pong vérifié | Prévient | Faible |</span>
+<span id="L235" class="line"><a href="#L235">235</a> | C. N ordres consécutifs en `Timeout` déclenchent une relance | Signal gratuit, déjà disponible | Faible |</span>
+<span id="L236" class="line"><a href="#L236">236</a> </span>
+<span id="L237" class="line"><a href="#L237">237</a> Choix : A (générique) et C (immédiat), B comme règles de revue et petites corrections.</span>
+<span id="L238" class="line"><a href="#L238">238</a> Abandonner le futur de `run` ne marche qu&#x27;aux points d&#x27;attente : un pilote bloquant (3.1)</span>
+<span id="L239" class="line"><a href="#L239">239</a> reste hors d&#x27;atteinte.</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a> ### 3.3 Briques hors superviseur — Élevé</span>
+<span id="L242" class="line"><a href="#L242">242</a> </span>
+<span id="L243" class="line"><a href="#L243">243</a> Le dépôt contient **un seul** `catch_unwind` : celui des pilotes (`supervisor.rs:38`). Les</span>
+<span id="L244" class="line"><a href="#L244">244</a> briques sont lancées par un simple `tokio::spawn` et leur handle n&#x27;est attendu qu&#x27;à l&#x27;arrêt</span>
+<span id="L245" class="line"><a href="#L245">245</a> (`moli-os/src/main.rs:490-500`) :</span>
+<span id="L246" class="line"><a href="#L246">246</a> </span>
+<span id="L247" class="line"><a href="#L247">247</a> | Brique | Lancement | Si elle panique |</span>
+<span id="L248" class="line"><a href="#L248">248</a> |---|---|---|</span>
+<span id="L249" class="line"><a href="#L249">249</a> | Moteur d&#x27;automatismes | `moli-automation/src/lib.rs:315` | plus aucun automatisme ne se déclenche |</span>
+<span id="L250" class="line"><a href="#L250">250</a> | Historique (enregistreur, écrivain, purge) | `moli-history/src/lib.rs:146-172` | l&#x27;historique s&#x27;arrête |</span>
+<span id="L251" class="line"><a href="#L251">251</a> | Énergie (enregistreur) | `moli-energy/src/lib.rs:166` | kWh et € ne sont plus comptés |</span>
+<span id="L252" class="line"><a href="#L252">252</a> | Ordonnanceur des minuteurs | `main.rs:1542` | les minuteurs n&#x27;expirent plus |</span>
+<span id="L253" class="line"><a href="#L253">253</a> | Entretien (expiration des demandes, cache d&#x27;état) | `main.rs:925` | les demandes n&#x27;expirent plus, `state.json` n&#x27;est plus écrit |</span>
+<span id="L254" class="line"><a href="#L254">254</a> | Horloges des calculs et des dépendances | `computed_clock.rs:16`, `dependency_hub.rs:444` | valeurs calculées figées ; l&#x27;indicateur « démarrée » reste vrai, rien ne les relance |</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> E4 le montre : une brique abonnée au bus meurt au troisième événement, la maison continue,</span>
+<span id="L257" class="line"><a href="#L257">257</a> personne n&#x27;est prévenu. Les causes possibles existent : invariants en `expect` ou `unwrap`</span>
+<span id="L258" class="line"><a href="#L258">258</a> (`dependencies/store.rs`, douze `unwrap` après chargement ; `computed/engine.rs:187` ;</span>
+<span id="L259" class="line"><a href="#L259">259</a> `scene_hub.rs:316`). Aucun n&#x27;est un bogue aujourd&#x27;hui, chacun est un arrêt silencieux</span>
+<span id="L260" class="line"><a href="#L260">260</a> potentiel demain. Les sous-tâches lâchées par les pilotes ont le même défaut à plus petite</span>
+<span id="L261" class="line"><a href="#L261">261</a> échelle (section 5.4).</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> Options étudiées :</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> | Option | Effet | Coût |</span>
+<span id="L266" class="line"><a href="#L266">266</a> |---|---|---|</span>
+<span id="L267" class="line"><a href="#L267">267</a> | A. `supervise(nom, fabrique)` générique, même boucle que `spawn_driver` (capture, attente croissante, statut publié dans l&#x27;instantané et `/api/health`) | Auto-guérison | Moyen : chaque brique doit pouvoir repartir (réabonnement, instantané ; l&#x27;historique et le moteur savent déjà le faire après un `Lagged`) |</span>
+<span id="L268" class="line"><a href="#L268">268</a> | B. Sentinelle : un `JoinSet` des briques ; à toute sortie, journal, notice et santé « dégradée » | Plus de panne silencieuse | Faible |</span>
+<span id="L269" class="line"><a href="#L269">269</a> | C. Arrêt volontaire du processus si une brique meurt (Docker relance) | État propre garanti | Faible, mais toute la maison redémarre |</span>
+<span id="L270" class="line"><a href="#L270">270</a> </span>
+<span id="L271" class="line"><a href="#L271">271</a> Choix : B d&#x27;abord, puis A pour le moteur, l&#x27;historique, l&#x27;énergie et les minuteurs. C reste</span>
+<span id="L272" class="line"><a href="#L272">272</a> une solution honnête pour une brique qui ne sait pas repartir.</span>
+<span id="L273" class="line"><a href="#L273">273</a> </span>
+<span id="L274" class="line"><a href="#L274">274</a> ### 3.4 Fautes de processus — Moyen</span>
+<span id="L275" class="line"><a href="#L275">275</a> </span>
+<span id="L276" class="line"><a href="#L276">276</a> Tout tourne dans un seul processus. Un débordement de pile, un échec d&#x27;allocation, un</span>
+<span id="L277" class="line"><a href="#L277">277</a> dépassement du plafond mémoire du conteneur (`mem_limit: 128m`, `compose.yaml:18`), une</span>
+<span id="L278" class="line"><a href="#L278">278</a> double panique ou un `abort` arrêtent toute la maison : E7 provoque un débordement de pile</span>
+<span id="L279" class="line"><a href="#L279">279</a> dans un pilote, le processus sort en code 134 (`SIGABRT`), le superviseur n&#x27;a rien vu.</span>
+<span id="L280" class="line"><a href="#L280">280</a> Docker relance (`restart: unless-stopped`, `compose.yaml:11`) : la maison est indisponible</span>
+<span id="L281" class="line"><a href="#L281">281</a> le temps du démarrage (budget 2 s) et des reconnexions ; les dernières valeurs reprises</span>
+<span id="L282" class="line"><a href="#L282">282</a> datent d&#x27;au plus une minute (`main.rs:705-707`). Si la faute vient d&#x27;une entrée qui revient</span>
+<span id="L283" class="line"><a href="#L283">283</a> à chaque connexion, la relance tourne en boucle.</span>
+<span id="L284" class="line"><a href="#L284">284</a> </span>
+<span id="L285" class="line"><a href="#L285">285</a> Exposition constatée : faible. Aucune récursion non bornée sur des données réseau</span>
+<span id="L286" class="line"><a href="#L286">286</a> (`serde_json` s&#x27;arrête à 128 niveaux, `roxmltree` est itératif et limite les entités à</span>
+<span id="L287" class="line"><a href="#L287">287</a> 10 niveaux, les parcours internes sont bornés, par exemple `moli-automation/src/check.rs:980`</span>
+<span id="L288" class="line"><a href="#L288">288</a> ou `moli-asuswrt/src/json.rs:7-26`), corps de réponse bornés, `unsafe` interdit. Un seul</span>
+<span id="L289" class="line"><a href="#L289">289</a> point d&#x27;allocation non plafonné a été relevé : `moli-audio::pcm::resample` ne borne pas la</span>
+<span id="L290" class="line"><a href="#L290">290</a> taille de sortie (`pcm.rs:52-63`) ; les appelants actuels passent des fréquences sûres.</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> Options étudiées :</span>
+<span id="L293" class="line"><a href="#L293">293</a> </span>
+<span id="L294" class="line"><a href="#L294">294</a> | Option | Effet | Coût |</span>
+<span id="L295" class="line"><a href="#L295">295</a> |---|---|---|</span>
+<span id="L296" class="line"><a href="#L296">296</a> | A. Garder un seul processus, maintenir les règles (pas de récursion sur une entrée réseau, tailles bornées) et fuzzer les décodeurs exposés (trames ESPHome, Tuya, SOAP, XML) | Prévient | Faible à moyen |</span>
+<span id="L297" class="line"><a href="#L297">297</a> | B. Disjoncteur de redémarrage : après 3 démarrages anormaux en 10 min, démarrer sans les pilotes qui démarraient au moment des pannes, et le dire | Évite la boucle | Moyen |</span>
+<span id="L298" class="line"><a href="#L298">298</a> | C. Processus séparés pour les pilotes à risque, reliés au hub par une socket locale, comme l&#x27;archive | Vrai confinement mémoire et pile | Élevé (IPC, empaquetage, mémoire) |</span>
+<span id="L299" class="line"><a href="#L299">299</a> </span>
+<span id="L300" class="line"><a href="#L300">300</a> Choix : A. C ne se justifie que si un pilote non relu doit tourner, ou si un décodeur ne peut</span>
+<span id="L301" class="line"><a href="#L301">301</a> pas être durci ; B seulement si une boucle est observée.</span>
+<span id="L302" class="line"><a href="#L302">302</a> </span>
+<span id="L303" class="line"><a href="#L303">303</a> ### 3.5 Démarrage couplé — Moyen</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a> `spawn_drivers` propage toute erreur de construction (`main.rs:1111-1162`, `?` aux lignes</span>
+<span id="L306" class="line"><a href="#L306">306</a> 1123 à 1153), et `serve` s&#x27;arrête (`main.rs:436`). Or certaines constructions lisent des</span>
+<span id="L307" class="line"><a href="#L307">307</a> données d&#x27;exécution, pas seulement la configuration :</span>
+<span id="L308" class="line"><a href="#L308">308</a> </span>
+<span id="L309" class="line"><a href="#L309">309</a> - `moli_phones::open` lit `phones.json` ; illisible, c&#x27;est une erreur</span>
+<span id="L310" class="line"><a href="#L310">310</a>   (`moli-phones/src/lib.rs:179-185`). Ce fichier est écrit sans fsync (`lib.rs:195-199`) :</span>
+<span id="L311" class="line"><a href="#L311">311</a>   une coupure de courant au mauvais moment peut le laisser vide.</span>
+<span id="L312" class="line"><a href="#L312">312</a> - `ProfileDriver::new` lit le fichier de profil (`moli-profile/src/lib.rs:314-315`).</span>
+<span id="L313" class="line"><a href="#L313">313</a> - L&#x27;ouverture de l&#x27;historique, de l&#x27;énergie et des automatismes est aussi fatale</span>
+<span id="L314" class="line"><a href="#L314">314</a>   (`main.rs:420-434`, `462`).</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a> Scénario : une coupure pendant l&#x27;écriture de `phones.json`, et la maison entière refuse de</span>
+<span id="L317" class="line"><a href="#L317">317</a> démarrer ; le tableau de bord, éteint, ne peut même pas le dire.</span>
+<span id="L318" class="line"><a href="#L318">318</a> </span>
+<span id="L319" class="line"><a href="#L319">319</a> Refuser une **configuration** invalide au démarrage reste juste (`check-config` fait la même</span>
+<span id="L320" class="line"><a href="#L320">320</a> chose). Le problème, ce sont les **données**. Recommandation : à `serve`, un pilote dont la</span>
+<span id="L321" class="line"><a href="#L321">321</a> construction échoue est inscrit avec un statut d&#x27;attente qui dit pourquoi, les autres</span>
+<span id="L322" class="line"><a href="#L322">322</a> démarrent ; `phones.json` passe par l&#x27;écriture atomique synchronisée déjà utilisée ailleurs.</span>
+<span id="L323" class="line"><a href="#L323">323</a> Le cas des bases (historique, énergie) mérite une décision : démarrer sans elles en le</span>
+<span id="L324" class="line"><a href="#L324">324</a> signalant, ou attendre un humain.</span>
+<span id="L325" class="line"><a href="#L325">325</a> </span>
+<span id="L326" class="line"><a href="#L326">326</a> ## 4. Réactivité</span>
+<span id="L327" class="line"><a href="#L327">327</a> </span>
+<span id="L328" class="line"><a href="#L328">328</a> ### 4.1 Les chemins chauds</span>
+<span id="L329" class="line"><a href="#L329">329</a> </span>
+<span id="L330" class="line"><a href="#L330">330</a> ```text</span>
+<span id="L331" class="line"><a href="#L331">331</a> Pilote ── ctx.set_state ──► Hub : verrou d&#x27;écriture du modèle (µs)</span>
+<span id="L332" class="line"><a href="#L332">332</a>                                   │ valeur changée ?</span>
+<span id="L333" class="line"><a href="#L333">333</a>                                   ▼</span>
+<span id="L334" class="line"><a href="#L334">334</a>                          broadcast (1 024) ──► SSE (instantané si retard)</span>
+<span id="L335" class="line"><a href="#L335">335</a>                                   │        ──► historique (lots de 2 s, SQLite hors workers)</span>
+<span id="L336" class="line"><a href="#L336">336</a>                                   │        ──► énergie</span>
+<span id="L337" class="line"><a href="#L337">337</a>                                   │        ──► moteur d&#x27;automatismes (une seule file)</span>
+<span id="L338" class="line"><a href="#L338">338</a>                                   │        ──► pilote des luminaires (une seule file)</span>
+<span id="L339" class="line"><a href="#L339">339</a> Surface ── hub.command ──► validation ─► garde ─► try_send (64) ─► tâche du pilote ─► réseau</span>
+<span id="L340" class="line"><a href="#L340">340</a>                 ▲                                                        │</span>
+<span id="L341" class="line"><a href="#L341">341</a>                 └────────── réponse (oneshot, échéance 5 s) ◄────────────┘</span>
+<span id="L342" class="line"><a href="#L342">342</a> ```</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> ### 4.2 Mesures</span>
+<span id="L345" class="line"><a href="#L345">345</a> </span>
+<span id="L346" class="line"><a href="#L346">346</a> Machine de test : Apple M4, runtime à 2 workers comme en production. Les valeurs absolues ne</span>
+<span id="L347" class="line"><a href="#L347">347</a> se transposent pas au Pi Zero 2 W (D10), les effets relatifs si.</span>
+<span id="L348" class="line"><a href="#L348">348</a> </span>
+<span id="L349" class="line"><a href="#L349">349</a> | Expérience | Résultat |</span>
+<span id="L350" class="line"><a href="#L350">350</a> |---|---|</span>
+<span id="L351" class="line"><a href="#L351">351</a> | E1, pilote qui panique en boucle | 3 paniques capturées en 3,5 s, statut `backoff (4000 ms)` ; pilote sain : 156 ordres sur 156, médiane 0,06 ms, pire 1,5 ms |</span>
+<span id="L352" class="line"><a href="#L352">352</a> | E5, débit brut du cœur | 3 000 ordres aller-retour (surface → hub → pilote → réponse) en 23 à 31 ms, soit ~100 000 par seconde, pire 0,08 ms |</span>
+<span id="L353" class="line"><a href="#L353">353</a> | E5, abonné lent | l&#x27;abonné rapide reçoit les 6 000 événements, l&#x27;abonné lent en perd 4 975 (`Lagged`) sans ralentir personne |</span>
+<span id="L354" class="line"><a href="#L354">354</a> | E6, verrou global | `hub.snapshot()` sur 720 valeurs : 0,02 à 0,05 ms ; avec 16 tâches qui copient tout en boucle, médiane des ordres 0,09 à 0,12 ms |</span>
+<span id="L355" class="line"><a href="#L355">355</a> </span>
+<span id="L356" class="line"><a href="#L356">356</a> Le verrou global (`std::sync::RwLock&lt;Model&gt;`) n&#x27;est pas un goulot : le découper (sharding,</span>
+<span id="L357" class="line"><a href="#L357">357</a> `arc-swap`) n&#x27;apporterait rien de mesurable à cette échelle.</span>
+<span id="L358" class="line"><a href="#L358">358</a> </span>
+<span id="L359" class="line"><a href="#L359">359</a> ### 4.3 Le moteur d&#x27;automatismes : une seule file — Moyen</span>
+<span id="L360" class="line"><a href="#L360">360</a> </span>
+<span id="L361" class="line"><a href="#L361">361</a> - Une seule boucle traite tous les événements de la maison (`engine.rs:72-98`). Pour un appui</span>
+<span id="L362" class="line"><a href="#L362">362</a>   (occurrence), elle attend l&#x27;admission durable, avec fsync (`occurrences.rs:164`), et les</span>
+<span id="L363" class="line"><a href="#L363">363</a>   verrous des minuteurs ; pendant ce temps, aucun autre déclencheur n&#x27;est examiné.</span>
+<span id="L364" class="line"><a href="#L364">364</a> - Sur `Lagged`, les valeurs sont relues mais les transitions manquées sont perdues</span>
+<span id="L365" class="line"><a href="#L365">365</a>   (`engine.rs:77-85`) : un « quand la porte s&#x27;ouvre » survenu pendant le retard ne partira</span>
+<span id="L366" class="line"><a href="#L366">366</a>   jamais. Le journal le signale, c&#x27;est honnête, mais c&#x27;est une perte.</span>
+<span id="L367" class="line"><a href="#L367">367</a> - Chaque changement d&#x27;état parcourt tous les automatismes actifs et tous leurs déclencheurs,</span>
+<span id="L368" class="line"><a href="#L368">368</a>   et alloue une `String` (`engine.rs:351-357`) ; la carte `last` (`HashMap&lt;String, Value&gt;`)</span>
+<span id="L369" class="line"><a href="#L369">369</a>   recopie l&#x27;état que le hub connaît déjà.</span>
+<span id="L370" class="line"><a href="#L370">370</a> - L&#x27;horloge bat à 1 Hz, reparcourt tout, formate une date à chaque seconde et recalcule le</span>
+<span id="L371" class="line"><a href="#L371">371</a>   soleil pour chaque déclencheur solaire (`engine.rs:499-536`), alors que tous les</span>
+<span id="L372" class="line"><a href="#L372">372</a>   déclencheurs horaires sont à la minute.</span>
+<span id="L373" class="line"><a href="#L373">373</a> - Chaque exécution en attente (`WaitFor`) réévalue sa règle à chaque événement de la maison</span>
+<span id="L374" class="line"><a href="#L374">374</a>   (`run.rs:427-445`).</span>
+<span id="L375" class="line"><a href="#L375">375</a> </span>
+<span id="L376" class="line"><a href="#L376">376</a> Recommandations : indexer les déclencheurs d&#x27;état par point, comme `occurrence_index` le</span>
+<span id="L377" class="line"><a href="#L377">377</a> fait déjà pour les appuis ; garder `last` sous clé `PointId` ou, mieux, porter la valeur</span>
+<span id="L378" class="line"><a href="#L378">378</a> précédente dans `Event::State` (le hub la connaît sous son verrou d&#x27;écriture) ; une horloge</span>
+<span id="L379" class="line"><a href="#L379">379</a> qui dort jusqu&#x27;à la prochaine minute due ; sortir l&#x27;admission durable de la boucle de</span>
+<span id="L380" class="line"><a href="#L380">380</a> distribution ; sur `Lagged`, comparer l&#x27;instantané relu aux valeurs connues pour rejouer les</span>
+<span id="L381" class="line"><a href="#L381">381</a> transitions franches.</span>
+<span id="L382" class="line"><a href="#L382">382</a> </span>
+<span id="L383" class="line"><a href="#L383">383</a> ### 4.4 Réveils au repos</span>
+<span id="L384" class="line"><a href="#L384">384</a> </span>
+<span id="L385" class="line"><a href="#L385">385</a> | Source | Fréquence |</span>
+<span id="L386" class="line"><a href="#L386">386</a> |---|---|</span>
+<span id="L387" class="line"><a href="#L387">387</a> | Horloge du moteur d&#x27;automatismes | 1 par seconde |</span>
+<span id="L388" class="line"><a href="#L388">388</a> | Calendrier des réservations | 1 par seconde (`moli-reservations/src/timeline.rs:41-49` reconstruit une table de 4 096 entrées au plus) |</span>
+<span id="L389" class="line"><a href="#L389">389</a> | Lots de l&#x27;historique | 1 toutes les 2 s |</span>
+<span id="L390" class="line"><a href="#L390">390</a> | Sonos | 4 connexions TCP neuves toutes les 2 s par enceinte (`moli-sonos/src/lib.rs:19`, `243-262`), soit ~172 000 par jour et par enceinte |</span>
+<span id="L391" class="line"><a href="#L391">391</a> | Reolink | 1 requête par seconde (`moli-reolink/src/lib.rs:33`) |</span>
+<span id="L392" class="line"><a href="#L392">392</a> | Tapo | 1 connexion TCP toutes les 5 s par appareil, même injoignable |</span>
+<span id="L393" class="line"><a href="#L393">393</a> | Entretien, pilote des personnes, keepalive SSE | 1 toutes les 15 s |</span>
+<span id="L394" class="line"><a href="#L394">394</a> | Twinkly | 4 à 7 requêtes toutes les 15 s, dont la version du micrologiciel, qui ne change pas (`moli-twinkly/src/api.rs:232`) |</span>
+<span id="L395" class="line"><a href="#L395">395</a> | Alexa | une connexion TLS neuve par enceinte toutes les 30 s |</span>
+<span id="L396" class="line"><a href="#L396">396</a> | Routeurs (ASUSWRT, Netgear, Huawei) | un cycle par minute, TCP et TLS rouverts à chaque requête (`moli-net/src/lib.rs:562-581`), chaque réponse décodée deux fois |</span>
+<span id="L397" class="line"><a href="#L397">397</a> </span>
+<span id="L398" class="line"><a href="#L398">398</a> Le budget est tenu (0,24 % de CPU mesuré, [PERFORMANCE.md](../PERFORMANCE.md)). Sur le</span>
+<span id="L399" class="line"><a href="#L399">399</a> matériel cible, l&#x27;horloge à 1 Hz et les connexions rouvertes à chaque sondage (Sonos en tête)</span>
+<span id="L400" class="line"><a href="#L400">400</a> sont les plus grosses dépenses constantes, et les plus faciles à supprimer.</span>
+<span id="L401" class="line"><a href="#L401">401</a> </span>
+<span id="L402" class="line"><a href="#L402">402</a> ## 5. Pilotes et services tiers</span>
+<span id="L403" class="line"><a href="#L403">403</a> </span>
+<span id="L404" class="line"><a href="#L404">404</a> Lecture des 45 crates de pilotes et de briques selon la même grille : structure de la boucle,</span>
+<span id="L405" class="line"><a href="#L405">405</a> durée de vie des sous-tâches, attentes sans délai, appels bloquants, croissance non bornée,</span>
+<span id="L406" class="line"><a href="#L406">406</a> surface de panique, coût au repos, verrous. Tableau complet par crate en</span>
+<span id="L407" class="line"><a href="#L407">407</a> [annexe B](#annexe-b--grille-par-pilote).</span>
+<span id="L408" class="line"><a href="#L408">408</a> </span>
+<span id="L409" class="line"><a href="#L409">409</a> ### 5.1 Ce que la grille ne trouve pas</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a> - Aucun `std::thread::sleep`, aucun `std::net` synchrone, aucun `block_on` dans le code de</span>
+<span id="L412" class="line"><a href="#L412">412</a>   production des pilotes.</span>
+<span id="L413" class="line"><a href="#L413">413</a> - Aucun canal non borné ; tous les tampons réseau sont plafonnés (MQTT 4 Mio, SSE et</span>
+<span id="L414" class="line"><a href="#L414">414</a>   WebSocket 1 Mio, Cast 256 Kio, ESPHome 32 Kio, Tuya 4 Kio…).</span>
+<span id="L415" class="line"><a href="#L415">415</a> - Des décodeurs qui vérifient longueur, somme de contrôle ou signature avant d&#x27;indexer</span>
+<span id="L416" class="line"><a href="#L416">416</a>   (Tuya, miIO de Roborock, protobuf d&#x27;Android TV, DNS de Cast, RTSP de Reolink).</span>
+<span id="L417" class="line"><a href="#L417">417</a> - Des `unwrap` et `expect` de production limités à des invariants (clé `ring`, aléa système).</span>
+<span id="L418" class="line"><a href="#L418">418</a> </span>
+<span id="L419" class="line"><a href="#L419">419</a> ### 5.2 Le défaut dominant : la boucle qui fait elle-même ses entrées-sorties</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a> Beaucoup de pilotes attendent la réponse réseau **dans** le `select!` qui lit leurs</span>
+<span id="L422" class="line"><a href="#L422">422</a> commandes. Pendant cette attente, `next_command()` n&#x27;est plus lu : les ordres suivants</span>
+<span id="L423" class="line"><a href="#L423">423</a> vieillissent dans la file et expirent à 5 s, et les événements de l&#x27;appareil s&#x27;accumulent.</span>
+<span id="L424" class="line"><a href="#L424">424</a> </span>
+<span id="L425" class="line"><a href="#L425">425</a> | Pilote | Attente en ligne au pire | Où |</span>
+<span id="L426" class="line"><a href="#L426">426</a> |---|---|---|</span>
+<span id="L427" class="line"><a href="#L427">427</a> | **Luminaires** (`lumieres`) | ≤ 5 s par réglage et par ampoule (réglages en série, ampoules en parallèle), soit jusqu&#x27;à ~15 s ; **une seule instance sert tous les luminaires de la maison** et cesse de lire le bus pendant ce temps (`Lagged`, puis relecture de tous les luminaires) | `moli-lights/src/lib.rs:829-838`, `479-507` |</span>
+<span id="L428" class="line"><a href="#L428">428</a> | Telegram | 10 conversations × 15 s = 150 s | `moli-telegram/src/lib.rs:182-217` |</span>
+<span id="L429" class="line"><a href="#L429">429</a> | Tapo | 2 tentatives × 3 requêtes × 4 s = 24 s | `moli-tapo/src/lib.rs:235-249` |</span>
+<span id="L430" class="line"><a href="#L430">430</a> | Reolink | jusqu&#x27;à ~24 s (relecture, événements, reconnexion) | `moli-reolink/src/lib.rs:505-512` |</span>
+<span id="L431" class="line"><a href="#L431">431</a> | Sonos | 4 requêtes SOAP de ≤ 4 s par sondage, soit ≤ 16 s | `moli-sonos/src/lib.rs:381`, `393` |</span>
+<span id="L432" class="line"><a href="#L432">432</a> | Philips | 4 requêtes HTTPS, ~8 s quand le téléviseur dort (justement quand on l&#x27;allume) | `moli-philips/src/lib.rs:734`, `740` |</span>
+<span id="L433" class="line"><a href="#L433">433</a> | Alexa | ≤ 20 s par appel, sondage séquentiel par enceinte | `moli-alexa/src/lib.rs:298-305`, `351-381` |</span>
+<span id="L434" class="line"><a href="#L434">434</a> | Hue | rechargement complet ≤ 2 × 4 s | `moli-hue/src/lib.rs:182`, `193` |</span>
+<span id="L435" class="line"><a href="#L435">435</a> | Moonraker, Nuki, IGD, Host, téléphones, profils | de quelques secondes à plusieurs dizaines (Host : sondes de 1,5 s par machine, en série) | voir annexe B |</span>
+<span id="L436" class="line"><a href="#L436">436</a> </span>
+<span id="L437" class="line"><a href="#L437">437</a> Le cas des luminaires est le plus sensible : une ampoule annoncée en ligne mais lente (un</span>
+<span id="L438" class="line"><a href="#L438">438</a> relais Wi-Fi qui met 5 s à acquitter) retient les ordres de tous les autres luminaires, y</span>
+<span id="L439" class="line"><a href="#L439">439</a> compris Zigbee. Ce n&#x27;est pas une panne qui se propage, c&#x27;est une latence qui se propage.</span>
+<span id="L440" class="line"><a href="#L440">440</a> </span>
+<span id="L441" class="line"><a href="#L441">441</a> Le modèle à suivre existe déjà dans le dépôt (section 2.7) : acteur avec `JoinSet` (Ariston,</span>
+<span id="L442" class="line"><a href="#L442">442</a> Voltalis, Overkiz), file d&#x27;un ordre en vol (Samsung), client déplacé dans la tâche (Twinkly).</span>
+<span id="L443" class="line"><a href="#L443">443</a> Pour les luminaires : traiter chaque luminaire dans sa propre tâche (ou une tâche par ordre,</span>
+<span id="L444" class="line"><a href="#L444">444</a> annulable), et laisser la boucle principale ne faire que distribuer.</span>
+<span id="L445" class="line"><a href="#L445">445</a> </span>
+<span id="L446" class="line"><a href="#L446">446</a> ### 5.3 Ordres émis après abandon — Moyen</span>
+<span id="L447" class="line"><a href="#L447">447</a> </span>
+<span id="L448" class="line"><a href="#L448">448</a> L&#x27;architecture pose qu&#x27;« un ordre que personne n&#x27;attend plus n&#x27;est jamais exécuté » et le</span>
+<span id="L449" class="line"><a href="#L449">449</a> cœur fournit les outils (`abandoned()`, `send_permit`, `web_if`, `begin_send`). Neuf pilotes</span>
+<span id="L450" class="line"><a href="#L450">450</a> ne s&#x27;en servent pas, ou pas jusqu&#x27;au bout :</span>
+<span id="L451" class="line"><a href="#L451">451</a> </span>
+<span id="L452" class="line"><a href="#L452">452</a> | Pilote | Ce qui part trop tard | Où |</span>
+<span id="L453" class="line"><a href="#L453">453</a> |---|---|---|</span>
+<span id="L454" class="line"><a href="#L454">454</a> | Hue | le PUT part jusqu&#x27;à 4,5 s après la prise de l&#x27;ordre, sans revérification | `moli-hue/src/lib.rs:354-358` |</span>
+<span id="L455" class="line"><a href="#L455">455</a> | Tuya | échéance propre au pilote ; un appelant parti ou un permis révoqué sont ignorés | `moli-tuya/src/device.rs:49-54` |</span>
+<span id="L456" class="line"><a href="#L456">456</a> | Philips | GET, POST puis touche, sans revérification | `moli-philips/src/lib.rs:596-611` |</span>
+<span id="L457" class="line"><a href="#L457">457</a> | Alexa | envoi, réouverture de session puis renvoi (jusqu&#x27;à ~7 appels) | `moli-alexa/src/lib.rs:384-399` |</span>
+<span id="L458" class="line"><a href="#L458">458</a> | Moonraker | pause ou annulation d&#x27;impression (une commande de **machine**) envoyée sans `abandoned()` | `moli-moonraker/src/lib.rs:247-261` |</span>
+<span id="L459" class="line"><a href="#L459">459</a> | Tapo | la seconde tentative repart après un nouveau handshake | `moli-tapo/src/lib.rs:237-248` |</span>
+<span id="L460" class="line"><a href="#L460">460</a> | Telegram | les conversations 2 à 10 partent après abandon | `moli-telegram/src/lib.rs:202-215` |</span>
+<span id="L461" class="line"><a href="#L461">461</a> | Profils, téléphones | `timeout_at(deadline)` seulement ; la notification Expo part même après abandon | `moli-profile/src/lib.rs:831-851`, `moli-phones/src/lib.rs:683-686` |</span>
+<span id="L462" class="line"><a href="#L462">462</a> </span>
+<span id="L463" class="line"><a href="#L463">463</a> Effet : l&#x27;appelant (la famille, un automatisme) lit « délai dépassé », et l&#x27;appareil agit</span>
+<span id="L464" class="line"><a href="#L464">464</a> quand même quelques secondes plus tard. Le cœur attend la réponse jusqu&#x27;à l&#x27;échéance de 5 s,</span>
+<span id="L465" class="line"><a href="#L465">465</a> même après le départ de l&#x27;appelant (`hub.rs:339-348`) ; un envoi qui part **après** cette</span>
+<span id="L466" class="line"><a href="#L466">466</a> échéance est donc journalisé « délai dépassé » alors que l&#x27;appareil a obéi : l&#x27;écran et le</span>
+<span id="L467" class="line"><a href="#L467">467</a> journal disent la même chose fausse, ce qui touche la règle 7 (« toute écriture est</span>
+<span id="L468" class="line"><a href="#L468">468</a> journalisée… résultat »). Un test de contrat commun</span>
+<span id="L469" class="line"><a href="#L469">469</a> (« un ordre abandonné avant l&#x27;émission ne part pas »), joué contre chaque pilote avec un faux</span>
+<span id="L470" class="line"><a href="#L470">470</a> serveur, fermerait le sujet.</span>
+<span id="L471" class="line"><a href="#L471">471</a> </span>
+<span id="L472" class="line"><a href="#L472">472</a> ### 5.4 Sous-tâches lâchées</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> | Pilote | Sous-tâche | Risque |</span>
+<span id="L475" class="line"><a href="#L475">475</a> |---|---|---|</span>
+<span id="L476" class="line"><a href="#L476">476</a> | IPP | le travailleur d&#x27;impression est détaché (`moli-ipp/src/lib.rs:497-535`) | s&#x27;il panique, l&#x27;imprimante répond « file pleine » pour toujours, statut `running` ; après un redémarrage pendant une panne de papier, l&#x27;ancien travailleur boucle et garde jusqu&#x27;à 32 Mio de documents |</span>
+<span id="L477" class="line"><a href="#L477">477</a> | Reolink | une tâche par appui sur la sonnette et par message vocal (`moli-reolink/src/lib.rs:643`, `682`) | N appuis = N visites à la suite, sans plafond ni déduplication ; des durées de configuration non bornées font paniquer `Instant + Duration` dans la tâche (`listen.rs:73`, `door.rs:212`) |</span>
+<span id="L478" class="line"><a href="#L478">478</a> | Tuya | `JoinSet` jamais joint, trois tâches de réception UDP hors du `JoinSet` (`moli-tuya/src/lib.rs:124-204`, `379`) | une panique rend un appareil muet sans signal |</span>
+<span id="L479" class="line"><a href="#L479">479</a> | Sonos | annonce détachée (`moli-sonos/src/announce.rs:109`) | une panique laisse le compteur d&#x27;attente incrémenté : file « pleine » après trois |</span>
+<span id="L480" class="line"><a href="#L480">480</a> | ESPHome, Philips, luminaires, Hue | tâches détachées bornées dans le temps (15 s à 90 s) | chevauchement avec la nouvelle instance après un redémarrage |</span>
+<span id="L481" class="line"><a href="#L481">481</a> </span>
+<span id="L482" class="line"><a href="#L482">482</a> Règle proposée : toute sous-tâche vit dans un `JoinSet` que la boucle du pilote joint dans son</span>
+<span id="L483" class="line"><a href="#L483">483</a> `select!` ; une sortie inattendue fait retourner `run`, donc relancer le pilote (le modèle</span>
+<span id="L484" class="line"><a href="#L484">484</a> d&#x27;Android TV).</span>
+<span id="L485" class="line"><a href="#L485">485</a> </span>
+<span id="L486" class="line"><a href="#L486">486</a> ### 5.5 Services tiers : relances et quotas</span>
+<span id="L487" class="line"><a href="#L487">487</a> </span>
+<span id="L488" class="line"><a href="#L488">488</a> | Pilote | Constat | Risque |</span>
+<span id="L489" class="line"><a href="#L489">489</a> |---|---|---|</span>
+<span id="L490" class="line"><a href="#L490">490</a> | Landroid | un 401 ou 403 efface la session et relance la connexion toutes les 10 s, sans compteur (`moli-landroid/src/cloud.rs:224-227`, `lib.rs:45`, `613`) | ~12 appels par minute sans fin vers un service dont le code note lui-même qu&#x27;il bannit ; Ariston a déjà le bon garde-fou (`MAX_SESSION_REFUSALS`) |</span>
+<span id="L491" class="line"><a href="#L491">491</a> | Overkiz | toute erreur de lecture non classée redémarre le pilote (`moli-overkiz/src/lib.rs:460`) et l&#x27;abonnement aux événements n&#x27;est jamais désenregistré | des abonnements orphelins s&#x27;accumulent côté Somfy |</span>
+<span id="L492" class="line"><a href="#L492">492</a> | Météo | le verrou est tenu pendant la requête (15 s) et un échec ne rafraîchit pas l&#x27;horodatage (`moli-weather/src/lib.rs:260-284`) | panne d&#x27;Open-Meteo : chaque requête refait l&#x27;appel, la k-ième attend k × 15 s |</span>
+<span id="L493" class="line"><a href="#L493">493</a> | Telegram, météo | aucun recul sur 429 | quota dépassé plus longtemps |</span>
+<span id="L494" class="line"><a href="#L494">494</a> | Hue | `GET /clip/v2/resource` limité à 4 Mio et 4 s pour tout l&#x27;échange ; une réponse trop grosse n&#x27;est jamais rejouée (`moli-hue/src/lib.rs:265`, `273`) | très grosse installation (supposé) : redémarrage en boucle sans rien publier |</span>
+<span id="L495" class="line"><a href="#L495">495</a> | Netgear | 4 096 octets de texte au plus par élément (`moli-netgear/src/xml.rs:44-51`), or l&#x27;inventaire V1 arrive en un seul nœud | selon la grille, au-delà de 50 à 70 appareils le cycle échoue et le pilote redémarre en boucle |</span>
+<span id="L496" class="line"><a href="#L496">496</a> | Frigate | tout sujet MQTT `…/&lt;nom&gt;/motion` crée une caméra, sans plafond ni validation, sur un broker sans authentification (`moli-frigate/src/lib.rs:415-432`) | un client du réseau peut créer des appareils à volonté |</span>
+<span id="L497" class="line"><a href="#L497">497</a> </span>
+<span id="L498" class="line"><a href="#L498">498</a> Les reculs sur 429 et 5xx sont bons ailleurs : Ariston 15 min, Voltalis 10 min, Netatmo</span>
+<span id="L499" class="line"><a href="#L499">499</a> `Retry-After` borné, Landroid 1 h sur 429.</span>
+<span id="L500" class="line"><a href="#L500">500</a> </span>
+<span id="L501" class="line"><a href="#L501">501</a> ### 5.6 Images de caméra : trois ou quatre copies</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a> Le pilote ne décode ni ne réencode : le JPEG passe tel quel, ce qui est juste. Mais</span>
+<span id="L504" class="line"><a href="#L504">504</a> `media::Image` porte un `Vec&lt;u8&gt;` (`moli-runtime/src/media.rs:15`), d&#x27;où une copie à la</span>
+<span id="L505" class="line"><a href="#L505">505</a> sortie de hyper (`to_vec()`, `moli-reolink/src/lib.rs:180`, `moli-frigate/src/lib.rs:77`), une</span>
+<span id="L506" class="line"><a href="#L506">506</a> pour le cache partagé (`hub.rs:2287`) et une par lecteur (`hub.rs:2282`). Avec `bytes::Bytes`,</span>
+<span id="L507" class="line"><a href="#L507">507</a> déjà dans l&#x27;arbre de dépendances (hyper, `moli-net`), ces trois copies deviennent des</span>
+<span id="L508" class="line"><a href="#L508">508</a> incréments de compteur.</span>
+<span id="L509" class="line"><a href="#L509">509</a> </span>
+<span id="L510" class="line"><a href="#L510">510</a> ## 6. Optimisation Rust</span>
+<span id="L511" class="line"><a href="#L511">511</a> </span>
+<span id="L512" class="line"><a href="#L512">512</a> ### 6.1 Ce qui est déjà le bon choix</span>
+<span id="L513" class="line"><a href="#L513">513</a> </span>
+<span id="L514" class="line"><a href="#L514">514</a> | Choix | Où | Pourquoi c&#x27;est juste |</span>
+<span id="L515" class="line"><a href="#L515">515</a> |---|---|---|</span>
+<span id="L516" class="line"><a href="#L516">516</a> | Identités et textes en `Arc&lt;str&gt;` | `moli-core/src/id.rs`, `value.rs` | clones à coût constant, diffusion sans copie |</span>
+<span id="L517" class="line"><a href="#L517">517</a> | `broadcast` + `mpsc` bornés + `oneshot` | `hub.rs` | contre-pression explicite, aucun producteur bloqué |</span>
+<span id="L518" class="line"><a href="#L518">518</a> | `try_send` plutôt que `send().await` vers les pilotes | `hub.rs:1807` | l&#x27;appelant ne dépend jamais de la santé du pilote |</span>
+<span id="L519" class="line"><a href="#L519">519</a> | CAS sur `AtomicU8` pour prendre ou abandonner un ordre | `driver.rs:96-108` | exclusion sans verrou |</span>
+<span id="L520" class="line"><a href="#L520">520</a> | Verrous `std` (pas `tokio::sync`) pour les sections courtes | `hub.rs` | plus rapides ; le compilateur interdit de les garder à travers un `.await` |</span>
+<span id="L521" class="line"><a href="#L521">521</a> | SQLite dans `spawn_blocking`, trois connexions, lots | `moli-history` | les workers ne touchent jamais le disque |</span>
+<span id="L522" class="line"><a href="#L522">522</a> | Thread dédié au journal | `journal_log.rs` | une écriture d&#x27;audit ne coûte qu&#x27;un envoi sur canal |</span>
+<span id="L523" class="line"><a href="#L523">523</a> | Corps et files bornés partout | `moli-net`, `moli-api`, pilotes | mémoire prévisible sous 128 Mio |</span>
+<span id="L524" class="line"><a href="#L524">524</a> | `unsafe` interdit, clippy pédant en erreur | `Cargo.toml` | sûreté mémoire de toutes les intégrations |</span>
+<span id="L525" class="line"><a href="#L525">525</a> | LTO complète, une unité de code, taille optimisée, musl statique | `Cargo.toml:123-128` | image et RSS minimales |</span>
+<span id="L526" class="line"><a href="#L526">526</a> </span>
+<span id="L527" class="line"><a href="#L527">527</a> ### 6.2 Leviers restants</span>
+<span id="L528" class="line"><a href="#L528">528</a> </span>
+<span id="L529" class="line"><a href="#L529">529</a> | Levier | Constat | Gain attendu | Coût | Décision proposée |</span>
+<span id="L530" class="line"><a href="#L530">530</a> |---|---|---|---|---|</span>
+<span id="L531" class="line"><a href="#L531">531</a> | Pré-contrôle et `spawn_blocking` du XML | E8 : 96,6 s pour 1 Mio d&#x27;attributs | supprime un gel de worker sur entrée hostile | faible (compter les attributs avant de parser) | faire |</span>
+<span id="L532" class="line"><a href="#L532">532</a> | Allocations du chemin le plus chaud | `DriverCtx::owns` appelle `DeviceId::instance()`, qui alloue, à chaque `set_state` (`driver.rs:601-603`, `id.rs:74`) ; `PointId::split` alloue un `DeviceId` (`id.rs:87`) ; `record_state_update` construit trois fois le même `PointId` (`hub.rs:2418`, `2424`, `2431`) | quelques dizaines de ns par mise à jour, sur le chemin le plus fréquent | faible : comparer un préfixe, découper en `(&amp;str, &amp;str)`, construire le `PointId` une fois | faire |</span>
+<span id="L533" class="line"><a href="#L533">533</a> | Images en `Bytes` | 5.6 | trois copies de moins par image (jusqu&#x27;à 16 Mio) | faible | faire |</span>
+<span id="L534" class="line"><a href="#L534">534</a> | Connexions réutilisées dans les sondages | Sonos, routeurs, Alexa, Tapo (4.4) | moins de handshakes TCP et TLS, moins de tâches hyper | faible à moyen | faire pour Sonos d&#x27;abord |</span>
+<span id="L535" class="line"><a href="#L535">535</a> | Index des déclencheurs d&#x27;état | 4.3 | proportionnel au nombre d&#x27;automatismes | moyen | faire |</span>
+<span id="L536" class="line"><a href="#L536">536</a> | Horloge alignée sur la minute | 4.3, 4.4 | réveils ÷ 60 | faible | faire |</span>
+<span id="L537" class="line"><a href="#L537">537</a> | `/api/health` sans copie complète | `rest.rs:23` copie toute la maison pour ne rendre que les pilotes | petit, budget santé 5 ms | faible (`hub.drivers()`) | faire |</span>
+<span id="L538" class="line"><a href="#L538">538</a> | Journal sur canal borné | `std::sync::mpsc::channel()` non borné (`journal_log.rs:55`) : disque bloqué = mémoire qui monte | sûreté mémoire | faible (`sync_channel` + compteur existant) | faire |</span>
+<span id="L539" class="line"><a href="#L539">539</a> | Sessions MCP plafonnées | `LocalSessionManager` sans plafond (`mcp.rs:43`), sessions gardées 5 min par défaut, 120 requêtes par 10 s autorisées par appelant | borne la mémoire face à un agent qui dérape | faible | faire |</span>
+<span id="L540" class="line"><a href="#L540">540</a> | SSE : sérialiser une fois par événement | `sse.rs:124` sérialise pour chaque abonné | faible (64 flux au plus) | faible | si une mesure le demande |</span>
+<span id="L541" class="line"><a href="#L541">541</a> | Découper le verrou global | E6 | non mesurable | élevé | ne pas faire |</span>
+<span id="L542" class="line"><a href="#L542">542</a> | Allocateur `mimalloc` | malloc de musl lent sous contention | possible sur CPU, au prix de RSS | faible | mesurer d&#x27;abord |</span>
+<span id="L543" class="line"><a href="#L543">543</a> | `opt-level = 3` ciblé | profil `s` partout | inconnu | faible | seulement avec un profil CPU |</span>
+<span id="L544" class="line"><a href="#L544">544</a> | `tokio-metrics` (D8) | décidé, pas livré | observabilité par pilote | moyen | faire |</span>
+<span id="L545" class="line"><a href="#L545">545</a> </span>
+<span id="L546" class="line"><a href="#L546">546</a> Un point de cohérence à garder en tête : l&#x27;événement d&#x27;un état est émis après la libération du</span>
+<span id="L547" class="line"><a href="#L547">547</a> verrou d&#x27;écriture (`hub.rs:2390-2439`). Deux écrivains concurrents d&#x27;un même point pourraient</span>
+<span id="L548" class="line"><a href="#L548">548</a> donc publier dans l&#x27;ordre inverse de leurs écritures. Aujourd&#x27;hui chaque point n&#x27;a qu&#x27;un</span>
+<span id="L549" class="line"><a href="#L549">549</a> écrivain (son pilote), l&#x27;invariant tient ; il mérite d&#x27;être écrit.</span>
+<span id="L550" class="line"><a href="#L550">550</a> </span>
+<span id="L551" class="line"><a href="#L551">551</a> ## 7. Plan proposé</span>
+<span id="L552" class="line"><a href="#L552">552</a> </span>
+<span id="L553" class="line"><a href="#L553">553</a> Méthode : chaque piste est notée en impact (risque de panne ou de latence évité, nombre de</span>
+<span id="L554" class="line"><a href="#L554">554</a> pilotes touchés) et en effort (taille du changement, risque de régression), puis rangée dans</span>
+<span id="L555" class="line"><a href="#L555">555</a> une matrice.</span>
+<span id="L556" class="line"><a href="#L556">556</a> </span>
+<span id="L557" class="line"><a href="#L557">557</a> | | Effort faible | Effort moyen |</span>
+<span id="L558" class="line"><a href="#L558">558</a> |---|---|---|</span>
+<span id="L559" class="line"><a href="#L559">559</a> | **Impact fort** | P1 · sentinelle des briques (3.3 B) · détecteur de gel (3.1 B) · XML pré-contrôlé et hors workers (3.1 C) · lint anti-bloquant (3.1 A) · relance après N `Timeout` (3.2 C) · `ready()` après connexion (ESPHome, Frigate) · démarrage découplé des pilotes et `phones.json` synchronisé (3.5) · compteur de refus de session pour Landroid | P2 · supervision générique des briques (3.3 A) · vivacité des pilotes (3.2 A) · luminaires en tâches par luminaire (5.2) · moteur d&#x27;automatismes indexé, admission hors de la boucle (4.3) · test de contrat « ordre abandonné » pour tous les pilotes (5.3) |</span>
+<span id="L560" class="line"><a href="#L560">560</a> | **Impact modéré** | P3 · images en `Bytes` · allocations du chemin chaud · `/api/health` léger · journal borné · plafond des sessions MCP · horloge à la minute · keepalive sur `PinnedTls` et `WebSocket` · recul sur 429 (Telegram, météo) | P3 · sous-tâches en `JoinSet` joint (IPP, Reolink, Tuya, Sonos) · autres pilotes à E/S en ligne (Telegram, Tapo, Reolink, Sonos d&#x27;abord) · connexions réutilisées dans les sondages · `tokio-metrics` (D8) · fuzz des décodeurs exposés · workers selon le matériel |</span>
+<span id="L561" class="line"><a href="#L561">561</a> </span>
+<span id="L562" class="line"><a href="#L562">562</a> Hors plan pour l&#x27;instant : processus séparés par pilote, découpage du verrou global,</span>
+<span id="L563" class="line"><a href="#L563">563</a> changement d&#x27;allocateur, `opt-level` différencié.</span>
+<span id="L564" class="line"><a href="#L564">564</a> </span>
+<span id="L565" class="line"><a href="#L565">565</a> Chaque lot se vérifie par une preuve rejouable, sur le modèle de l&#x27;annexe A :</span>
+<span id="L566" class="line"><a href="#L566">566</a> </span>
+<span id="L567" class="line"><a href="#L567">567</a> | Lot | Preuve d&#x27;acceptation |</span>
+<span id="L568" class="line"><a href="#L568">568</a> |---|---|</span>
+<span id="L569" class="line"><a href="#L569">569</a> | Sentinelle, puis supervision des briques | E4 rejoué : la panne est visible dans `/api/health`, puis la brique repart seule |</span>
+<span id="L570" class="line"><a href="#L570">570</a> | Détecteur de gel | E2 rejoué : le pire retard de minuterie apparaît dans `/api/health` et au journal |</span>
+<span id="L571" class="line"><a href="#L571">571</a> | XML | E8 rejoué contre `moli-netgear` et `moli-huawei-lte` : la réponse hostile est refusée en moins d&#x27;une milliseconde, sans occuper de worker |</span>
+<span id="L572" class="line"><a href="#L572">572</a> | Vivacité des pilotes | E3 rejoué : le pilote figé est relancé après son silence maximal, statut `backoff` explicite |</span>
+<span id="L573" class="line"><a href="#L573">573</a> | Démarrage découplé | `phones.json` vidé : la maison démarre, le pilote des téléphones dit pourquoi il attend |</span>
+<span id="L574" class="line"><a href="#L574">574</a> | Luminaires | un membre qui met 5 s à répondre ne retarde pas l&#x27;ordre d&#x27;un autre luminaire (médiane inchangée) |</span>
+<span id="L575" class="line"><a href="#L575">575</a> | Ordre abandonné | pour chaque pilote, faux serveur : un ordre abandonné avant l&#x27;émission n&#x27;atteint jamais le serveur |</span>
+<span id="L576" class="line"><a href="#L576">576</a> | Moteur d&#x27;automatismes | un appui dont l&#x27;admission durable est ralentie ne retarde pas un « quand l&#x27;état change » ; budget `/api/automations` inchangé |</span>
+<span id="L577" class="line"><a href="#L577">577</a> </span>
+<span id="L578" class="line"><a href="#L578">578</a> ## 8. Limites de cette analyse</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a> - Lecture du code et expériences synthétiques : aucun test de charge sur de vrais appareils,</span>
+<span id="L581" class="line"><a href="#L581">581</a>   aucune mesure sur le Pi Zero 2 W. Les durées marquées « estimé » ne sont pas mesurées.</span>
+<span id="L582" class="line"><a href="#L582">582</a> - La bascule vers Turso (D13, ticket C1) n&#x27;est pas encore dans `main` : la partie stockage</span>
+<span id="L583" class="line"><a href="#L583">583</a>   porte sur `rusqlite`.</span>
+<span id="L584" class="line"><a href="#L584">584</a> - La grille des pilotes est une lecture statique ; les constats élevés ont été revérifiés</span>
+<span id="L585" class="line"><a href="#L585">585</a>   dans le code, les autres sont rapportés tels que la grille les a relevés.</span>
+<span id="L586" class="line"><a href="#L586">586</a> - Hors champ : interface web, application mobile, internes du service d&#x27;archive (processus</span>
+<span id="L587" class="line"><a href="#L587">587</a>   séparé, hors du domaine de panne du cœur), décodeurs tiers (`symphonia`).</span>
+<span id="L588" class="line"><a href="#L588">588</a> </span>
+<span id="L589" class="line"><a href="#L589">589</a> ## Annexe A — Preuves exécutables</span>
+<span id="L590" class="line"><a href="#L590">590</a> </span>
+<span id="L591" class="line"><a href="#L591">591</a> Deux crates jetables, **hors du dépôt**. La première dépend de `moli-runtime` et `moli-core`</span>
+<span id="L592" class="line"><a href="#L592">592</a> par chemin et lance chaque expérience dans un runtime à deux workers, comme `moli-os serve`</span>
+<span id="L593" class="line"><a href="#L593">593</a> par défaut ; la seconde chronomètre `roxmltree` à la version exacte du dépôt. Rien n&#x27;est</span>
+<span id="L594" class="line"><a href="#L594">594</a> modifié dans le projet.</span>
+<span id="L595" class="line"><a href="#L595">595</a> </span>
+<span id="L596" class="line"><a href="#L596">596</a> ```toml</span>
+<span id="L597" class="line"><a href="#L597">597</a> # preuves/Cargo.toml (dans un dossier hors du dépôt)</span>
+<span id="L598" class="line"><a href="#L598">598</a> [package]</span>
+<span id="L599" class="line"><a href="#L599">599</a> name = &quot;preuves&quot;</span>
+<span id="L600" class="line"><a href="#L600">600</a> version = &quot;0.1.0&quot;</span>
+<span id="L601" class="line"><a href="#L601">601</a> edition = &quot;2024&quot;</span>
+<span id="L602" class="line"><a href="#L602">602</a> publish = false</span>
+<span id="L603" class="line"><a href="#L603">603</a> </span>
+<span id="L604" class="line"><a href="#L604">604</a> [workspace]</span>
+<span id="L605" class="line"><a href="#L605">605</a> </span>
+<span id="L606" class="line"><a href="#L606">606</a> [dependencies]</span>
+<span id="L607" class="line"><a href="#L607">607</a> moli-runtime = { path = &quot;&lt;dépôt&gt;/crates/moli-runtime&quot; }</span>
+<span id="L608" class="line"><a href="#L608">608</a> moli-core = { path = &quot;&lt;dépôt&gt;/crates/moli-core&quot; }</span>
+<span id="L609" class="line"><a href="#L609">609</a> anyhow = &quot;1&quot;</span>
+<span id="L610" class="line"><a href="#L610">610</a> tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;, &quot;sync&quot;, &quot;time&quot;] }</span>
+<span id="L611" class="line"><a href="#L611">611</a> tokio-util = &quot;0.7&quot;</span>
+<span id="L612" class="line"><a href="#L612">612</a> ```</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> Reproduire : copier le `Cargo.lock` du dépôt dans le dossier, puis `cargo run --release`</span>
+<span id="L615" class="line"><a href="#L615">615</a> (E7 se lance seule avec `cargo run --release -- pile`).</span>
+<span id="L616" class="line"><a href="#L616">616</a> </span>
+<span id="L617" class="line"><a href="#L617">617</a> | Pilote de test | Comportement |</span>
+<span id="L618" class="line"><a href="#L618">618</a> |---|---|</span>
+<span id="L619" class="line"><a href="#L619">619</a> | `Sain` | publie une lampe fictive, obéit à chaque ordre |</span>
+<span id="L620" class="line"><a href="#L620">620</a> | `Panique` | indexe un tableau vide aussitôt prêt (comme un octet réseau mal lu) |</span>
+<span id="L621" class="line"><a href="#L621">621</a> | `Bloquant` | `std::thread::sleep(200 ms)` puis `yield_now`, en boucle |</span>
+<span id="L622" class="line"><a href="#L622">622</a> | `Fige` | publie sa lampe, se dit prêt, puis `std::future::pending()` |</span>
+<span id="L623" class="line"><a href="#L623">623</a> | `Maison` | publie 120 appareils de 6 valeurs |</span>
+<span id="L624" class="line"><a href="#L624">624</a> | `Recursif` | décode récursivement 4 Mio de `[` (réponse hostile) |</span>
+<span id="L625" class="line"><a href="#L625">625</a> </span>
+<span id="L626" class="line"><a href="#L626">626</a> Sortie brute d&#x27;une passe (les écarts entre passes sont donnés dans le rapport) :</span>
+<span id="L627" class="line"><a href="#L627">627</a> </span>
+<span id="L628" class="line"><a href="#L628">628</a> ```text</span>
+<span id="L629" class="line"><a href="#L629">629</a> ## E1 — un pilote qui panique en boucle</span>
+<span id="L630" class="line"><a href="#L630">630</a> - paniques capturées en 3,5 s : 3</span>
+<span id="L631" class="line"><a href="#L631">631</a> - statut du pilote fautif : backoff (4000 ms)</span>
+<span id="L632" class="line"><a href="#L632">632</a> - ordres au pilote sain pendant ce temps : 156 réussis, 0 échoués, médiane 0.06 ms, max 0.90 ms</span>
+<span id="L633" class="line"><a href="#L633">633</a> ## E2 — un appel bloquant dans un pilote (2 workers)</span>
+<span id="L634" class="line"><a href="#L634">634</a> - référence            ordres :  89 ok / 0 ko, médiane    0.06 ms, max    6.16 ms ; retard max d&#x27;une minuterie 10 ms :    7.90 ms</span>
+<span id="L635" class="line"><a href="#L635">635</a> - 1 pilote bloquant    ordres :  90 ok / 0 ko, médiane    0.05 ms, max    1.07 ms ; retard max d&#x27;une minuterie 10 ms :    7.62 ms</span>
+<span id="L636" class="line"><a href="#L636">636</a> - 2 pilotes bloquants  ordres :  10 ok / 0 ko, médiane   26.96 ms, max   36.49 ms ; retard max d&#x27;une minuterie 10 ms :  199.51 ms</span>
+<span id="L637" class="line"><a href="#L637">637</a> ## E3 — un pilote figé dans une attente sans délai</span>
+<span id="L638" class="line"><a href="#L638">638</a> - ordre envoyé : Some(Timeout) après 5003.63 ms</span>
+<span id="L639" class="line"><a href="#L639">639</a> - statut après 10 s : running (aucun redémarrage : le superviseur ne voit ni panique ni retour)</span>
+<span id="L640" class="line"><a href="#L640">640</a> ## E4 — une « brique » lancée par tokio::spawn qui panique</span>
+<span id="L641" class="line"><a href="#L641">641</a> - ordres traités par la maison : 22 ; événements vus par la brique : 3 (morte au 3e)</span>
+<span id="L642" class="line"><a href="#L642">642</a> - tâche de la brique terminée : true ; rien ne la relance, le hub reste « sain »</span>
+<span id="L643" class="line"><a href="#L643">643</a> ## E5 — un abonné lent sur le bus ne freine ni les pilotes ni les autres abonnés</span>
+<span id="L644" class="line"><a href="#L644">644</a> - 3000 ordres en 26.45 ms (113434 ordres/s, pire 0.07 ms), événements reçus par l&#x27;abonné rapide : 6000, perdus par l&#x27;abonné lent (Lagged) : 4975</span>
+<span id="L645" class="line"><a href="#L645">645</a> ## E6 — verrou global du modèle : 720 valeurs, lecteurs qui copient tout en continu</span>
+<span id="L646" class="line"><a href="#L646">646</a> - hub.snapshot() : 0.02 ms en moyenne</span>
+<span id="L647" class="line"><a href="#L647">647</a> -  0 lecteurs en boucle : ordres 45 ok / 0 ko, médiane 0.04 ms, max 0.14 ms</span>
+<span id="L648" class="line"><a href="#L648">648</a> -  4 lecteurs en boucle : ordres 48 ok / 0 ko, médiane 0.10 ms, max 0.35 ms</span>
+<span id="L649" class="line"><a href="#L649">649</a> - 16 lecteurs en boucle : ordres 48 ok / 0 ko, médiane 0.12 ms, max 1.67 ms</span>
+<span id="L650" class="line"><a href="#L650">650</a> ## E7 — débordement de pile dans un pilote (processus séparé)</span>
+<span id="L651" class="line"><a href="#L651">651</a> thread &#x27;tokio-rt-worker&#x27; has overflowed its stack</span>
+<span id="L652" class="line"><a href="#L652">652</a> fatal runtime error: stack overflow, aborting</span>
+<span id="L653" class="line"><a href="#L653">653</a> (code de sortie 134)</span>
+<span id="L654" class="line"><a href="#L654">654</a> ## E8 — roxmltree 0.21.1, un seul élément, attributs distincts</span>
+<span id="L655" class="line"><a href="#L655">655</a>    63 Kio,   7404 attributs :     0.16 s (parse ok = true)</span>
+<span id="L656" class="line"><a href="#L656">656</a>   255 Kio,  27324 attributs :     2.75 s (parse ok = true)</span>
+<span id="L657" class="line"><a href="#L657">657</a>  1023 Kio, 105425 attributs :    96.59 s (parse ok = true)</span>
+<span id="L658" class="line"><a href="#L658">658</a> ```</span>
+<span id="L659" class="line"><a href="#L659">659</a> </span>
+<span id="L660" class="line"><a href="#L660">660</a> Code complet de la crate de preuves (`preuves/src/main.rs`) :</span>
+<span id="L661" class="line"><a href="#L661">661</a> </span>
+<span id="L662" class="line"><a href="#L662">662</a> ```rust</span>
+<span id="L663" class="line"><a href="#L663">663</a> //! Preuves exécutables, hors dépôt, contre le vrai `moli-runtime` (aucune</span>
+<span id="L664" class="line"><a href="#L664">664</a> //! modification du projet). Chaque expérience a son runtime à 2 workers,</span>
+<span id="L665" class="line"><a href="#L665">665</a> //! comme la configuration par défaut de `moli-os serve`.</span>
+<span id="L666" class="line"><a href="#L666">666</a> </span>
+<span id="L667" class="line"><a href="#L667">667</a> use std::sync::Arc;</span>
+<span id="L668" class="line"><a href="#L668">668</a> use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};</span>
+<span id="L669" class="line"><a href="#L669">669</a> use std::time::{Duration, Instant};</span>
+<span id="L670" class="line"><a href="#L670">670</a> </span>
+<span id="L671" class="line"><a href="#L671">671</a> use moli_core::{</span>
+<span id="L672" class="line"><a href="#L672">672</a>     Access, Device, DeviceId, DriverStatus, Event, InstanceId, Kind, Origin, PointId, PointSpec,</span>
+<span id="L673" class="line"><a href="#L673">673</a>     Semantic, Value,</span>
+<span id="L674" class="line"><a href="#L674">674</a> };</span>
+<span id="L675" class="line"><a href="#L675">675</a> use moli_runtime::{BoxFuture, Driver, DriverCtx, Hub, HubOptions, spawn_driver};</span>
+<span id="L676" class="line"><a href="#L676">676</a> use tokio_util::sync::CancellationToken;</span>
+<span id="L677" class="line"><a href="#L677">677</a> </span>
+<span id="L678" class="line"><a href="#L678">678</a> fn runtime() -&gt; tokio::runtime::Runtime {</span>
+<span id="L679" class="line"><a href="#L679">679</a>     tokio::runtime::Builder::new_multi_thread()</span>
+<span id="L680" class="line"><a href="#L680">680</a>         .worker_threads(2)</span>
+<span id="L681" class="line"><a href="#L681">681</a>         .enable_all()</span>
+<span id="L682" class="line"><a href="#L682">682</a>         .build()</span>
+<span id="L683" class="line"><a href="#L683">683</a>         .unwrap()</span>
+<span id="L684" class="line"><a href="#L684">684</a> }</span>
+<span id="L685" class="line"><a href="#L685">685</a> </span>
+<span id="L686" class="line"><a href="#L686">686</a> fn lampe(id: &amp;DeviceId, instance: &amp;InstanceId) -&gt; Device {</span>
+<span id="L687" class="line"><a href="#L687">687</a>     Device {</span>
+<span id="L688" class="line"><a href="#L688">688</a>         id: id.clone(),</span>
+<span id="L689" class="line"><a href="#L689">689</a>         instance: instance.clone(),</span>
+<span id="L690" class="line"><a href="#L690">690</a>         native_name: &quot;lampe fictive&quot;.into(),</span>
+<span id="L691" class="line"><a href="#L691">691</a>         manufacturer: None,</span>
+<span id="L692" class="line"><a href="#L692">692</a>         model: None,</span>
+<span id="L693" class="line"><a href="#L693">693</a>         description: None,</span>
+<span id="L694" class="line"><a href="#L694">694</a>         native_room: None,</span>
+<span id="L695" class="line"><a href="#L695">695</a>         members: vec![],</span>
+<span id="L696" class="line"><a href="#L696">696</a>         points: vec![PointSpec {</span>
+<span id="L697" class="line"><a href="#L697">697</a>             key: &quot;on&quot;.into(),</span>
+<span id="L698" class="line"><a href="#L698">698</a>             label: &quot;on&quot;.into(),</span>
+<span id="L699" class="line"><a href="#L699">699</a>             kind: Kind::Binary,</span>
+<span id="L700" class="line"><a href="#L700">700</a>             access: Access {</span>
+<span id="L701" class="line"><a href="#L701">701</a>                 read: true,</span>
+<span id="L702" class="line"><a href="#L702">702</a>                 write: true,</span>
+<span id="L703" class="line"><a href="#L703">703</a>             },</span>
+<span id="L704" class="line"><a href="#L704">704</a>             unit: None,</span>
+<span id="L705" class="line"><a href="#L705">705</a>             semantic: Semantic::OnOff,</span>
+<span id="L706" class="line"><a href="#L706">706</a>         }],</span>
+<span id="L707" class="line"><a href="#L707">707</a>     }</span>
+<span id="L708" class="line"><a href="#L708">708</a> }</span>
+<span id="L709" class="line"><a href="#L709">709</a> </span>
+<span id="L710" class="line"><a href="#L710">710</a> /// Un pilote sain : publie une lampe et obéit.</span>
+<span id="L711" class="line"><a href="#L711">711</a> struct Sain;</span>
+<span id="L712" class="line"><a href="#L712">712</a> impl Driver for Sain {</span>
+<span id="L713" class="line"><a href="#L713">713</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L714" class="line"><a href="#L714">714</a>         &quot;sain&quot;</span>
+<span id="L715" class="line"><a href="#L715">715</a>     }</span>
+<span id="L716" class="line"><a href="#L716">716</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L717" class="line"><a href="#L717">717</a>         Box::pin(async move {</span>
+<span id="L718" class="line"><a href="#L718">718</a>             let id = ctx.device_id(&quot;l1&quot;);</span>
+<span id="L719" class="line"><a href="#L719">719</a>             ctx.upsert_device(lampe(&amp;id, &amp;ctx.instance().clone()));</span>
+<span id="L720" class="line"><a href="#L720">720</a>             ctx.ready();</span>
+<span id="L721" class="line"><a href="#L721">721</a>             while let Some(cmd) = ctx.next_command().await {</span>
+<span id="L722" class="line"><a href="#L722">722</a>                 ctx.set_state(&amp;cmd.device.id, &amp;cmd.key, cmd.value.clone());</span>
+<span id="L723" class="line"><a href="#L723">723</a>                 cmd.reply(Ok(()));</span>
+<span id="L724" class="line"><a href="#L724">724</a>             }</span>
+<span id="L725" class="line"><a href="#L725">725</a>             Ok(())</span>
+<span id="L726" class="line"><a href="#L726">726</a>         })</span>
+<span id="L727" class="line"><a href="#L727">727</a>     }</span>
+<span id="L728" class="line"><a href="#L728">728</a> }</span>
+<span id="L729" class="line"><a href="#L729">729</a> </span>
+<span id="L730" class="line"><a href="#L730">730</a> /// Panique aussitôt prêt.</span>
+<span id="L731" class="line"><a href="#L731">731</a> struct Panique;</span>
+<span id="L732" class="line"><a href="#L732">732</a> impl Driver for Panique {</span>
+<span id="L733" class="line"><a href="#L733">733</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L734" class="line"><a href="#L734">734</a>         &quot;panique&quot;</span>
+<span id="L735" class="line"><a href="#L735">735</a>     }</span>
+<span id="L736" class="line"><a href="#L736">736</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L737" class="line"><a href="#L737">737</a>         Box::pin(async move {</span>
+<span id="L738" class="line"><a href="#L738">738</a>             ctx.ready();</span>
+<span id="L739" class="line"><a href="#L739">739</a>             let v: Vec&lt;u8&gt; = Vec::new();</span>
+<span id="L740" class="line"><a href="#L740">740</a>             let _ = v[3]; // index hors bornes, comme un octet réseau mal parsé</span>
+<span id="L741" class="line"><a href="#L741">741</a>             Ok(())</span>
+<span id="L742" class="line"><a href="#L742">742</a>         })</span>
+<span id="L743" class="line"><a href="#L743">743</a>     }</span>
+<span id="L744" class="line"><a href="#L744">744</a> }</span>
+<span id="L745" class="line"><a href="#L745">745</a> </span>
+<span id="L746" class="line"><a href="#L746">746</a> /// Bloque son thread (E/S synchrone, calcul long) 200 ms, puis rend la main.</span>
+<span id="L747" class="line"><a href="#L747">747</a> struct Bloquant;</span>
+<span id="L748" class="line"><a href="#L748">748</a> impl Driver for Bloquant {</span>
+<span id="L749" class="line"><a href="#L749">749</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L750" class="line"><a href="#L750">750</a>         &quot;bloquant&quot;</span>
+<span id="L751" class="line"><a href="#L751">751</a>     }</span>
+<span id="L752" class="line"><a href="#L752">752</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L753" class="line"><a href="#L753">753</a>         Box::pin(async move {</span>
+<span id="L754" class="line"><a href="#L754">754</a>             ctx.ready();</span>
+<span id="L755" class="line"><a href="#L755">755</a>             loop {</span>
+<span id="L756" class="line"><a href="#L756">756</a>                 std::thread::sleep(Duration::from_millis(200));</span>
+<span id="L757" class="line"><a href="#L757">757</a>                 tokio::task::yield_now().await;</span>
+<span id="L758" class="line"><a href="#L758">758</a>             }</span>
+<span id="L759" class="line"><a href="#L759">759</a>         })</span>
+<span id="L760" class="line"><a href="#L760">760</a>     }</span>
+<span id="L761" class="line"><a href="#L761">761</a> }</span>
+<span id="L762" class="line"><a href="#L762">762</a> </span>
+<span id="L763" class="line"><a href="#L763">763</a> /// Publie sa lampe, se dit prêt, puis attend pour toujours (lecture réseau</span>
+<span id="L764" class="line"><a href="#L764">764</a> /// sans délai sur un appareil qui ne répond plus).</span>
+<span id="L765" class="line"><a href="#L765">765</a> struct Fige;</span>
+<span id="L766" class="line"><a href="#L766">766</a> impl Driver for Fige {</span>
+<span id="L767" class="line"><a href="#L767">767</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L768" class="line"><a href="#L768">768</a>         &quot;fige&quot;</span>
+<span id="L769" class="line"><a href="#L769">769</a>     }</span>
+<span id="L770" class="line"><a href="#L770">770</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L771" class="line"><a href="#L771">771</a>         Box::pin(async move {</span>
+<span id="L772" class="line"><a href="#L772">772</a>             let id = ctx.device_id(&quot;l1&quot;);</span>
+<span id="L773" class="line"><a href="#L773">773</a>             ctx.upsert_device(lampe(&amp;id, &amp;ctx.instance().clone()));</span>
+<span id="L774" class="line"><a href="#L774">774</a>             ctx.ready();</span>
+<span id="L775" class="line"><a href="#L775">775</a>             std::future::pending::&lt;()&gt;().await;</span>
+<span id="L776" class="line"><a href="#L776">776</a>             Ok(())</span>
+<span id="L777" class="line"><a href="#L777">777</a>         })</span>
+<span id="L778" class="line"><a href="#L778">778</a>     }</span>
+<span id="L779" class="line"><a href="#L779">779</a> }</span>
+<span id="L780" class="line"><a href="#L780">780</a> </span>
+<span id="L781" class="line"><a href="#L781">781</a> fn point(instance: &amp;str) -&gt; PointId {</span>
+<span id="L782" class="line"><a href="#L782">782</a>     PointId::new(&amp;DeviceId::new(&amp;InstanceId::from(instance), &quot;l1&quot;), &quot;on&quot;)</span>
+<span id="L783" class="line"><a href="#L783">783</a> }</span>
+<span id="L784" class="line"><a href="#L784">784</a> </span>
+<span id="L785" class="line"><a href="#L785">785</a> fn status(hub: &amp;Hub, instance: &amp;str) -&gt; String {</span>
+<span id="L786" class="line"><a href="#L786">786</a>     hub.snapshot()</span>
+<span id="L787" class="line"><a href="#L787">787</a>         .drivers</span>
+<span id="L788" class="line"><a href="#L788">788</a>         .iter()</span>
+<span id="L789" class="line"><a href="#L789">789</a>         .find(|d| d.instance.as_str() == instance)</span>
+<span id="L790" class="line"><a href="#L790">790</a>         .map(|d| match &amp;d.status {</span>
+<span id="L791" class="line"><a href="#L791">791</a>             DriverStatus::Backoff { retry_in_ms, .. } =&gt; format!(&quot;backoff ({retry_in_ms} ms)&quot;),</span>
+<span id="L792" class="line"><a href="#L792">792</a>             other =&gt; format!(&quot;{other:?}&quot;).to_lowercase(),</span>
+<span id="L793" class="line"><a href="#L793">793</a>         })</span>
+<span id="L794" class="line"><a href="#L794">794</a>         .unwrap_or_default()</span>
+<span id="L795" class="line"><a href="#L795">795</a> }</span>
+<span id="L796" class="line"><a href="#L796">796</a> </span>
+<span id="L797" class="line"><a href="#L797">797</a> async fn until_running(hub: &amp;Hub, instance: &amp;str) {</span>
+<span id="L798" class="line"><a href="#L798">798</a>     while status(hub, instance) != &quot;running&quot; {</span>
+<span id="L799" class="line"><a href="#L799">799</a>         tokio::time::sleep(Duration::from_millis(5)).await;</span>
+<span id="L800" class="line"><a href="#L800">800</a>     }</span>
+<span id="L801" class="line"><a href="#L801">801</a> }</span>
+<span id="L802" class="line"><a href="#L802">802</a> </span>
+<span id="L803" class="line"><a href="#L803">803</a> /// Latences d&#x27;ordres successifs vers le pilote sain pendant `pendant`.</span>
+<span id="L804" class="line"><a href="#L804">804</a> async fn ordres(hub: &amp;Hub, pendant: Duration) -&gt; (usize, usize, Duration, Duration) {</span>
+<span id="L805" class="line"><a href="#L805">805</a>     let p = point(&quot;sain&quot;);</span>
+<span id="L806" class="line"><a href="#L806">806</a>     let fin = Instant::now() + pendant;</span>
+<span id="L807" class="line"><a href="#L807">807</a>     let (mut ok, mut ko, mut toutes) = (0, 0, Vec::new());</span>
+<span id="L808" class="line"><a href="#L808">808</a>     let mut v = false;</span>
+<span id="L809" class="line"><a href="#L809">809</a>     while Instant::now() &lt; fin {</span>
+<span id="L810" class="line"><a href="#L810">810</a>         v = !v;</span>
+<span id="L811" class="line"><a href="#L811">811</a>         let t = Instant::now();</span>
+<span id="L812" class="line"><a href="#L812">812</a>         match hub.command(&amp;p, Value::Bool(v), Origin::Ui, None).await {</span>
+<span id="L813" class="line"><a href="#L813">813</a>             Ok(()) =&gt; ok += 1,</span>
+<span id="L814" class="line"><a href="#L814">814</a>             Err(_) =&gt; ko += 1,</span>
+<span id="L815" class="line"><a href="#L815">815</a>         }</span>
+<span id="L816" class="line"><a href="#L816">816</a>         toutes.push(t.elapsed());</span>
+<span id="L817" class="line"><a href="#L817">817</a>         tokio::time::sleep(Duration::from_millis(20)).await;</span>
+<span id="L818" class="line"><a href="#L818">818</a>     }</span>
+<span id="L819" class="line"><a href="#L819">819</a>     toutes.sort();</span>
+<span id="L820" class="line"><a href="#L820">820</a>     let med = toutes.get(toutes.len() / 2).copied().unwrap_or_default();</span>
+<span id="L821" class="line"><a href="#L821">821</a>     let max = toutes.last().copied().unwrap_or_default();</span>
+<span id="L822" class="line"><a href="#L822">822</a>     (ok, ko, med, max)</span>
+<span id="L823" class="line"><a href="#L823">823</a> }</span>
+<span id="L824" class="line"><a href="#L824">824</a> </span>
+<span id="L825" class="line"><a href="#L825">825</a> /// Retard maximal d&#x27;une minuterie de 10 ms (latence d&#x27;ordonnancement).</span>
+<span id="L826" class="line"><a href="#L826">826</a> fn sonde(stop: CancellationToken) -&gt; (Arc&lt;AtomicU64&gt;, tokio::task::JoinHandle&lt;()&gt;) {</span>
+<span id="L827" class="line"><a href="#L827">827</a>     let pire = Arc::new(AtomicU64::new(0));</span>
+<span id="L828" class="line"><a href="#L828">828</a>     let p = pire.clone();</span>
+<span id="L829" class="line"><a href="#L829">829</a>     let h = tokio::spawn(async move {</span>
+<span id="L830" class="line"><a href="#L830">830</a>         while !stop.is_cancelled() {</span>
+<span id="L831" class="line"><a href="#L831">831</a>             let t = Instant::now();</span>
+<span id="L832" class="line"><a href="#L832">832</a>             tokio::time::sleep(Duration::from_millis(10)).await;</span>
+<span id="L833" class="line"><a href="#L833">833</a>             let retard = t.elapsed().saturating_sub(Duration::from_millis(10));</span>
+<span id="L834" class="line"><a href="#L834">834</a>             p.fetch_max(u64::try_from(retard.as_micros()).unwrap(), Ordering::Relaxed);</span>
+<span id="L835" class="line"><a href="#L835">835</a>         }</span>
+<span id="L836" class="line"><a href="#L836">836</a>     });</span>
+<span id="L837" class="line"><a href="#L837">837</a>     (pire, h)</span>
+<span id="L838" class="line"><a href="#L838">838</a> }</span>
+<span id="L839" class="line"><a href="#L839">839</a> </span>
+<span id="L840" class="line"><a href="#L840">840</a> fn ms(d: Duration) -&gt; String {</span>
+<span id="L841" class="line"><a href="#L841">841</a>     format!(&quot;{:.2} ms&quot;, d.as_secs_f64() * 1000.0)</span>
+<span id="L842" class="line"><a href="#L842">842</a> }</span>
+<span id="L843" class="line"><a href="#L843">843</a> </span>
+<span id="L844" class="line"><a href="#L844">844</a> fn experience_panique() {</span>
+<span id="L845" class="line"><a href="#L845">845</a>     println!(&quot;\n## E1 — un pilote qui panique en boucle&quot;);</span>
+<span id="L846" class="line"><a href="#L846">846</a>     runtime().block_on(async {</span>
+<span id="L847" class="line"><a href="#L847">847</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L848" class="line"><a href="#L848">848</a>         let cancel = CancellationToken::new();</span>
+<span id="L849" class="line"><a href="#L849">849</a>         let mut bus = hub.subscribe();</span>
+<span id="L850" class="line"><a href="#L850">850</a>         let paniques = Arc::new(AtomicUsize::new(0));</span>
+<span id="L851" class="line"><a href="#L851">851</a>         let n = paniques.clone();</span>
+<span id="L852" class="line"><a href="#L852">852</a>         tokio::spawn(async move {</span>
+<span id="L853" class="line"><a href="#L853">853</a>             while let Ok(e) = bus.recv().await {</span>
+<span id="L854" class="line"><a href="#L854">854</a>                 if let Event::DriverStatus {</span>
+<span id="L855" class="line"><a href="#L855">855</a>                     instance,</span>
+<span id="L856" class="line"><a href="#L856">856</a>                     status: DriverStatus::Backoff { .. },</span>
+<span id="L857" class="line"><a href="#L857">857</a>                 } = e</span>
+<span id="L858" class="line"><a href="#L858">858</a>                     &amp;&amp; instance.as_str() == &quot;panique&quot;</span>
+<span id="L859" class="line"><a href="#L859">859</a>                 {</span>
+<span id="L860" class="line"><a href="#L860">860</a>                     n.fetch_add(1, Ordering::Relaxed);</span>
+<span id="L861" class="line"><a href="#L861">861</a>                 }</span>
+<span id="L862" class="line"><a href="#L862">862</a>             }</span>
+<span id="L863" class="line"><a href="#L863">863</a>         });</span>
+<span id="L864" class="line"><a href="#L864">864</a>         spawn_driver(&amp;hub, &quot;sain&quot;.into(), Arc::new(Sain), cancel.clone());</span>
+<span id="L865" class="line"><a href="#L865">865</a>         until_running(&amp;hub, &quot;sain&quot;).await;</span>
+<span id="L866" class="line"><a href="#L866">866</a>         spawn_driver(&amp;hub, &quot;panique&quot;.into(), Arc::new(Panique), cancel.clone());</span>
+<span id="L867" class="line"><a href="#L867">867</a>         let (ok, ko, med, max) = ordres(&amp;hub, Duration::from_millis(3500)).await;</span>
+<span id="L868" class="line"><a href="#L868">868</a>         println!(&quot;- paniques capturées en 3,5 s : {}&quot;, paniques.load(Ordering::Relaxed));</span>
+<span id="L869" class="line"><a href="#L869">869</a>         println!(&quot;- statut du pilote fautif : {}&quot;, status(&amp;hub, &quot;panique&quot;));</span>
+<span id="L870" class="line"><a href="#L870">870</a>         println!(&quot;- ordres au pilote sain pendant ce temps : {ok} réussis, {ko} échoués, médiane {}, max {}&quot;, ms(med), ms(max));</span>
+<span id="L871" class="line"><a href="#L871">871</a>         cancel.cancel();</span>
+<span id="L872" class="line"><a href="#L872">872</a>     });</span>
+<span id="L873" class="line"><a href="#L873">873</a> }</span>
+<span id="L874" class="line"><a href="#L874">874</a> </span>
+<span id="L875" class="line"><a href="#L875">875</a> fn experience_blocage() {</span>
+<span id="L876" class="line"><a href="#L876">876</a>     println!(&quot;\n## E2 — un appel bloquant dans un pilote (2 workers)&quot;);</span>
+<span id="L877" class="line"><a href="#L877">877</a>     runtime().block_on(async {</span>
+<span id="L878" class="line"><a href="#L878">878</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L879" class="line"><a href="#L879">879</a>         let cancel = CancellationToken::new();</span>
+<span id="L880" class="line"><a href="#L880">880</a>         spawn_driver(&amp;hub, &quot;sain&quot;.into(), Arc::new(Sain), cancel.clone());</span>
+<span id="L881" class="line"><a href="#L881">881</a>         until_running(&amp;hub, &quot;sain&quot;).await;</span>
+<span id="L882" class="line"><a href="#L882">882</a>         for (phase, bloquants) in [(&quot;référence&quot;, 0), (&quot;1 pilote bloquant&quot;, 1), (&quot;2 pilotes bloquants&quot;, 2)] {</span>
+<span id="L883" class="line"><a href="#L883">883</a>             for i in 0..bloquants {</span>
+<span id="L884" class="line"><a href="#L884">884</a>                 let name = format!(&quot;bloquant{i}&quot;);</span>
+<span id="L885" class="line"><a href="#L885">885</a>                 if status(&amp;hub, &amp;name).is_empty() {</span>
+<span id="L886" class="line"><a href="#L886">886</a>                     spawn_driver(&amp;hub, name.as_str().into(), Arc::new(Bloquant), cancel.clone());</span>
+<span id="L887" class="line"><a href="#L887">887</a>                 }</span>
+<span id="L888" class="line"><a href="#L888">888</a>             }</span>
+<span id="L889" class="line"><a href="#L889">889</a>             tokio::time::sleep(Duration::from_millis(300)).await;</span>
+<span id="L890" class="line"><a href="#L890">890</a>             let stop = CancellationToken::new();</span>
+<span id="L891" class="line"><a href="#L891">891</a>             let (pire, h) = sonde(stop.clone());</span>
+<span id="L892" class="line"><a href="#L892">892</a>             let (ok, ko, med, max) = ordres(&amp;hub, Duration::from_secs(2)).await;</span>
+<span id="L893" class="line"><a href="#L893">893</a>             stop.cancel();</span>
+<span id="L894" class="line"><a href="#L894">894</a>             let _ = h.await;</span>
+<span id="L895" class="line"><a href="#L895">895</a>             println!(</span>
+<span id="L896" class="line"><a href="#L896">896</a>                 &quot;- {phase:&lt;20} ordres : {ok:&gt;3} ok / {ko} ko, médiane {:&gt;10}, max {:&gt;10} ; retard max d&#x27;une minuterie 10 ms : {:&gt;10}&quot;,</span>
+<span id="L897" class="line"><a href="#L897">897</a>                 ms(med),</span>
+<span id="L898" class="line"><a href="#L898">898</a>                 ms(max),</span>
+<span id="L899" class="line"><a href="#L899">899</a>                 ms(Duration::from_micros(pire.load(Ordering::Relaxed)))</span>
+<span id="L900" class="line"><a href="#L900">900</a>             );</span>
+<span id="L901" class="line"><a href="#L901">901</a>         }</span>
+<span id="L902" class="line"><a href="#L902">902</a>         cancel.cancel();</span>
+<span id="L903" class="line"><a href="#L903">903</a>     });</span>
+<span id="L904" class="line"><a href="#L904">904</a> }</span>
+<span id="L905" class="line"><a href="#L905">905</a> </span>
+<span id="L906" class="line"><a href="#L906">906</a> fn experience_fige() {</span>
+<span id="L907" class="line"><a href="#L907">907</a>     println!(&quot;\n## E3 — un pilote figé dans une attente sans délai&quot;);</span>
+<span id="L908" class="line"><a href="#L908">908</a>     runtime().block_on(async {</span>
+<span id="L909" class="line"><a href="#L909">909</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L910" class="line"><a href="#L910">910</a>         let cancel = CancellationToken::new();</span>
+<span id="L911" class="line"><a href="#L911">911</a>         let debut = Instant::now();</span>
+<span id="L912" class="line"><a href="#L912">912</a>         spawn_driver(&amp;hub, &quot;fige&quot;.into(), Arc::new(Fige), cancel.clone());</span>
+<span id="L913" class="line"><a href="#L913">913</a>         until_running(&amp;hub, &quot;fige&quot;).await;</span>
+<span id="L914" class="line"><a href="#L914">914</a>         let p = point(&quot;fige&quot;);</span>
+<span id="L915" class="line"><a href="#L915">915</a>         let t = Instant::now();</span>
+<span id="L916" class="line"><a href="#L916">916</a>         let r = hub.command(&amp;p, Value::Bool(true), Origin::Ui, None).await;</span>
+<span id="L917" class="line"><a href="#L917">917</a>         println!(&quot;- ordre envoyé : {:?} après {}&quot;, r.err(), ms(t.elapsed()));</span>
+<span id="L918" class="line"><a href="#L918">918</a>         tokio::time::sleep(Duration::from_secs(5)).await;</span>
+<span id="L919" class="line"><a href="#L919">919</a>         println!(</span>
+<span id="L920" class="line"><a href="#L920">920</a>             &quot;- statut après {:.0} s : {} (aucun redémarrage : le superviseur ne voit ni panique ni retour)&quot;,</span>
+<span id="L921" class="line"><a href="#L921">921</a>             debut.elapsed().as_secs_f64(),</span>
+<span id="L922" class="line"><a href="#L922">922</a>             status(&amp;hub, &quot;fige&quot;)</span>
+<span id="L923" class="line"><a href="#L923">923</a>         );</span>
+<span id="L924" class="line"><a href="#L924">924</a>         cancel.cancel();</span>
+<span id="L925" class="line"><a href="#L925">925</a>     });</span>
+<span id="L926" class="line"><a href="#L926">926</a> }</span>
+<span id="L927" class="line"><a href="#L927">927</a> </span>
+<span id="L928" class="line"><a href="#L928">928</a> fn experience_brique() {</span>
+<span id="L929" class="line"><a href="#L929">929</a>     println!(&quot;\n## E4 — une « brique » lancée par tokio::spawn qui panique (moteur d&#x27;automatismes, historique…)&quot;);</span>
+<span id="L930" class="line"><a href="#L930">930</a>     runtime().block_on(async {</span>
+<span id="L931" class="line"><a href="#L931">931</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L932" class="line"><a href="#L932">932</a>         let cancel = CancellationToken::new();</span>
+<span id="L933" class="line"><a href="#L933">933</a>         spawn_driver(&amp;hub, &quot;sain&quot;.into(), Arc::new(Sain), cancel.clone());</span>
+<span id="L934" class="line"><a href="#L934">934</a>         until_running(&amp;hub, &quot;sain&quot;).await;</span>
+<span id="L935" class="line"><a href="#L935">935</a>         let vus = Arc::new(AtomicUsize::new(0));</span>
+<span id="L936" class="line"><a href="#L936">936</a>         let v = vus.clone();</span>
+<span id="L937" class="line"><a href="#L937">937</a>         let mut bus = hub.subscribe();</span>
+<span id="L938" class="line"><a href="#L938">938</a>         let brique = tokio::spawn(async move {</span>
+<span id="L939" class="line"><a href="#L939">939</a>             while let Ok(e) = bus.recv().await {</span>
+<span id="L940" class="line"><a href="#L940">940</a>                 if matches!(e, Event::State { .. }) {</span>
+<span id="L941" class="line"><a href="#L941">941</a>                     let n = v.fetch_add(1, Ordering::Relaxed) + 1;</span>
+<span id="L942" class="line"><a href="#L942">942</a>                     if n == 3 {</span>
+<span id="L943" class="line"><a href="#L943">943</a>                         let parts: Vec&lt;&amp;str&gt; = &quot;a&quot;.split(&#x27;:&#x27;).collect();</span>
+<span id="L944" class="line"><a href="#L944">944</a>                         let _ = parts[1]; // invariant cassé dans une brique</span>
+<span id="L945" class="line"><a href="#L945">945</a>                     }</span>
+<span id="L946" class="line"><a href="#L946">946</a>                 }</span>
+<span id="L947" class="line"><a href="#L947">947</a>             }</span>
+<span id="L948" class="line"><a href="#L948">948</a>         });</span>
+<span id="L949" class="line"><a href="#L949">949</a>         let (ok, _, _, _) = ordres(&amp;hub, Duration::from_millis(500)).await;</span>
+<span id="L950" class="line"><a href="#L950">950</a>         println!(&quot;- ordres traités par la maison : {ok} ; événements vus par la brique : {} (morte au 3e)&quot;, vus.load(Ordering::Relaxed));</span>
+<span id="L951" class="line"><a href="#L951">951</a>         println!(&quot;- tâche de la brique terminée : {} ; rien ne la relance, le hub reste « sain »&quot;, brique.is_finished());</span>
+<span id="L952" class="line"><a href="#L952">952</a>         cancel.cancel();</span>
+<span id="L953" class="line"><a href="#L953">953</a>     });</span>
+<span id="L954" class="line"><a href="#L954">954</a> }</span>
+<span id="L955" class="line"><a href="#L955">955</a> </span>
+<span id="L956" class="line"><a href="#L956">956</a> fn experience_abonne_lent() {</span>
+<span id="L957" class="line"><a href="#L957">957</a>     println!(&quot;\n## E5 — un abonné lent sur le bus ne freine ni les pilotes ni les autres abonnés&quot;);</span>
+<span id="L958" class="line"><a href="#L958">958</a>     runtime().block_on(async {</span>
+<span id="L959" class="line"><a href="#L959">959</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L960" class="line"><a href="#L960">960</a>         let cancel = CancellationToken::new();</span>
+<span id="L961" class="line"><a href="#L961">961</a>         spawn_driver(&amp;hub, &quot;sain&quot;.into(), Arc::new(Sain), cancel.clone());</span>
+<span id="L962" class="line"><a href="#L962">962</a>         until_running(&amp;hub, &quot;sain&quot;).await;</span>
+<span id="L963" class="line"><a href="#L963">963</a>         let (mut rapide, mut lent) = (hub.subscribe(), hub.subscribe());</span>
+<span id="L964" class="line"><a href="#L964">964</a>         let recus = Arc::new(AtomicUsize::new(0));</span>
+<span id="L965" class="line"><a href="#L965">965</a>         let r = recus.clone();</span>
+<span id="L966" class="line"><a href="#L966">966</a>         tokio::spawn(async move {</span>
+<span id="L967" class="line"><a href="#L967">967</a>             while rapide.recv().await.is_ok() {</span>
+<span id="L968" class="line"><a href="#L968">968</a>                 r.fetch_add(1, Ordering::Relaxed);</span>
+<span id="L969" class="line"><a href="#L969">969</a>             }</span>
+<span id="L970" class="line"><a href="#L970">970</a>         });</span>
+<span id="L971" class="line"><a href="#L971">971</a>         let perdus = Arc::new(AtomicU64::new(0));</span>
+<span id="L972" class="line"><a href="#L972">972</a>         let pl = perdus.clone();</span>
+<span id="L973" class="line"><a href="#L973">973</a>         tokio::spawn(async move {</span>
+<span id="L974" class="line"><a href="#L974">974</a>             loop {</span>
+<span id="L975" class="line"><a href="#L975">975</a>                 match lent.recv().await {</span>
+<span id="L976" class="line"><a href="#L976">976</a>                     Ok(_) =&gt; tokio::time::sleep(Duration::from_millis(50)).await,</span>
+<span id="L977" class="line"><a href="#L977">977</a>                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) =&gt; {</span>
+<span id="L978" class="line"><a href="#L978">978</a>                         pl.fetch_add(n, Ordering::Relaxed);</span>
+<span id="L979" class="line"><a href="#L979">979</a>                     }</span>
+<span id="L980" class="line"><a href="#L980">980</a>                     Err(_) =&gt; break,</span>
+<span id="L981" class="line"><a href="#L981">981</a>                 }</span>
+<span id="L982" class="line"><a href="#L982">982</a>             }</span>
+<span id="L983" class="line"><a href="#L983">983</a>         });</span>
+<span id="L984" class="line"><a href="#L984">984</a>         let p = point(&quot;sain&quot;);</span>
+<span id="L985" class="line"><a href="#L985">985</a>         let t = Instant::now();</span>
+<span id="L986" class="line"><a href="#L986">986</a>         let mut pire = Duration::ZERO;</span>
+<span id="L987" class="line"><a href="#L987">987</a>         for i in 0..3000 {</span>
+<span id="L988" class="line"><a href="#L988">988</a>             let u = Instant::now();</span>
+<span id="L989" class="line"><a href="#L989">989</a>             hub.command(&amp;p, Value::Bool(i % 2 == 0), Origin::Ui, None)</span>
+<span id="L990" class="line"><a href="#L990">990</a>                 .await</span>
+<span id="L991" class="line"><a href="#L991">991</a>                 .unwrap();</span>
+<span id="L992" class="line"><a href="#L992">992</a>             pire = pire.max(u.elapsed());</span>
+<span id="L993" class="line"><a href="#L993">993</a>         }</span>
+<span id="L994" class="line"><a href="#L994">994</a>         let total = t.elapsed();</span>
+<span id="L995" class="line"><a href="#L995">995</a>         tokio::time::sleep(Duration::from_millis(100)).await;</span>
+<span id="L996" class="line"><a href="#L996">996</a>         println!(</span>
+<span id="L997" class="line"><a href="#L997">997</a>             &quot;- 3000 ordres en {} ({:.0} ordres/s, pire {}), événements reçus par l&#x27;abonné rapide : {}, perdus par l&#x27;abonné lent (Lagged) : {}&quot;,</span>
+<span id="L998" class="line"><a href="#L998">998</a>             ms(total),</span>
+<span id="L999" class="line"><a href="#L999">999</a>             3000.0 / total.as_secs_f64(),</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>             ms(pire),</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>             recus.load(Ordering::Relaxed),</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a>             perdus.load(Ordering::Relaxed)</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>         );</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>         cancel.cancel();</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>     });</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> }</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> </span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> /// 120 appareils × 6 points publiés par un pilote « maison ».</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> struct Maison;</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> impl Driver for Maison {</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a>         &quot;maison&quot;</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>     }</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>         Box::pin(async move {</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>             let instance = ctx.instance().clone();</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>             for d in 0..120 {</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>                 let id = ctx.device_id(&amp;format!(&quot;d{d}&quot;));</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>                 let mut dev = lampe(&amp;id, &amp;instance);</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>                 dev.points = (0..6)</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a>                     .map(|k| PointSpec {</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>                         key: format!(&quot;p{k}&quot;).into(),</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>                         label: &quot;p&quot;.into(),</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>                         kind: Kind::Numeric {</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>                             min: None,</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>                             max: None,</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>                             step: None,</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>                         },</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>                         access: Access {</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>                             read: true,</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>                             write: false,</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>                         },</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>                         unit: None,</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>                         semantic: Semantic::Other,</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>                     })</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>                     .collect();</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>                 ctx.upsert_device(dev);</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>                 for k in 0..6 {</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>                     ctx.set_state(&amp;id, &amp;format!(&quot;p{k}&quot;), Value::Float(f64::from(d * k)));</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>                 }</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>             }</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>             ctx.ready();</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>             std::future::pending::&lt;()&gt;().await;</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>             Ok(())</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>         })</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>     }</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a> }</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a> </span>
+<span id="L1049" class="line"><a href="#L1049">1049</a> fn experience_verrou() {</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>     println!(&quot;\n## E6 — verrou global du modèle : 720 valeurs, lecteurs qui copient tout en continu&quot;);</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>     runtime().block_on(async {</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         let cancel = CancellationToken::new();</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>         spawn_driver(&amp;hub, &quot;sain&quot;.into(), Arc::new(Sain), cancel.clone());</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>         spawn_driver(&amp;hub, &quot;maison&quot;.into(), Arc::new(Maison), cancel.clone());</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>         until_running(&amp;hub, &quot;sain&quot;).await;</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a>         until_running(&amp;hub, &quot;maison&quot;).await;</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a>         let t = Instant::now();</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a>         for _ in 0..200 {</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a>             std::hint::black_box(hub.snapshot());</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>         }</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>         println!(&quot;- hub.snapshot() (copie complète, ce que font /api/health, /api/devices, chaque SSE) : {} en moyenne&quot;, ms(t.elapsed() / 200));</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a>         for lecteurs in [0usize, 4, 16] {</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>             let stop = CancellationToken::new();</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a>             for _ in 0..lecteurs {</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>                 let (h, s) = (hub.clone(), stop.clone());</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>                 tokio::spawn(async move {</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>                     while !s.is_cancelled() {</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>                         std::hint::black_box(h.snapshot());</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>                         tokio::task::yield_now().await;</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>                     }</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>                 });</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>             }</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a>             let (ok, ko, med, max) = ordres(&amp;hub, Duration::from_secs(1)).await;</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>             stop.cancel();</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>             println!(&quot;- {lecteurs:&gt;2} lecteurs en boucle : ordres {ok} ok / {ko} ko, médiane {}, max {}&quot;, ms(med), ms(max));</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>         }</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>         cancel.cancel();</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a>     });</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a> }</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a> </span>
+<span id="L1082" class="line"><a href="#L1082">1082</a> /// Un parseur récursif naïf, comme on en écrit pour du XML ou du JSON maison :</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a> /// il construit l&#x27;arbre des éléments imbriqués.</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a> #[derive(Debug)]</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> enum Noeud {</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a>     Liste(Vec&lt;Noeud&gt;),</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a> }</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a> </span>
+<span id="L1089" class="line"><a href="#L1089">1089</a> #[inline(never)]</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a> fn analyser(octets: &amp;[u8], i: &amp;mut usize) -&gt; Noeud {</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>     let mut enfants = Vec::new();</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>     while *i &lt; octets.len() &amp;&amp; octets[*i] == b&#x27;[&#x27; {</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a>         *i += 1;</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a>         enfants.push(analyser(std::hint::black_box(octets), i));</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a>     }</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a>     Noeud::Liste(enfants)</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a> }</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a> </span>
+<span id="L1099" class="line"><a href="#L1099">1099</a> fn profondeur(octets: &amp;[u8]) -&gt; usize {</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a>     let mut i = 0;</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a>     let arbre = analyser(octets, &amp;mut i);</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a>     let Noeud::Liste(enfants) = std::hint::black_box(&amp;arbre);</span>
+<span id="L1103" class="line"><a href="#L1103">1103</a>     let n = enfants.len() + i;</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a>     std::mem::forget(arbre);</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a>     n</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a> }</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a> </span>
+<span id="L1108" class="line"><a href="#L1108">1108</a> struct Recursif;</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a> impl Driver for Recursif {</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a>         &quot;recursif&quot;</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a>     }</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a>         Box::pin(async move {</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a>             ctx.ready();</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a>             // Réponse hostile ou corrompue : 4 Mio de crochets ouvrants.</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a>             let hostile = vec![b&#x27;[&#x27;; 4 * 1024 * 1024];</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a>             let n = profondeur(std::hint::black_box(&amp;hostile));</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a>             anyhow::bail!(&quot;profondeur {n}&quot;)</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a>         })</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a>     }</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a> }</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a> </span>
+<span id="L1124" class="line"><a href="#L1124">1124</a> fn experience_pile() {</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a>     runtime().block_on(async {</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a>         let hub = Hub::new(HubOptions::default()).unwrap();</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a>         let cancel = CancellationToken::new();</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>         spawn_driver(&amp;hub, &quot;recursif&quot;.into(), Arc::new(Recursif), cancel.clone());</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a>         tokio::time::sleep(Duration::from_secs(2)).await;</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a>         println!(&quot;non atteint si la pile déborde : {}&quot;, status(&amp;hub, &quot;recursif&quot;));</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a>     });</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a> }</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a> </span>
+<span id="L1134" class="line"><a href="#L1134">1134</a> fn main() {</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>     if std::env::args().nth(1).as_deref() == Some(&quot;pile&quot;) {</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a>         experience_pile();</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>         return;</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>     }</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a>     // Les paniques provoquées exprès ne polluent pas la sortie.</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a>     std::panic::set_hook(Box::new(|_| {}));</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a>     println!(&quot;# Preuves exécutables contre moli-runtime (2 workers tokio)&quot;);</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>     experience_panique();</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a>     experience_blocage();</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a>     experience_fige();</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a>     experience_brique();</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a>     experience_abonne_lent();</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>     experience_verrou();</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a>     println!(&quot;\n## E7 — débordement de pile dans un pilote (processus séparé)&quot;);</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>     let out = std::process::Command::new(std::env::current_exe().unwrap())</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a>         .arg(&quot;pile&quot;)</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a>         .output()</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a>         .unwrap();</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a>     println!(</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a>         &quot;- code de sortie du processus : {:?} ; stdout : {:?} ; stderr : {:?}&quot;,</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a>         out.status,</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a>         String::from_utf8_lossy(&amp;out.stdout).trim(),</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a>         String::from_utf8_lossy(&amp;out.stderr).lines().next().unwrap_or(&quot;&quot;)</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>     );</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a> }</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a> ```</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a> </span>
+<span id="L1162" class="line"><a href="#L1162">1162</a> Code complet du chronométrage XML (`xmlbench/src/main.rs`, dépendance</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a> `roxmltree = &quot;=0.21.1&quot;`) :</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a> </span>
+<span id="L1165" class="line"><a href="#L1165">1165</a> ```rust</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a> use std::time::Instant;</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a> fn main() {</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>     for budget in [64 * 1024, 256 * 1024, 1024 * 1024] {</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a>         // Un seul élément, autant d&#x27;attributs distincts que le plafond le permet.</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a>         let mut xml = String::from(&quot;&lt;a&quot;);</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a>         let mut i = 0u32;</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>         while xml.len() + 16 &lt; budget {</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a>             xml.push_str(&amp;format!(&quot; b{i}=\&quot;\&quot;&quot;));</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a>             i += 1;</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a>         }</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a>         xml.push_str(&quot;/&gt;&quot;);</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a>         let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 30_001, ..Default::default() };</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a>         let t = Instant::now();</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a>         let ok = roxmltree::Document::parse_with_options(&amp;xml, opts).is_ok();</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a>         println!(&quot;{:&gt;5} Kio, {:&gt;6} attributs : {:&gt;8.2} s (parse ok = {ok})&quot;, xml.len() / 1024, i, t.elapsed().as_secs_f64());</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a>     }</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a> }</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a> ```</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a> </span>
+<span id="L1185" class="line"><a href="#L1185">1185</a> ## Annexe B — Grille par pilote</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a> </span>
+<span id="L1187" class="line"><a href="#L1187">1187</a> Légende : « en ligne » = entrées-sorties faites dans la boucle qui lit les commandes ;</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a> « détachée » = sous-tâche dont personne n&#x27;attend la fin.</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a> </span>
+<span id="L1190" class="line"><a href="#L1190">1190</a> | Crate | Modèle d&#x27;E/S | Sous-tâches | Attente sans délai | Bloquant ou calcul long | Non borné | Gravité max |</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a> |---|---|---|---|---|---|---|</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a> | z2m | MQTT (rumqttc), une boucle | aucune | non | gros JSON des capacités (≤ 4 Mio) en ligne | non | Faible |</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a> | hue | HTTPS épinglé + SSE | PUT détaché ≤ 4,5 s | non (inactivité 10 min + keepalive) | non | non | Moyen |</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a> | esphome | TCP chiffré (Noise) | lecteur et `JoinSet` bornés ; tâche vocale non annulée | une recherche LAN sans délai global | non | non | Moyen |</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a> | tuya | TCP par appareil, UDP, WebSocket et HTTPS cloud | `JoinSet` jamais joint, 3 réceptions UDP hors `JoinSet` | WebSocket cloud (pong ignoré) | non | non | Moyen |</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a> | sonos | SOAP toutes les 2 s + annonces | annonce détachée ≤ ~90 s | non | non | non | Moyen |</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a> | androidtv | TLS 6466/8009 | lecteur `abort-on-drop` | non | non | non | Faible |</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a> | androidtv-driver | TLS, deux boucles | `JoinSet` surveillé | une attente d&#x27;écriture sans délai | génération RSA en `spawn_blocking` | non | Faible |</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a> | cast | mDNS + TLS 8009 | `abort-on-drop` | non | non | non | Faible |</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a> | philips | HTTPS digest + télécommande Android | 4 tâches détachées (≤ 60 s) | non | non | non | Moyen |</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a> | samsung | HTTPS + WebSocket par ordre | `JoinSet`, un ordre en vol | non | non | non | aucune |</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a> | wyoming | TCP, sonde 60 s | aucune | non | non | non | aucune |</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a> | alexa | HTTPS cloud | aucune | non (20 s par appel) | non | non | Moyen |</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a> | twinkly | HTTP | `JoinSet`, paniques propagées | non | non | non | Faible |</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a> | nuki | HTTP (pont mono-requête) | aucune | non | non | non | Moyen |</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a> | lights | bus du hub + ordres aux membres | relance après mise sous tension, détachée ≤ 15 s | non (5 s par le hub) | non | non | **Élevé** |</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a> | ariston | HTTPS cloud, acteur + `JoinSet` | jointes | non (10 s) | non | non | Faible |</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a> | voltalis | idem | jointes | non | non | non | Faible |</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a> | netatmo | HTTPS, une tâche dans le `select!` | aucune | non | non | non | Faible |</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a> | overkiz | HTTPS local ou cloud, `JoinSet` | jointes | non | gros JSON en ligne | non | Moyen |</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a> | landroid | HTTPS + MQTT sur WebSocket | aucune | réception bornée par ping/pong 25 s | non | non | Moyen |</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a> | roborock | UDP miIO | aucune | non | non | non | Faible |</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a> | bambu | MQTT TLS épinglé | aucune | non (keepalive 30 s) | non | état AMS non plafonné (imprimante de confiance) | Faible |</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a> | moonraker | HTTP, sondage en ligne | aucune | non (4 s) | non | non | Moyen |</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a> | frigate | MQTT clair + HTTP (images) | aucune | non | non | caméras créées par sujet MQTT | Moyen |</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a> | reolink | HTTPS épinglé 1 Hz + RTSP | 2 familles de tâches détachées | non | rééchantillonnage audio en ligne | une tâche par appui | Moyen |</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a> | tapo | HTTP (KLAP), en ligne | aucune | non (4 s) | non | non | Moyen |</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a> | telegram | HTTPS par commande, en série | aucune | non (15 s × 10) | non | non | Moyen |</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a> | weather | service paresseux (hors `Driver`) | aucune | non (15 s) | non | requêtes en file sur panne | Moyen |</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a> | ipp | HTTP + travailleur d&#x27;impression | **détaché** | envoi jusqu&#x27;à 15 min (voulu) | non | non (64 documents, 32 Mio) | Moyen |</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a> | igd | SOAP + SSDP | aucune | non par appel ; découverte sans plafond | non | candidats SSDP | Moyen |</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a> | asuswrt | HTTP(S), cycle de 60 s | aucune | non (5 s par échange, 30 s par cycle) | non | non | Moyen |</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a> | netgear | SOAP/XML, cycle de 60 s | aucune | non | **XML quadratique en ligne (E8)** | non | **Élevé** |</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a> | huawei-lte | XML, cycle de 60 s | aucune | non | **XML quadratique en ligne (E8)** | non | **Élevé** |</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a> | host | `select!` + sondes, tout en ligne | aucune | non (1,5 s par sonde) | `std::fs` sur `/proc` et `/sys` | non | Moyen |</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a> | presence | UDP + `tokio::fs` | aucune | non | balayage de 3 s en ligne | non | Faible |</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a> | phones | `select!`, notifications Expo en ligne | aucune | non (15 s) | `std::fs` sous `Mutex` std | non | Moyen |</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a> | profile | requêtes séquentielles, sockets propres | 2 tâches hyper sans handle | non (5 s) | non | non | Moyen |</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a> | reservations | relève ICS + tic de 1 s | aucune | non (10 s) | analyse iCal ≤ 1 Mio en ligne | non (budget 3 660) | Faible |</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a> | helpers | boucle de commandes, délègue au hub | aucune | non | non | non (128 par type) | Faible |</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a> | energy | enregistreur + pilote `Points` | enregistreur **non supervisé** | non | agrégation de rapport en ligne | non | Moyen |</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a> | audio | bibliothèque synchrone | sans objet | sans objet | CPU chez l&#x27;appelant | taille de sortie de `resample` | Faible |</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a> | ambiance | fonction async, 3 lampes en parallèle | aucune | bornée par le hub | non | non | Faible |</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a> | alarm, rollup, media-catalog, media-target | bibliothèques pures | sans objet | sans objet | non | `rollup` : une statistique par heure, à borner chez l&#x27;appelant | aucune à Faible |</span></pre></body></html>

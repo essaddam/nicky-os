@@ -1,0 +1,1719 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Monitoring — Sarah Home : ce que consomme chaque équipement, chaque processus, chaque module ; et des modules dans le cœur ou isolés · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="monitoring.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#1-le-verdict-en-bref">1. Le verdict en bref</a><a class="h2" href="#2-ce-qui-existe-aujourdhui">2. Ce qui existe aujourd&#x27;hui</a><a class="h2" href="#3-remue-méninges-inversé--comment-rendre-le-monitoring-nuisible-">3. Remue-méninges inversé : comment rendre le monitoring nuisible ?</a><a class="h2" href="#4-trois-étages-et-ce-quon-mesure-à-chacun">4. Trois étages, et ce qu&#x27;on mesure à chacun</a><a class="h3" href="#41-léquipement">4.1 L&#x27;équipement</a><a class="h3" href="#42-le-processus">4.2 Le processus</a><a class="h3" href="#43-le-module">4.3 Le module</a><a class="h3" href="#44-ce-que-chaque-module-montre-en-plus">4.4 Ce que chaque module montre en plus</a><a class="h2" href="#5-le-cpu-dun-module-dans-le-cœur">5. Le CPU d&#x27;un module dans le cœur</a><a class="h2" href="#6-la-mémoire-dun-module-dans-le-cœur--la-seule-mesure-difficile">6. La mémoire d&#x27;un module dans le cœur : la seule mesure difficile</a><a class="h2" href="#7-les-messages-mqtt-module-par-module">7. Les messages MQTT, module par module</a><a class="h2" href="#8-ce-que-la-mesure-coûte">8. Ce que la mesure coûte</a><a class="h2" href="#9-ce-quon-voit-et-qui-le-voit">9. Ce qu&#x27;on voit, et qui le voit</a><a class="h2" href="#10-les-alertes">10. Les alertes</a><a class="h2" href="#11-dans-le-cœur-ou-isolé--où-tourne-un-module">11. Dans le cœur ou isolé : où tourne un module</a><a class="h3" href="#111-ce-que-chaque-place-arrête-et-ce-quelle-coûte">11.1 Ce que chaque place arrête, et ce qu&#x27;elle coûte</a><a class="h3" href="#112-la-règle--dans-le-cœur-quand-il-est-validé">11.2 La règle : dans le cœur quand il est validé</a><a class="h3" href="#113-ce-que--validé--veut-dire">11.3 Ce que « validé » veut dire</a><a class="h3" href="#114-passer-de-lun-à-lautre-à-chaud">11.4 Passer de l&#x27;un à l&#x27;autre, à chaud</a><a class="h3" href="#115-qui-lance-un-module-isolé">11.5 Qui lance un module isolé</a><a class="h3" href="#116-la-bascule-vue-par-le-rêveur-le-réaliste-et-le-critique">11.6 La bascule, vue par le rêveur, le réaliste et le critique</a><a class="h2" href="#12-les-choix-à-critères-visibles">12. Les choix, à critères visibles</a><a class="h2" href="#13-le-plan">13. Le plan</a><a class="h2" href="#14-les-expériences">14. Les expériences</a><a class="h2" href="#15-décidé-ici-et-à-trancher">15. Décidé ici, et à trancher</a><a class="h2" href="#annexe-a--sources">Annexe A — Sources</a><a class="h2" href="#annexe-b--preuves-dans-le-code">Annexe B — Preuves dans le code</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="monitoring--sarah-home--ce-que-consomme-chaque-équipement-chaque-processus-chaque-module--et-des-modules-dans-le-cœur-ou-isolés">Monitoring — Sarah Home : ce que consomme chaque équipement, chaque processus, chaque module ; et des modules dans le cœur ou isolés</h1>
+<blockquote>
+<p>Spécification de cible ; l’existence de ce contrat ne prouve pas son intégration.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Date : 23 octobre 2026. Statut : <strong>proposition, aucune modification du code</strong>. Base analysée : <code>main</code> au
+commit <code>a835893</code>, et les sources de <code>rumqttd</code> 0.20.0, <code>tokio</code> 1.54.1 et <code>rustix</code> 1.1.5, lues là où la
+proposition s'appuie sur elles.</p>
+<p>Proposition à part. Elle complète l'<a href="mqtt-modules.html">analyse V7</a> (le courtier, § 6 ;
+l'isolation des modules, § 9.4 ; un fil par pilote, § 20.1), l'<a href="replication.html">étude de haute disponibilité
+v2</a> (le pont maison) et la <a href="demarches.html">critique des workflows</a> (la
+zone de travail). Ta seconde idée, redémarrer le moteur sans rien perdre, a son propre document :
+<a href="reprise.html">Redémarrage à chaud</a>.</p>
+<p>Ta demande :</p>
+<ol>
+<li><strong>Connaître la mémoire utilisée par les équipements, le CPU de l'ensemble, le CPU par module.</strong></li>
+<li><strong>La mémoire de chaque module</strong> : celui qui gère le pont, les modules API, et les autres.</li>
+<li><strong>Le nombre de messages MQTT par module</strong>, et le reste : mémoire, CPU…</li>
+<li>Hors monitoring : <strong>qu'un module tourne dans le cœur quand il a été validé, ou à part</strong> ; et qu'on
+puisse <strong>le relancer isolé, ou dans le cœur</strong>, comme on le souhaite.</li>
+</ol>
+<p>Les questions, reformulées pour être tranchables (« comment pourrait-on… ») :</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Comment pourrait-on…</th>
+<th>§</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>savoir ce que consomme chaque équipement, chaque processus et chaque module, <strong>sans que la mesure coûte plus que ce qu'elle mesure</strong> ?</td>
+<td>4, 5, 8</td>
+</tr>
+<tr>
+<td>2</td>
+<td>attribuer à un module <strong>la mémoire et le CPU qu'il prend quand il partage le processus du cœur</strong> ?</td>
+<td>5, 6</td>
+</tr>
+<tr>
+<td>3</td>
+<td>compter les messages MQTT <strong>de chaque module</strong>, alors que les modules du cœur partagent un seul lien avec le courtier ?</td>
+<td>7</td>
+</tr>
+<tr>
+<td>4</td>
+<td>voir venir une dérive (une fuite, une boucle, une rafale) <strong>avant qu'elle ne touche la maison</strong>, sans réveiller personne pour rien ?</td>
+<td>3, 10</td>
+</tr>
+<tr>
+<td>5</td>
+<td>décider <strong>où tourne un module</strong>, et le faire passer du cœur à l'isolé, ou l'inverse, <strong>sans redémarrer le cœur ni perdre un ordre</strong> ?</td>
+<td>11</td>
+</tr>
+</tbody>
+</table>
+<p>Méthode, et techniques employées, nommées au fil du texte :</p>
+<ul>
+<li><strong>lecture du code</strong> : ce que Sarah Home mesure déjà, preuves <code>fichier:ligne</code> (§ 2, annexe B) ;</li>
+<li><strong>premiers principes</strong> : quelles mesures brutes donnent toutes les autres (§ 4) ;</li>
+<li><strong>remue-méninges inversé</strong> : « comment rendre le monitoring nuisible ? » ; chaque réponse, retournée,
+devient une règle (§ 3) ;</li>
+<li><strong>questions en étoile</strong> : qui mesure, quoi, où, quand, comment, pour qui (§ 4) ;</li>
+<li><strong>analyse morphologique</strong> : les façons de mesurer la mémoire d'un module qui partage le tas du cœur,
+côte à côte (§ 6) ;</li>
+<li><strong>analogies</strong> : Erlang, dont chaque processus a son tas et se mesure exactement ; Vector, qui
+étiquette chaque allocation de son composant ; Zigbee2MQTT, qui publie sa propre santé ; Home Assistant,
+qui n'attribue rien par intégration (§ 6, § 7, annexe A) ;</li>
+<li><strong>méthode Disney</strong> (rêveur, réaliste, critique) sur le passage d'un module du cœur à l'isolé (§ 11.6) ;</li>
+<li><strong>convergence à critères visibles</strong> : exactitude, coût au repos, mémoire, <code>unsafe</code>, effort (§ 12) ;</li>
+<li><strong>une vérification dans un conteneur</strong> : les fichiers <code>/proc</code> et le montage des cgroups, dans un
+conteneur Docker ordinaire (alpine, noyau 6.8), pour savoir ce qu'on peut lire sans privilège.</li>
+</ul>
+<p>Vocabulaire :</p>
+<ul>
+<li>un <strong>équipement</strong> est une machine (celle de Sarah Home, la secours, un ordinateur de la maison, le
+routeur) ou un appareil qui sait dire sa propre charge (Frigate, Zigbee2MQTT) ;</li>
+<li>un <strong>processus</strong> est un programme qui tourne avec sa propre mémoire : le cœur (<code>moli-os serve</code>), un
+module isolé (<code>moli-os module run &lt;id&gt;</code>, V7 § 9.4.2), un voisin (Zigbee2MQTT, <code>moli-archive</code>, Wyoming) ;</li>
+<li>un <strong>module</strong> est une brique de Sarah Home qui a son code et sa place dans le contrat MQTT (V7 § 3) :
+un module api-to-mqtt (une intégration, ce que tu appelles les modules API), le hub, le courtier, le
+moteur des workflows, le pont maison, le module WebSocket, la base, Sarah ;</li>
+<li><strong>dans le cœur</strong> : le module tourne dans le processus du cœur, sur son fil et son runtime (V7 § 20.1) ;
+aujourd'hui, sur le runtime partagé ;</li>
+<li><strong>isolé</strong> : le module tourne dans son propre processus et parle au courtier par l'écouteur local (V7
+§ 9.4.2). À ne pas confondre avec le mode « isolé » d'une machine dans l'étude de haute disponibilité
+v2 (§ 4), qui désigne une machine coupée de ses pairs ;</li>
+<li><strong>le pont</strong> a deux sens dans les études : le <strong>pont maison</strong>, qui copie la mémoire vers les secours
+(HA v2 § 6.4), et les <strong>ponts radio</strong> (Zigbee2MQTT, demain Matter). Les deux sont mesurés ici ;</li>
+<li>l'<strong>observatoire</strong> est le module qui relève les mesures, les range et les sert. Il porte un nom à part
+pour ne pas le confondre avec le <strong>superviseur</strong>, qui relance les pilotes (<code>supervisor.rs</code>) ;</li>
+<li>l'<strong>astreinte</strong> est la personne qui reçoit les alertes techniques, le propriétaire, et pas la famille
+(ARCHITECTURE, « l'astreinte lira ce journal ») ;</li>
+<li>le <strong>gardien</strong> est le petit processus qui reste quand le cœur redémarre : il lance les modules isolés
+et garde ce qui doit survivre. Il est décrit dans le document <a href="reprise.html">Redémarrage à chaud</a>.</li>
+</ul>
+<h2 id="1-le-verdict-en-bref">1. Le verdict en bref</h2>
+<ul>
+<li><strong>Trois étages, une source de vérité chacun.</strong> L'<strong>équipement</strong> se lit dans <code>/proc</code> et <code>/sys</code>, ce que
+fait déjà <code>moli-host</code> toutes les 15 s. Le <strong>processus</strong> se lit dans <code>/proc/&lt;pid&gt;</code>, exactement, sans une
+ligne de code dans le programme mesuré. Le <strong>module</strong> se lit selon sa place : isolé, c'est son
+processus ; dans le cœur, c'est son fil, ses compteurs et, pour la mémoire seulement, une estimation ou
+une étiquette.</li>
+<li><strong>Le CPU par module est exact dès qu'un module a son fil.</strong> C'est la couche 1 de la V7 (un fil et un
+runtime par pilote, § 20.1). Le noyau compte alors le temps de chaque fil, en nanosecondes
+(<code>/proc/self/task/&lt;tid&gt;/schedstat</code>), et <code>tokio</code> 1.54 donne, sans option instable sur une machine
+64 bits, le temps occupé et le nombre de réveils de chaque runtime. Tant que tous les pilotes partagent
+le runtime, comme aujourd'hui, <code>TaskMonitor</code> (décision D8, jamais faite) donne une approximation.</li>
+<li><strong>La mémoire par module est la seule mesure difficile.</strong> Un tas partagé ne sait pas à qui appartient
+un octet, et un octet alloué par un module est souvent libéré par un autre fil : le courtier garde les
+messages dans ses segments. Je propose quatre niveaux :
+<ul>
+<li><strong>toujours</strong>, la mémoire de ce que le kit tient pour le module : files, voies, caches ;</li>
+<li><strong>toujours</strong>, la part que ces comptes n'expliquent pas, entre ce total et la mémoire anonyme du
+cœur ;</li>
+<li><strong>en option de construction</strong>, une étiquette d'un octet par allocation, comme Vector, à mesurer sur
+le Pi ;</li>
+<li><strong>la vérité de terrain, à la demande</strong> : relancer le module isolé et lire sa mémoire exacte.</li>
+</ul>
+</li>
+<li><strong>Les messages MQTT par module, sans rien ajouter au chemin des messages.</strong>
+<ul>
+<li>Isolé : le courtier compte sur sa connexion. <code>rumqttd</code> 0.20 tient déjà un compteur d'entrée par
+connexion, mais ne l'expose pas, et sa table par sujet fuit. Notre version le corrige.</li>
+<li>Dans le cœur : le kit compte, par une addition atomique par message.</li>
+<li>Zigbee2MQTT publie déjà ses propres comptes sur <code>bridge/health</code>, que <code>moli-z2m</code> reçoit sans le lire.</li>
+<li>Montrer <strong>la pire rafale</strong>, pas seulement le débit : la V7 a montré que c'est elle qui fait décrocher
+(§ 17.1.2).</li>
+</ul>
+</li>
+<li><strong>La mesure ne réveille rien et n'écrit presque rien.</strong>
+<ul>
+<li>Un relevé par minute ; toutes les 10 s seulement quand quelqu'un regarde la page Système.</li>
+<li>Les modules ne sont jamais réveillés : on les lit de l'extérieur.</li>
+<li>En mémoire, ≈ 342 Kio de courbes pour 40 modules, 24 h au pas de 5 min.</li>
+<li>Sur la carte : des agrégats de 15 min dans la famille <code>diagnostic</code> de l'historique, 7 jours, jamais
+archivés.</li>
+</ul>
+</li>
+<li><strong>Où tourne un module : dans le cœur une fois validé, isolé sinon.</strong> C'est ta règle. Elle tient sur les
+critères de la V7 (§ 9.4.2), avec des preuves pour « validé » : relu, vérifié par le catalogue, 7 jours
+isolé sans incident et dans son budget.
+<ul>
+<li><strong>Isolé</strong> : un module nouveau, écrit par un agent, en code tiers ou en FFI, déjà planté, ou au-dessus
+de son budget.</li>
+<li><strong>Dans le cœur, toujours</strong> : le hub, le courtier, le moteur, l'API, et les modules qui partagent la
+passerelle HTTP de l'API.</li>
+<li><strong>Rentrer dans le cœur</strong> demande un humain. <strong>Retourner à l'isolé</strong> peut être automatique : c'est le
+sens sûr.</li>
+</ul>
+</li>
+<li><strong>Passer d'une place à l'autre se fait à chaud, sans redémarrer le cœur</strong>, parce que le même code est
+dans le binaire (V7 § 9.4.2).
+<ul>
+<li>Le hub retient les ordres dans leurs voies.</li>
+<li>L'ancienne instance finit et rend un petit état (≤ 4 Kio), puis la nouvelle démarre dans l'autre
+mode.</li>
+<li>Les appareils restent « en bascule », jamais « hors ligne », et aucun ordre n'est rejoué après son
+échéance.</li>
+</ul>
+</li>
+<li><strong>Un module isolé est lancé par le gardien, pas par le cœur</strong> : il survit ainsi au redémarrage du
+cœur. C'est le lien avec ta seconde idée, et le sujet du document
+<a href="reprise.html">Redémarrage à chaud</a>.</li>
+</ul>
+<h2 id="2-ce-qui-existe-aujourdhui">2. Ce qui existe aujourd'hui</h2>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th>Où</th>
+<th>Rythme</th>
+<th>Limite</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU de la machine, charge, mémoire, échange, températures, réseau, durée de marche, cœurs</td>
+<td><code>moli-host</code> (<code>plugins/host/src/lib.rs</code>) : points <code>cpu</code>, <code>load</code>, <code>ram</code>, <code>ram_used</code>, <code>ram_total</code>, <code>swap</code>, <code>cpu_temperature</code>, <code>disk_temperature</code>, <code>net_down</code>, <code>net_up</code>, <code>uptime</code>, <code>cores</code></td>
+<td>15 s (<code>POLL</code>, <code>lib.rs:21</code>)</td>
+<td>la machine de Moli seulement ; « disques et conteneurs » sont laissés à un script de l'hôte (<code>data/infra.json</code>)</td>
+</tr>
+<tr>
+<td>Les ordinateurs de la maison</td>
+<td>l'agent Moli (<code>moli-host/src/agents.rs</code>) : CPU, mémoire, GPU, disque, réseau</td>
+<td>au rapport de l'agent</td>
+<td>seulement les machines qui ont l'agent</td>
+</tr>
+<tr>
+<td>Routeurs</td>
+<td>ASUSWRT (<code>cpu</code>, <code>memory</code>, <code>memory_total</code>, <code>memory_used</code>, <code>memory_free</code>), Netgear (<code>cpu</code>, <code>memory</code>)</td>
+<td>au sondage du pilote</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Frigate</td>
+<td><code>cpu_load</code> (<code>moli-frigate/src/lib.rs:246</code>, <code>:287</code>)</td>
+<td>—</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Le processus de Moli</td>
+<td><code>Stats</code> : <code>uptime_ms</code>, <code>devices</code>, <code>points</code>, <code>drivers</code>, <code>drivers_running</code>, <code>rss_bytes</code> ; ce dernier vient de <code>VmRSS</code> dans <code>/proc/self/status</code> (<code>moli-runtime/src/stats.rs:14-20</code>)</td>
+<td>à la demande (<code>/api/health</code>, <code>/api/system</code>)</td>
+<td><code>VmRSS</code> compte aussi les pages du binaire ; aucune ventilation</td>
+</tr>
+<tr>
+<td>Les pilotes</td>
+<td>statut (<code>starting</code>, <code>running</code>, <code>waiting</code>, <code>backoff</code>, <code>stopped</code>), appareils, points, hors ligne, caméras (<code>moli-api/src/system.rs:95</code>, <code>:135-163</code>)</td>
+<td>à la demande</td>
+<td>ni CPU, ni mémoire, ni messages</td>
+</tr>
+<tr>
+<td>Face à Home Assistant</td>
+<td><code>data/perf.jsonl</code>, écrit par un script de l'hôte (mémoire anonyme du cgroup, CPU sur 30 s) ; les 20 dernières lignes servies par <code>/api/system</code> (<code>system.rs:103</code>, <code>:166-176</code>)</td>
+<td>à chaque déploiement</td>
+<td>hors du dépôt ; pas une mesure continue</td>
+</tr>
+<tr>
+<td>Décidé, pas fait</td>
+<td>D8 : « <code>tokio-metrics</code> <code>TaskMonitor</code> par tâche supervisée, part de CPU et <code>0 poll</code> affichés sur la page Système » (ARCHITECTURE)</td>
+<td>—</td>
+<td><code>tokio-metrics</code> n'est pas dans les dépendances du dépôt</td>
+</tr>
+<tr>
+<td>Le superviseur</td>
+<td><code>spawn_driver</code> (<code>supervisor.rs:22-68</code>) : <code>tokio::spawn</code> sur le runtime partagé (<code>:31</code>), relance de 1 s à 60 s (<code>:16-19</code>, <code>:64</code>)</td>
+<td>—</td>
+<td>tous les pilotes partagent le runtime : un temps CPU par pilote n'existe pas encore</td>
+</tr>
+</tbody>
+</table>
+<p>Trois conclusions :</p>
+<ul>
+<li><strong>L'étage de l'équipement est déjà là</strong>, pour la machine de Moli, les PC équipés de l'agent, deux
+routeurs et Frigate. Il manque la pression (le temps où l'on attend), les écritures sur la carte, le
+bridage du Pi et la santé de Zigbee2MQTT.</li>
+<li><strong>L'étage du processus se réduit à <code>VmRSS</code></strong>, une mesure qui ne correspond pas au budget : celui-ci
+compte la mémoire anonyme (PERFORMANCE.md).</li>
+<li><strong>L'étage du module n'existe pas.</strong> Rien ne dit aujourd'hui ce que coûte Tuya plutôt que Hue.</li>
+</ul>
+<h2 id="3-remue-méninges-inversé--comment-rendre-le-monitoring-nuisible-">3. Remue-méninges inversé : comment rendre le monitoring nuisible ?</h2>
+<p>La question à l'envers fait sortir les règles plus vite que la question à l'endroit. Chaque idée pour
+<strong>nuire</strong> devient une règle, en la retournant :</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Pour nuire, on pourrait…</th>
+<th>La règle qui en sort</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N1</td>
+<td>relever tout chaque seconde, et réveiller chaque module pour qu'il se mesure</td>
+<td>un relevé par minute ; 10 s seulement quand la page Système est ouverte ; les modules se lisent de l'extérieur, jamais réveillés</td>
+</tr>
+<tr>
+<td>N2</td>
+<td>écrire chaque relevé sur la carte SD</td>
+<td>le fin en mémoire, 24 h ; en base, seulement des agrégats de 15 min, 7 jours, famille <code>diagnostic</code>, jamais archivés</td>
+</tr>
+<tr>
+<td>N3</td>
+<td>prendre plus de mémoire que les modules mesurés</td>
+<td>un budget fixe : ≈ 342 Kio pour 40 modules ; des entiers de 16 bits, pas des flottants de 64</td>
+</tr>
+<tr>
+<td>N4</td>
+<td>afficher <code>VmRSS</code> et l'appeler « mémoire »</td>
+<td>la mémoire anonyme, comme le budget ; <code>Pss</code> quand des processus partagent le binaire</td>
+</tr>
+<tr>
+<td>N5</td>
+<td>attribuer à un module ce qu'un autre a libéré, et voir une fuite qui n'existe pas</td>
+<td>une mémoire par module est mesurée, étiquetée ou estimée, et l'écran dit laquelle</td>
+</tr>
+<tr>
+<td>N6</td>
+<td>montrer un module « à 0 % » parce qu'il est mort</td>
+<td>un module mort est mort, pas sobre : statut d'abord, mesures ensuite</td>
+</tr>
+<tr>
+<td>N7</td>
+<td>moyenner sur 5 min et rater la rafale de 5 000 messages qui fait décrocher le moteur</td>
+<td>la pire rafale sur 100 ms est une mesure à part entière (V7 § 17.1.2)</td>
+</tr>
+<tr>
+<td>N8</td>
+<td>alerter la famille à 3 h du matin parce qu'un nuage a répondu lentement</td>
+<td>les alertes vont à l'astreinte, groupées par incident ; rien aux heures calmes, sauf si l'alarme, une serrure ou un détecteur est touché</td>
+</tr>
+<tr>
+<td>N9</td>
+<td>laisser un compteur déborder et repartir de zéro, pour faire croire à une chute</td>
+<td>des compteurs de 64 bits qui ne font que monter ; les débits se calculent par différence</td>
+</tr>
+<tr>
+<td>N10</td>
+<td>perdre toutes les courbes à chaque redémarrage</td>
+<td>elles passent au cœur suivant par le relais du gardien (document Redémarrage à chaud)</td>
+</tr>
+<tr>
+<td>N11</td>
+<td>laisser un agent changer la place d'un module</td>
+<td>lire : oui ; changer : une demande, qu'un humain valide (la garde, 202)</td>
+</tr>
+<tr>
+<td>N12</td>
+<td>mesurer avec une sonde qui exige <code>root</code> ou le socket Docker</td>
+<td>uniquement ce qu'un processus non privilégié lit : <code>/proc</code>, <code>/sys</code>, son propre cgroup</td>
+</tr>
+<tr>
+<td>N13</td>
+<td>montrer cent courbes, et aucune réponse à « est-ce que la maison tient ? »</td>
+<td>une ligne en tête : la maison tient, ou non, et pourquoi ; le détail ensuite</td>
+</tr>
+<tr>
+<td>N14</td>
+<td>taire une perte de messages, comme <code>rumqttd</code> 0.20 au-delà de ~1 400 messages de retard (V7 § 6.1)</td>
+<td>toute perte signalée par le courtier déclenche une alerte, dès la première</td>
+</tr>
+</tbody>
+</table>
+<h2 id="4-trois-étages-et-ce-quon-mesure-à-chacun">4. Trois étages, et ce qu'on mesure à chacun</h2>
+<!-- FIGURE:etages -->
+<p><strong>Premiers principes.</strong> Toutes les mesures se déduisent de cinq grandeurs brutes, que le noyau ou nos
+propres compteurs donnent sans calcul :</p>
+<ol>
+<li><strong>un temps passé sur le processeur</strong>, en nanosecondes, par fil ou par processus ;</li>
+<li><strong>une mémoire résidente</strong>, en octets, par processus, anonyme d'un côté, fichier de l'autre ;</li>
+<li><strong>des octets alloués</strong>, par module, quand le module partage le tas du cœur ;</li>
+<li><strong>des compteurs qui ne font que monter</strong> : messages, octets, appels, erreurs, relances ;</li>
+<li><strong>l'heure du relevé</strong>.</li>
+</ol>
+<p>Les pourcentages, les débits, les tendances et les alertes se calculent ensuite, par différence entre
+deux relevés. <strong>Questions en étoile</strong> sur chaque mesure : qui la produit, qui la lit, où elle vit,
+combien de temps, à quel rythme, pour qui. Les tableaux qui suivent y répondent.</p>
+<h3 id="41-léquipement">4.1 L'équipement</h3>
+<p>La machine de Sarah Home et la secours :</p>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th>Source</th>
+<th>Déjà lue ?</th>
+<th>Rythme</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Processeur, total et par cœur</td>
+<td><code>/proc/stat</code> (lignes <code>cpu</code> et <code>cpuN</code>)</td>
+<td>le total, oui</td>
+<td>15 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Charge</td>
+<td><code>/proc/loadavg</code></td>
+<td>oui (<code>load</code>)</td>
+<td>15 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Mémoire totale, disponible, échange</td>
+<td><code>/proc/meminfo</code></td>
+<td>oui</td>
+<td>15 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>Pression</strong> : la part du temps où une tâche attendait le processeur, la mémoire ou le disque</td>
+<td><code>/proc/pressure/cpu</code>, <code>memory</code>, <code>io</code> (<code>some avg10</code>, <code>avg60</code>)</td>
+<td>non</td>
+<td>15 s</td>
+<td>le meilleur signal de saturation : il dit « on attend », pas « on est occupé ». Le noyau peut la désactiver par défaut (<code>CONFIG_PSI_DEFAULT_DISABLED</code>, réactivée par <code>psi=1</code> au démarrage) : à vérifier sur le Pi, par <code>ls /proc/pressure</code></td>
+</tr>
+<tr>
+<td><strong>Octets écrits sur la carte</strong>, par jour</td>
+<td><code>/proc/diskstats</code> (secteurs écrits × 512)</td>
+<td>non</td>
+<td>15 min</td>
+<td>l'usure de la carte SD est le vrai coût du Pi (V7 § 21.3) ; l'étude HA v2 compte les écritures (§ 10) : la mesure les vérifie</td>
+</tr>
+<tr>
+<td>Températures</td>
+<td><code>/sys/class/hwmon</code></td>
+<td>oui</td>
+<td>15 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>Bridage du Pi</strong> : sous-tension, fréquence plafonnée, bridage thermique, en cours et depuis l'allumage</td>
+<td>la propriété <code>get_throttled</code> du micrologiciel : les 16 bits bas disent l'état en cours, les 16 bits hauts ce qui s'est produit depuis l'allumage</td>
+<td>non</td>
+<td>15 s</td>
+<td>un Pi mal alimenté ralentit sans rien dire ; le fichier où le noyau du Pi l'expose est à vérifier sur la carte</td>
+</tr>
+<tr>
+<td>Espace libre du dossier de données</td>
+<td><code>statvfs</code></td>
+<td>oui (<code>/api/system</code>, <code>free_bytes</code>)</td>
+<td>à la demande</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Réseau</td>
+<td><code>/proc/net/dev</code></td>
+<td>oui</td>
+<td>15 s</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Un saut de l'horloge murale</td>
+<td>le détecteur du hub (mémoire v2 § 6.5)</td>
+<td>avec la mémoire v2</td>
+<td>à chaque saut</td>
+<td>une horloge qui saute fausse les instants rangés</td>
+</tr>
+</tbody>
+</table>
+<p>Les autres équipements, qui disent eux-mêmes leur charge :</p>
+<table>
+<thead>
+<tr>
+<th>Équipement</th>
+<th>Ce qu'il dit de lui</th>
+<th>Par</th>
+<th>État</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Routeur ASUSWRT</td>
+<td>processeur, mémoire totale, utilisée, libre</td>
+<td><code>moli-asuswrt</code></td>
+<td>lu</td>
+</tr>
+<tr>
+<td>Routeur Netgear</td>
+<td>processeur, mémoire</td>
+<td><code>moli-netgear</code></td>
+<td>lu</td>
+</tr>
+<tr>
+<td>Frigate</td>
+<td>charge du processeur</td>
+<td><code>moli-frigate</code></td>
+<td>lu</td>
+</tr>
+<tr>
+<td>Ordinateurs de la maison</td>
+<td>processeur, mémoire, GPU, disque, réseau</td>
+<td>l'agent Moli</td>
+<td>lu</td>
+</tr>
+<tr>
+<td><strong>Zigbee2MQTT</strong></td>
+<td>la charge et la mémoire de sa machine ; sa propre mémoire et sa durée de marche ; ses messages MQTT publiés, reçus, en file ; <strong>par appareil</strong> : messages, messages par seconde, départs du réseau, changements d'adresse</td>
+<td><code>zigbee2mqtt/bridge/health</code>, toutes les 10 min par défaut (<code>health.interval</code>)</td>
+<td><strong>reçu, pas lu</strong> : <code>moli-z2m</code> s'abonne à <code>{base}/#</code> (<code>lib.rs:110</code>) mais n'en fait rien</td>
+</tr>
+<tr>
+<td>La machine de secours</td>
+<td>la même chose que la machine principale</td>
+<td>son propre <code>moli-host</code>, publié sur <code>sys/</code> (HA v2)</td>
+<td>avec la haute disponibilité</td>
+</tr>
+</tbody>
+</table>
+<h3 id="42-le-processus">4.2 Le processus</h3>
+<p>Pour le cœur, chaque module isolé, et le gardien :</p>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th>Source (Linux)</th>
+<th>Rythme</th>
+<th>Remarque</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Temps processeur</td>
+<td><code>/proc/&lt;pid&gt;/stat</code> (<code>utime</code>, <code>stime</code>, en tics de 10 ms) ; plus fin, <code>/proc/&lt;pid&gt;/schedstat</code> (nanosecondes sur le processeur)</td>
+<td>60 s, 10 s regardé</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Mémoire résidente, anonyme, fichier, pic</td>
+<td><code>/proc/&lt;pid&gt;/status</code> : <code>VmRSS</code>, <code>RssAnon</code>, <code>RssFile</code>, <code>VmHWM</code></td>
+<td>60 s</td>
+<td><code>RssAnon</code> est la mesure du budget ; <code>VmRSS</code>, que lit <code>stats.rs</code> aujourd'hui, compte aussi le binaire</td>
+</tr>
+<tr>
+<td>La juste part des pages partagées</td>
+<td><code>/proc/&lt;pid&gt;/smaps_rollup</code> : <code>Pss</code>, <code>Pss_Anon</code></td>
+<td>5 min</td>
+<td>les modules isolés partagent le même binaire : <code>Rss</code> compterait son code autant de fois qu'il y a de processus. Plus coûteux à lire (le noyau parcourt les tables de pages)</td>
+</tr>
+<tr>
+<td>Mémoire anonyme du conteneur</td>
+<td><code>/sys/fs/cgroup/memory.stat</code> (<code>anon</code>)</td>
+<td>60 s</td>
+<td><strong>la définition même du budget</strong> (PERFORMANCE.md), lisible depuis le conteneur : le budget devient une mesure continue, plus seulement une mesure de déploiement</td>
+</tr>
+<tr>
+<td>Fils, descripteurs</td>
+<td><code>Threads:</code> dans <code>status</code> ; les entrées de <code>/proc/&lt;pid&gt;/fd</code></td>
+<td>60 s</td>
+<td>une fuite de connexions se voit là d'abord</td>
+</tr>
+<tr>
+<td>Disque</td>
+<td><code>/proc/&lt;pid&gt;/io</code> (<code>read_bytes</code>, <code>write_bytes</code>)</td>
+<td>60 s</td>
+<td>qui écrit sur la carte</td>
+</tr>
+<tr>
+<td>Relances, dernier code de sortie, dernier signal</td>
+<td>celui qui l'a lancé : le gardien</td>
+<td>à chaque fin</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>Ce que j'ai vérifié dans un conteneur Docker ordinaire (alpine 3.20, noyau 6.8, sans privilège) :
+<code>smaps_rollup</code>, le <code>schedstat</code> d'un fil, <code>io</code> et <code>/proc/pressure</code> répondent. Le système de fichiers des
+cgroups est monté <strong>en lecture seule</strong> : <code>mkdir /sys/fs/cgroup/essai</code> répond <em>Read-only file system</em>.
+Dans Docker, on ne peut donc pas créer un cgroup par module isolé. On mesure son processus par <code>/proc</code>, et
+sa limite de mémoire passe par <code>setrlimit</code> (V7 § 9.4.2 prévoyait « cgroup ou <code>RLIMIT_AS</code> »). Sous
+systemd, le gardien peut recevoir un sous-arbre de cgroups (<code>Delegate=yes</code>) et donner à chaque module
+isolé le sien, avec sa propre limite.</p>
+<h3 id="43-le-module">4.3 Le module</h3>
+<table>
+<thead>
+<tr>
+<th>Mesure</th>
+<th>Dans le cœur</th>
+<th>Isolé</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Processeur</td>
+<td><strong>son fil</strong> : <code>/proc/self/task/&lt;tid&gt;/schedstat</code>, en nanosecondes ; <strong>son runtime</strong> : temps occupé et réveils (§ 5)</td>
+<td>son processus (§ 4.2)</td>
+</tr>
+<tr>
+<td>Mémoire</td>
+<td>estimée, ou étiquetée (§ 6)</td>
+<td><strong>exacte</strong> : <code>Pss_Anon</code></td>
+</tr>
+<tr>
+<td>Messages MQTT</td>
+<td>comptés par le kit (§ 7)</td>
+<td>comptés par le courtier, sur sa connexion (§ 7)</td>
+</tr>
+<tr>
+<td>Appels d'API</td>
+<td>comptés par <code>moli-net</code>, la couche HTTP que partagent les pilotes</td>
+<td>idem, dans son processus</td>
+</tr>
+<tr>
+<td>Ordres et issues</td>
+<td>comptés par le kit : reçus, issues par sorte (V7 § 5.6), durée de l'ordre à l'issue</td>
+<td>idem</td>
+</tr>
+<tr>
+<td>Santé</td>
+<td>statut, relances, dernière erreur (le superviseur)</td>
+<td>idem, plus le code de sortie</td>
+</tr>
+</tbody>
+</table>
+<h3 id="44-ce-que-chaque-module-montre-en-plus">4.4 Ce que chaque module montre en plus</h3>
+<p>Le CPU, la mémoire et les messages valent pour tous. Chaque module a, en plus, ce qui dit s'il fait bien
+son travail :</p>
+<table>
+<thead>
+<tr>
+<th>Module</th>
+<th>Où il tourne</th>
+<th>Ses mesures propres</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Hub</strong></td>
+<td>dans le cœur, toujours</td>
+<td>valeurs entrées par seconde, valeurs refusées par leur spécification, occupation du tampon d'entrée et fusions (V7 § 20.5), demandes retenues par la garde, époque, rang <code>s</code></td>
+</tr>
+<tr>
+<td><strong>Courtier</strong> (<code>moli-courtier</code>)</td>
+<td>dans le cœur, toujours</td>
+<td>connexions, publications par seconde, échecs, <strong>pertes signalées</strong>, mémoire des segments par filtre (V7 § 6.4)</td>
+</tr>
+<tr>
+<td><strong>Moteur des workflows</strong></td>
+<td>dans le cœur, toujours</td>
+<td>exécutions en cours, attentes, file (n au plus, critique § 3.9), occupation de la zone de travail par rapport à son plafond, réveils</td>
+</tr>
+<tr>
+<td><strong>Pont maison</strong> (HA v2 § 6.4)</td>
+<td>dans le cœur</td>
+<td>occupation de la file (sur 10 000 sorties), retard de chaque secours en rang et en secondes, âge du dernier battement, tronçons servis, états complets envoyés</td>
+</tr>
+<tr>
+<td><strong>API et écrans</strong> (WebSocket, REST, MCP)</td>
+<td>dans le cœur, toujours</td>
+<td>écrans connectés, file par écran, instantanés servis, requêtes par seconde, p95</td>
+</tr>
+<tr>
+<td><strong>Base d'historique</strong></td>
+<td>dans le cœur</td>
+<td>lots par seconde, <code>fsync</code> par seconde, retard <code>seq</code>, lignes de l'outbox en attente, taille du fichier</td>
+</tr>
+<tr>
+<td><strong>Sarah</strong> (l'assistant)</td>
+<td>isolé conseillé</td>
+<td>appels au modèle, jetons en entrée et en sortie, coût estimé, durée, « trop long », réponses coupées à leur borne (critique § 3.9)</td>
+</tr>
+<tr>
+<td><strong>Modules api-to-mqtt</strong> (les intégrations)</td>
+<td>dans le cœur si validés, isolés sinon</td>
+<td>appels d'API (nombre ; erreurs : délai, refus, panne, transport ; réponses 429), durée p50 et p95, connexions ouvertes, <strong>connexions au cloud par jour</strong>, valeurs publiées, doublons écartés, ordres et issues, disjoncteur ouvert (V7 § 9.2)</td>
+</tr>
+<tr>
+<td><strong>Ponts radio</strong> : Zigbee2MQTT (voisin, client extérieur)</td>
+<td>son propre processus</td>
+<td>par <code>bridge/health</code> : sa mémoire, ses messages, sa file ; par appareil : messages, départs du réseau</td>
+</tr>
+<tr>
+<td><strong>Gardien</strong> (document Redémarrage à chaud)</td>
+<td>son propre processus</td>
+<td>redémarrages du cœur, durée du dernier, taille et âge du relais en mémoire</td>
+</tr>
+</tbody>
+</table>
+<p>Les connexions au cloud par jour méritent une ligne à part. Un module qui se reconnecte en boucle peut
+faire bloquer le compte de la maison par le fabricant. C'est une panne qui ne se voit ni au CPU ni à la
+mémoire.</p>
+<h2 id="5-le-cpu-dun-module-dans-le-cœur">5. Le CPU d'un module dans le cœur</h2>
+<p><strong>Aujourd'hui, une approximation.</strong> Tous les pilotes partagent le runtime (<code>supervisor.rs:31</code>). Le noyau
+ne voit que les fils de <code>tokio</code>, pas les pilotes. <code>TaskMonitor</code> de <code>tokio-metrics</code> (0.5.2), décidé par D8,
+instrumente une tâche et donne, entre autres, la durée moyenne d'un <code>poll</code>, la part des <code>poll</code> lents, la
+durée moyenne d'attente et d'inactivité. La somme des durées de <code>poll</code> d'un pilote est une bonne
+approximation de son CPU, avec deux défauts :</p>
+<ul>
+<li>un appel bloquant fait dans un <code>poll</code> compte comme du calcul ;</li>
+<li>un fil que le système suspend au milieu d'un <code>poll</code> compte aussi.</li>
+</ul>
+<p><strong>Avec un fil par module (V7 § 20.1), une mesure exacte.</strong> Chaque module a son fil, nommé
+<code>pilote-&lt;instance&gt;</code>, et son runtime <code>current_thread</code>. Deux mesures en sortent :</p>
+<ul>
+<li><strong>le noyau</strong> compte le temps de ce fil sur le processeur, en nanosecondes ; l'observatoire le lit de
+l'extérieur, sans réveiller le module ;</li>
+<li><strong><code>tokio</code> 1.54</strong> donne pour ce runtime le temps occupé (<code>worker_total_busy_duration</code>) et le nombre de
+fois où il s'est endormi puis réveillé (<code>worker_park_unpark_count</code>). Dans les sources de <code>tokio</code>
+1.54.1, ces deux mesures sont sous <code>cfg_64bit_metrics!</code> : stables, sans <code>tokio_unstable</code>, sur une
+machine 64 bits comme le Pi Zero 2 W sous un système 64 bits. Le reste des métriques par worker
+demande <code>tokio_unstable</code> (<code>runtime/metrics/runtime.rs:104-249</code>).</li>
+</ul>
+<p>Les réveils sont la mesure qui prouve la règle « une brique inactive ne coûte rien » (PERFORMANCE.md) :
+un module au repos ne se réveille pas. D8 le visait avec « <code>0 poll</code> » ; le fil par module le donne
+directement.</p>
+<p><strong>Le CPU qu'un module fait dépenser aux autres.</strong> Un module qui publie beaucoup fait travailler le
+courtier (3,3 µs de CPU du routeur par message, V7 § 11.4.5) et le hub. Ce coût n'est pas sur son fil.
+L'écran le montre à part, comme <strong>coût induit</strong> : messages × coût unitaire mesuré. Il n'est jamais ajouté
+à son CPU propre.</p>
+<p>Bloc technique — lire le CPU d'un module dans le cœur (proposé) :</p>
+<pre><code class="language-rust">/// Le temps passé sur le processeur par le fil d'un module, en nanosecondes.
+/// `/proc/self/task/&lt;tid&gt;/schedstat` : « temps sur le processeur, temps d'attente, tranches ».
+/// Lu par l'observatoire : le module n'est pas réveillé pour ça.
+fn cpu_ns(tid: i32) -&gt; Option&lt;u64&gt; {
+    let ligne = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?;
+    ligne.split_whitespace().next()?.parse().ok()
+}
+
+// Au lancement du fil d'un module (V7 § 20.1), le kit note son numéro de fil
+// (`rustix::thread::gettid()`, sans `unsafe`) et garde le `Handle` de son runtime.
+// À chaque relevé, l'observatoire lit, pour ce runtime `current_thread` (un seul worker, le n° 0) :
+let m = handle.metrics();
+let occupe = m.worker_total_busy_duration(0);  // stable en 64 bits (tokio 1.54)
+let reveils = m.worker_park_unpark_count(0);   // idem : un module au repos ne se réveille pas
+</code></pre>
+<h2 id="6-la-mémoire-dun-module-dans-le-cœur--la-seule-mesure-difficile">6. La mémoire d'un module dans le cœur : la seule mesure difficile</h2>
+<p><strong>Pourquoi c'est difficile.</strong> Dans le cœur, tous les modules partagent un tas et un allocateur : celui de
+musl, que la V7 garde (§ 11.4.6). Un octet ne sait pas qui l'a demandé. Pire, il change souvent de main :
+un module construit un message, et c'est le fil du courtier qui le libère, quand le segment qui le garde
+tourne. Un compteur par fil se trompe donc dans les deux sens : le module semble fuir, le courtier
+semble rendre de la mémoire qu'il n'a jamais prise.</p>
+<p><strong>Analogie : Erlang.</strong> Chaque processus Erlang a son propre tas. <code>process_info(Pid, memory)</code> donne « la
+taille en octets du processus », pile, tas et structures internes comprises, et <code>reductions</code> le travail
+qu'il a fait. La mesure est simple parce que les tas sont séparés, pas parce que l'instrument est plus
+fin. La leçon vaut ici : <strong>la mémoire d'un module n'est exacte que s'il
+a sa propre mémoire</strong>, c'est-à-dire s'il est isolé.</p>
+<p><strong>Analyse morphologique</strong> : les façons de mesurer, côte à côte.</p>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Comment</th>
+<th>Exactitude</th>
+<th>Coût</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A. <strong>La mémoire tenue par le kit</strong></td>
+<td>le kit additionne ce qu'il tient pour le module : files, voies, caches d'appareils (longueur × taille)</td>
+<td>partielle : ne voit pas une fuite hors du kit</td>
+<td>presque rien</td>
+<td><strong>toujours</strong></td>
+</tr>
+<tr>
+<td>B. Un compteur par fil, sans étiquette</td>
+<td>l'allocateur ajoute à son fil ce qu'il alloue, retire ce qu'il libère</td>
+<td>fausse dès qu'un octet change de fil (ci-dessus)</td>
+<td>une ou deux nanosecondes par allocation</td>
+<td><strong>seulement comme débit</strong> : les octets alloués par seconde, qui disent qu'un module « brasse »</td>
+</tr>
+<tr>
+<td>C. <strong>Une étiquette par allocation</strong>, à la façon de Vector</td>
+<td>un octet placé après chaque allocation porte le numéro du module qui l'a faite ; la libération le relit, quel que soit le fil qui libère</td>
+<td>exacte, même quand un autre fil libère</td>
+<td>un octet, arrondi à l'alignement, par allocation vivante ; quelques nanosecondes par allocation ; Vector annonce environ 20 % de débit en moins sur ses tests, et rien quand c'est éteint</td>
+<td><strong>en option de construction</strong>, après mesure sur le Pi</td>
+</tr>
+<tr>
+<td>D. Une arène par module (<code>jemalloc</code>, <code>thread.arena</code>)</td>
+<td>chaque fil alloue dans son arène ; les statistiques sont tenues par arène</td>
+<td>exacte</td>
+<td>un autre allocateur : la V7 garde celui de musl, <code>mimalloc</code> y coûtait +0,5 à +2,6 Mio (§ 11.4.6)</td>
+<td>non</td>
+</tr>
+<tr>
+<td>E. <strong>Isoler pour mesurer</strong></td>
+<td>relancer le module dans son processus et lire <code>Pss_Anon</code></td>
+<td>exacte</td>
+<td>577 Kio de plus pendant la mesure (V3, Linux musl), et une bascule (§ 11.4)</td>
+<td><strong>la vérité de terrain, à la demande</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Ce que je propose.</strong></p>
+<ol>
+<li><strong>Toujours, la mémoire tenue par le kit (A) et le débit d'allocation (B).</strong> Pour chaque module, l'écran
+affiche « estimée » à côté du chiffre.</li>
+<li><strong>Toujours, la part non expliquée.</strong> C'est la mémoire anonyme du cœur, lue dans le cgroup comme le
+budget, moins ce que les comptes expliquent : les modules (A) et les structures du hub, dont la V7
+donne la taille (§ 11.4). Tant qu'elle reste plate, rien à dire. Si elle monte, un module fuit hors de
+ce que le kit voit, et l'observatoire propose l'étape 4.</li>
+<li><strong>En option de construction, l'étiquette (C)</strong>, telle que Vector l'a faite (v0.27.0, décembre 2022,
+<code>--allocation-tracing</code>) : un octet de numéro de module après chaque allocation.
+<ul>
+<li>L'interrupteur est fixé <strong>à la construction</strong> du binaire, pas pendant la marche. Le code de Vector
+lit son interrupteur à chaque allocation et à chaque libération : si on l'allume en route, un bloc
+alloué avant sera libéré comme s'il portait une étiquette qu'il n'a pas.</li>
+<li>Passer au binaire de mesure coûte un redémarrage, qui ne perd rien avec le document Redémarrage à
+chaud.</li>
+<li>L'écran affiche alors « étiquetée ».</li>
+<li>Une limite, comme chez Vector : la mémoire est comptée <strong>à qui l'a allouée</strong>, même si un autre la
+garde. Un message construit par un module et gardé par le courtier reste compté au module. C'est la
+bonne réponse à « qu'est-ce que ce module fait garder ? ».</li>
+</ul>
+</li>
+<li><strong>À la demande, isoler pour mesurer (E).</strong> « Mesurer exactement pendant 24 h » relance le module isolé,
+lit sa mémoire exacte, puis le remet à sa place. L'écran affiche « mesurée ».</li>
+</ol>
+<p><strong>Une exception à une règle du dépôt.</strong> Un allocateur global s'écrit avec <code>unsafe</code>
+(<code>unsafe impl GlobalAlloc</code>), et l'espace de travail l'interdit (<code>unsafe_code = "forbid"</code>,
+<code>Cargo.toml:110</code>). Deux voies :</p>
+<ul>
+<li>une crate à nous d'une soixantaine de lignes, seule exception nommée, relue et passée sous Miri ;</li>
+<li>la crate <code>tracking-allocator</code> (0.4.0), qui porte l'<code>unsafe</code> à notre place.</li>
+</ul>
+<p>Comme l'option ne vit que dans le binaire de mesure, le binaire de production reste sans <code>unsafe</code>.</p>
+<p>Bloc technique — l'étiquette d'un octet, dans le binaire de mesure seulement (esquisse) :</p>
+<pre><code class="language-rust">// moli-alloc : la seule crate qui contient `unsafe`, compilée avec la fonction « mesure-memoire ».
+// Un octet après chaque allocation porte le numéro du module qui l'a faite (0 : le cœur lui-même).
+thread_local! { static MODULE: Cell&lt;u8&gt; = const { Cell::new(0) }; }  // posé au lancement du fil du module
+static VIVANTS: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
+
+unsafe impl GlobalAlloc for Etiquete {
+    unsafe fn alloc(&amp;self, l: Layout) -&gt; *mut u8 {
+        let (env, ici) = enveloppe(l);                        // l étendu d'un octet, puis aligné
+        let p = unsafe { System.alloc(env) };
+        if !p.is_null() {
+            let m = MODULE.with(Cell::get);
+            unsafe { p.add(ici).write(m) };
+            VIVANTS[usize::from(m)].fetch_add(env.size() as i64, Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&amp;self, p: *mut u8, l: Layout) {
+        let (env, ici) = enveloppe(l);
+        let m = unsafe { p.add(ici).read() };                 // qui l'a faite, pas qui la libère
+        VIVANTS[usize::from(m)].fetch_sub(env.size() as i64, Relaxed);
+        unsafe { System.dealloc(p, env) };
+    }
+    // `realloc` garde l'étiquette d'origine ; la version par défaut passerait par alloc et dealloc.
+}
+</code></pre>
+<h2 id="7-les-messages-mqtt-module-par-module">7. Les messages MQTT, module par module</h2>
+<!-- FIGURE:compter -->
+<p><strong>Les modules isolés : le courtier compte, sur leur connexion.</strong> Chacun a sa connexion à l'écouteur local
+(V7 § 9.4.2). Ce que <code>rumqttd</code> 0.20.0 fait, lu dans ses sources :</p>
+<ul>
+<li>un compteur d'entrée <strong>par connexion</strong> existe : chaque publication reçue passe par
+<code>IncomingMeter::register_publish</code> (<code>router/routing.rs:641-642</code>), qui tient un total en nombre et en
+octets, <strong>et une table par sujet</strong>, la fuite relevée par la V7 (« chaque connexion garde un compteur
+par sujet publié, 73 o », § 6.1) ;</li>
+<li><strong>la sortie n'est pas comptée</strong> : la ligne qui ajouterait la taille est commentée
+(<code>routing.rs:702-703</code>) ;</li>
+<li><strong>rien de cela n'est exposé</strong> : <code>send_meters</code> ne publie que le compteur du routeur (connexions,
+abonnements, publications et échecs, ces deux derniers remis à zéro à chaque lecture) et un compteur
+par filtre d'abonnement (<code>routing.rs:1152-1160</code>, <code>router/mod.rs:272-279</code>, <code>:307-312</code>) ;</li>
+<li>l'alerte de perte <code>CursorJump { filter, lost }</code> existe (<code>router/alertlog.rs:8-10</code>), mais la V7 a mesuré
+que son <code>lost</code> reste à 0.</li>
+</ul>
+<p>Dans <code>moli-courtier</code>, notre version : garder les totaux par connexion, dans les deux sens, en nombre et en
+octets ; supprimer la table par sujet ; exposer ces compteurs au hub ; corriger <code>lost</code>. Ce sont des
+endroits que la V7 touche déjà pour les ACL et le signal de perte (§ 6.1).</p>
+<p><strong>Les modules du cœur : le kit compte.</strong> Ils partagent un seul lien avec le courtier (« les modules du
+binaire partagent un seul lien abonné à <code>cmd/#</code> ; le kit répartit par module », V7 § 6.4). Le courtier ne
+peut donc pas les distinguer. Le kit le peut : chaque publication et chaque ordre réparti passent par lui.
+Coût : une addition atomique <code>Relaxed</code> par message, de l'ordre de la nanoseconde, à 239 messages par
+seconde à la pointe des deux maisons (V7).</p>
+<p><strong>Les clients extérieurs</strong> (Zigbee2MQTT, appareils MQTT) : leur connexion, comme un module isolé, et ce
+qu'ils disent d'eux-mêmes (<code>bridge/health</code> pour Zigbee2MQTT, § 4.1).</p>
+<p><strong>Par famille de sujets.</strong> <code>in/</code>, <code>val/</code>, <code>cmd/</code>, <code>req/</code>, <code>res/</code>, <code>evt/</code>, <code>wf/</code>, <code>sys/</code>, <code>repl/</code> :
+<code>rumqttd</code> tient déjà un compteur par filtre d'abonnement (<code>SubscriptionMeter</code>, nombre et taille). Notre
+version l'expose tel quel.</p>
+<p><strong>La rafale, plus que le débit.</strong> La V7 l'a mesuré : « ce n'est pas le débit qui fait décrocher le moteur
+actuel, c'est la profondeur d'une rafale instantanée » (§ 17.1.2). Le kit garde donc, pour chaque module,
+<strong>le plus grand nombre de messages publiés en 100 ms</strong> depuis le dernier relevé. Un pont qui republie tout
+à sa reconnexion se voit tout de suite.</p>
+<p>Bloc technique — ce que le kit compte pour chaque module (proposé) :</p>
+<pre><code class="language-rust">/// Des compteurs qui ne font que monter, écrits par le module, lus par l'observatoire.
+/// 64 bits : jamais de retour à zéro ; les débits se calculent par différence entre deux relevés.
+#[derive(Debug, Default)]
+pub struct Compteurs {
+    pub publies: AtomicU64,        // in/, avail/, res/, $vu
+    pub octets_publies: AtomicU64,
+    pub recus: AtomicU64,          // ordres reçus sur cmd/
+    pub ecartes: AtomicU64,        // doublons écartés par le kit (V7 § 5.2)
+    pub appels: AtomicU64,         // appels d'API, comptés par moli-net
+    pub erreurs: [AtomicU64; 4],   // délai, refus (4xx et 429), panne (5xx), transport
+    pub connexions: AtomicU64,     // connexions ouvertes vers l'appareil ou le cloud
+    pub issues: [AtomicU64; 9],    // les neuf issues d'un ordre (V7 § 5.6)
+    pub rafale_max: AtomicU32,     // le plus de messages publiés en 100 ms depuis le dernier relevé
+}
+</code></pre>
+<h2 id="8-ce-que-la-mesure-coûte">8. Ce que la mesure coûte</h2>
+<p>Le budget de Sarah Home est de 0,5 % de CPU au repos et de 32 Mio de mémoire anonyme (PERFORMANCE.md).
+La mesure doit tenir dans une petite part de ce budget.</p>
+<table>
+<thead>
+<tr>
+<th>Poste</th>
+<th>Coût</th>
+<th>Nature</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Relevé à 60 s : une quarantaine de petits fichiers de <code>/proc</code> (40 fils, 5 processus)</td>
+<td>de 10 à 30 µs par fichier dans le conteneur de production, 8 à 10 fois plus sur un Pi (V7 § 21.3) : ≈ 9 ms par minute sur le Pi, <strong>0,015 % d'un cœur</strong></td>
+<td>estimé ; à mesurer (exp. M1)</td>
+</tr>
+<tr>
+<td>Le même relevé à 10 s, page Système ouverte</td>
+<td>≈ 0,09 % sur le Pi</td>
+<td>estimé ; seulement quand quelqu'un regarde</td>
+</tr>
+<tr>
+<td><code>smaps_rollup</code>, toutes les 5 min, pour 5 processus</td>
+<td>quelques millisecondes</td>
+<td>estimé</td>
+</tr>
+<tr>
+<td>Compteurs du kit</td>
+<td>une addition atomique par message</td>
+<td>invisible au rythme de la maison</td>
+</tr>
+<tr>
+<td>Étiquette mémoire (option C)</td>
+<td>quelques nanosecondes par allocation ; la mémoire, à mesurer</td>
+<td>exp. M3</td>
+</tr>
+<tr>
+<td>Courbes en mémoire</td>
+<td>≈ 342 Kio pour 40 modules (tableau ci-dessous)</td>
+<td>calculé</td>
+</tr>
+<tr>
+<td>Écritures sur la carte</td>
+<td>les agrégats de 15 min : 40 modules × 6 courbes × 96 = <strong>23 040 lignes par jour</strong>, dans les lots de la base (D13 : 100 ms ou 500 opérations au plus), famille <code>diagnostic</code> (7 jours, jamais archivée)</td>
+<td>calculé ; le volume en octets est à mesurer</td>
+</tr>
+</tbody>
+</table>
+<p>Les courbes, rangées en entiers de 16 bits : le CPU en millièmes d'un cœur, la mémoire en pages de
+4 Kio (jusqu'à 256 Mio), les messages en dixièmes par seconde (jusqu'à 6 553 par seconde).</p>
+<table>
+<thead>
+<tr>
+<th>Étage</th>
+<th>Pas</th>
+<th>Durée</th>
+<th>Courbes par module</th>
+<th>Octets par courbe</th>
+<th>Pour 40 modules</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Direct</td>
+<td>10 s</td>
+<td>30 min</td>
+<td>3 : CPU, mémoire, messages</td>
+<td>180 × 2 o = 360 o</td>
+<td>42 Kio</td>
+</tr>
+<tr>
+<td>Jour</td>
+<td>5 min</td>
+<td>24 h</td>
+<td>6, moyenne et pointe</td>
+<td>288 × 2 × 2 o = 1 152 o</td>
+<td>270 Kio</td>
+</tr>
+<tr>
+<td>Semaine</td>
+<td>15 min</td>
+<td>7 jours</td>
+<td>6</td>
+<td>en base</td>
+<td>0</td>
+</tr>
+<tr>
+<td>La machine</td>
+<td>10 s et 5 min</td>
+<td>30 min et 24 h</td>
+<td>20</td>
+<td>1 512 o</td>
+<td>30 Kio</td>
+</tr>
+<tr>
+<td><strong>Total en mémoire</strong></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td><strong>≈ 342 Kio</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>La mesure ne réveille rien.</strong> L'observatoire a une seule minuterie, toutes les 60 s, ou 10 s quand un
+écran regarde la page Système. Il lit les fichiers du noyau et des compteurs atomiques, sans jamais
+réveiller un module. Un module au repos reste à zéro réveil.</p>
+<h2 id="9-ce-quon-voit-et-qui-le-voit">9. Ce qu'on voit, et qui le voit</h2>
+<!-- FIGURE:systeme -->
+<p><strong>La page Système</strong> (<code>#/systeme</code>, <code>clients/web/src/maison/pages/Systeme.svelte</code>) garde sa carte vivante et son
+duel avec Home Assistant. Elle gagne trois choses :</p>
+<ul>
+<li><strong>une ligne en tête</strong> : « la maison tient » ou non, et pourquoi (le budget, la pression, une alerte en
+cours) ;</li>
+<li><strong>la liste des modules</strong> : place (cœur ou isolé), état, CPU, mémoire avec sa nature (mesurée,
+étiquetée, estimée), messages, pire rafale, appels et erreurs, relances sur 24 h, et une barre par
+rapport au budget ;</li>
+<li><strong>la fiche d'un module</strong> : ses courbes, ses dernières erreurs, ses connexions, et trois gestes :
+« Relancer », « Relancer isolé » ou « Relancer dans le cœur », « Mesurer exactement (24 h) ».</li>
+</ul>
+<p><strong>Les surfaces</strong>, en REST et en MCP, comme tout le reste (règle 8) :</p>
+<ul>
+<li><code>GET /api/system/modules</code>, la liste ;</li>
+<li><code>GET /api/system/modules/{id}/courbes?etage=jour</code>, les courbes ;</li>
+<li><code>POST /api/system/modules/{id}/relancer</code> avec <code>{"mode": "coeur" | "isole" | "inchange"}</code> ;</li>
+<li>en MCP, <code>systeme_modules</code> en lecture et <code>relancer_module</code>.</li>
+</ul>
+<p><strong>Qui peut quoi.</strong></p>
+<ul>
+<li><strong>Lire</strong> : tout le foyer, et les agents.</li>
+<li><strong>Relancer un module dans le même mode, l'isoler, le mesurer</strong> : comme une commande du foyer. Un agent
+passe par la garde : sa demande devient une approbation qu'un humain valide (202).</li>
+<li><strong>Rentrer un module dans le cœur</strong> : une session PIN, comme valider un automatisme, parce que c'est
+donner sa confiance à un code.</li>
+<li>Tous les textes passent par <code>t('systeme.…')</code> et <code>tr!("systeme.…")</code>, en français et en anglais
+(traduction.md).</li>
+</ul>
+<h2 id="10-les-alertes">10. Les alertes</h2>
+<p>Une alerte va à <strong>l'astreinte</strong> : le propriétaire, par une notice et par son bot Telegram, le canal qui
+existe déjà. Jamais à un invité ni à un enfant. Elle est groupée par incident : un message qui dit ce qui
+se passe et quoi faire, pas un message par relevé. Aux heures calmes, elle attend le matin, sauf si un
+module important est touché : l'alarme, une serrure, un détecteur de fumée.</p>
+<table>
+<thead>
+<tr>
+<th>Règle</th>
+<th>Seuil de départ (à régler)</th>
+<th>Ce qui suit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Une perte de messages signalée par le courtier</td>
+<td>dès la première</td>
+<td>alerte tout de suite</td>
+</tr>
+<tr>
+<td>Un module relancé 3 fois en 10 min</td>
+<td>—</td>
+<td>alerte, avec la dernière erreur</td>
+</tr>
+<tr>
+<td>La mémoire d'un module au-dessus de son budget</td>
+<td>15 min au-dessus</td>
+<td>alerte ; à <strong>deux fois</strong> le budget, il est isolé à sa prochaine relance (§ 11.2)</td>
+</tr>
+<tr>
+<td>Une mémoire qui monte sans redescendre</td>
+<td>un nouveau maximum chaque heure, 6 h de suite</td>
+<td>alerte « fuite probable » ; l'observatoire propose « Mesurer exactement »</td>
+</tr>
+<tr>
+<td>La part non expliquée du cœur qui monte</td>
+<td>idem</td>
+<td>idem, sans nom de module : la fuite est hors du kit</td>
+</tr>
+<tr>
+<td>Le CPU d'un module au-dessus de son budget</td>
+<td>15 min</td>
+<td>alerte</td>
+</tr>
+<tr>
+<td>La pression processeur ou mémoire de la machine</td>
+<td><code>some avg60</code> au-dessus de 20 % pendant 5 min</td>
+<td>alerte</td>
+</tr>
+<tr>
+<td>La mémoire disponible de la machine</td>
+<td>sous 15 %</td>
+<td>alerte</td>
+</tr>
+<tr>
+<td>Le bridage du Pi</td>
+<td>en cours ; ou une sous-tension depuis l'allumage</td>
+<td>alerte</td>
+</tr>
+<tr>
+<td>Les écritures sur la carte</td>
+<td>au-dessus du budget du jour (à fixer avec l'étude HA v2 : l'instantané horaire y fait 5,7 Mo par jour)</td>
+<td>alerte</td>
+</tr>
+<tr>
+<td>Une rafale au-dessus du budget du module</td>
+<td>—</td>
+<td>alerte, avec le module et l'heure</td>
+</tr>
+<tr>
+<td>Le budget de la maison</td>
+<td>mémoire anonyme au-dessus de 32 Mio ; CPU au repos au-dessus de 0,5 % sur 30 min, aucun écran ouvert</td>
+<td>alerte : c'est la règle de PERFORMANCE.md, mesurée en continu</td>
+</tr>
+</tbody>
+</table>
+<p>Le budget de chaque module se déclare dans son paquet, à côté de son manifeste. L'observatoire le
+mesure : au bout de 7 jours, il propose un budget mesuré, qu'un humain accepte.</p>
+<p>Bloc technique — le budget d'un module, dans son paquet (proposé) :</p>
+<pre><code class="language-toml"># plugins/&lt;id&gt;/integration.toml
+[budget]
+memoire = "6MiB"      # au-delà 15 min : alerte ; deux fois au-delà : isolé à la prochaine relance
+cpu = "1%"            # d'un cœur, en moyenne sur 5 min
+messages = "20/s"     # publiés, en moyenne sur 5 min
+rafale = 500          # messages publiés en 100 ms, au plus
+</code></pre>
+<h2 id="11-dans-le-cœur-ou-isolé--où-tourne-un-module">11. Dans le cœur ou isolé : où tourne un module</h2>
+<h3 id="111-ce-que-chaque-place-arrête-et-ce-quelle-coûte">11.1 Ce que chaque place arrête, et ce qu'elle coûte</h3>
+<p>La V7 l'a établi (§ 9.4.1), en bref :</p>
+<table>
+<thead>
+<tr>
+<th>Défaillance d'un module</th>
+<th>Dans le cœur, sur son fil</th>
+<th>Isolé, dans son processus</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Panique</td>
+<td>arrêtée : <code>catch_unwind</code> du superviseur (<code>supervisor.rs:38</code>)</td>
+<td>arrêtée</td>
+</tr>
+<tr>
+<td>Appel bloquant, boucle sans attente, calcul long</td>
+<td>arrêtés pour les autres (V2 C1, V4)</td>
+<td>arrêtés</td>
+</tr>
+<tr>
+<td><code>abort</code>, débordement de pile, bibliothèque C qui écrit hors de sa mémoire</td>
+<td><strong>non</strong> : tout le processus tombe</td>
+<td><strong>arrêtés</strong></td>
+</tr>
+<tr>
+<td>Fuite de mémoire</td>
+<td><strong>non</strong> : elle mange le budget de tous</td>
+<td><strong>arrêtée</strong>, avec une limite de mémoire</td>
+</tr>
+<tr>
+<td>Coût</td>
+<td><strong>19 Kio</strong> par fil (Linux musl)</td>
+<td><strong>577 Kio</strong> par processus minimal (V3), trente fois plus ; avec MQTT au centre, c'est le seul coût, plus un passage par TCP local au lieu d'un lien en mémoire (V7 § 9.4.2)</td>
+</tr>
+</tbody>
+</table>
+<p>Isoler un module ne change rien à la confiance : notre code est de confiance dans les deux places (V7
+§ 6.2). On paie de la mémoire et un passage par TCP local. Sur un Pi de 512 Mo, on isole les modules qui
+le méritent, pas tous.</p>
+<h3 id="112-la-règle--dans-le-cœur-quand-il-est-validé">11.2 La règle : dans le cœur quand il est validé</h3>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Place par défaut</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Un module nouveau, ou écrit par un agent (la forge, D6), pas encore validé</td>
+<td><strong>isolé</strong></td>
+<td>la règle 9 le charge après validation ; isolé, il ne peut abattre que lui</td>
+</tr>
+<tr>
+<td>Une nouvelle version d'un module déjà validé</td>
+<td><strong>isolée</strong>, le temps de faire ses preuves</td>
+<td>une version validée n'est pas la suivante</td>
+</tr>
+<tr>
+<td>Code tiers, FFI, SDK de fabricant, décodeur</td>
+<td><strong>isolé, toujours</strong></td>
+<td>un <code>abort</code> emporterait le cœur (V7 § 9.4.2)</td>
+</tr>
+<tr>
+<td>Gros consommateur de mémoire : analyse d'images, modèle local</td>
+<td><strong>isolé, avec un plafond</strong></td>
+<td>V7 § 9.4.2</td>
+</tr>
+<tr>
+<td>Sarah (l'assistant)</td>
+<td><strong>isolé conseillé</strong></td>
+<td>elle attend un modèle pendant des secondes ; isolée, sa réponse survit à un redémarrage du cœur (critique § 3.11)</td>
+</tr>
+<tr>
+<td>Un module validé : relu, vérifié par le catalogue, 7 jours isolé sans incident et dans son budget</td>
+<td><strong>dans le cœur</strong></td>
+<td>19 Kio au lieu de 577, aucun passage par TCP</td>
+</tr>
+<tr>
+<td>Un module du cœur qui a planté le processus, dépassé deux fois son budget, ou fui</td>
+<td><strong>retourne à l'isolé</strong></td>
+<td>le sens sûr ; voir plus bas</td>
+</tr>
+<tr>
+<td>Le hub, le courtier, le moteur, l'API et les écrans ; les modules qui montent une passerelle HTTP partagée avec l'API (Cast, Android TV, téléphones, ordinateurs, Netatmo)</td>
+<td><strong>dans le cœur, toujours</strong></td>
+<td>ils sont le cœur, ou ils en partagent la porte (V7 § 9.4.2, crible G4)</td>
+</tr>
+</tbody>
+</table>
+<p>Un module isolé garde ses besoins de service (le coffre, l'attente d'un humain, les images, les saisies
+privées). Il y accède par la socket locale authentifiée de la V7, jamais par le courtier (§ 9.4.2).</p>
+<p><strong>Rentrer dans le cœur est un geste humain, en sortir peut être automatique.</strong> C'est la même logique que
+le plancher de la critique des workflows : le sens risqué demande une personne, le sens sûr peut se faire
+seul. L'observatoire propose (« ce module tient depuis 7 jours dans son budget : le rentrer dans le
+cœur ? »), un humain valide avec son PIN. Le retour à l'isolé, lui, peut être automatique dans trois cas :</p>
+<ul>
+<li><strong>le cœur a planté et le dernier souffle désigne le module.</strong> Une panique nomme son fil. Le message de
+débordement de pile aussi (« thread '…' has overflowed its stack »), quand la plateforme le produit :
+sur musl et hors x86, un débordement peut finir en simple faute de segmentation, à vérifier sur la
+carte. Le gardien garde les dernières lignes de la sortie d'erreur du cœur pour les lire. Sans dernier
+souffle, le doute profite à la maison : les modules entrés dans le cœur depuis moins de 7 jours
+retournent à l'isolé, et l'astreinte décide ;</li>
+<li><strong>sa mémoire dépasse deux fois son budget</strong> ;</li>
+<li><strong>il a été relancé 3 fois en 10 min.</strong></li>
+</ul>
+<h3 id="113-ce-que--validé--veut-dire">11.3 Ce que « validé » veut dire</h3>
+<p>Une liste de preuves, gardées avec la version exacte du module (l'empreinte du binaire) :</p>
+<ol>
+<li><strong>relu</strong> : un humain l'a validé, avec son PIN (règle 9) ;</li>
+<li><strong>vérifié</strong> : <code>moli-os catalogue check</code> passe, fixtures rejouées ;</li>
+<li><strong>observé</strong> : 7 jours isolé, sans panique ni relance anormale ;</li>
+<li><strong>dans son budget</strong> : mémoire, CPU, messages, rafale ;</li>
+<li><strong>stable</strong> : aucune mémoire qui monte sans redescendre sur la période ;</li>
+<li><strong>sans <code>unsafe</code> ni FFI</strong>, ou alors il reste isolé quoi qu'il arrive.</li>
+</ol>
+<p>Une nouvelle version repart de l'étape 3 : elle tourne isolée pendant que l'ancienne a cédé sa place. Le
+document Redémarrage à chaud montre qu'une version neuve d'un module peut même tourner isolée à côté d'un
+cœur resté à l'ancienne version, tant que le contrat <code>moli/v1/</code> ne change pas.</p>
+<h3 id="114-passer-de-lun-à-lautre-à-chaud">11.4 Passer de l'un à l'autre, à chaud</h3>
+<!-- FIGURE:bascule -->
+<p><strong>Pas besoin de redémarrer le cœur.</strong> Le même module est compilé dans le binaire et tourne aussi dans un
+petit exécutable (V7 § 9.4.2). Changer de place, c'est arrêter une instance et démarrer l'autre :</p>
+<ol>
+<li><strong>Retenir.</strong> Le hub marque le module « en bascule ».
+<ul>
+<li>Ses ordres attendent dans leurs voies, avec leur échéance inchangée.</li>
+<li>Ses appareils gardent leur valeur et leur qualité.</li>
+<li>La santé suspend leur échéance « muet » le temps de la bascule, 10 s au plus. Aucun automatisme ne
+voit un appareil « hors ligne ».</li>
+</ul>
+</li>
+<li><strong>Finir.</strong> L'ancienne instance cesse de prendre des ordres.
+<ul>
+<li>Elle finit l'ordre en vol en 1 s au plus ; au-delà, son issue est « incertaine » (V7 § 20.7).</li>
+<li>Elle vide son tampon de sortie : valeurs, occurrences, issues.</li>
+</ul>
+</li>
+<li><strong>Passer.</strong> Elle rend son <strong>état de module</strong>, 4 Kio au plus (des curseurs, des abonnements, ce qu'elle
+veut retrouver), et s'arrête : son fil est rejoint, ou son processus sort. <strong>Jamais un secret</strong> : les
+secrets restent au coffre, et chaque instance les relit.</li>
+<li><strong>Lancer.</strong> La nouvelle instance démarre dans l'autre mode, avec cet état.</li>
+<li><strong>Reprendre.</strong> Elle se reconnecte à ses appareils, republie sa disponibilité et ses valeurs (<code>$vu</code>). Le
+hub libère les ordres en attente dont l'échéance court encore. Ceux qui sont échus sont refusés, jamais
+rejoués : c'est la règle de toujours.</li>
+</ol>
+<p><strong>Jamais deux instances à la fois.</strong> Deux instances seraient deux écrivains pour les mêmes appareils, et
+certains modules prennent un identifiant MQTT fixe : deux instances « se chassent du courtier » (HA v2
+§ 2.4, pour Bambu, Frigate et Zigbee2MQTT).</p>
+<p><strong>La durée</strong> est celle de la reconnexion du module à ses appareils : d'une fraction de seconde pour un
+appareil local à quelques secondes pour un cloud. L'écran l'annonce avant le geste : « environ 2 s sans
+ordre pour 4 appareils ».</p>
+<p>Bloc technique — la place d'un module et sa bascule (proposé) :</p>
+<pre><code class="language-rust">/// Où tourne un module. La valeur par défaut vient de `moli.toml` (V7 § 9.4.2) ;
+/// la page Système la change, et la configuration vivante (`data/bricks.json`, D3) la garde.
+pub enum Place {
+    Coeur,                       // son fil et son runtime, dans le processus du cœur (V7 § 20.1)
+    Isole { memoire_max: u64 },  // son processus, lancé par le gardien ; limite par cgroup ou setrlimit
+}
+
+/// Ce qu'une instance passe à la suivante, dans une place ou dans l'autre. 4 Kio au plus.
+/// Jamais un secret : ils restent au coffre ; chaque instance les relit.
+pub struct EtatDeModule {
+    pub format: u16,             // la version du format propre à ce module
+    pub octets: Vec&lt;u8&gt;,         // curseurs, abonnements, sessions ouvertes : ce qu'il veut retrouver
+}
+
+/// Les étapes, dans l'ordre. Le hub tient les voies du module pendant toute la bascule.
+pub enum Bascule {
+    Retenir,    // ordres en attente dans leurs voies ; appareils « en bascule », pas « hors ligne »
+    Finir,      // l'ordre en vol aboutit en 1 s, sinon issue « incertaine » ; le tampon de sortie se vide
+    Passer,     // l'EtatDeModule est rendu ; fil rejoint ou processus sorti
+    Lancer,     // la nouvelle instance démarre dans l'autre place, avec l'état
+    Reprendre,  // disponibilité et valeurs republiées ; ordres encore valables libérés, échus refusés
+}
+</code></pre>
+<p>Bloc technique — la place par défaut, dans <code>moli.toml</code> (la forme de la V7, § 9.4.2) :</p>
+<pre><code class="language-toml">[[module]]
+id = "cloud-x"
+kind = "cloud-x"
+isolation = "processus"     # « dans le cœur » : "thread", la valeur par défaut d'un module validé
+memoire_max = "48MiB"       # isolé seulement : la limite de son processus
+</code></pre>
+<h3 id="115-qui-lance-un-module-isolé">11.5 Qui lance un module isolé</h3>
+<p><strong>Le gardien, pas le cœur.</strong> Si le cœur lançait ses modules isolés, ils seraient ses enfants. Dans un
+conteneur, la mort du processus principal arrête tous les autres, et ils mourraient avec lui. Lancés par
+le gardien, ils survivent au redémarrage du cœur. Ils gardent leurs connexions aux appareils et leurs
+tampons, et se reconnectent au courtier dès qu'il revient. C'est ce qui rend possible ta seconde idée,
+décrite dans <a href="reprise.html">Redémarrage à chaud</a>.</p>
+<p>Le gardien lance un module avec son compte auprès du courtier. Il lui passe un <strong>jeton par lancement</strong>,
+par un tube hérité, jamais dans l'environnement ni sur la ligne de commande : les deux se lisent dans
+<code>/proc</code>. C'est la règle des secrets du dépôt (« par un tube, jamais au clavier ni affiché »). Le gardien
+le relance s'il meurt, avec la même attente croissante que le superviseur, de 1 s à 60 s.</p>
+<h3 id="116-la-bascule-vue-par-le-rêveur-le-réaliste-et-le-critique">11.6 La bascule, vue par le rêveur, le réaliste et le critique</h3>
+<p><strong>Méthode Disney.</strong></p>
+<ul>
+<li><strong>Le rêveur</strong> : chaque module change de place d'un geste, à tout moment, sans que personne ne le
+remarque. On essaie la version neuve d'un module isolée, à côté de l'ancienne, et l'on bascule quand
+elle a fait ses preuves.</li>
+<li><strong>Le réaliste</strong> :
+<ul>
+<li>les modules qui partagent la passerelle HTTP de l'API ne sortent pas du cœur ;</li>
+<li>un processus coûte 577 Kio ;</li>
+<li>une reconnexion au cloud prend quelques secondes et compte dans les limites du fabricant ;</li>
+<li>deux instances du même module ne doivent jamais tourner ensemble, donc « à côté » veut dire « l'une
+après l'autre ».</li>
+</ul>
+</li>
+<li><strong>Le critique</strong> :
+<ul>
+<li>une bascule qui échoue au milieu laisse un module nulle part. Il faut donc un retour automatique à
+l'ancienne place si la nouvelle instance n'est pas prête en 30 s ;</li>
+<li>une bascule pendant une rafale prolonge la rafale. Elle attend donc que le tampon d'entrée soit
+vide ;</li>
+<li>une bascule aux heures calmes réveille des appareils. Le geste les signale et propose d'attendre.</li>
+</ul>
+</li>
+</ul>
+<p>Ce qui en reste, dans le § 11.4 : arrêt puis départ, jamais en parallèle ; retour à l'ancienne place
+après 30 s sans nouvelle instance prête ; pas de bascule pendant une rafale.</p>
+<h2 id="12-les-choix-à-critères-visibles">12. Les choix, à critères visibles</h2>
+<p><strong>La mémoire d'un module du cœur</strong> (✓ bon, ~ moyen, ✗ mauvais) :</p>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Exacte</th>
+<th>Coût au repos</th>
+<th>Mémoire en plus</th>
+<th>Sans <code>unsafe</code> en production</th>
+<th>Effort</th>
+<th>Retenue</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A. Tenue par le kit</td>
+<td>~</td>
+<td>✓</td>
+<td>✓</td>
+<td>✓</td>
+<td>✓</td>
+<td><strong>toujours</strong></td>
+</tr>
+<tr>
+<td>B. Compteur par fil</td>
+<td>✗ (débit : ✓)</td>
+<td>✓</td>
+<td>✓</td>
+<td>✗</td>
+<td>~</td>
+<td>comme débit, dans le binaire de mesure</td>
+</tr>
+<tr>
+<td>C. Étiquette d'un octet</td>
+<td>✓</td>
+<td>~</td>
+<td>~ à mesurer</td>
+<td>✓ (option de construction)</td>
+<td>~</td>
+<td><strong>option de construction</strong></td>
+</tr>
+<tr>
+<td>D. Une arène par module</td>
+<td>✓</td>
+<td>~</td>
+<td>✗</td>
+<td>✓</td>
+<td>✗</td>
+<td>non</td>
+</tr>
+<tr>
+<td>E. Isoler pour mesurer</td>
+<td>✓</td>
+<td>✓</td>
+<td>~ (577 Kio, le temps de la mesure)</td>
+<td>✓</td>
+<td>✓ (avec la bascule)</td>
+<td><strong>à la demande</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Où ranger les courbes</strong> :</p>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Écritures</th>
+<th>Survit à un redémarrage</th>
+<th>Mémoire</th>
+<th>Retenue</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>En mémoire seulement</td>
+<td>0</td>
+<td>non</td>
+<td>✓</td>
+<td>—</td>
+</tr>
+<tr>
+<td>En base, chaque relevé</td>
+<td>✗ (40 × 6 par minute)</td>
+<td>oui</td>
+<td>✓</td>
+<td>non</td>
+</tr>
+<tr>
+<td>Dans l'instantané horaire (HA v2)</td>
+<td>~ (il quintuplerait : de 233 Kio à plus d'1 Mio)</td>
+<td>oui</td>
+<td>✓</td>
+<td>non</td>
+</tr>
+<tr>
+<td><strong>24 h en mémoire, passées par le relais ; agrégats de 15 min en base</strong></td>
+<td>✓ (23 040 lignes par jour, en lots)</td>
+<td>oui (à chaud : tout ; à froid : les agrégats)</td>
+<td>✓ (≈ 342 Kio)</td>
+<td><strong>oui</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Le rythme</strong> : fixe à 10 s (✗ au repos), fixe à 60 s (✓ au repos, ~ pour diagnostiquer en direct),
+<strong>adaptatif : 60 s, 10 s quand on regarde</strong> (✓ et ✓). Retenu : adaptatif.</p>
+<p><strong>Changer de place</strong> : redémarrer le cœur (✗ : tout s'arrête), <strong>arrêt puis départ, à chaud</strong> (✓),
+deux instances en parallèle (✗ : deux écrivains). Retenu : arrêt puis départ.</p>
+<p><strong>Qui lance un module isolé</strong> : le cœur (✗ : il meurt avec lui), <strong>le gardien</strong> (✓ : un seul mécanisme,
+sous Docker et sous systemd), une unité systemd par module (~ : parfait sur le Pi, impossible sous
+Docker, et il faudrait piloter systemd depuis le cœur). Retenu : le gardien ; sous systemd, il reçoit un
+sous-arbre de cgroups pour donner à chaque module isolé sa limite et ses comptes.</p>
+<h2 id="13-le-plan">13. Le plan</h2>
+<p>Chaque marche est utile seule, dans l'ordre :</p>
+<ol>
+<li><strong>Lire ce que le noyau donne déjà</strong> (aucun changement d'architecture) :
+<ul>
+<li><code>RssAnon</code> et <code>VmHWM</code> à la place de <code>VmRSS</code> ;</li>
+<li>la mémoire anonyme du cgroup, pour suivre le budget en continu ;</li>
+<li><code>/proc/self/io</code> ;</li>
+<li>la pression, les écritures sur la carte, le bridage du Pi ;</li>
+<li><code>bridge/health</code> de Zigbee2MQTT.</li>
+</ul>
+</li>
+<li><strong>Un fil par module</strong> (V7 § 20.1). Le CPU par module devient exact : le temps noyau de chaque fil, le
+temps occupé et les réveils de son runtime. Avant cela, <code>TaskMonitor</code> (D8) donne une approximation.</li>
+<li><strong>Les compteurs du kit et de <code>moli-net</code></strong> : messages, octets, pire rafale, appels, erreurs, issues.</li>
+<li><strong>L'observatoire</strong> :
+<ul>
+<li>ses courbes en mémoire ;</li>
+<li>ses agrégats dans la famille <code>diagnostic</code> ;</li>
+<li><code>/api/system/modules</code> ;</li>
+<li>la page Système, et l'outil MCP.</li>
+</ul>
+</li>
+<li><strong>Les compteurs par connexion dans <code>moli-courtier</code></strong>, avec la V7 (§ 6.1).</li>
+<li><strong>Le gardien, et la place d'un module</strong> : <code>moli-os module run</code>, la bascule à chaud, l'état de module, la
+rétrogradation automatique (document Redémarrage à chaud, pour le gardien).</li>
+<li><strong>Les alertes à l'astreinte</strong>, et les budgets dans les paquets.</li>
+<li><strong>L'étiquette mémoire</strong>, en option de construction, après la mesure M3 sur le Pi.</li>
+</ol>
+<h2 id="14-les-expériences">14. Les expériences</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Expérience</th>
+<th>Réussi si</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M1</td>
+<td>Le relevé complet (40 fils, 5 processus) sur un Pi Zero 2 W, à 60 s puis à 10 s</td>
+<td>moins de 0,05 % d'un cœur à 60 s, moins de 0,2 % à 10 s</td>
+</tr>
+<tr>
+<td>M2</td>
+<td>Un module au repos pendant une heure</td>
+<td>zéro réveil de son runtime ; le CPU de son fil n'avance pas</td>
+</tr>
+<tr>
+<td>M3</td>
+<td>Le binaire de mesure (étiquette) contre le binaire de production, même maison simulée, sur le Pi</td>
+<td>mémoire en plus et débit en moins mesurés ; la somme des étiquettes égale la mémoire anonyme du cœur à 5 % près</td>
+</tr>
+<tr>
+<td>M4</td>
+<td>Une fuite injectée dans un module du cœur (1 Kio par minute, hors du kit)</td>
+<td>la part non expliquée monte ; l'alerte « fuite probable » part en moins de 6 h ; « Mesurer exactement » désigne le bon module</td>
+</tr>
+<tr>
+<td>M5</td>
+<td>Une rafale de 5 000 messages d'un pont qui se reconnecte</td>
+<td>la pire rafale du module la montre ; l'alerte de rafale part</td>
+</tr>
+<tr>
+<td>M6</td>
+<td>Le courtier perd des messages (abonné en retard de plus de 1 400 messages)</td>
+<td>une alerte, dès la première perte, avec le nombre perdu (et plus <code>lost = 0</code>)</td>
+</tr>
+<tr>
+<td>M7</td>
+<td>Bascule d'un module du cœur vers l'isolé, puis retour, pendant que des ordres arrivent</td>
+<td>aucun ordre perdu ni rejoué après son échéance ; aucun appareil « hors ligne » ; durée de la reconnexion du module, plus 0,1 s au plus</td>
+</tr>
+<tr>
+<td>M8</td>
+<td>Un module isolé plante en boucle (3 fois en 10 min)</td>
+<td>une alerte groupée ; il reste isolé ; la maison continue</td>
+</tr>
+<tr>
+<td>M9</td>
+<td>Un <code>abort</code> dans un module du cœur</td>
+<td>le cœur redémarre ; le dernier souffle désigne le module, ou les modules entrés depuis moins de 7 jours sont isolés ; une alerte</td>
+</tr>
+<tr>
+<td>M10</td>
+<td>Un agent demande <code>relancer_module</code> vers le cœur</td>
+<td>la demande est retenue ; un humain la valide avec son PIN</td>
+</tr>
+</tbody>
+</table>
+<h2 id="15-décidé-ici-et-à-trancher">15. Décidé ici, et à trancher</h2>
+<p>Décidé ici, parce que ta demande, le code ou une étude antérieure le tranche :</p>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>Décision</th>
+<th>Pourquoi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>La mémoire mesurée</td>
+<td>la mémoire anonyme, comme le budget ; <code>Pss</code> entre processus qui partagent le binaire</td>
+<td>PERFORMANCE.md ; § 4.2</td>
+</tr>
+<tr>
+<td>Le CPU par module</td>
+<td>le temps noyau du fil de chaque module, dès que la V7 lui donne son fil</td>
+<td>§ 5</td>
+</tr>
+<tr>
+<td>Les messages par module</td>
+<td>le courtier pour une connexion à soi, le kit pour les modules du cœur</td>
+<td>V7 § 6.4 ; § 7</td>
+</tr>
+<tr>
+<td>La rafale</td>
+<td>une mesure à part entière</td>
+<td>V7 § 17.1.2</td>
+</tr>
+<tr>
+<td>Le rythme</td>
+<td>60 s, 10 s quand on regarde ; aucun module réveillé</td>
+<td>budget au repos</td>
+</tr>
+<tr>
+<td>Les courbes</td>
+<td>24 h en mémoire, agrégats de 15 min en base (<code>diagnostic</code>, 7 jours)</td>
+<td>§ 8, § 12</td>
+</tr>
+<tr>
+<td>La place d'un module</td>
+<td>dans le cœur une fois validé ; isolé sinon</td>
+<td>ta demande ; V7 § 9.4.2</td>
+</tr>
+<tr>
+<td>Changer de place</td>
+<td>à chaud, arrêt puis départ, sans redémarrer le cœur</td>
+<td>§ 11.4</td>
+</tr>
+<tr>
+<td>Qui lance un module isolé</td>
+<td>le gardien</td>
+<td>§ 11.5</td>
+</tr>
+</tbody>
+</table>
+<p>À trancher :</p>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Ma recommandation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>La durée d'observation avant d'entrer dans le cœur</td>
+<td>7 jours sans incident et dans le budget</td>
+</tr>
+<tr>
+<td>Le retour automatique à l'isolé sur incident</td>
+<td>oui, dans les trois cas du § 11.2 ; l'entrée dans le cœur jamais automatique</td>
+</tr>
+<tr>
+<td>L'étiquette mémoire</td>
+<td>option de construction (binaire de mesure), après M3 ; toujours présente seulement si M3 la trouve invisible</td>
+</tr>
+<tr>
+<td>L'exception à <code>unsafe_code = "forbid"</code></td>
+<td>une crate à nous, d'une soixantaine de lignes, relue et passée sous Miri, plutôt qu'une dépendance</td>
+</tr>
+<tr>
+<td>Le budget d'un module</td>
+<td>déclaré dans son paquet par son auteur ; mesuré et proposé par l'observatoire après 7 jours</td>
+</tr>
+<tr>
+<td>Qui reçoit les alertes, et comment</td>
+<td>le propriétaire, par notice et par son bot Telegram, groupées, rien aux heures calmes sauf l'alarme, les serrures et les détecteurs</td>
+</tr>
+<tr>
+<td>La page Système</td>
+<td>lecture pour tout le foyer ; « rentrer dans le cœur » avec un PIN</td>
+</tr>
+<tr>
+<td>La pression sur le Pi</td>
+<td>l'activer (<code>psi=1</code>) si le noyau la désactive par défaut, après mesure de son coût</td>
+</tr>
+</tbody>
+</table>
+<h2 id="annexe-a--sources">Annexe A — Sources</h2>
+<ul>
+<li>systemd, le dépôt de descripteurs (pour le gardien et les cgroups délégués) :
+<a href="https://systemd.io/FILE_DESCRIPTOR_STORE/">https://systemd.io/FILE_DESCRIPTOR_STORE/</a></li>
+<li><code>tokio-metrics</code> 0.5.2, <code>TaskMonitor</code> : <a href="https://docs.rs/tokio-metrics/latest/tokio_metrics/struct.TaskMonitor.html">https://docs.rs/tokio-metrics/latest/tokio_metrics/struct.TaskMonitor.html</a>,
+et la crate : <a href="https://docs.rs/tokio-metrics/latest/tokio_metrics/">https://docs.rs/tokio-metrics/latest/tokio_metrics/</a> (« some metrics require <code>tokio_unstable</code> » pour
+<code>RuntimeMonitor</code>)</li>
+<li>Vector, la mémoire par composant : <a href="https://vector.dev/blog/tracking-allocations/">https://vector.dev/blog/tracking-allocations/</a> (v0.27.0, 14 décembre 2022,
+<code>--allocation-tracing</code>, « ~20% reduction in throughput », aucun suivi de la propriété entre composants) ; son
+allocateur : <a href="https://github.com/vectordotdev/vector/blob/master/src/internal_telemetry/allocations/allocator/tracing_allocator.rs">https://github.com/vectordotdev/vector/blob/master/src/internal_telemetry/allocations/allocator/tracing_allocator.rs</a>
+(un octet de groupe après l'objet, l'interrupteur <code>TRACK_ALLOCATIONS</code> lu à l'allocation et à la libération)</li>
+<li><code>tracking-allocator</code> : <a href="https://docs.rs/tracking-allocator">https://docs.rs/tracking-allocator</a></li>
+<li>Zigbee2MQTT, <code>bridge/health</code> : <a href="https://www.zigbee2mqtt.io/guide/usage/health.html">https://www.zigbee2mqtt.io/guide/usage/health.html</a> (<code>health.interval</code> : 10 min par
+défaut ; <code>reset_on_check</code> : faux)</li>
+<li>Erlang, <code>process_info/2</code> (<code>memory</code> : « the size in bytes of the process. This includes call stack, heap, and
+internal structures ») : <a href="https://www.erlang.org/doc/apps/erts/erlang.html">https://www.erlang.org/doc/apps/erts/erlang.html</a></li>
+<li>Home Assistant, l'intégration Profiler (aucune attribution par intégration annoncée) :
+<a href="https://www.home-assistant.io/integrations/profiler/">https://www.home-assistant.io/integrations/profiler/</a></li>
+<li>La pression (PSI) et <code>psi=1</code> : le correctif du texte d'aide du noyau, <a href="https://lkml.rescloud.iu.edu/1812.0/00299.html">https://lkml.rescloud.iu.edu/1812.0/00299.html</a></li>
+<li>Le bridage du Pi (<code>get_throttled</code> : « lower 16-bits are the live value, upper 16-bits are the history ») : le
+correctif du noyau,
+<a href="https://android-kvm.googlesource.com/linux/+/74d1e007915fab590f8be9dc647b19511260210c%5E">https://android-kvm.googlesource.com/linux/+/74d1e007915fab590f8be9dc647b19511260210c^</a></li>
+<li>Le message de débordement de pile de Rust, et le cas de musl et des architectures sans sondes de pile :
+<a href="https://users.rust-lang.org/t/is-rust-guaranteed-to-detect-stack-overflows/52593">https://users.rust-lang.org/t/is-rust-guaranteed-to-detect-stack-overflows/52593</a></li>
+</ul>
+<h2 id="annexe-b--preuves-dans-le-code">Annexe B — Preuves dans le code</h2>
+<table>
+<thead>
+<tr>
+<th>Fait</th>
+<th>Où</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>moli-host</code> relève toutes les 15 s</td>
+<td><code>plugins/host/src/lib.rs:21</code></td>
+</tr>
+<tr>
+<td>ses points : <code>cpu</code>, <code>load</code>, <code>ram</code>, <code>ram_used</code>, <code>ram_total</code>, <code>swap</code>, températures, réseau, <code>uptime</code>, <code>cores</code></td>
+<td><code>plugins/host/src/lib.rs</code>, <code>fn device</code></td>
+</tr>
+<tr>
+<td><code>rss_bytes</code> vient de <code>VmRSS</code></td>
+<td><code>engine/moli-runtime/src/stats.rs:14-20</code></td>
+</tr>
+<tr>
+<td><code>/api/system</code> : <code>stats</code>, <code>drivers</code>, <code>perf</code> (les 20 dernières lignes de <code>perf.jsonl</code>)</td>
+<td><code>modules/api/moli-api/src/system.rs:94-103</code>, <code>:166-176</code></td>
+</tr>
+<tr>
+<td><code>/api/health</code> : <code>stats</code>, <code>guard</code>, <code>drivers</code>, <code>journal_failures</code></td>
+<td><code>modules/api/moli-api/src/rest.rs:22-34</code></td>
+</tr>
+<tr>
+<td>le superviseur lance chaque pilote par <code>tokio::spawn</code>, relance de 1 s à 60 s, capture les paniques</td>
+<td><code>engine/moli-runtime/src/supervisor.rs:16-19</code>, <code>:31</code>, <code>:38</code>, <code>:64</code> (<code>spawn_driver</code> : <code>:22-68</code>)</td>
+</tr>
+<tr>
+<td><code>moli-z2m</code> s'abonne à tout son arbre, <code>bridge/health</code> compris, sans le lire</td>
+<td><code>plugins/z2m/src/lib.rs:110</code></td>
+</tr>
+<tr>
+<td>Frigate publie <code>cpu_load</code></td>
+<td><code>plugins/frigate/src/lib.rs:246</code>, <code>:287</code></td>
+</tr>
+<tr>
+<td>l'espace de travail interdit <code>unsafe</code></td>
+<td><code>Cargo.toml:110</code></td>
+</tr>
+<tr>
+<td><code>rustix</code> : fonctions <code>fs</code> et <code>std</code> seulement aujourd'hui</td>
+<td><code>Cargo.toml:86</code></td>
+</tr>
+<tr>
+<td><code>rumqttd</code> 0.20.0 : compteur d'entrée par connexion, avec une table par sujet</td>
+<td><code>src/router/routing.rs:641-642</code>, <code>src/router/mod.rs</code> (<code>IncomingMeter</code>)</td>
+</tr>
+<tr>
+<td><code>rumqttd</code> 0.20.0 : la sortie n'est pas comptée</td>
+<td><code>src/router/routing.rs:702-703</code></td>
+</tr>
+<tr>
+<td><code>rumqttd</code> 0.20.0 : seuls le routeur et les filtres sont publiés</td>
+<td><code>src/router/routing.rs:1152-1160</code>, <code>src/router/mod.rs:272-279</code></td>
+</tr>
+<tr>
+<td><code>rumqttd</code> 0.20.0 : l'alerte de perte</td>
+<td><code>src/router/alertlog.rs:8-10</code></td>
+</tr>
+<tr>
+<td><code>tokio</code> 1.54.1 : temps occupé et réveils stables en 64 bits</td>
+<td><code>src/runtime/metrics/runtime.rs:104-249</code></td>
+</tr>
+<tr>
+<td><code>rustix</code> 1.1.5 : <code>gettid</code>, <code>clock_gettime</code> avec <code>ThreadCPUTime</code>, sans <code>unsafe</code></td>
+<td><code>src/thread/id.rs:59</code>, <code>src/time/clock.rs:60</code>, <code>src/clockid.rs:63</code></td>
+</tr>
+</tbody>
+</table>
+<footer>Édition V3 · Sources et preuves datées · <a href="monitoring.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

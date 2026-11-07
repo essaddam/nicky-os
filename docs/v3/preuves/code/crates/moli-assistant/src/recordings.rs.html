@@ -1,0 +1,195 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-assistant/src/recordings.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="recordings.rs">Code brut</a></p><h1>crates/moli-assistant/src/recordings.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>4c726c8f93e788bdf0aa19873124ff0c2289c4319268f28e73218ad19bd7b1bb</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! What the satellites heard, kept a few days while someone tests the</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! microphone (how far, how much noise): switched on from the dashboard for</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! at most a week, each recording deleted a week after it was made (within</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! the hour, Moli running or not recording) and never served after. 16 kHz</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! WAV files in `recordings/` of the data directory.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::path::{Path, PathBuf};</span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::sync::{Mutex, PoisonError};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::time::Duration;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use serde::{Deserialize, Serialize};</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> const DAY_MS: i64 = 24 * 3_600_000;</span>
+<span id="L14" class="line"><a href="#L14">14</a> /// A recording is deleted this long after it was made.</span>
+<span id="L15" class="line"><a href="#L15">15</a> const KEEP_MS: i64 = 7 * DAY_MS;</span>
+<span id="L16" class="line"><a href="#L16">16</a> /// How often the old ones are deleted while Moli runs (recording or not).</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub(crate) const EXPIRE_EVERY: Duration = Duration::from_secs(3_600);</span>
+<span id="L18" class="line"><a href="#L18">18</a> /// Recording is switched on for at most this long.</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub(crate) const MAX_DAYS: u32 = 7;</span>
+<span id="L20" class="line"><a href="#L20">20</a> const SETTINGS: &amp;str = &quot;settings.json&quot;;</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> #[derive(Debug, Default, Serialize, Deserialize)]</span>
+<span id="L23" class="line"><a href="#L23">23</a> struct Switch {</span>
+<span id="L24" class="line"><a href="#L24">24</a>     /// Recording until then (milliseconds since the epoch).</span>
+<span id="L25" class="line"><a href="#L25">25</a>     until: Option&lt;i64&gt;,</span>
+<span id="L26" class="line"><a href="#L26">26</a> }</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> #[derive(Debug, Default)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> pub(crate) struct Recordings {</span>
+<span id="L30" class="line"><a href="#L30">30</a>     dir: Mutex&lt;Option&lt;PathBuf&gt;&gt;,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     until: Mutex&lt;Option&lt;i64&gt;&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a> }</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> impl Recordings {</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// The folder, its switch read back, the old recordings deleted.</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub(crate) fn open(&amp;self, dir: PathBuf, now_ms: i64) {</span>
+<span id="L37" class="line"><a href="#L37">37</a>         if let Err(e) = std::fs::create_dir_all(&amp;dir) {</span>
+<span id="L38" class="line"><a href="#L38">38</a>             tracing::warn!(dir = %dir.display(), error = %e, &quot;no recordings folder&quot;);</span>
+<span id="L39" class="line"><a href="#L39">39</a>             return;</span>
+<span id="L40" class="line"><a href="#L40">40</a>         }</span>
+<span id="L41" class="line"><a href="#L41">41</a>         let switch: Switch = std::fs::read(dir.join(SETTINGS))</span>
+<span id="L42" class="line"><a href="#L42">42</a>             .ok()</span>
+<span id="L43" class="line"><a href="#L43">43</a>             .and_then(|raw| serde_json::from_slice(&amp;raw).ok())</span>
+<span id="L44" class="line"><a href="#L44">44</a>             .unwrap_or_default();</span>
+<span id="L45" class="line"><a href="#L45">45</a>         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = switch.until;</span>
+<span id="L46" class="line"><a href="#L46">46</a>         prune(&amp;dir, now_ms);</span>
+<span id="L47" class="line"><a href="#L47">47</a>         *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);</span>
+<span id="L48" class="line"><a href="#L48">48</a>     }</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a>     /// Until when recording is on, if it is.</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub(crate) fn until(&amp;self, now_ms: i64) -&gt; Option&lt;i64&gt; {</span>
+<span id="L52" class="line"><a href="#L52">52</a>         self.until</span>
+<span id="L53" class="line"><a href="#L53">53</a>             .lock()</span>
+<span id="L54" class="line"><a href="#L54">54</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L55" class="line"><a href="#L55">55</a>             .filter(|u| *u &gt; now_ms)</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a>     /// On for `days` (at most a week), or off with 0.</span>
+<span id="L59" class="line"><a href="#L59">59</a>     pub(crate) fn switch(&amp;self, days: u32, now_ms: i64) -&gt; std::io::Result&lt;Option&lt;i64&gt;&gt; {</span>
+<span id="L60" class="line"><a href="#L60">60</a>         let until = (days &gt; 0).then(|| now_ms + i64::from(days.min(MAX_DAYS)) * DAY_MS);</span>
+<span id="L61" class="line"><a href="#L61">61</a>         let dir = self</span>
+<span id="L62" class="line"><a href="#L62">62</a>             .dir</span>
+<span id="L63" class="line"><a href="#L63">63</a>             .lock()</span>
+<span id="L64" class="line"><a href="#L64">64</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L65" class="line"><a href="#L65">65</a>             .clone();</span>
+<span id="L66" class="line"><a href="#L66">66</a>         if let Some(dir) = dir {</span>
+<span id="L67" class="line"><a href="#L67">67</a>             let body = serde_json::to_vec(&amp;Switch { until })?;</span>
+<span id="L68" class="line"><a href="#L68">68</a>             std::fs::write(dir.join(SETTINGS), body)?;</span>
+<span id="L69" class="line"><a href="#L69">69</a>         }</span>
+<span id="L70" class="line"><a href="#L70">70</a>         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;</span>
+<span id="L71" class="line"><a href="#L71">71</a>         Ok(until)</span>
+<span id="L72" class="line"><a href="#L72">72</a>     }</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a>     /// Keeps `wav` when recording is on; its name.</span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub(crate) fn save(&amp;self, wav: &amp;[u8], now_ms: i64) -&gt; Option&lt;String&gt; {</span>
+<span id="L76" class="line"><a href="#L76">76</a>         self.until(now_ms)?;</span>
+<span id="L77" class="line"><a href="#L77">77</a>         let dir = self</span>
+<span id="L78" class="line"><a href="#L78">78</a>             .dir</span>
+<span id="L79" class="line"><a href="#L79">79</a>             .lock()</span>
+<span id="L80" class="line"><a href="#L80">80</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L81" class="line"><a href="#L81">81</a>             .clone()?;</span>
+<span id="L82" class="line"><a href="#L82">82</a>         let mut raw = [0u8; 4];</span>
+<span id="L83" class="line"><a href="#L83">83</a>         ring::rand::SecureRandom::fill(&amp;ring::rand::SystemRandom::new(), &amp;mut raw).ok()?;</span>
+<span id="L84" class="line"><a href="#L84">84</a>         let name = format!(&quot;{now_ms}-{}.wav&quot;, u32::from_le_bytes(raw));</span>
+<span id="L85" class="line"><a href="#L85">85</a>         if let Err(e) = std::fs::write(dir.join(&amp;name), wav) {</span>
+<span id="L86" class="line"><a href="#L86">86</a>             tracing::warn!(error = %e, &quot;recording not kept&quot;);</span>
+<span id="L87" class="line"><a href="#L87">87</a>             return None;</span>
+<span id="L88" class="line"><a href="#L88">88</a>         }</span>
+<span id="L89" class="line"><a href="#L89">89</a>         prune(&amp;dir, now_ms);</span>
+<span id="L90" class="line"><a href="#L90">90</a>         Some(name)</span>
+<span id="L91" class="line"><a href="#L91">91</a>     }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a>     /// The file of recording `name`, if it is one of ours, still there and</span>
+<span id="L94" class="line"><a href="#L94">94</a>     /// less than a week old (even if not deleted yet).</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub(crate) fn path(&amp;self, name: &amp;str, now_ms: i64) -&gt; Option&lt;PathBuf&gt; {</span>
+<span id="L96" class="line"><a href="#L96">96</a>         let stem = name.strip_suffix(&quot;.wav&quot;)?;</span>
+<span id="L97" class="line"><a href="#L97">97</a>         let ours = !stem.is_empty() &amp;&amp; stem.chars().all(|c| c.is_ascii_digit() || c == &#x27;-&#x27;);</span>
+<span id="L98" class="line"><a href="#L98">98</a>         if !ours || made_at(name).is_none_or(|at| at &lt; now_ms - KEEP_MS) {</span>
+<span id="L99" class="line"><a href="#L99">99</a>             return None;</span>
+<span id="L100" class="line"><a href="#L100">100</a>         }</span>
+<span id="L101" class="line"><a href="#L101">101</a>         let dir = self</span>
+<span id="L102" class="line"><a href="#L102">102</a>             .dir</span>
+<span id="L103" class="line"><a href="#L103">103</a>             .lock()</span>
+<span id="L104" class="line"><a href="#L104">104</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L105" class="line"><a href="#L105">105</a>             .clone()?;</span>
+<span id="L106" class="line"><a href="#L106">106</a>         let path = dir.join(name);</span>
+<span id="L107" class="line"><a href="#L107">107</a>         path.is_file().then_some(path)</span>
+<span id="L108" class="line"><a href="#L108">108</a>     }</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a>     /// Deletes the recordings older than a week: at start, after each one</span>
+<span id="L111" class="line"><a href="#L111">111</a>     /// kept, and every `EXPIRE_EVERY` while Moli runs (recording or not).</span>
+<span id="L112" class="line"><a href="#L112">112</a>     pub(crate) fn expire(&amp;self, now_ms: i64) {</span>
+<span id="L113" class="line"><a href="#L113">113</a>         let dir = self</span>
+<span id="L114" class="line"><a href="#L114">114</a>             .dir</span>
+<span id="L115" class="line"><a href="#L115">115</a>             .lock()</span>
+<span id="L116" class="line"><a href="#L116">116</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L117" class="line"><a href="#L117">117</a>             .clone();</span>
+<span id="L118" class="line"><a href="#L118">118</a>         if let Some(dir) = dir {</span>
+<span id="L119" class="line"><a href="#L119">119</a>             prune(&amp;dir, now_ms);</span>
+<span id="L120" class="line"><a href="#L120">120</a>         }</span>
+<span id="L121" class="line"><a href="#L121">121</a>     }</span>
+<span id="L122" class="line"><a href="#L122">122</a> }</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a> /// When a recording was made, from its name.</span>
+<span id="L125" class="line"><a href="#L125">125</a> fn made_at(name: &amp;str) -&gt; Option&lt;i64&gt; {</span>
+<span id="L126" class="line"><a href="#L126">126</a>     name.strip_suffix(&quot;.wav&quot;)?.split(&#x27;-&#x27;).next()?.parse().ok()</span>
+<span id="L127" class="line"><a href="#L127">127</a> }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> /// Deletes the recordings older than a week.</span>
+<span id="L130" class="line"><a href="#L130">130</a> fn prune(dir: &amp;Path, now_ms: i64) {</span>
+<span id="L131" class="line"><a href="#L131">131</a>     let Ok(entries) = std::fs::read_dir(dir) else {</span>
+<span id="L132" class="line"><a href="#L132">132</a>         return;</span>
+<span id="L133" class="line"><a href="#L133">133</a>     };</span>
+<span id="L134" class="line"><a href="#L134">134</a>     for entry in entries.flatten() {</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let name = entry.file_name().to_string_lossy().into_owned();</span>
+<span id="L136" class="line"><a href="#L136">136</a>         if made_at(&amp;name).is_some_and(|at| at &lt; now_ms - KEEP_MS) {</span>
+<span id="L137" class="line"><a href="#L137">137</a>             let _ = std::fs::remove_file(entry.path());</span>
+<span id="L138" class="line"><a href="#L138">138</a>         }</span>
+<span id="L139" class="line"><a href="#L139">139</a>     }</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> #[cfg(test)]</span>
+<span id="L143" class="line"><a href="#L143">143</a> mod tests {</span>
+<span id="L144" class="line"><a href="#L144">144</a>     use super::*;</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a>     #[test]</span>
+<span id="L147" class="line"><a href="#L147">147</a>     fn recordings_are_kept_while_switched_on_then_a_week() {</span>
+<span id="L148" class="line"><a href="#L148">148</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-recordings-{}&quot;, std::process::id()));</span>
+<span id="L149" class="line"><a href="#L149">149</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L150" class="line"><a href="#L150">150</a>         let now = 1_000 * DAY_MS;</span>
+<span id="L151" class="line"><a href="#L151">151</a>         let r = Recordings::default();</span>
+<span id="L152" class="line"><a href="#L152">152</a>         r.open(dir.clone(), now);</span>
+<span id="L153" class="line"><a href="#L153">153</a>         assert_eq!(r.save(b&quot;RIFF&quot;, now), None, &quot;off by default&quot;);</span>
+<span id="L154" class="line"><a href="#L154">154</a>         assert_eq!(</span>
+<span id="L155" class="line"><a href="#L155">155</a>             r.switch(30, now).unwrap(),</span>
+<span id="L156" class="line"><a href="#L156">156</a>             Some(now + 7 * DAY_MS),</span>
+<span id="L157" class="line"><a href="#L157">157</a>             &quot;a week at most&quot;</span>
+<span id="L158" class="line"><a href="#L158">158</a>         );</span>
+<span id="L159" class="line"><a href="#L159">159</a>         let name = r.save(b&quot;RIFF&quot;, now).unwrap();</span>
+<span id="L160" class="line"><a href="#L160">160</a>         assert!(r.path(&amp;name, now).is_some());</span>
+<span id="L161" class="line"><a href="#L161">161</a>         assert!(r.path(&quot;../moli.toml&quot;, now).is_none());</span>
+<span id="L162" class="line"><a href="#L162">162</a>         assert!(r.path(&quot;settings.json&quot;, now).is_none());</span>
+<span id="L163" class="line"><a href="#L163">163</a>         // A restart keeps the switch; eight days later the file is gone.</span>
+<span id="L164" class="line"><a href="#L164">164</a>         let again = Recordings::default();</span>
+<span id="L165" class="line"><a href="#L165">165</a>         again.open(dir.clone(), now + 8 * DAY_MS);</span>
+<span id="L166" class="line"><a href="#L166">166</a>         assert!(again.path(&amp;name, now + 8 * DAY_MS).is_none());</span>
+<span id="L167" class="line"><a href="#L167">167</a>         assert_eq!(again.until(now + 8 * DAY_MS), None, &quot;the week is over&quot;);</span>
+<span id="L168" class="line"><a href="#L168">168</a>         assert_eq!(again.until(now + DAY_MS), Some(now + 7 * DAY_MS));</span>
+<span id="L169" class="line"><a href="#L169">169</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L170" class="line"><a href="#L170">170</a>     }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a>     /// Moli running for weeks, nothing new recorded: a recording older than a</span>
+<span id="L173" class="line"><a href="#L173">173</a>     /// week is never served, and goes at the next expiry.</span>
+<span id="L174" class="line"><a href="#L174">174</a>     #[test]</span>
+<span id="L175" class="line"><a href="#L175">175</a>     fn a_recording_older_than_a_week_is_never_served() {</span>
+<span id="L176" class="line"><a href="#L176">176</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-recordings-old-{}&quot;, std::process::id()));</span>
+<span id="L177" class="line"><a href="#L177">177</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L178" class="line"><a href="#L178">178</a>         let now = 1_000 * DAY_MS;</span>
+<span id="L179" class="line"><a href="#L179">179</a>         let r = Recordings::default();</span>
+<span id="L180" class="line"><a href="#L180">180</a>         r.open(dir.clone(), now);</span>
+<span id="L181" class="line"><a href="#L181">181</a>         let (old, recent) = (</span>
+<span id="L182" class="line"><a href="#L182">182</a>             format!(&quot;{}-1.wav&quot;, now - 8 * DAY_MS),</span>
+<span id="L183" class="line"><a href="#L183">183</a>             format!(&quot;{}-2.wav&quot;, now - DAY_MS),</span>
+<span id="L184" class="line"><a href="#L184">184</a>         );</span>
+<span id="L185" class="line"><a href="#L185">185</a>         for name in [&amp;old, &amp;recent] {</span>
+<span id="L186" class="line"><a href="#L186">186</a>             std::fs::write(dir.join(name), b&quot;RIFF&quot;).unwrap();</span>
+<span id="L187" class="line"><a href="#L187">187</a>         }</span>
+<span id="L188" class="line"><a href="#L188">188</a>         assert!(r.path(&amp;old, now).is_none(), &quot;older than a week&quot;);</span>
+<span id="L189" class="line"><a href="#L189">189</a>         assert!(r.path(&amp;recent, now).is_some());</span>
+<span id="L190" class="line"><a href="#L190">190</a>         r.expire(now);</span>
+<span id="L191" class="line"><a href="#L191">191</a>         assert!(!dir.join(&amp;old).exists());</span>
+<span id="L192" class="line"><a href="#L192">192</a>         assert!(dir.join(&amp;recent).exists());</span>
+<span id="L193" class="line"><a href="#L193">193</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L194" class="line"><a href="#L194">194</a>     }</span>
+<span id="L195" class="line"><a href="#L195">195</a> }</span></pre></body></html>

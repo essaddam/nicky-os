@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Automatismes : cadrage des primitives et des calculs · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="automatismes-primitives.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#objectif-et-périmètre">Objectif et périmètre</a><a class="h2" href="#état-vérifié-dans-le-code">État vérifié dans le code</a><a class="h2" href="#contrats-communs-proposés">Contrats communs proposés</a><a class="h3" href="#définition-validation-et-commande">Définition, validation et commande</a><a class="h3" href="#versions-des-dépendances--proposition-à-arbitrer">Versions des dépendances : proposition à arbitrer</a><a class="h3" href="#persistance-et-temps">Persistance et temps</a><a class="h3" href="#bornes-et-coût">Bornes et coût</a><a class="h2" href="#lots-verticaux">Lots verticaux</a><a class="h3" href="#auto-h1--minuteur">AUTO-H1 — Minuteur</a><a class="h3" href="#auto-h2--compteur">AUTO-H2 — Compteur</a><a class="h3" href="#auto-h3--date-et-heure">AUTO-H3 — Date et heure</a><a class="h3" href="#auto-h4--bouton">AUTO-H4 — Bouton</a><a class="h3" href="#auto-h5--planning">AUTO-H5 — Planning</a><a class="h3" href="#auto-s1--scène">AUTO-S1 — Scène</a><a class="h3" href="#auto-k1--min-max-et-moyenne">AUTO-K1 — Min, max et moyenne</a><a class="h3" href="#auto-k2--compteurs-périodiques">AUTO-K2 — Compteurs périodiques</a><a class="h3" href="#auto-k3--temps-dans-un-état">AUTO-K3 — Temps dans un état</a><a class="h3" href="#auto-k4--profils-destimation">AUTO-K4 — Profils d&#x27;estimation</a><a class="h3" href="#auto-m1-et-auto-m2--reprise-utile-en-brouillons">AUTO-M1 et AUTO-M2 — Reprise utile en brouillons</a><a class="h2" href="#validation-dune-livraison">Validation d&#x27;une livraison</a><a class="h2" href="#livraison-auto-h2">Livraison AUTO-H2</a><a class="h2" href="#livraison-auto-h1">Livraison AUTO-H1</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="automatismes--cadrage-des-primitives-et-des-calculs">Automatismes : cadrage des primitives et des calculs</h1>
+<p>Statut : proposition à relire avant implémentation. Le présent lot livre l'audit et le
+découpage ; aucune primitive ci-dessous n'est ajoutée par ce document. Les sous-tickets
+du backlog portent chacun une tranche complète, vérifiable sans appareil physique.
+Sa publication ne modifie implicitement aucune règle de validation ou d'exécution.</p>
+<h2 id="objectif-et-périmètre">Objectif et périmètre</h2>
+<p>Représenter les usages utiles de HA en aides, scènes, graphes ou points calculés
+déterministes. Chaque résultat d'agent ou d'import reste un brouillon désactivé jusqu'à
+validation humaine de sa version exacte. HA garde la commande de chaque usage tant que
+sa relève n'est pas qualifiée et validée ; deux moteurs ne possèdent jamais simultanément
+le même usage.</p>
+<p>Cette extension ne dépend pas du remplacement du stockage d'historique. Elle ne porte
+ni migration Recorder, ni services tiers, alarme, shell arbitraire ou orchestration
+externe. La capture privée reste en lecture seule ; sources, noms, identifiants et
+correspondances de reprise ne vont jamais dans le dépôt public.</p>
+<h2 id="état-vérifié-dans-le-code">État vérifié dans le code</h2>
+<table>
+<thead>
+<tr>
+<th>Composant</th>
+<th>Existant</th>
+<th>Limite pour cette extension</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>moli-helpers</code></td>
+<td><code>HelperKind::{Select, Switch, Number, Text}</code>, un point inscriptible par aide</td>
+<td>Pas de minuteur, incrément atomique, date/heure, bouton ou planning</td>
+</tr>
+<tr>
+<td>Cache du hub</td>
+<td>Derniers échantillons avec leur horodatage ; sauvegarde périodique et à l'arrêt</td>
+<td>Ce cache ne garantit pas la durabilité de chaque commande acquittée ; un JSON invalide est remplacé par <code>{}</code> si la réparation réussit ; une erreur d’accès ou de réparation empêche le démarrage</td>
+</tr>
+<tr>
+<td>Bus</td>
+<td><code>DriverCtx::pulse_state</code> diffuse aussi deux valeurs égales</td>
+<td><code>engine::on_state</code> ignore les valeurs identiques ; un bouton ne peut pas se limiter à cette méthode</td>
+</tr>
+<tr>
+<td>Graphes</td>
+<td>États, seuils, horaires, attentes, notifications ; modes <code>restart</code>, <code>single</code>, <code>queued</code></td>
+<td>Pas de scène ni de déclencheur d'occurrence ; attentes et files en mémoire</td>
+</tr>
+<tr>
+<td>Horloge du moteur</td>
+<td>Minute courante marquée au démarrage pour éviter un second déclenchement</td>
+<td>Ce mécanisme n'est pas une reprise persistante des minuteurs et ne rattrape pas les horaires manqués</td>
+</tr>
+<tr>
+<td><code>moli-energy</code></td>
+<td>Suivi de compteur avec reset, intégration de puissance, prix par période et profils lumineux</td>
+<td>Pas un moteur générique de points calculés ou de compteurs à cycles ; la couverture des modèles doit être vérifiée</td>
+</tr>
+<tr>
+<td>Import HA</td>
+<td>Traduction en brouillons, empreinte humaine, provenance dans une note</td>
+<td>Pas de correspondance privée structurée durable ni de preuve automatique d'équivalence</td>
+</tr>
+</tbody>
+</table>
+<p>Points de lecture : <code>crates/moli-helpers/src/lib.rs</code>, <code>moli-runtime/src/{driver,hub,state_cache}.rs</code>,
+<code>moli-automation/src/{engine,model,run,store}.rs</code> et <code>moli-energy/src/{config,meter,estimate}.rs</code>
+(tous sous <code>crates/</code>).</p>
+<h2 id="contrats-communs-proposés">Contrats communs proposés</h2>
+<h3 id="définition-validation-et-commande">Définition, validation et commande</h3>
+<ul>
+<li>Garder les configurations des quatre aides existantes compatibles. Ajouter des types
+explicites plutôt que déguiser un événement en texte ou un incrément en affectation.</li>
+<li>Séparer définition, version validée et état d'exécution. Le contrat proposé pour les
+dépendances exécutables est décrit ci-dessous ; il ne découle pas du modèle actuel.</li>
+<li>Aucun LLM dans le chemin d'exécution des aides, scènes, calculs et usages repris.
+La création, la traduction et l'explication par l'IA restent hors de cette exécution.</li>
+<li>Toute commande passe par le hub, sa garde, ses échéances et son journal ; aucune
+nouvelle route ne permet à un appelant de choisir <code>Origin::Automation</code> ou <code>System</code>.
+L'origine et l'acteur suivent les commandes dérivées. Une cible retenue par la garde
+reste en attente, jamais présentée comme appliquée.</li>
+<li>Distinguer commande acceptée, état confirmé et résultat partiel. Les scènes et
+occurrences portent un identifiant de corrélation ; les mutations et leurs échecs
+ont une trace exploitable au journal. Les changements de définition sont aussi tracés.</li>
+<li>Exposer les opérations par REST, MCP et CLI avec les mêmes règles. Documenter leurs
+schémas, erreurs et limites dans la documentation d'API. Toute interface ajoutée
+affiche brouillon, validation et erreurs ; chaque texte visible existe en français
+et en anglais dès son écriture.</li>
+</ul>
+<h3 id="versions-des-dépendances--proposition-à-arbitrer">Versions des dépendances : proposition à arbitrer</h3>
+<p>Aujourd'hui, <code>Automation::fingerprint</code> couvre le mode, les nœuds et les liens du graphe,
+et <code>Version</code> ne conserve que mode et graphe. Les étapes nomment leurs références par
+identifiant : l'empreinte couvre donc déjà ces identités. Il n'existe pas de registre
+de versions validées de dépendances exécutables. Le contrat ci-dessous étend les validations
+actuelles : il est validé à la revue du premier lot qui l'implémente (relecteur du lot et
+architecte) ; seul un conflit avec la garde actuelle remonte au propriétaire. La publication
+de ce document n'assouplit aucune vérification existante. Cet arbitrage concerne ce contrat
+seulement et ne réduit aucun autre arbitrage réservé au propriétaire.</p>
+<ul>
+<li>Chaque planning, scène ou calcul possède un brouillon et une version validée courante.
+Un graphe validé utilise cette version validée courante, jamais le brouillon.</li>
+<li>Les nouvelles dépendances sont aussi référencées par identifiant stable dans les
+étapes. L'empreinte couvre ainsi structure, mode et identités, sans figer les versions
+de ces dépendances. Leur résolution à la version validée courante et la propagation
+de leurs mises à jour validées doivent être définies et testées.</li>
+<li>Une modification par agent reste un brouillon sans effet sur la version courante et
+sur les graphes qui l'utilisent. Elle ne remplace ni ne valide cette version.</li>
+<li>Une édition humaine destinée à remplacer la version courante est explicitement
+autorisée et validée, avec les graphes concernés montrés avant confirmation et la
+version attendue vérifiée pour éviter une validation périmée. Son effet est journalisé.</li>
+<li>« Humaine » signifie autorisée par les mécanismes existants de garde, de session et
+de validation. Un appel UI quelconque ne prouve pas cette autorisation ; le PIN reste
+exigé partout où les règles actuelles le demandent. Aucun nouveau chemin de confiance.</li>
+</ul>
+<p>Le premier lot qui introduit une dépendance exécutable référencée par un graphe
+(<code>AUTO-H5</code>, <code>AUTO-S1</code> ou <code>AUTO-K1</code>, selon l'ordre de passage) réalise ce mécanisme commun ;
+les suivants le réutilisent. Les valeurs des aides actuelles restent de l'état, sans
+version : ce contrat n'impose pas une validation de définition à chaque changement de valeur.</p>
+<h3 id="persistance-et-temps">Persistance et temps</h3>
+<ul>
+<li>Une mutation annoncée durable n'est acquittée qu'après écriture de son état métier.
+Le cache périodique du hub ne constitue pas cet acquittement. Une erreur de stockage
+doit être visible et ne doit pas créer un succès ni une réinitialisation silencieuse.</li>
+<li>Contrat commun : un fichier d'état métier par brique, versionné et borné, avec un seul
+rédacteur. Écrire l'état entier dans un fichier temporaire, le synchroniser (<code>fsync</code>),
+puis le renommer atomiquement et synchroniser le répertoire avant acquittement. Fournir
+une restauration validée et des tests de coupure avant/après écriture et renommage.
+Aucun lot ne choisit une nouvelle base SQLite ; aucune dépendance à <code>moli.db</code> ni à la
+migration historique. Ce contrat ne redéfinit pas la cible de stockage de D13.</li>
+<li>En exécution, les durées utilisent une horloge monotone ; une échéance persistée est
+un instant absolu. Tester le calcul du restant après redémarrage, les sauts d'horloge
+et les dépassements arithmétiques. Les calendriers utilisent le fuseau configuré.</li>
+<li>Chaque occurrence durable a une identité stable et une politique de consommation
+persistée. Rejouer un événement du bus ou restaurer l'état ne doit pas déclencher
+deux fois un usage. Une interruption entre effet physique et confirmation reste
+ambiguë : la signaler, sans promettre une transaction entre appareils ni rejouer
+aveuglément une commande.</li>
+<li>Une perte du bus peut se réparer par relecture pour un <strong>état</strong> ; elle ne reconstitue
+pas des <strong>occurrences</strong>. Boutons et expirations doivent définir la livraison, le
+rattrapage et la déduplication côté moteur, avec tests de retard du consommateur.</li>
+</ul>
+<h3 id="bornes-et-coût">Bornes et coût</h3>
+<p>Chaque lot fixe et teste ses plafonds avant livraison : nombre de définitions, sources,
+créneaux ou cibles, taille d'état, plage de durée, concurrence et file. Aucune allocation
+ou tâche par entrée non bornée. Réutiliser les limites des graphes lorsqu'elles
+s'appliquent ; les nouvelles limites doivent être documentées dans l'API.</p>
+<p>Les calculs ont un index de dépendances, un ordre stable, une détection de cycles et
+un budget de propagation. Aucun balayage global à chaque événement ; aucun travail
+si la brique n'est pas configurée. Mesurer les chemins actifs contre
+<a href="../../../tests/budget-performance.html">PERFORMANCE.md</a>, sur sources simulées.</p>
+<h2 id="lots-verticaux">Lots verticaux</h2>
+<p>Tous les codes de ce chantier portent le préfixe <code>AUTO-</code>, y compris dans les
+références entre tickets. <code>AUTO-H1</code> désigne le minuteur ; il est distinct du jalon
+humain <code>H1</code> d’installation et de qualification. Les calculs utilisent <code>AUTO-K1</code> à
+<code>AUTO-K4</code> et la reprise <code>AUTO-M1</code> à <code>AUTO-M2</code>, sans réutiliser les codes du stockage.</p>
+<p>Chaque lot inclut modèle, validation, exécution, persistance nécessaire, surfaces de
+configuration/lecture/commande, documentation, traductions et tests. Les estimations
+ci-dessous sont des jours de développement, hors qualification physique et revue.</p>
+<table>
+<thead>
+<tr>
+<th>Lot</th>
+<th>Livrable</th>
+<th>Effort</th>
+<th>Prérequis</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AUTO-H1</td>
+<td>Minuteur durable : démarrer, annuler, restant, expiration et reprise</td>
+<td>3–5 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-H2</td>
+<td>Compteur : incrément atomique et remise à zéro durables</td>
+<td>1–3 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-H3</td>
+<td>Aides date, heure et date-heure validées</td>
+<td>1–2 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-H4</td>
+<td>Bouton : occurrence distincte par appui et déclencheur de graphe</td>
+<td>2–3 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-H5</td>
+<td>Planning hebdomadaire éditable, versionné et validé</td>
+<td>2–4 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-S1</td>
+<td>Scène d'état voulu, confirmation et concurrence bornée</td>
+<td>3–5 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-K1</td>
+<td>Points calculés : min, max, moyenne avec fraîcheur</td>
+<td>2–4 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-K2</td>
+<td>Compteur périodique : cycle, reset, correction et tarif</td>
+<td>3–5 j</td>
+<td>AUTO-K1</td>
+</tr>
+<tr>
+<td>AUTO-K3</td>
+<td>Temps passé dans un état avec couverture connue</td>
+<td>2–4 j</td>
+<td>AUTO-K1</td>
+</tr>
+<tr>
+<td>AUTO-K4</td>
+<td>Estimation par profils des seuls modèles requis</td>
+<td>2–5 j</td>
+<td>Aucun</td>
+</tr>
+<tr>
+<td>AUTO-M1</td>
+<td>Gabarits utiles traduits en calculs ou graphes, brouillons</td>
+<td>2–5 j</td>
+<td>AUTO-H1–AUTO-H5, AUTO-K1–AUTO-K4</td>
+</tr>
+<tr>
+<td>AUTO-M2</td>
+<td>Scripts utiles traduits en graphes, brouillons</td>
+<td>2–3 j</td>
+<td>AUTO-H1–AUTO-H5, AUTO-S1, AUTO-M1</td>
+</tr>
+</tbody>
+</table>
+<p>Les prérequis de reprise sont conservateurs : ils évitent de lancer une conversion
+avant que ses primitives existent. Ils pourront être réduits, preuves à l'appui, lors
+du tri privé des usages. Aucun lot n'attend le chantier de stockage historique.</p>
+<h3 id="auto-h1--minuteur">AUTO-H1 — Minuteur</h3>
+<p>Définir les états inactif, actif, annulé et terminé, les commandes de démarrage et
+d'annulation, et le restant en secondes, borné à zéro. Redémarrer un minuteur remplace
+sa génération ; annuler invalide l'ancienne expiration. Restaurer une échéance passée
+termine une fois la génération, avec une occurrence identifiable, sans rafale de
+rattrapage. Le protocole de livraison durable au moteur doit être établi dans ce lot.</p>
+<p>Preuves : limites de durée, annulation à l'échéance, démarrages concurrents, coupure
+avant/après expiration et consommation, plusieurs redémarrages après échéance, échec
+d'écriture et retard du bus. Aucun graphe en brouillon ne reçoit un droit d'exécution.</p>
+<h3 id="auto-h2--compteur">AUTO-H2 — Compteur</h3>
+<p>Un incrément est une opération sérialisée par compteur, jamais une lecture puis une
+affectation côté client. Définir la valeur initiale, le pas entier, les bornes et le
+refus de dépassement ; la remise à zéro revient à la valeur initiale définie. Distinguer
+la répétition volontaire d'un incrément du rejeu d'une même requête identifiée.</p>
+<p>Preuves : incréments simultanés sans perte, ordre incrément/reset, overflow, bornes,
+rejet sans mutation, état restauré, échec d'écriture et requête répétée après reconnexion.</p>
+<h3 id="auto-h3--date-et-heure">AUTO-H3 — Date et heure</h3>
+<p>Types explicites pour date seule, heure seule et date-heure. Valider calendrier et
+format ; refuser les dates impossibles. Définir comment une date-heure locale ambiguë
+ou inexistante est rejetée ou désambiguïsée, et restituer le fuseau. Une simple aide
+de saisie ne déclenche pas à elle seule un automatisme.</p>
+<p>Preuves : année bissextile, changement de jour, heure d'été/hiver, sérialisation et
+restauration, configuration antérieure toujours lisible, erreurs localisées.</p>
+<p>Le <a href="../../../reference/dates-heures.html">contrat détaillé proposé</a> précise les formats, la distinction
+civil/instant, le refus des ambiguïtés et la durabilité. L'implémentation candidate
+reste soumise à la revue AUTO-H3 ; sa présence sur une branche ne vaut pas activation.</p>
+<h3 id="auto-h4--bouton">AUTO-H4 — Bouton</h3>
+<p>Chaque commande d'appui produit une occurrence distincte, y compris deux appuis de
+même contenu dans la même milliseconde. Fournir un déclencheur d'occurrence qui ne
+repasse pas par la déduplication des états ; l'initialisation d'un pilote ou la
+restauration de son dernier état n'est jamais un appui. Définir explicitement la
+politique de coupure, de livraison et de déduplication d'une requête rejouée.</p>
+<p>Preuves : deux appuis identiques déclenchent deux fois un graphe validé, aucun au
+redémarrage, aucun en brouillon, garde respectée, perte du bus traitée sans inventer
+une occurrence et compteur de séquence sans collision.</p>
+<h3 id="auto-h5--planning">AUTO-H5 — Planning</h3>
+<p>Créneaux hebdomadaires dans le fuseau de configuration ; jours 1 à 7 et intervalles
+semi-ouverts <code>[début, fin)</code>. Découper explicitement un créneau traversant minuit ;
+refuser les chevauchements. Édition avec contrôle de version : une écriture périmée
+renvoie un conflit. Une modification par agent reste un brouillon et n'affecte pas
+la version validée courante utilisée par les graphes. Une édition humaine de cette
+version suit le contrat proposé des dépendances, avec autorisation, validation et
+présentation des graphes concernés.</p>
+<p>Preuves : dimanche/lundi, minuit, limites et chevauchements, heure sautée/doublée,
+édition concurrente, restauration de la bonne version et transition sans doublon.
+Prouver aussi qu'un brouillon d'agent n'affecte aucun graphe actif et qu'un simple appel
+UI ne peut remplacer une validation humaine requise.</p>
+<h3 id="auto-s1--scène">AUTO-S1 — Scène</h3>
+<p>La scène décrit des valeurs cibles typées, pas des bascules. Prévalider toutes les
+cibles, refuser les doublons contradictoires et montrer la portée réelle à l'humain.
+Exécuter avec une concurrence plafonnée et des échéances, en conservant l'ordre pour
+des commandes visant le même appareil. Rendre par cible : retenue, confirmée, échouée
+ou confirmation expirée. Un acquittement de pilote ne prouve pas toujours l'état voulu.</p>
+<p>Preuves : cible déjà conforme, cible absente ou hors ligne, garde sur un membre,
+confirmation ancienne, commande concurrente extérieure, annulation, panne partielle
+et reprise sans rejouer une commande physique. Pas de rollback physique automatique.</p>
+<h3 id="auto-k1--min-max-et-moyenne">AUTO-K1 — Min, max et moyenne</h3>
+<p>Créer une définition déclarative bornée avec sources numériques compatibles, unité,
+durée de fraîcheur et publication en lecture seule. Exclure absences, valeurs nulles,
+non finies, périmées et sources hors ligne ; une liste vide produit indisponible,
+jamais zéro. Une expiration de fraîcheur recalcule même sans nouvel événement.
+Garder l'horodatage des données sources lors d'une restauration.</p>
+<p>Preuves : moyenne sur les seules sources valides, unité incompatible, échéance exacte
+de fraîcheur, disparition/retour d'une source, cycle de dépendances, propagation
+déterministe et limites de coût. Ce lot fournit le socle de publication utilisé par AUTO-K2/AUTO-K3.</p>
+<h3 id="auto-k2--compteurs-périodiques">AUTO-K2 — Compteurs périodiques</h3>
+<p>Définir les cycles calendaires, leur fuseau et les frontières, la source cumulative
+ou delta, les resets de source, les corrections signées explicites et la ventilation
+par tarif. Réutiliser le suivi de compteur énergétique là où son contrat convient ;
+ne pas confondre une correction avec une consommation nouvelle ou un reset.
+Conserver la dernière lecture consommée, le cycle, le tarif et les corrections durables.</p>
+<p>Preuves : changement de cycle et tarif, baisse de source, lecture dupliquée ou en
+retard, correction, trou de disponibilité, jours de 23/25 heures, redémarrages autour
+de la frontière et absence de double comptage. Pas d'import de l'historique dans ce lot.</p>
+<h3 id="auto-k3--temps-dans-un-état">AUTO-K3 — Temps dans un état</h3>
+<p>Accumuler sur des intervalles connus et bornés, avec instant d'entrée, durée acquise
+et couverture. Un état absent, périmé ou hors ligne termine la couverture connue ;
+une période d'arrêt ne doit pas devenir du temps observé. Reconstituer la durée sans
+compter deux fois l'intervalle ouvert lors d'un redémarrage.</p>
+<p>Preuves : événements égaux ou désordonnés, changement à la frontière, panne et reprise,
+trou de télémétrie, horloge reculée et écriture échouée. La durée et les périodes
+inconnues restent distinguables pour l'utilisateur.</p>
+<h3 id="auto-k4--profils-destimation">AUTO-K4 — Profils d'estimation</h3>
+<p>Établir hors dépôt la correspondance des entités utiles et de leurs modèles ; seules
+les courbes ou règles publiques de modèles effectivement requis entrent au catalogue.
+Vérifier les profils déjà présents avant tout ajout. Conserver source publique,
+version et licence des données ; aucune récupération dynamique ni estimation LLM.
+Un modèle inconnu reste non couvert, sans profil voisin choisi implicitement.</p>
+<p>Preuves : veille, extinction, luminosité, mode blanc/couleur et entrée manquante ;
+une absence de télémétrie n'est pas à elle seule une mesure de zéro watt. Marquage
+explicite « estimation », unités correctes et absence d'addition aux totaux mesurés.</p>
+<h3 id="auto-m1-et-auto-m2--reprise-utile-en-brouillons">AUTO-M1 et AUTO-M2 — Reprise utile en brouillons</h3>
+<p>Trier chaque source privée : utile et représentable, dépendance manquante, service
+externe à conserver ou décision humaine nécessaire. Le relevé exhaustif et la
+correspondance source/version/empreinte/cible restent dans un espace privé inscriptible
+distinct de la capture en lecture seule ; rien n'est écrit dans cette capture.</p>
+<p>Traduire les gabarits vers des expressions déclaratives bornées ou des graphes : pas
+d'interpréteur Jinja général, <code>eval</code>, shell ou appel distant arbitraire à l'exécution.
+Traduire les scripts en conservant ordre, attentes, annulations, conditions, modes
+et effets indirects. Une logique non représentable est signalée et reste chez HA.</p>
+<p>Preuves : fixtures synthétiques publiques, comparaison privée sur entrées identiques,
+import répété sans doublon, graphe modifié redevenu brouillon, dépendance manquante
+visible. Aucun original privé ne devient fixture publique, même simplement renommé.
+La qualification réelle et la bascule ont lieu seulement après validation humaine :
+désactiver l'usage HA, vérifier son arrêt, puis autoriser sa version Moli. Le retour
+arrière éteint et annule Moli avant de réactiver HA. Conserver la preuve du propriétaire
+unique et du résultat, sans inclure de données privées dans le dépôt.
+Toute qualification physique se fait sur une cible neutre, avec un humain présent,
+jamais dans une pièce protégée, et remet la cible dans son état initial.</p>
+<h2 id="validation-dune-livraison">Validation d'une livraison</h2>
+<p>Chaque sous-ticket doit établir ses tests de contrat avant son implémentation, puis
+livrer un commit relisible sur sa branche. Le garde-fou reste <code>sh scripts/check.sh</code>
+dans l'image de développement, sans modifier les sources pendant son exécution.
+Si l'interface change : <code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>, puis
+<code>node scripts/i18n-check.mjs</code> à la racine. Un contrôle ciblé ne remplace pas le garde-fou.</p>
+<p>La revue vérifie aussi les délais et les plafonds, la reprise après coupure, le retard
+du bus, l'usage exclusif des versions validées, la confidentialité et le budget de
+performance. Elle distingue livraison des primitives, conversion privée et autorisation
+d'exécuter : aucune de ces étapes ne vaut automatiquement pour les suivantes.</p>
+<h2 id="livraison-auto-h2">Livraison AUTO-H2</h2>
+<p>Le contrat du <a href="../../../reference/compteurs.html">compteur durable</a> décrit l'implémentation ajoutée :
+valeur entière en lecture seule, opérations <code>increment</code> et <code>reset</code> à null, propriétaire
+unique au hub, valeurs et reçus atomiques, garde/journal et interfaces communes.
+Les autres lots de ce cadrage restent des propositions tant que leur propre livraison
+n'est pas décrite. Ce lot n'introduit pas de registre de dépendances exécutables.</p>
+<h2 id="livraison-auto-h1">Livraison AUTO-H1</h2>
+<p>Le contrat des <a href="../../../reference/minuteurs.html">minuteurs</a> décrit commandes entières, restant monotone,
+échéance UTC, générations, reçus atomiques et expiration récupérable. Les lignées
+figées au démarrage protègent contre une nouvelle validation après crash. Le moteur
+persiste les consommations sans cible avant acquittement. Aucun LLM, nouveau chemin
+de confiance ou changement de la sémantique live-only AUTO-H4.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="automatismes-primitives.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

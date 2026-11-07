@@ -1,0 +1,315 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : web/src/maison/ui/SecurityPanel.svelte</title><link rel="stylesheet" href="../../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../../tests/README.html">Tests et preuves</a> · <a href="SecurityPanel.svelte">Code brut</a></p><h1>web/src/maison/ui/SecurityPanel.svelte</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>cac52b030bc337e092717f17f8ffac3dc0ec517e0cd347699e3922752f4864b6</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> &lt;script&gt;</span>
+<span id="L2" class="line"><a href="#L2">2</a>   import { untrack } from &#x27;svelte&#x27;;</span>
+<span id="L3" class="line"><a href="#L3">3</a>   import { hub, home, device, value, since, nameOf, roomOf, hidden, doorOpen, isOn, clock, relative } from &#x27;../lib/home.svelte.js&#x27;;</span>
+<span id="L4" class="line"><a href="#L4">4</a>   import { t } from &#x27;../../lib/i18n.svelte.js&#x27;;</span>
+<span id="L5" class="line"><a href="#L5">5</a>   import Icon from &#x27;./Icon.svelte&#x27;;</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a>   /** The house&#x27;s safety at a glance: the doors, what moves, the alarm. A</span>
+<span id="L8" class="line"><a href="#L8">8</a>    *  sensor gone silent says so: a dead battery, an unknown state or a</span>
+<span id="L9" class="line"><a href="#L9">9</a>    *  missing device must never pass for « closed » or « calm ». */</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a>   const CONTACT = [&#x27;contact&#x27;, &#x27;doorcontact_state&#x27;];</span>
+<span id="L12" class="line"><a href="#L12">12</a>   const MOVES = [&#x27;occupancy&#x27;, &#x27;pir&#x27;, &#x27;motion&#x27;];</span>
+<span id="L13" class="line"><a href="#L13">13</a>   const DAY = 86_400_000;</span>
+<span id="L14" class="line"><a href="#L14">14</a>   /** A sensor that never says whether it is online (no availability) and</span>
+<span id="L15" class="line"><a href="#L15">15</a>    *  has said nothing for this long is not trusted any more. */</span>
+<span id="L16" class="line"><a href="#L16">16</a>   const STALE = 26 * 3_600_000;</span>
+<span id="L17" class="line"><a href="#L17">17</a>   const has = (d, keys) =&gt; keys.find((k) =&gt; d?.points.some((p) =&gt; p.key === k)) ?? null;</span>
+<span id="L18" class="line"><a href="#L18">18</a>   const battery = (id) =&gt; {</span>
+<span id="L19" class="line"><a href="#L19">19</a>     const pct = value(id, &#x27;battery_percentage&#x27;) ?? value(id, &#x27;battery&#x27;);</span>
+<span id="L20" class="line"><a href="#L20">20</a>     return typeof pct === &#x27;number&#x27; ? Math.round(pct) : null;</span>
+<span id="L21" class="line"><a href="#L21">21</a>   };</span>
+<span id="L22" class="line"><a href="#L22">22</a>   /** « depuis 10:42 » today, « il y a 3 j » before. */</span>
+<span id="L23" class="line"><a href="#L23">23</a>   const when = (ts) =&gt; (!ts ? &#x27;&#x27; : home.now - ts &lt; DAY &amp;&amp; new Date(ts).getDate() === new Date(home.now).getDate() ? t(&#x27;salon.securite.depuis&#x27;, { heure: clock(ts) }) : relative(ts, home.now));</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a>   /** Why a sensor cannot be trusted now, or null. */</span>
+<span id="L26" class="line"><a href="#L26">26</a>   function silence(dev, key) {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     if (!dev) return t(&#x27;salon.securite.introuvable&#x27;);</span>
+<span id="L28" class="line"><a href="#L28">28</a>     if (dev.online === false) return t(&#x27;salon.securite.hors_ligne&#x27;);</span>
+<span id="L29" class="line"><a href="#L29">29</a>     if (!key || value(dev.id, key) == null) return t(&#x27;salon.securite.rien_recu&#x27;);</span>
+<span id="L30" class="line"><a href="#L30">30</a>     if (battery(dev.id) === 0) return t(&#x27;salon.securite.pile_vide&#x27;);</span>
+<span id="L31" class="line"><a href="#L31">31</a>     const at = since(dev.id, key);</span>
+<span id="L32" class="line"><a href="#L32">32</a>     if (dev.online == null &amp;&amp; at &amp;&amp; home.now - at &gt; STALE) return t(&#x27;salon.securite.rien_depuis&#x27;, { depuis: relative(at, home.now) });</span>
+<span id="L33" class="line"><a href="#L33">33</a>     return null;</span>
+<span id="L34" class="line"><a href="#L34">34</a>   }</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a>   const doors = $derived.by(() =&gt; {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     const listed = home.config?.doors ?? [];</span>
+<span id="L38" class="line"><a href="#L38">38</a>     const known = new Set(listed.map((d) =&gt; d.id));</span>
+<span id="L39" class="line"><a href="#L39">39</a>     const others = Object.values(hub.devices)</span>
+<span id="L40" class="line"><a href="#L40">40</a>       .filter((d) =&gt; !known.has(d.id) &amp;&amp; !hidden(d.id) &amp;&amp; has(d, CONTACT))</span>
+<span id="L41" class="line"><a href="#L41">41</a>       .map((d) =&gt; ({ id: d.id, name: nameOf(d.id) }));</span>
+<span id="L42" class="line"><a href="#L42">42</a>     return [...listed, ...others].map((d) =&gt; {</span>
+<span id="L43" class="line"><a href="#L43">43</a>       const dev = device(d.id);</span>
+<span id="L44" class="line"><a href="#L44">44</a>       const key = has(dev, CONTACT);</span>
+<span id="L45" class="line"><a href="#L45">45</a>       const open = doorOpen(d.id);</span>
+<span id="L46" class="line"><a href="#L46">46</a>       // Unknown is not closed: not a boolean, it is silent.</span>
+<span id="L47" class="line"><a href="#L47">47</a>       const why = silence(dev, key) ?? (typeof open === &#x27;boolean&#x27; ? null : t(&#x27;salon.securite.etat_inconnu&#x27;));</span>
+<span id="L48" class="line"><a href="#L48">48</a>       return { ...d, key, open: why ? null : open, why, silent: !!why, at: key ? since(d.id, key) : null, pct: battery(d.id), seen: `${value(d.id, key)}` };</span>
+<span id="L49" class="line"><a href="#L49">49</a>     });</span>
+<span id="L50" class="line"><a href="#L50">50</a>   });</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a>   // When each door last changed, from the history (it keeps changes only):</span>
+<span id="L53" class="line"><a href="#L53">53</a>   // a sensor that repeats its state must not move « depuis 10:42 ».</span>
+<span id="L54" class="line"><a href="#L54">54</a>   let changed = $state({});</span>
+<span id="L55" class="line"><a href="#L55">55</a>   async function lastChange(id, key) {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     try {</span>
+<span id="L57" class="line"><a href="#L57">57</a>       const res = await fetch(`/api/history?point=${encodeURIComponent(`${id}/${key}`)}&amp;hours=720&amp;points=5000`);</span>
+<span id="L58" class="line"><a href="#L58">58</a>       if (!res.ok) return;</span>
+<span id="L59" class="line"><a href="#L59">59</a>       const h = await res.json();</span>
+<span id="L60" class="line"><a href="#L60">60</a>       // The last real transition: Moli records the value again at each of</span>
+<span id="L61" class="line"><a href="#L61">61</a>       // its starts, which is not a door moving.</span>
+<span id="L62" class="line"><a href="#L62">62</a>       let prev = h.before ? h.before[1] : undefined;</span>
+<span id="L63" class="line"><a href="#L63">63</a>       let ts = null;</span>
+<span id="L64" class="line"><a href="#L64">64</a>       for (const [at, v] of h.raw ?? []) {</span>
+<span id="L65" class="line"><a href="#L65">65</a>         if (prev === undefined || v !== prev) ts = at;</span>
+<span id="L66" class="line"><a href="#L66">66</a>         prev = v;</span>
+<span id="L67" class="line"><a href="#L67">67</a>       }</span>
+<span id="L68" class="line"><a href="#L68">68</a>       if (ts) changed[id] = ts;</span>
+<span id="L69" class="line"><a href="#L69">69</a>     } catch {</span>
+<span id="L70" class="line"><a href="#L70">70</a>       /* the state&#x27;s own time stays */</span>
+<span id="L71" class="line"><a href="#L71">71</a>     }</span>
+<span id="L72" class="line"><a href="#L72">72</a>   }</span>
+<span id="L73" class="line"><a href="#L73">73</a>   $effect(() =&gt; {</span>
+<span id="L74" class="line"><a href="#L74">74</a>     for (const d of doors) {</span>
+<span id="L75" class="line"><a href="#L75">75</a>       void d.seen;</span>
+<span id="L76" class="line"><a href="#L76">76</a>       if (d.key) untrack(() =&gt; lastChange(d.id, d.key));</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a>   });</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a>   // The cameras&#x27; names as the family knows them (« Devant la porte »).</span>
+<span id="L81" class="line"><a href="#L81">81</a>   const camName = (id) =&gt; (home.config?.favorites?.cameras ?? []).find((c) =&gt; c.id === id)?.name;</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a>   const sensors = $derived(</span>
+<span id="L84" class="line"><a href="#L84">84</a>     Object.values(hub.devices)</span>
+<span id="L85" class="line"><a href="#L85">85</a>       .filter((d) =&gt; !hidden(d.id) &amp;&amp; !d.id.startsWith(&#x27;presence:&#x27;) &amp;&amp; !d.id.startsWith(&#x27;telephones:&#x27;) &amp;&amp; has(d, MOVES))</span>
+<span id="L86" class="line"><a href="#L86">86</a>       .map((d) =&gt; {</span>
+<span id="L87" class="line"><a href="#L87">87</a>         const key = has(d, MOVES);</span>
+<span id="L88" class="line"><a href="#L88">88</a>         const v = value(d.id, key);</span>
+<span id="L89" class="line"><a href="#L89">89</a>         const moving = v === true || v === &#x27;pir&#x27; || Number(value(d.id, &#x27;person&#x27;)) &gt; 0 || value(d.id, &#x27;person&#x27;) === true;</span>
+<span id="L90" class="line"><a href="#L90">90</a>         const why = silence(d, key);</span>
+<span id="L91" class="line"><a href="#L91">91</a>         return {</span>
+<span id="L92" class="line"><a href="#L92">92</a>           id: d.id,</span>
+<span id="L93" class="line"><a href="#L93">93</a>           name: camName(d.id) ?? nameOf(d.id),</span>
+<span id="L94" class="line"><a href="#L94">94</a>           room: roomOf(d),</span>
+<span id="L95" class="line"><a href="#L95">95</a>           outside: !!d.camera,</span>
+<span id="L96" class="line"><a href="#L96">96</a>           moving: !why &amp;&amp; moving,</span>
+<span id="L97" class="line"><a href="#L97">97</a>           silent: !!why,</span>
+<span id="L98" class="line"><a href="#L98">98</a>           why,</span>
+<span id="L99" class="line"><a href="#L99">99</a>           at: since(d.id, key),</span>
+<span id="L100" class="line"><a href="#L100">100</a>         };</span>
+<span id="L101" class="line"><a href="#L101">101</a>       })</span>
+<span id="L102" class="line"><a href="#L102">102</a>       .sort((a, b) =&gt; Number(a.outside) - Number(b.outside) || Number(b.moving) - Number(a.moving)),</span>
+<span id="L103" class="line"><a href="#L103">103</a>   );</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a>   // The alarm&#x27;s switches (the « Sécurité » room of the layout); offline: unknown.</span>
+<span id="L106" class="line"><a href="#L106">106</a>   const alarm = $derived(</span>
+<span id="L107" class="line"><a href="#L107">107</a>     Object.values(hub.devices)</span>
+<span id="L108" class="line"><a href="#L108">108</a>       .filter((d) =&gt; !hidden(d.id) &amp;&amp; roomOf(d) === &#x27;Sécurité&#x27;)</span>
+<span id="L109" class="line"><a href="#L109">109</a>       .map((d) =&gt; ({ id: d.id, name: nameOf(d.id), on: d.online === false ? null : isOn(d.id), ringing: /en cours/i.test(nameOf(d.id)) })),</span>
+<span id="L110" class="line"><a href="#L110">110</a>   );</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a>   const summary = $derived.by(() =&gt; {</span>
+<span id="L113" class="line"><a href="#L113">113</a>     const open = doors.filter((d) =&gt; d.open === true);</span>
+<span id="L114" class="line"><a href="#L114">114</a>     const unknown = doors.filter((d) =&gt; d.silent);</span>
+<span id="L115" class="line"><a href="#L115">115</a>     const ringing = alarm.find((a) =&gt; a.on === true &amp;&amp; a.ringing);</span>
+<span id="L116" class="line"><a href="#L116">116</a>     const inside = sensors.filter((s) =&gt; s.moving &amp;&amp; !s.outside);</span>
+<span id="L117" class="line"><a href="#L117">117</a>     const muteSensors = sensors.filter((s) =&gt; s.silent).length;</span>
+<span id="L118" class="line"><a href="#L118">118</a>     if (ringing) return { tone: &#x27;alert&#x27;, icon: &#x27;alert&#x27;, text: t(&#x27;salon.securite.alarme&#x27;, { nom: ringing.name }) };</span>
+<span id="L119" class="line"><a href="#L119">119</a>     if (open.length) return { tone: &#x27;warm&#x27;, icon: &#x27;door-open&#x27;, text: t(&#x27;salon.securite.ouvertes&#x27;, { count: open.length, nom: open[0].name }) };</span>
+<span id="L120" class="line"><a href="#L120">120</a>     if (unknown.length)</span>
+<span id="L121" class="line"><a href="#L121">121</a>       return { tone: &#x27;warm&#x27;, icon: &#x27;warning&#x27;, text: t(&#x27;salon.securite.inconnues&#x27;, { count: unknown.length, nom: unknown[0].name }) };</span>
+<span id="L122" class="line"><a href="#L122">122</a>     if (inside.length) return { tone: &#x27;warm&#x27;, icon: &#x27;motion&#x27;, text: t(&#x27;salon.securite.mouvement&#x27;, { lieux: inside.map((s) =&gt; s.room ?? s.name).join(&#x27;, &#x27;) }) };</span>
+<span id="L123" class="line"><a href="#L123">123</a>     if (!doors.length) return { tone: &#x27;&#x27;, icon: &#x27;shield&#x27;, text: t(&#x27;salon.securite.aucune_porte&#x27;) };</span>
+<span id="L124" class="line"><a href="#L124">124</a>     return { tone: &#x27;good&#x27;, icon: &#x27;shield&#x27;, text: muteSensors ? t(&#x27;salon.securite.tout_ferme_muets&#x27;, { count: muteSensors }) : t(&#x27;salon.securite.tout_ferme&#x27;) };</span>
+<span id="L125" class="line"><a href="#L125">125</a>   });</span>
+<span id="L126" class="line"><a href="#L126">126</a> &lt;/script&gt;</span>
+<span id="L127" class="line"><a href="#L127">127</a> </span>
+<span id="L128" class="line"><a href="#L128">128</a> &lt;section class=&quot;card security&quot;&gt;</span>
+<span id="L129" class="line"><a href="#L129">129</a>   &lt;div class=&quot;card-head&quot;&gt;</span>
+<span id="L130" class="line"><a href="#L130">130</a>     &lt;h2&gt;&lt;Icon name=&quot;shield&quot; size={18} /&gt;{t(&#x27;salon.securite.titre&#x27;)}&lt;/h2&gt;</span>
+<span id="L131" class="line"><a href="#L131">131</a>     &lt;span class=&quot;chip {summary.tone}&quot;&gt;&lt;Icon name={summary.icon} size={15} /&gt;{summary.text}&lt;/span&gt;</span>
+<span id="L132" class="line"><a href="#L132">132</a>   &lt;/div&gt;</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a>   {#if doors.length}</span>
+<span id="L135" class="line"><a href="#L135">135</a>     &lt;div class=&quot;doors&quot;&gt;</span>
+<span id="L136" class="line"><a href="#L136">136</a>       {#each doors as d (d.id)}</span>
+<span id="L137" class="line"><a href="#L137">137</a>         &lt;div class=&quot;door&quot; class:open={d.open === true} class:silent={d.silent}&gt;</span>
+<span id="L138" class="line"><a href="#L138">138</a>           &lt;span class=&quot;badge&quot;&gt;&lt;Icon name={d.silent ? &#x27;offline&#x27; : d.open ? &#x27;door-open&#x27; : &#x27;door-closed&#x27;} size={22} /&gt;&lt;/span&gt;</span>
+<span id="L139" class="line"><a href="#L139">139</a>           &lt;span class=&quot;what&quot;&gt;</span>
+<span id="L140" class="line"><a href="#L140">140</a>             &lt;b&gt;{d.name}&lt;/b&gt;</span>
+<span id="L141" class="line"><a href="#L141">141</a>             &lt;small&gt;</span>
+<span id="L142" class="line"><a href="#L142">142</a>               {#if d.silent}</span>
+<span id="L143" class="line"><a href="#L143">143</a>                 {t(&#x27;salon.securite.muet&#x27;, { raison: d.why })}</span>
+<span id="L144" class="line"><a href="#L144">144</a>               {:else}</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 {d.open ? t(&#x27;salon.securite.ouverte&#x27;) : t(&#x27;salon.securite.fermee&#x27;)}{(changed[d.id] ?? d.at) ? ` ${when(changed[d.id] ?? d.at)}` : &#x27;&#x27;}</span>
+<span id="L146" class="line"><a href="#L146">146</a>               {/if}</span>
+<span id="L147" class="line"><a href="#L147">147</a>             &lt;/small&gt;</span>
+<span id="L148" class="line"><a href="#L148">148</a>           &lt;/span&gt;</span>
+<span id="L149" class="line"><a href="#L149">149</a>           {#if d.pct != null &amp;&amp; !d.silent}&lt;span class=&quot;pct&quot; class:low={d.pct &lt;= 20}&gt;{d.pct} %&lt;/span&gt;{/if}</span>
+<span id="L150" class="line"><a href="#L150">150</a>         &lt;/div&gt;</span>
+<span id="L151" class="line"><a href="#L151">151</a>       {/each}</span>
+<span id="L152" class="line"><a href="#L152">152</a>     &lt;/div&gt;</span>
+<span id="L153" class="line"><a href="#L153">153</a>   {/if}</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a>   {#if sensors.length}</span>
+<span id="L156" class="line"><a href="#L156">156</a>     &lt;ul class=&quot;moves&quot;&gt;</span>
+<span id="L157" class="line"><a href="#L157">157</a>       {#each sensors as s (s.id)}</span>
+<span id="L158" class="line"><a href="#L158">158</a>         &lt;li class:moving={s.moving} class:silent={s.silent}&gt;</span>
+<span id="L159" class="line"><a href="#L159">159</a>           &lt;Icon name={s.outside ? &#x27;cctv&#x27; : &#x27;motion&#x27;} size={17} /&gt;</span>
+<span id="L160" class="line"><a href="#L160">160</a>           &lt;span class=&quot;name&quot;&gt;{s.name}{#if s.room &amp;&amp; !s.outside &amp;&amp; s.room !== s.name}&lt;small class=&quot;muted&quot;&gt; · {s.room}&lt;/small&gt;{/if}&lt;/span&gt;</span>
+<span id="L161" class="line"><a href="#L161">161</a>           &lt;span class=&quot;state&quot;&gt;</span>
+<span id="L162" class="line"><a href="#L162">162</a>             {#if s.silent}</span>
+<span id="L163" class="line"><a href="#L163">163</a>               {t(&#x27;salon.securite.detecteur_muet&#x27;, { raison: s.why })}</span>
+<span id="L164" class="line"><a href="#L164">164</a>             {:else if s.moving}</span>
+<span id="L165" class="line"><a href="#L165">165</a>               {t(&#x27;salon.securite.mouvement_etat&#x27;)}{s.at ? ` ${when(s.at)}` : &#x27;&#x27;}</span>
+<span id="L166" class="line"><a href="#L166">166</a>             {:else}</span>
+<span id="L167" class="line"><a href="#L167">167</a>               {t(&#x27;salon.securite.calme&#x27;)}{s.at ? ` ${when(s.at)}` : &#x27;&#x27;}</span>
+<span id="L168" class="line"><a href="#L168">168</a>             {/if}</span>
+<span id="L169" class="line"><a href="#L169">169</a>           &lt;/span&gt;</span>
+<span id="L170" class="line"><a href="#L170">170</a>         &lt;/li&gt;</span>
+<span id="L171" class="line"><a href="#L171">171</a>       {/each}</span>
+<span id="L172" class="line"><a href="#L172">172</a>     &lt;/ul&gt;</span>
+<span id="L173" class="line"><a href="#L173">173</a>   {/if}</span>
+<span id="L174" class="line"><a href="#L174">174</a> </span>
+<span id="L175" class="line"><a href="#L175">175</a>   {#if alarm.length}</span>
+<span id="L176" class="line"><a href="#L176">176</a>     &lt;div class=&quot;alarm&quot;&gt;</span>
+<span id="L177" class="line"><a href="#L177">177</a>       {#each alarm as a (a.id)}</span>
+<span id="L178" class="line"><a href="#L178">178</a>         &lt;span class=&quot;chip&quot; class:alert={a.on === true &amp;&amp; a.ringing} class:good={a.on === true &amp;&amp; !a.ringing}&gt;</span>
+<span id="L179" class="line"><a href="#L179">179</a>           &lt;Icon name={a.ringing ? &#x27;alert&#x27; : &#x27;lock&#x27;} size={14} /&gt;{a.name} : {a.on == null ? &#x27;?&#x27; : a.on ? t(&#x27;salon.oui&#x27;) : t(&#x27;salon.non&#x27;)}</span>
+<span id="L180" class="line"><a href="#L180">180</a>         &lt;/span&gt;</span>
+<span id="L181" class="line"><a href="#L181">181</a>       {/each}</span>
+<span id="L182" class="line"><a href="#L182">182</a>     &lt;/div&gt;</span>
+<span id="L183" class="line"><a href="#L183">183</a>   {/if}</span>
+<span id="L184" class="line"><a href="#L184">184</a> &lt;/section&gt;</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> &lt;style&gt;</span>
+<span id="L187" class="line"><a href="#L187">187</a>   .security {</span>
+<span id="L188" class="line"><a href="#L188">188</a>     display: grid;</span>
+<span id="L189" class="line"><a href="#L189">189</a>     gap: 14px;</span>
+<span id="L190" class="line"><a href="#L190">190</a>   }</span>
+<span id="L191" class="line"><a href="#L191">191</a> </span>
+<span id="L192" class="line"><a href="#L192">192</a>   .card-head {</span>
+<span id="L193" class="line"><a href="#L193">193</a>     flex-wrap: wrap;</span>
+<span id="L194" class="line"><a href="#L194">194</a>     gap: 10px;</span>
+<span id="L195" class="line"><a href="#L195">195</a>   }</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a>   .doors {</span>
+<span id="L198" class="line"><a href="#L198">198</a>     display: grid;</span>
+<span id="L199" class="line"><a href="#L199">199</a>     grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));</span>
+<span id="L200" class="line"><a href="#L200">200</a>     gap: 10px;</span>
+<span id="L201" class="line"><a href="#L201">201</a>   }</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a>   .door {</span>
+<span id="L204" class="line"><a href="#L204">204</a>     display: grid;</span>
+<span id="L205" class="line"><a href="#L205">205</a>     grid-template-columns: auto 1fr auto;</span>
+<span id="L206" class="line"><a href="#L206">206</a>     align-items: center;</span>
+<span id="L207" class="line"><a href="#L207">207</a>     gap: 12px;</span>
+<span id="L208" class="line"><a href="#L208">208</a>     padding: 12px 14px;</span>
+<span id="L209" class="line"><a href="#L209">209</a>     border-radius: var(--r-sm);</span>
+<span id="L210" class="line"><a href="#L210">210</a>     background: var(--good-soft);</span>
+<span id="L211" class="line"><a href="#L211">211</a>     color: var(--ink);</span>
+<span id="L212" class="line"><a href="#L212">212</a>   }</span>
+<span id="L213" class="line"><a href="#L213">213</a> </span>
+<span id="L214" class="line"><a href="#L214">214</a>   .door .badge {</span>
+<span id="L215" class="line"><a href="#L215">215</a>     display: grid;</span>
+<span id="L216" class="line"><a href="#L216">216</a>     place-items: center;</span>
+<span id="L217" class="line"><a href="#L217">217</a>     width: 40px;</span>
+<span id="L218" class="line"><a href="#L218">218</a>     height: 40px;</span>
+<span id="L219" class="line"><a href="#L219">219</a>     border-radius: 12px;</span>
+<span id="L220" class="line"><a href="#L220">220</a>     background: var(--surface);</span>
+<span id="L221" class="line"><a href="#L221">221</a>     color: var(--good);</span>
+<span id="L222" class="line"><a href="#L222">222</a>   }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a>   .door.open {</span>
+<span id="L225" class="line"><a href="#L225">225</a>     background: var(--warm-soft);</span>
+<span id="L226" class="line"><a href="#L226">226</a>   }</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a>   .door.open .badge {</span>
+<span id="L229" class="line"><a href="#L229">229</a>     color: var(--warm-ink);</span>
+<span id="L230" class="line"><a href="#L230">230</a>   }</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a>   .door.silent {</span>
+<span id="L233" class="line"><a href="#L233">233</a>     background: var(--surface-2);</span>
+<span id="L234" class="line"><a href="#L234">234</a>   }</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a>   .door.silent .badge {</span>
+<span id="L237" class="line"><a href="#L237">237</a>     color: var(--ink-3);</span>
+<span id="L238" class="line"><a href="#L238">238</a>   }</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a>   .what {</span>
+<span id="L241" class="line"><a href="#L241">241</a>     display: grid;</span>
+<span id="L242" class="line"><a href="#L242">242</a>     min-width: 0;</span>
+<span id="L243" class="line"><a href="#L243">243</a>   }</span>
+<span id="L244" class="line"><a href="#L244">244</a> </span>
+<span id="L245" class="line"><a href="#L245">245</a>   .what b {</span>
+<span id="L246" class="line"><a href="#L246">246</a>     font-size: 15px;</span>
+<span id="L247" class="line"><a href="#L247">247</a>     font-weight: 700;</span>
+<span id="L248" class="line"><a href="#L248">248</a>   }</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a>   .what small {</span>
+<span id="L251" class="line"><a href="#L251">251</a>     font-size: 12.5px;</span>
+<span id="L252" class="line"><a href="#L252">252</a>     color: var(--ink-2);</span>
+<span id="L253" class="line"><a href="#L253">253</a>   }</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a>   .pct {</span>
+<span id="L256" class="line"><a href="#L256">256</a>     font-size: 12px;</span>
+<span id="L257" class="line"><a href="#L257">257</a>     font-weight: 650;</span>
+<span id="L258" class="line"><a href="#L258">258</a>     color: var(--ink-3);</span>
+<span id="L259" class="line"><a href="#L259">259</a>   }</span>
+<span id="L260" class="line"><a href="#L260">260</a> </span>
+<span id="L261" class="line"><a href="#L261">261</a>   .pct.low {</span>
+<span id="L262" class="line"><a href="#L262">262</a>     color: var(--warm-ink);</span>
+<span id="L263" class="line"><a href="#L263">263</a>   }</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a>   .moves {</span>
+<span id="L266" class="line"><a href="#L266">266</a>     list-style: none;</span>
+<span id="L267" class="line"><a href="#L267">267</a>     margin: 0;</span>
+<span id="L268" class="line"><a href="#L268">268</a>     padding: 0;</span>
+<span id="L269" class="line"><a href="#L269">269</a>     display: grid;</span>
+<span id="L270" class="line"><a href="#L270">270</a>     gap: 2px;</span>
+<span id="L271" class="line"><a href="#L271">271</a>   }</span>
+<span id="L272" class="line"><a href="#L272">272</a> </span>
+<span id="L273" class="line"><a href="#L273">273</a>   .moves li {</span>
+<span id="L274" class="line"><a href="#L274">274</a>     display: grid;</span>
+<span id="L275" class="line"><a href="#L275">275</a>     grid-template-columns: auto 1fr auto;</span>
+<span id="L276" class="line"><a href="#L276">276</a>     align-items: center;</span>
+<span id="L277" class="line"><a href="#L277">277</a>     gap: 10px;</span>
+<span id="L278" class="line"><a href="#L278">278</a>     padding: 8px 4px;</span>
+<span id="L279" class="line"><a href="#L279">279</a>     font-size: 14px;</span>
+<span id="L280" class="line"><a href="#L280">280</a>     color: var(--ink-2);</span>
+<span id="L281" class="line"><a href="#L281">281</a>   }</span>
+<span id="L282" class="line"><a href="#L282">282</a> </span>
+<span id="L283" class="line"><a href="#L283">283</a>   .moves li + li {</span>
+<span id="L284" class="line"><a href="#L284">284</a>     border-top: 1px solid var(--line);</span>
+<span id="L285" class="line"><a href="#L285">285</a>   }</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a>   .moves .name {</span>
+<span id="L288" class="line"><a href="#L288">288</a>     color: var(--ink);</span>
+<span id="L289" class="line"><a href="#L289">289</a>     font-weight: 600;</span>
+<span id="L290" class="line"><a href="#L290">290</a>     min-width: 0;</span>
+<span id="L291" class="line"><a href="#L291">291</a>   }</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a>   .moves .state {</span>
+<span id="L294" class="line"><a href="#L294">294</a>     font-size: 13px;</span>
+<span id="L295" class="line"><a href="#L295">295</a>   }</span>
+<span id="L296" class="line"><a href="#L296">296</a> </span>
+<span id="L297" class="line"><a href="#L297">297</a>   .moves li.moving {</span>
+<span id="L298" class="line"><a href="#L298">298</a>     color: var(--warm-ink);</span>
+<span id="L299" class="line"><a href="#L299">299</a>   }</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a>   .moves li.moving .state {</span>
+<span id="L302" class="line"><a href="#L302">302</a>     font-weight: 700;</span>
+<span id="L303" class="line"><a href="#L303">303</a>   }</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>   .moves li.silent .state {</span>
+<span id="L306" class="line"><a href="#L306">306</a>     color: var(--ink-3);</span>
+<span id="L307" class="line"><a href="#L307">307</a>     font-style: italic;</span>
+<span id="L308" class="line"><a href="#L308">308</a>   }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a>   .alarm {</span>
+<span id="L311" class="line"><a href="#L311">311</a>     display: flex;</span>
+<span id="L312" class="line"><a href="#L312">312</a>     flex-wrap: wrap;</span>
+<span id="L313" class="line"><a href="#L313">313</a>     gap: 8px;</span>
+<span id="L314" class="line"><a href="#L314">314</a>   }</span>
+<span id="L315" class="line"><a href="#L315">315</a> &lt;/style&gt;</span></pre></body></html>

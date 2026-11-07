@@ -1,0 +1,157 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/PERFORMANCE.md</title><link rel="stylesheet" href="../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../tests/README.html">Tests et preuves</a> · <a href="PERFORMANCE.md">Code brut</a></p><h1>docs/PERFORMANCE.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>4e971a02bcfbf17dc66e584f03ce5e599994cce4ca6fe83e1cc7276e5af30363</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Performances : la règle</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Moli OS n&#x27;a de sens que s&#x27;il reste **très loin devant Home Assistant**, brique après brique.</span>
+<span id="L4" class="line"><a href="#L4">4</a> Chaque livraison est mesurée : après le déploiement, un script côté hôte, **hors de ce</span>
+<span id="L5" class="line"><a href="#L5">5</a> dépôt**, compare Moli à HA sur la même machine, au même moment, et signale tout dépassement</span>
+<span id="L6" class="line"><a href="#L6">6</a> de budget ou toute dégradation de plus de 20 % depuis la mesure précédente. Il ajoute une</span>
+<span id="L7" class="line"><a href="#L7">7</a> ligne JSON par mesure à `data/perf.jsonl` ; Moli ne fait que lire ce fichier (les 20</span>
+<span id="L8" class="line"><a href="#L8">8</a> dernières lignes, telles quelles, servies par `/api/system` et affichées sur la page</span>
+<span id="L9" class="line"><a href="#L9">9</a> Système). Les mesures ci-dessous viennent d&#x27;une installation réelle, à côté de son Home</span>
+<span id="L10" class="line"><a href="#L10">10</a> Assistant.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> **Une alerte se corrige avant de passer à la suite**, ou s&#x27;explique noir sur blanc ici.</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> ## Budget</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> | Mesure | Budget | Pourquoi |</span>
+<span id="L17" class="line"><a href="#L17">17</a> |---|---|---|</span>
+<span id="L18" class="line"><a href="#L18">18</a> | Mémoire (mémoire **anonyme** du cgroup : tas et piles, aucun cache de fichiers ; **la même définition pour Moli et HA** ; le RSS de Moli est noté à côté) | ≤ 32 Mio (plafond conteneur 128) | HA : ~2,1 Gio. Rester sous 1/50. |</span>
+<span id="L19" class="line"><a href="#L19">19</a> | CPU **au repos** (compteur du cgroup sur 30 s, aucun client connecté) | ≤ 0,5 % | HA : 1,5–2,5 %. Rien ne tourne pour rien. Une mesure faite avec un dashboard ouvert est notée « en usage » (nombre de connexions) et n&#x27;est pas jugée contre ce budget. |</span>
+<span id="L20" class="line"><a href="#L20">20</a> | Image | ≤ 40 Mo (25 jusqu&#x27;au 17 octobre 2026) | HA : 2,3 Go. Relevé par le propriétaire pour Turso (ADR D13) : les sondes mesurent un delta de +11,4 Mo, projetant le binaire linux/arm64 actuel de 23,1 à 34,4 Mo (35,7 pendant le retour arrière avec SQLite) ; C1 mesurera l’image réelle, symboles gardés. Réévalué à chaque montée de version de Turso. |</span>
+<span id="L21" class="line"><a href="#L21">21</a> | API, p95 | ≤ 25 ms (listes), ≤ 5 ms (santé) | Le dashboard doit répondre au doigt. |</span>
+<span id="L22" class="line"><a href="#L22">22</a> | Démarrage | ≤ 2 s jusqu&#x27;à « sain » | Un redémarrage ne doit rien coûter. |</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> ### Réserves de la bascule Turso (18 octobre 2026)</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> Le [banc D13](annexe-d13-stockage.md) a terminé trois tours avec journal</span>
+<span id="L27" class="line"><a href="#L27">27</a> immuable, en linux/arm64, limité à un CPU : énergie sur 7 jours à</span>
+<span id="L28" class="line"><a href="#L28">28</a> **30,37–31,83 ms** au p95 avant HTTP ; rafale de **949,24–965,17 op/s**</span>
+<span id="L29" class="line"><a href="#L29">29</a> pour 974 visées avec cinq lecteurs. C1/C2 doivent prouver le coût du graphique</span>
+<span id="L30" class="line"><a href="#L30">30</a> et la capacité requise avant bascule. Pic RSS du processus de comparaison :</span>
+<span id="L31" class="line"><a href="#L31">31</a> **53,21–54,32 Mio**, options écartées comprises ; les 32 Mio anonymes du</span>
+<span id="L32" class="line"><a href="#L32">32</a> cœur intégré restent à mesurer sur les seuls chemins retenus. La projection</span>
+<span id="L33" class="line"><a href="#L33">33</a> d&#x27;image reste 34,43 Mo (35,69 Mo avec les deux moteurs), à vérifier</span>
+<span id="L34" class="line"><a href="#L34">34</a> sur l&#x27;image réelle en C1. Les budgets du tableau restent inchangés.</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> Le journal conservé sept jours après publication porte le fichier du banc à</span>
+<span id="L37" class="line"><a href="#L37">37</a> **465,14 Mo**, contre 151,74 Mo avant correction ; le chargement de</span>
+<span id="L38" class="line"><a href="#L38">38</a> 2 322 732 relevés prend 213,38–251,49 s contre 141,80–161,20 s.</span>
+<span id="L39" class="line"><a href="#L39">39</a> Ce coût d&#x27;écriture et de disque assure les réessais identiques et la reprise</span>
+<span id="L40" class="line"><a href="#L40">40</a> après restauration, y compris les imports anciens dont les lignes ont été purgées.</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> ## Principes de conception qui tiennent le budget</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> - Rien ne se recalcule « au cas où » : ce qui sert à chaque seconde ou à chaque événement</span>
+<span id="L45" class="line"><a href="#L45">45</a>   est mis en cache et recalculé seulement quand il change (ex. : la liste des automatismes</span>
+<span id="L46" class="line"><a href="#L46">46</a>   actifs, voir ci-dessous).</span>
+<span id="L47" class="line"><a href="#L47">47</a> - Une brique inactive ne coûte rien : pas de tâche, pas de minuterie, pas de mémoire.</span>
+<span id="L48" class="line"><a href="#L48">48</a> - AUTO-H4 : l&#x27;index `when_occurrence` est construit lors des changements de</span>
+<span id="L49" class="line"><a href="#L49">49</a>   définitions, à partir de la même liste active partagée. Un appui consulte les</span>
+<span id="L50" class="line"><a href="#L50">50</a>   seuls déclencheurs de son point ; aucune empreinte globale n&#x27;est recalculée.</span>
+<span id="L51" class="line"><a href="#L51">51</a>   Les fichiers métier restent bornés à 1 Mio chacun ; fenêtres de reçus et de</span>
+<span id="L52" class="line"><a href="#L52">52</a>   consommation bornées, chargement paresseux, aucun sondage ni nouvelle tâche</span>
+<span id="L53" class="line"><a href="#L53">53</a>   permanente. Les synchronisations avant publication/admission font partie de</span>
+<span id="L54" class="line"><a href="#L54">54</a>   la latence de l&#x27;appui ; aucune mesure de latence physique ou de production</span>
+<span id="L55" class="line"><a href="#L55">55</a>   n&#x27;est déduite des tests simulés.</span>
+<span id="L56" class="line"><a href="#L56">56</a> - AUTO-H2 : propriétaire unique chargé paresseusement, 128 valeurs et 64 fenêtres</span>
+<span id="L57" class="line"><a href="#L57">57</a>   de 32 reçus au plus, fichier plafonné à 1 Mio. Aucune minuterie ni tâche permanente.</span>
+<span id="L58" class="line"><a href="#L58">58</a>   Les mutations attendent le commit atomique ; les tests simulés ne constituent pas</span>
+<span id="L59" class="line"><a href="#L59">59</a>   une mesure de latence sur l&#x27;installation réelle.</span>
+<span id="L60" class="line"><a href="#L60">60</a> - Les pilotes écoutent (MQTT, SSE, websockets) plutôt que d&#x27;interroger quand l&#x27;appareil le</span>
+<span id="L61" class="line"><a href="#L61">61</a>   permet ; sinon intervalle le plus long qui reste utile.</span>
+<span id="L62" class="line"><a href="#L62">62</a> - Le LLM n&#x27;est jamais sur un chemin chaud : seulement à la demande d&#x27;une personne ou d&#x27;un</span>
+<span id="L63" class="line"><a href="#L63">63</a>   automatisme validé (texte).</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> ## Historique</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a> | Date | RSS | CPU | Image | Note |</span>
+<span id="L68" class="line"><a href="#L68">68</a> |---|---|---|---|---|</span>
+<span id="L69" class="line"><a href="#L69">69</a> | 2026-10-02 | 4,3 Mio | 0,00 % | 5,5 Mo | MVP, 7 appareils Zigbee |</span>
+<span id="L70" class="line"><a href="#L70">70</a> | 2026-10-03 | 7,9 Mio | — | — | 38 appareils |</span>
+<span id="L71" class="line"><a href="#L71">71</a> | 2026-10-03 | 12,5 Mio | **0,58 %** | 12 Mo | 71 appareils, 87 brouillons d&#x27;automatismes : **régression** |</span>
+<span id="L72" class="line"><a href="#L72">72</a> | 2026-10-03 | 12,0 Mio | 0,25 % | 12 Mo | Corrigé : le moteur hachait (SHA-256) chaque brouillon à chaque seconde et à chaque événement pour savoir lesquels sont actifs ; la liste active est désormais en cache. HA au même instant : 2,14 Gio, 2,4 % CPU. |</span>
+<span id="L73" class="line"><a href="#L73">73</a> | 2026-10-03 | 12,2 → 12,7 Mio | 0,51 → **0,23 %** | 12,1 Mo | Première alerte automatique (0,51 % &gt; 0,5) : mesurée 15 s après le redémarrage, pendant la connexion des pilotes. À froid : 0,23 %, HA 1,92 % (÷8), mémoire ÷360. La mesure attend désormais 2 min 30 de fonctionnement (régime normal). |</span>
+<span id="L74" class="line"><a href="#L74">74</a> | 2026-10-03 | 12,6 Mio | **2,09 %** (en usage) | 12,2 Mo | Alerte expliquée : un tableau de bord resté ouvert montrait une caméra **Reolink en direct** (une image par seconde, 430 Ko/s). Mesuré au cgroup : une image Reolink/s coûte **+1,45 %** (~15 ms par image), une image Frigate/s +0,04 %, un client SSE de plus ~0. Pas une régression du déploiement (le changement ne touche que le traitement des requêtes). Conséquences : le script de mesure prend le CPU au cgroup sur 30 s et note les clients connectés (une mesure « en usage » n&#x27;est plus jugée contre le budget de repos) ; le chemin d&#x27;image Reolink est à optimiser (connexion réutilisée, cache d&#x27;une seconde partagé entre clients). |</span>
+<span id="L75" class="line"><a href="#L75">75</a> | 2026-10-04 | 12,2 Mio (5,1 cgroup) | 0,42 % | 15,7 Mo | Deux dérives attrapées par la mesure : `/api/automations` p95 28,4 ms (&gt; 25) car la recherche des enceintes copiait tout le modèle pour chacun des 87 automatismes → lecture sans copie, capacités calculées une fois par liste (13,5 ms) ; CPU au repos 0,42 % dont ~0,13 % pour le healthcheck Docker (39 ms par appel, toutes les 30 s) → retiré, le chien de garde interroge `/api/health` depuis l&#x27;hôte. Image +3 Mo : symboles gardés (`strip = &quot;debuginfo&quot;`). |</span>
+<span id="L76" class="line"><a href="#L76">76</a> | 2026-10-04 | 12,3 Mio | 0,24 % | 15,8 Mo | Fausse alerte « mémoire +39 % » : la mesure façon `docker stats` compte le cache de fichiers actif, qui variait de 4,9 à 8,5 Mio selon ce qui venait d&#x27;être lu, RSS stable à 12,3 Mio. La mémoire mesurée est désormais la mémoire anonyme du cgroup, des deux côtés. |</span>
+<span id="L77" class="line"><a href="#L77">77</a> | 2026-10-04 | 4,0 Mio anonyme (12,6 RSS) | 0,24 % | 16,1 Mo | Corrections de la contre-relecture (inconnus refusés, budget de codes, file d&#x27;annonces, sauvegarde du plan). Rien de mesurable : HA 2 138 Mio, 1,5 % (mémoire ÷534, CPU ÷6). p95 `/api/automations` 12,5 ms. |</span>
+<span id="L78" class="line"><a href="#L78">78</a> | 2026-10-04 | — | — | 6,5 Mo | arm64 : même `Dockerfile` en `linux/arm64` (musl, `ring`, `rusqlite` bundled) : compile, 21 min sous émulation QEMU sur un PC x86. Pas encore lancé sur un Pi. |</span>
+<span id="L79" class="line"><a href="#L79">79</a> | 2026-10-04 | 4,2 → 4,8 Mio anonyme | 0,33 % | 16,2 Mo | Pilote Telegram natif. Alerte `/api/automations` p95 27,5 ms (&gt; 25) **passagère** : `/api/energy`, non touché, avait doublé au même instant (hôte chargé). Remesure 3 min après : 14,1 ms et 7,6 ms, budget OK. |</span>
+<span id="L80" class="line"><a href="#L80">80</a> | 2026-10-04 | 7,0 → 7,2 Mio anonyme (16,9 RSS) | 0,26 % (en usage) | 17,0 Mo | Pilote téléphones + appli mobile. Alerte « mémoire +43 % » mesurée avec **11 à 12 clients connectés** (réseau local et tunnel : appli mobile, tableaux de bord), bien plus que d&#x27;ordinaire ; latences `/api/automations` 28,4 ms à la 1re mesure (hôte chargé, charge 1,7), 14,8 ms à la remesure. Mémoire suivie 2 min 30 : 7,2 Mio stable (7 à 11 connexions), pas de croissance. **À revérifier au repos** (mesure de nuit) : si elle reste au-dessus de 5 Mio sans client, chercher. |</span>
+<span id="L81" class="line"><a href="#L81">81</a> | 2026-10-04 | 6,1 Mio anonyme (15,4 RSS) | 7 % → **0,32 %** | 17,2 Mo | Ambiances, cadran de clim, conseils d&#x27;énergie. Alerte au déploiement expliquée : un onglet de vérification était resté sur l&#x27;Accueil (image de la sonnette rafraîchie, comme le 3 oct.) : 4 à 9 % tant qu&#x27;il était ouvert, 0,1 à 0,5 % une fois fermé. Remesure : budget OK, `/api/energy` p95 7,9 ms. |</span>
+<span id="L82" class="line"><a href="#L82">82</a> | 2026-10-04 | 6,1 Mio anonyme (15,9 RSS) | 0,36 % | 17,5 Mo | Alerte `/api/automations` p95 35,1 ms (&gt; 25), mesurée pendant le démarrage ; hors démarrage 16,4 ms, en hausse depuis 12 ms avec 10 brouillons de plus (103 automatismes). Profil local sur les vraies données : l&#x27;**empreinte** (graphe sérialisé puis SHA-256) recalculée 4 fois par automatisme et par listing était le gros du temps, puis la vérification qui copiait tout l&#x27;état de chaque appareil cité. Corrigé : `Hub::describe` (description + étiquette, sans l&#x27;état), une seule empreinte par vue, puis **empreintes gardées entre deux écritures** (oubliées sous le verrou d&#x27;écriture ; valider et lancer recalculent toujours). `/api/automations` **16,4 → 8,5 ms** (p95 9,6). |</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> ## Budget des minuteurs AUTO-H1</span>
+<span id="L85" class="line"><a href="#L85">85</a> </span>
+<span id="L86" class="line"><a href="#L86">86</a> Un propriétaire, fichier métier de 1 Mio, 128 minuteurs, 64 clients et 32 reçus par</span>
+<span id="L87" class="line"><a href="#L87">87</a> client. Ordonnanceur sans poll au repos ; projections hors cache périodique et sans</span>
+<span id="L88" class="line"><a href="#L88">88</a> fsync à chaque seconde. En activité, au plus 128 variations de restant par seconde,</span>
+<span id="L89" class="line"><a href="#L89">89</a> visibles en SSE et à l&#x27;historique selon B1 : jusqu&#x27;à 11 059 200 par jour au plafond.</span>
+<span id="L90" class="line"><a href="#L90">90</a> La rétention B1 n&#x27;est pas modifiée. Ces limites ne sont pas une mesure de charge</span>
+<span id="L91" class="line"><a href="#L91">91</a> ou de latence physique et ne remplacent pas une qualification de l&#x27;installation.</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> ## Budget des aides temporelles AUTO-H3</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> 128 aides au niveau du hub, fichier de 1 Mio, un seul rédacteur ; aucune éviction</span>
+<span id="L96" class="line"><a href="#L96">96</a> automatique d&#x27;une valeur durable. Aucun ordonnanceur, poll ou calcul au repos.</span>
+<span id="L97" class="line"><a href="#L97">97</a> Normalisation aux mutations et comparaisons explicites, publication aux changements ;</span>
+<span id="L98" class="line"><a href="#L98">98</a> aucune écriture du cache périodique pour ces projections. Ces limites ne remplacent</span>
+<span id="L99" class="line"><a href="#L99">99</a> pas une mesure de charge sur une installation réelle.</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a> ### AUTO-H5 : chemins simulés et bornes</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a> Les définitions sont chargées paresseusement : sans planning configuré, aucun</span>
+<span id="L104" class="line"><a href="#L104">104</a> ordonnanceur supplémentaire ne démarre. Un seul ordonnanceur couvre les plannings</span>
+<span id="L105" class="line"><a href="#L105">105</a> courants ; les brouillons ne produisent aucune échéance. Le battement de 60 secondes</span>
+<span id="L106" class="line"><a href="#L106">106</a> ne parcourt les prédicats qu’en cas de saut d’horloge ; sinon seuls les plannings dus</span>
+<span id="L107" class="line"><a href="#L107">107</a> sont recalculés. Aucune empreinte de graphe n’est recalculée à chaque tick de planning.</span>
+<span id="L108" class="line"><a href="#L108">108</a> L’index des consommateurs est rafraîchi aux mutations de définitions ; un aperçu humain</span>
+<span id="L109" class="line"><a href="#L109">109</a> revérifie son instantané directement auprès du propriétaire des graphes, sans dépendre</span>
+<span id="L110" class="line"><a href="#L110">110</a> du retard du bus. Le fichier métier est plafonné à 4 Mio et 128 définitions, avec deux</span>
+<span id="L111" class="line"><a href="#L111">111</a> têtes et 256 créneaux chacune. Le test `auto_h5_calendar_budget_at_maximum_slots` rend</span>
+<span id="L112" class="line"><a href="#L112">112</a> mesurables 100 recherches à la borne maximale ; cette mesure native debug ne remplace</span>
+<span id="L113" class="line"><a href="#L113">113</a> ni les mesures cgroup ni la qualification de production, hors périmètre de ce lot.</span>
+<span id="L114" class="line"><a href="#L114">114</a> </span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a> ### AUTO-K1 : propagation indexée simulée</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> Les calculs réutilisent le registre borné de versions d’AUTO-H5. Une observation ne</span>
+<span id="L119" class="line"><a href="#L119">119</a> réveille que les racines de son index ; les calculs touchés sont triés par rang</span>
+<span id="L120" class="line"><a href="#L120">120</a> précalculé, sans balayage global des définitions. Les échéances ont deux files</span>
+<span id="L121" class="line"><a href="#L121">121</a> ordonnées (monotone et timestamps de cache futurs). La file sale contient 128</span>
+<span id="L122" class="line"><a href="#L122">122</a> identités au plus, les observations/index 4096 sources, et une propagation reste</span>
+<span id="L123" class="line"><a href="#L123">123</a> bornée à 8192 arêtes/lectures sur une profondeur maximale de 16.</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> Les tests simulés mesurent le cas 128 calculs × 32 sources (4096 lectures), vérifient</span>
+<span id="L126" class="line"><a href="#L126">126</a> qu’un point non indexé ne provoque aucune lecture et qu’une chaîne ne renouvelle</span>
+<span id="L127" class="line"><a href="#L127">127</a> pas la fraîcheur. Ces mesures natives debug ne constituent pas une mesure cgroup</span>
+<span id="L128" class="line"><a href="#L128">128</a> ni une qualification de production. Sans calcul courant, aucune échéance ni</span>
+<span id="L129" class="line"><a href="#L129">129</a> observation de calcul n’est entretenue. Les valeurs dérivées ne sont pas écrites</span>
+<span id="L130" class="line"><a href="#L130">130</a> dans le cache périodique ; les définitions restent dans le fichier métier commun.</span>
+<span id="L131" class="line"><a href="#L131">131</a> ### Scènes (AUTO-S1)</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a> Aucune tâche ni horloge de scène sans lancement. Un index des points n’observe</span>
+<span id="L134" class="line"><a href="#L134">134</a> que les cibles actives ; les portées de continuations utilisent des références</span>
+<span id="L135" class="line"><a href="#L135">135</a> faibles bornées à 512 appareils. Quatre scènes et quatre voies au total ; 32 cibles</span>
+<span id="L136" class="line"><a href="#L136">136</a> et 128 appareils de portée par scène. Les portées communes partagent une voie</span>
+<span id="L137" class="line"><a href="#L137">137</a> séquentielle. Les validations, empreintes et écritures de définitions restent</span>
+<span id="L138" class="line"><a href="#L138">138</a> hors du chemin d’observation ; le suivi d’une valeur égale ne fabrique pas un</span>
+<span id="L139" class="line"><a href="#L139">139</a> événement State. Les seules attentes actives sont bornées par le lancement</span>
+<span id="L140" class="line"><a href="#L140">140</a> (120 s au plus). Les 64 résultats éphémères ne déclenchent aucun rejeu.</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> ### AUTO-K3 — couverture et durée bornées</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> Sans courant `duration`, aucun ordonnanceur ni travail de capture n’est activé.</span>
+<span id="L145" class="line"><a href="#L145">145</a> L’index inverse visite au plus 128 durées dépendantes d’un même point, sans file de</span>
+<span id="L146" class="line"><a href="#L146">146</a> transitions à croissance libre. Chaque durée garde 256 segments au plus ; la perte</span>
+<span id="L147" class="line"><a href="#L147">147</a> par saturation est explicitement de la couverture inconnue. Le rédacteur sérialise</span>
+<span id="L148" class="line"><a href="#L148">148</a> au plus un fichier de 4 Mio par checkpoint ordinaire d’une seconde.</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> Sonde simulée `auto_k3_bounded_capture_and_checkpoint_budget` : 128 définitions,</span>
+<span id="L151" class="line"><a href="#L151">151</a> 256 segments chacune, JSON de **1 263 914 octets**. Sur le poste natif en debug,</span>
+<span id="L152" class="line"><a href="#L152">152</a> une passe a mesuré **50,65 ms** de sérialisation et **86,54 ms** pour 1 000 captures</span>
+<span id="L153" class="line"><a href="#L153">153</a> visant chacune les 128 définitions. Ces chiffres décrivent cette fixture et ce</span>
+<span id="L154" class="line"><a href="#L154">154</a> poste, sans extrapolation à une machine de déploiement. Le test rejoue la borne et</span>
+<span id="L155" class="line"><a href="#L155">155</a> imprime les temps ; il n’impose pas une limite murale instable en CI. L’écriture</span>
+<span id="L156" class="line"><a href="#L156">156</a> réelle inclut fsync et reste hors du verrou de capture. Le bilan conserve sa date</span>
+<span id="L157" class="line"><a href="#L157">157</a> pour rendre un checkpoint lent visible ; les échecs rendent la projection indisponible.</span></pre></body></html>

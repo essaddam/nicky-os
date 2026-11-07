@@ -1,0 +1,176 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/system.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="system.rs">Code brut</a></p><h1>crates/moli-api/src/system.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>f7355fbfddea10a3bf3e40fcc2a47e672495c8671d71943e0fb71e01bd295f2f</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! `/api/system`: how Moli OS is put together, as it runs right now. The</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! dashboard draws the map from it (drivers → core → bricks → surfaces) and</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! compares with Home Assistant: nothing in this description is written by</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! hand, so the map follows every new driver or brick by itself.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::collections::BTreeMap;</span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::path::{Path, PathBuf};</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use axum::Extension;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use axum::extract::State;</span>
+<span id="L11" class="line"><a href="#L11">11</a> use axum::response::{IntoResponse, Response};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use moli_runtime::{Hub, Snapshot};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use serde_json::{Value as Json, json};</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> use crate::automations::Autos;</span>
+<span id="L16" class="line"><a href="#L16">16</a> use crate::rest::{BenchFile, Metered, Recorded, read_bench};</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> pub(crate) async fn system(</span>
+<span id="L19" class="line"><a href="#L19">19</a>     State(hub): State&lt;Hub&gt;,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Extension(BenchFile(bench_path)): Extension&lt;BenchFile&gt;,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Extension(Recorded(history)): Extension&lt;Recorded&gt;,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     Extension(Metered(energy)): Extension&lt;Metered&gt;,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     Extension(crate::assistant::Moli(moli)): Extension&lt;crate::assistant::Moli&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     Extension(Autos(autos)): Extension&lt;Autos&gt;,</span>
+<span id="L25" class="line"><a href="#L25">25</a> ) -&gt; Response {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     let snapshot = hub.snapshot();</span>
+<span id="L27" class="line"><a href="#L27">27</a>     let data_dir = bench_path</span>
+<span id="L28" class="line"><a href="#L28">28</a>         .as_deref()</span>
+<span id="L29" class="line"><a href="#L29">29</a>         .and_then(Path::parent)</span>
+<span id="L30" class="line"><a href="#L30">30</a>         .map(Path::to_path_buf);</span>
+<span id="L31" class="line"><a href="#L31">31</a>     let size = |name: &amp;str| {</span>
+<span id="L32" class="line"><a href="#L32">32</a>         data_dir</span>
+<span id="L33" class="line"><a href="#L33">33</a>             .as_ref()</span>
+<span id="L34" class="line"><a href="#L34">34</a>             .and_then(|d| std::fs::metadata(d.join(name)).ok())</span>
+<span id="L35" class="line"><a href="#L35">35</a>             .map(|m| m.len())</span>
+<span id="L36" class="line"><a href="#L36">36</a>     };</span>
+<span id="L37" class="line"><a href="#L37">37</a>     let (drivers, cameras) = drivers(&amp;snapshot);</span>
+<span id="L38" class="line"><a href="#L38">38</a>     let free_bytes = data_dir.as_deref().and_then(free_bytes);</span>
+<span id="L39" class="line"><a href="#L39">39</a>     // A database&#x27;s size counts its journal (WAL): both live on the same disk.</span>
+<span id="L40" class="line"><a href="#L40">40</a>     let files = |db: &amp;str| json!({ &quot;db_bytes&quot;: size(db), &quot;wal_bytes&quot;: size(&amp;format!(&quot;{db}-wal&quot;)), &quot;free_bytes&quot;: free_bytes });</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a>     let history_facts = match &amp;history {</span>
+<span id="L43" class="line"><a href="#L43">43</a>         Some(h) =&gt; merged(files(&quot;history.db&quot;), Some(h.growth().await)),</span>
+<span id="L44" class="line"><a href="#L44">44</a>         None =&gt; json!({}),</span>
+<span id="L45" class="line"><a href="#L45">45</a>     };</span>
+<span id="L46" class="line"><a href="#L46">46</a>     let energy_facts = match &amp;energy {</span>
+<span id="L47" class="line"><a href="#L47">47</a>         Some(e) =&gt; {</span>
+<span id="L48" class="line"><a href="#L48">48</a>             let facts = e.summary().await.map_or_else(</span>
+<span id="L49" class="line"><a href="#L49">49</a>                 |_| json!({}),</span>
+<span id="L50" class="line"><a href="#L50">50</a>                 |s| json!({ &quot;meters&quot;: s.meters.len(), &quot;today_kwh&quot;: s.today.total.kwh }),</span>
+<span id="L51" class="line"><a href="#L51">51</a>             );</span>
+<span id="L52" class="line"><a href="#L52">52</a>             merged(</span>
+<span id="L53" class="line"><a href="#L53">53</a>                 merged(facts, Some(files(&quot;energy.db&quot;))),</span>
+<span id="L54" class="line"><a href="#L54">54</a>                 Some(e.storage().await),</span>
+<span id="L55" class="line"><a href="#L55">55</a>             )</span>
+<span id="L56" class="line"><a href="#L56">56</a>         }</span>
+<span id="L57" class="line"><a href="#L57">57</a>         None =&gt; json!({}),</span>
+<span id="L58" class="line"><a href="#L58">58</a>     };</span>
+<span id="L59" class="line"><a href="#L59">59</a>     let automation_facts = autos.as_ref().map_or_else(</span>
+<span id="L60" class="line"><a href="#L60">60</a>         || json!({}),</span>
+<span id="L61" class="line"><a href="#L61">61</a>         |a| {</span>
+<span id="L62" class="line"><a href="#L62">62</a>             let list = a.list();</span>
+<span id="L63" class="line"><a href="#L63">63</a>             let day_ago = moli_core::now_ms().saturating_sub(24 * 3_600_000);</span>
+<span id="L64" class="line"><a href="#L64">64</a>             json!({</span>
+<span id="L65" class="line"><a href="#L65">65</a>                 &quot;live&quot;: list.iter().filter(|x| x.is_live()).count(),</span>
+<span id="L66" class="line"><a href="#L66">66</a>                 &quot;drafts&quot;: list.iter().filter(|x| !x.is_approved()).count(),</span>
+<span id="L67" class="line"><a href="#L67">67</a>                 &quot;total&quot;: list.len(),</span>
+<span id="L68" class="line"><a href="#L68">68</a>                 &quot;runs_24h&quot;: a.runs(None, 500).iter().filter(|r| !r.dry &amp;&amp; r.started &gt;= day_ago).count(),</span>
+<span id="L69" class="line"><a href="#L69">69</a>             })</span>
+<span id="L70" class="line"><a href="#L70">70</a>         },</span>
+<span id="L71" class="line"><a href="#L71">71</a>     );</span>
+<span id="L72" class="line"><a href="#L72">72</a>     let bricks = json!([</span>
+<span id="L73" class="line"><a href="#L73">73</a>         {</span>
+<span id="L74" class="line"><a href="#L74">74</a>             &quot;id&quot;: &quot;guard&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.brique.guard&quot;), &quot;active&quot;: true,</span>
+<span id="L75" class="line"><a href="#L75">75</a>             &quot;facts&quot;: {</span>
+<span id="L76" class="line"><a href="#L76">76</a>                 &quot;protected_rooms&quot;: snapshot.guard.protected_rooms,</span>
+<span id="L77" class="line"><a href="#L77">77</a>                 &quot;quiet_hours&quot;: snapshot.guard.quiet_hours,</span>
+<span id="L78" class="line"><a href="#L78">78</a>                 &quot;pending_approvals&quot;: snapshot.approvals.len(),</span>
+<span id="L79" class="line"><a href="#L79">79</a>             },</span>
+<span id="L80" class="line"><a href="#L80">80</a>         },</span>
+<span id="L81" class="line"><a href="#L81">81</a>         { &quot;id&quot;: &quot;history&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.brique.history&quot;), &quot;active&quot;: history.is_some(), &quot;facts&quot;: history_facts },</span>
+<span id="L82" class="line"><a href="#L82">82</a>         { &quot;id&quot;: &quot;energy&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.brique.energy&quot;), &quot;active&quot;: energy.is_some(), &quot;facts&quot;: energy_facts },</span>
+<span id="L83" class="line"><a href="#L83">83</a>         { &quot;id&quot;: &quot;automations&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.brique.automations&quot;), &quot;active&quot;: autos.is_some(), &quot;facts&quot;: automation_facts },</span>
+<span id="L84" class="line"><a href="#L84">84</a>         {</span>
+<span id="L85" class="line"><a href="#L85">85</a>             &quot;id&quot;: &quot;assistant&quot;, &quot;name&quot;: &quot;Moli&quot;,</span>
+<span id="L86" class="line"><a href="#L86">86</a>             &quot;active&quot;: moli.as_ref().is_some_and(|m| m.status()[&quot;ready&quot;] == json!(true)),</span>
+<span id="L87" class="line"><a href="#L87">87</a>             &quot;facts&quot;: moli.as_ref().map(moli_assistant::Assistant::status).unwrap_or_default(),</span>
+<span id="L88" class="line"><a href="#L88">88</a>         },</span>
+<span id="L89" class="line"><a href="#L89">89</a>         { &quot;id&quot;: &quot;cameras&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.brique.cameras&quot;), &quot;active&quot;: cameras &gt; 0, &quot;facts&quot;: { &quot;cameras&quot;: cameras } },</span>
+<span id="L90" class="line"><a href="#L90">90</a>     ]);</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a>     axum::Json(json!({</span>
+<span id="L93" class="line"><a href="#L93">93</a>         &quot;version&quot;: env!(&quot;CARGO_PKG_VERSION&quot;),</span>
+<span id="L94" class="line"><a href="#L94">94</a>         &quot;stats&quot;: hub.stats(),</span>
+<span id="L95" class="line"><a href="#L95">95</a>         &quot;drivers&quot;: drivers,</span>
+<span id="L96" class="line"><a href="#L96">96</a>         &quot;bricks&quot;: bricks,</span>
+<span id="L97" class="line"><a href="#L97">97</a>         &quot;surfaces&quot;: [</span>
+<span id="L98" class="line"><a href="#L98">98</a>             { &quot;id&quot;: &quot;maison&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.maison.nom&quot;), &quot;what&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.maison.quoi&quot;) },</span>
+<span id="L99" class="line"><a href="#L99">99</a>             { &quot;id&quot;: &quot;atelier&quot;, &quot;name&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.atelier.nom&quot;), &quot;what&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.atelier.quoi&quot;) },</span>
+<span id="L100" class="line"><a href="#L100">100</a>             { &quot;id&quot;: &quot;mcp&quot;, &quot;name&quot;: &quot;Agents (MCP)&quot;, &quot;what&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.mcp.quoi&quot;) },</span>
+<span id="L101" class="line"><a href="#L101">101</a>             { &quot;id&quot;: &quot;rest&quot;, &quot;name&quot;: &quot;API&quot;, &quot;what&quot;: moli_i18n::tr!(&quot;serveur.systeme.surface.rest.quoi&quot;) },</span>
+<span id="L102" class="line"><a href="#L102">102</a>         ],</span>
+<span id="L103" class="line"><a href="#L103">103</a>         &quot;perf&quot;: perf_history(data_dir.as_ref()),</span>
+<span id="L104" class="line"><a href="#L104">104</a>         &quot;coverage&quot;: read_bench(bench_path.as_deref()).await.map(|b| b[&quot;coverage&quot;].clone()),</span>
+<span id="L105" class="line"><a href="#L105">105</a>     }))</span>
+<span id="L106" class="line"><a href="#L106">106</a>     .into_response()</span>
+<span id="L107" class="line"><a href="#L107">107</a> }</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a> /// `facts` with the fields of `more` (an object) added.</span>
+<span id="L110" class="line"><a href="#L110">110</a> fn merged(mut facts: Json, more: Option&lt;impl serde::Serialize&gt;) -&gt; Json {</span>
+<span id="L111" class="line"><a href="#L111">111</a>     if let (Some(into), Some(Json::Object(from))) = (</span>
+<span id="L112" class="line"><a href="#L112">112</a>         facts.as_object_mut(),</span>
+<span id="L113" class="line"><a href="#L113">113</a>         more.and_then(|m| serde_json::to_value(m).ok()),</span>
+<span id="L114" class="line"><a href="#L114">114</a>     ) {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         into.extend(from);</span>
+<span id="L116" class="line"><a href="#L116">116</a>     }</span>
+<span id="L117" class="line"><a href="#L117">117</a>     facts</span>
+<span id="L118" class="line"><a href="#L118">118</a> }</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> /// Space left for the data folder (what an unprivileged writer may use).</span>
+<span id="L121" class="line"><a href="#L121">121</a> #[cfg(unix)]</span>
+<span id="L122" class="line"><a href="#L122">122</a> #[allow(clippy::useless_conversion)] // the field types differ between systems</span>
+<span id="L123" class="line"><a href="#L123">123</a> fn free_bytes(dir: &amp;Path) -&gt; Option&lt;u64&gt; {</span>
+<span id="L124" class="line"><a href="#L124">124</a>     let s = rustix::fs::statvfs(dir).ok()?;</span>
+<span id="L125" class="line"><a href="#L125">125</a>     Some(u64::from(s.f_bavail).saturating_mul(u64::from(s.f_frsize)))</span>
+<span id="L126" class="line"><a href="#L126">126</a> }</span>
+<span id="L127" class="line"><a href="#L127">127</a> </span>
+<span id="L128" class="line"><a href="#L128">128</a> #[cfg(not(unix))]</span>
+<span id="L129" class="line"><a href="#L129">129</a> fn free_bytes(_: &amp;Path) -&gt; Option&lt;u64&gt; {</span>
+<span id="L130" class="line"><a href="#L130">130</a>     None</span>
+<span id="L131" class="line"><a href="#L131">131</a> }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a> /// Each driver with its devices, points, unreachable ones and cameras</span>
+<span id="L134" class="line"><a href="#L134">134</a> /// (device ids are `&lt;instance&gt;:&lt;…&gt;`); and the cameras in all.</span>
+<span id="L135" class="line"><a href="#L135">135</a> fn drivers(snapshot: &amp;Snapshot) -&gt; (Vec&lt;Json&gt;, usize) {</span>
+<span id="L136" class="line"><a href="#L136">136</a>     let mut per: BTreeMap&lt;String, (usize, usize, usize, usize)&gt; = BTreeMap::new();</span>
+<span id="L137" class="line"><a href="#L137">137</a>     for d in &amp;snapshot.devices {</span>
+<span id="L138" class="line"><a href="#L138">138</a>         let e = per.entry(d.device.instance.to_string()).or_default();</span>
+<span id="L139" class="line"><a href="#L139">139</a>         e.0 += 1;</span>
+<span id="L140" class="line"><a href="#L140">140</a>         e.1 += d.device.points.len();</span>
+<span id="L141" class="line"><a href="#L141">141</a>         e.2 += usize::from(d.online == Some(false));</span>
+<span id="L142" class="line"><a href="#L142">142</a>         e.3 += usize::from(d.camera);</span>
+<span id="L143" class="line"><a href="#L143">143</a>     }</span>
+<span id="L144" class="line"><a href="#L144">144</a>     let list = snapshot</span>
+<span id="L145" class="line"><a href="#L145">145</a>         .drivers</span>
+<span id="L146" class="line"><a href="#L146">146</a>         .iter()</span>
+<span id="L147" class="line"><a href="#L147">147</a>         .map(|d| {</span>
+<span id="L148" class="line"><a href="#L148">148</a>             let (devices, points, offline, cameras) =</span>
+<span id="L149" class="line"><a href="#L149">149</a>                 per.get(d.instance.as_str()).copied().unwrap_or_default();</span>
+<span id="L150" class="line"><a href="#L150">150</a>             json!({</span>
+<span id="L151" class="line"><a href="#L151">151</a>                 &quot;instance&quot;: d.instance,</span>
+<span id="L152" class="line"><a href="#L152">152</a>                 &quot;kind&quot;: d.kind,</span>
+<span id="L153" class="line"><a href="#L153">153</a>                 &quot;integration&quot;: d.integration,</span>
+<span id="L154" class="line"><a href="#L154">154</a>                 &quot;status&quot;: d.status,</span>
+<span id="L155" class="line"><a href="#L155">155</a>                 &quot;devices&quot;: devices,</span>
+<span id="L156" class="line"><a href="#L156">156</a>                 &quot;points&quot;: points,</span>
+<span id="L157" class="line"><a href="#L157">157</a>                 &quot;offline&quot;: offline,</span>
+<span id="L158" class="line"><a href="#L158">158</a>                 &quot;cameras&quot;: cameras,</span>
+<span id="L159" class="line"><a href="#L159">159</a>             })</span>
+<span id="L160" class="line"><a href="#L160">160</a>         })</span>
+<span id="L161" class="line"><a href="#L161">161</a>         .collect();</span>
+<span id="L162" class="line"><a href="#L162">162</a>     (list, per.values().map(|v| v.3).sum())</span>
+<span id="L163" class="line"><a href="#L163">163</a> }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> /// The last measurements against Home Assistant (`perf.jsonl`, written by a host script).</span>
+<span id="L166" class="line"><a href="#L166">166</a> fn perf_history(data_dir: Option&lt;&amp;PathBuf&gt;) -&gt; Vec&lt;Json&gt; {</span>
+<span id="L167" class="line"><a href="#L167">167</a>     let Some(text) = data_dir.and_then(|d| std::fs::read_to_string(d.join(&quot;perf.jsonl&quot;)).ok())</span>
+<span id="L168" class="line"><a href="#L168">168</a>     else {</span>
+<span id="L169" class="line"><a href="#L169">169</a>         return Vec::new();</span>
+<span id="L170" class="line"><a href="#L170">170</a>     };</span>
+<span id="L171" class="line"><a href="#L171">171</a>     let lines: Vec&lt;&amp;str&gt; = text.lines().collect();</span>
+<span id="L172" class="line"><a href="#L172">172</a>     lines[lines.len().saturating_sub(20)..]</span>
+<span id="L173" class="line"><a href="#L173">173</a>         .iter()</span>
+<span id="L174" class="line"><a href="#L174">174</a>         .filter_map(|l| serde_json::from_str(l).ok())</span>
+<span id="L175" class="line"><a href="#L175">175</a>         .collect()</span>
+<span id="L176" class="line"><a href="#L176">176</a> }</span></pre></body></html>

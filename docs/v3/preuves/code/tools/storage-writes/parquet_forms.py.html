@@ -1,0 +1,386 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/storage-writes/parquet_forms.py</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="parquet_forms.py">Code brut</a></p><h1>tools/storage-writes/parquet_forms.py</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>5cbfa9dd430e1c70e1ea541abe7b60833c2c8f1bac83235198a92713b1df19b6</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> &quot;&quot;&quot;Ce que pèse chaque forme de l&#x27;historique en Parquet : format actuel de l&#x27;archive contre</span>
+<span id="L2" class="line"><a href="#L2">2</a> colonnes typées, relevés bruts contre relevés à bande, heures et jours denses contre creux.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> Charge : les comptes horaires réels anonymisés de l&#x27;étude privée (sept jours) ; les VALEURS sont</span>
+<span id="L5" class="line"><a href="#L5">5</a> synthétiques (natures tirées au sort, bruit et dérives plausibles) : les octets des formes</span>
+<span id="L6" class="line"><a href="#L6">6</a> « bande » dépendent de ce modèle, les autres surtout de la forme. Écrit un rapport daté</span>
+<span id="L7" class="line"><a href="#L7">7</a> `docs/reports/formes-parquet-&lt;série&gt;.md`. Ces chiffres fondent la V3 de</span>
+<span id="L8" class="line"><a href="#L8">8</a> `docs/proposition/valeurs-appareils-stockage-v3.md`.</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> Usage : python3 -I tools/storage-writes/parquet_forms.py &lt;dashboard-workload-shape.json&gt; [dossier des rapports]</span>
+<span id="L11" class="line"><a href="#L11">11</a> Dépendance : pyarrow (seule exception à « bibliothèque standard seule » dans ce dossier).</span>
+<span id="L12" class="line"><a href="#L12">12</a> &quot;&quot;&quot;</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> import datetime</span>
+<span id="L15" class="line"><a href="#L15">15</a> import hashlib</span>
+<span id="L16" class="line"><a href="#L16">16</a> import json</span>
+<span id="L17" class="line"><a href="#L17">17</a> import os</span>
+<span id="L18" class="line"><a href="#L18">18</a> import pathlib</span>
+<span id="L19" class="line"><a href="#L19">19</a> import random</span>
+<span id="L20" class="line"><a href="#L20">20</a> import sys</span>
+<span id="L21" class="line"><a href="#L21">21</a> import tempfile</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> sys.dont_write_bytecode = True</span>
+<span id="L24" class="line"><a href="#L24">24</a> sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))</span>
+<span id="L25" class="line"><a href="#L25">25</a> import pyarrow as pa  # noqa: E402</span>
+<span id="L26" class="line"><a href="#L26">26</a> import pyarrow.parquet as pq  # noqa: E402</span>
+<span id="L27" class="line"><a href="#L27">27</a> from measure import ROOT, environment, fr, git, table  # noqa: E402</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> TOOL = pathlib.Path(__file__).resolve()</span>
+<span id="L30" class="line"><a href="#L30">30</a> HOUR = 3_600_000</span>
+<span id="L31" class="line"><a href="#L31">31</a> H0 = 1_760_000_000_000 - 1_760_000_000_000 % HOUR</span>
+<span id="L32" class="line"><a href="#L32">32</a> HOURS = 168</span>
+<span id="L33" class="line"><a href="#L33">33</a> ENUM_KEYS = [&quot;off&quot;, &quot;on&quot;, &quot;heat&quot;, &quot;auto&quot;, &quot;cool&quot;, &quot;idle&quot;, &quot;playing&quot;, &quot;paused&quot;, &quot;standby&quot;, &quot;eco&quot;]</span>
+<span id="L34" class="line"><a href="#L34">34</a> POINT_NAME = &quot;zigbee2mqtt:appareil_{:04d}_piece/mesure_principale&quot;</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> # Réglages de l&#x27;archive aujourd&#x27;hui (crates/moli-archive/src/parquet.rs) et proposés.</span>
+<span id="L37" class="line"><a href="#L37">37</a> V1 = {&quot;compression&quot;: &quot;snappy&quot;, &quot;use_dictionary&quot;: False, &quot;row_group_size&quot;: 256, &quot;data_page_size&quot;: 64 * 1024}</span>
+<span id="L38" class="line"><a href="#L38">38</a> V3 = {&quot;compression&quot;: &quot;zstd&quot;, &quot;use_dictionary&quot;: True, &quot;row_group_size&quot;: 65536}</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> def natures(n, rng):</span>
+<span id="L42" class="line"><a href="#L42">42</a>     &quot;&quot;&quot;86,6 % de mesures, 9,1 % d&#x27;énumérations, 3,5 % de booléens (série profil) ; parmi les</span>
+<span id="L43" class="line"><a href="#L43">43</a>     mesures, les séries bavardes sont des puissances bruitées, les autres des mesures lentes.&quot;&quot;&quot;</span>
+<span id="L44" class="line"><a href="#L44">44</a>     out = []</span>
+<span id="L45" class="line"><a href="#L45">45</a>     for _ in range(n):</span>
+<span id="L46" class="line"><a href="#L46">46</a>         r = rng.random()</span>
+<span id="L47" class="line"><a href="#L47">47</a>         out.append(&quot;measure&quot; if r &lt; 0.866 else &quot;enum&quot; if r &lt; 0.957 else &quot;bool&quot;)</span>
+<span id="L48" class="line"><a href="#L48">48</a>     return out</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> def generate(series, nat, rng):</span>
+<span id="L52" class="line"><a href="#L52">52</a>     &quot;&quot;&quot;Relevés bruts des sept jours : (point, ts, valeur entière ou code), par série, triés par série.&quot;&quot;&quot;</span>
+<span id="L53" class="line"><a href="#L53">53</a>     raws, deadband = {}, {}</span>
+<span id="L54" class="line"><a href="#L54">54</a>     for p, s in enumerate(series):</span>
+<span id="L55" class="line"><a href="#L55">55</a>         total = sum(s[&quot;hours&quot;])</span>
+<span id="L56" class="line"><a href="#L56">56</a>         rows = []</span>
+<span id="L57" class="line"><a href="#L57">57</a>         if nat[p] == &quot;measure&quot;:</span>
+<span id="L58" class="line"><a href="#L58">58</a>             chatty = total &gt; 7 * 288</span>
+<span id="L59" class="line"><a href="#L59">59</a>             if chatty:  # puissance : watts, bruit ±3 W, sauts de charge</span>
+<span id="L60" class="line"><a href="#L60">60</a>                 v, sd, db = rng.randint(50, 800), 3.0, 5</span>
+<span id="L61" class="line"><a href="#L61">61</a>             else:  # température ×100 : bruit ±0,02 °C, dérive lente</span>
+<span id="L62" class="line"><a href="#L62">62</a>                 v, sd, db = rng.randint(1500, 2400), 2.0, 5</span>
+<span id="L63" class="line"><a href="#L63">63</a>             deadband[p] = db</span>
+<span id="L64" class="line"><a href="#L64">64</a>             drift = 0.0</span>
+<span id="L65" class="line"><a href="#L65">65</a>             for h in range(HOURS):</span>
+<span id="L66" class="line"><a href="#L66">66</a>                 n = s[&quot;hours&quot;][h]</span>
+<span id="L67" class="line"><a href="#L67">67</a>                 for k in range(n):</span>
+<span id="L68" class="line"><a href="#L68">68</a>                     ts = H0 + h * HOUR + int((k + 0.5) * HOUR / n)</span>
+<span id="L69" class="line"><a href="#L69">69</a>                     if chatty and rng.random() &lt; 0.01:</span>
+<span id="L70" class="line"><a href="#L70">70</a>                         v = rng.randint(30, 2500)  # un appareil s&#x27;allume ou s&#x27;éteint</span>
+<span id="L71" class="line"><a href="#L71">71</a>                     elif not chatty and rng.random() &lt; 0.05:</span>
+<span id="L72" class="line"><a href="#L72">72</a>                         drift = rng.uniform(-0.6, 0.6)</span>
+<span id="L73" class="line"><a href="#L73">73</a>                     v = max(0, v + drift + rng.gauss(0, sd))</span>
+<span id="L74" class="line"><a href="#L74">74</a>                     rows.append((ts, int(round(v))))</span>
+<span id="L75" class="line"><a href="#L75">75</a>         else:</span>
+<span id="L76" class="line"><a href="#L76">76</a>             codes = len(ENUM_KEYS) if nat[p] == &quot;enum&quot; else 2</span>
+<span id="L77" class="line"><a href="#L77">77</a>             code = rng.randrange(codes)</span>
+<span id="L78" class="line"><a href="#L78">78</a>             for h in range(HOURS):</span>
+<span id="L79" class="line"><a href="#L79">79</a>                 n = s[&quot;hours&quot;][h]</span>
+<span id="L80" class="line"><a href="#L80">80</a>                 for k in range(n):</span>
+<span id="L81" class="line"><a href="#L81">81</a>                     ts = H0 + h * HOUR + int((k + 0.5) * HOUR / n)</span>
+<span id="L82" class="line"><a href="#L82">82</a>                     if rng.random() &lt; 0.7:  # la plupart des rapports d&#x27;un état sont des transitions</span>
+<span id="L83" class="line"><a href="#L83">83</a>                         code = (code + rng.randrange(1, codes)) % codes if codes &gt; 1 else code</span>
+<span id="L84" class="line"><a href="#L84">84</a>                     rows.append((ts, code))</span>
+<span id="L85" class="line"><a href="#L85">85</a>         raws[p] = rows</span>
+<span id="L86" class="line"><a href="#L86">86</a>     return raws, deadband</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> def band(rows, db):</span>
+<span id="L90" class="line"><a href="#L90">90</a>     &quot;&quot;&quot;Relevé à bande : écrit quand |v − écrite| ≥ bande ; la ligne écrite résume l&#x27;intervalle qu&#x27;elle</span>
+<span id="L91" class="line"><a href="#L91">91</a>     ferme (moyenne pondérée par le temps, min, max, rapports absorbés).&quot;&quot;&quot;</span>
+<span id="L92" class="line"><a href="#L92">92</a>     out = []</span>
+<span id="L93" class="line"><a href="#L93">93</a>     if not rows:</span>
+<span id="L94" class="line"><a href="#L94">94</a>         return out</span>
+<span id="L95" class="line"><a href="#L95">95</a>     t0, v0 = rows[0]</span>
+<span id="L96" class="line"><a href="#L96">96</a>     written, held, lo, hi, area, n, last_t = v0, v0, v0, v0, 0.0, 1, t0</span>
+<span id="L97" class="line"><a href="#L97">97</a>     start = t0</span>
+<span id="L98" class="line"><a href="#L98">98</a>     out.append((t0, v0, None, None, None, None))</span>
+<span id="L99" class="line"><a href="#L99">99</a>     for ts, v in rows[1:]:</span>
+<span id="L100" class="line"><a href="#L100">100</a>         area += held * (ts - last_t)</span>
+<span id="L101" class="line"><a href="#L101">101</a>         if abs(v - written) &gt;= db:</span>
+<span id="L102" class="line"><a href="#L102">102</a>             mean = area / (ts - start) if ts &gt; start else held</span>
+<span id="L103" class="line"><a href="#L103">103</a>             out.append((ts, v, int(round(mean)), lo, hi, n) if n &gt; 1 else (ts, v, None, None, None, None))</span>
+<span id="L104" class="line"><a href="#L104">104</a>             written, held, lo, hi, area, n, start = v, v, v, v, 0.0, 1, ts</span>
+<span id="L105" class="line"><a href="#L105">105</a>         else:</span>
+<span id="L106" class="line"><a href="#L106">106</a>             held, lo, hi, n = v, min(lo, v), max(hi, v), n + 1</span>
+<span id="L107" class="line"><a href="#L107">107</a>         last_t = ts</span>
+<span id="L108" class="line"><a href="#L108">108</a>     return out</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> </span>
+<span id="L111" class="line"><a href="#L111">111</a> def hours_of(rows, kind):</span>
+<span id="L112" class="line"><a href="#L112">112</a>     &quot;&quot;&quot;Stat par heure (dense) : mesure → moyenne pondérée, min, max ; état → durée par code.</span>
+<span id="L113" class="line"><a href="#L113">113</a>     Rend (dense, creux) où creux ne garde que les heures avec un changement (ou la première).&quot;&quot;&quot;</span>
+<span id="L114" class="line"><a href="#L114">114</a>     dense, sparse = [], []</span>
+<span id="L115" class="line"><a href="#L115">115</a>     if not rows:</span>
+<span id="L116" class="line"><a href="#L116">116</a>         return dense, sparse</span>
+<span id="L117" class="line"><a href="#L117">117</a>     i, held, held_from = 0, None, None</span>
+<span id="L118" class="line"><a href="#L118">118</a>     for h in range(HOURS):</span>
+<span id="L119" class="line"><a href="#L119">119</a>         hs, he = H0 + h * HOUR, H0 + (h + 1) * HOUR</span>
+<span id="L120" class="line"><a href="#L120">120</a>         changes, lo, hi, area, covered, durations = 0, None, None, 0.0, 0, {}</span>
+<span id="L121" class="line"><a href="#L121">121</a>         cursor = hs</span>
+<span id="L122" class="line"><a href="#L122">122</a>         while i &lt; len(rows) and rows[i][0] &lt; he:</span>
+<span id="L123" class="line"><a href="#L123">123</a>             ts, v = rows[i]</span>
+<span id="L124" class="line"><a href="#L124">124</a>             if held is not None and ts &gt; cursor:</span>
+<span id="L125" class="line"><a href="#L125">125</a>                 seg = ts - cursor</span>
+<span id="L126" class="line"><a href="#L126">126</a>                 area += held * seg</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 covered += seg</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 durations[held] = durations.get(held, 0) + seg</span>
+<span id="L129" class="line"><a href="#L129">129</a>                 lo = held if lo is None else min(lo, held)</span>
+<span id="L130" class="line"><a href="#L130">130</a>                 hi = held if hi is None else max(hi, held)</span>
+<span id="L131" class="line"><a href="#L131">131</a>             if v != held:</span>
+<span id="L132" class="line"><a href="#L132">132</a>                 changes += 1</span>
+<span id="L133" class="line"><a href="#L133">133</a>             held, cursor = v, ts</span>
+<span id="L134" class="line"><a href="#L134">134</a>             i += 1</span>
+<span id="L135" class="line"><a href="#L135">135</a>         if held is not None and he &gt; cursor:</span>
+<span id="L136" class="line"><a href="#L136">136</a>             seg = he - cursor</span>
+<span id="L137" class="line"><a href="#L137">137</a>             area += held * seg</span>
+<span id="L138" class="line"><a href="#L138">138</a>             covered += seg</span>
+<span id="L139" class="line"><a href="#L139">139</a>             durations[held] = durations.get(held, 0) + seg</span>
+<span id="L140" class="line"><a href="#L140">140</a>             lo = held if lo is None else min(lo, held)</span>
+<span id="L141" class="line"><a href="#L141">141</a>             hi = held if hi is None else max(hi, held)</span>
+<span id="L142" class="line"><a href="#L142">142</a>         if held is None:</span>
+<span id="L143" class="line"><a href="#L143">143</a>             continue</span>
+<span id="L144" class="line"><a href="#L144">144</a>         if kind == &quot;measure&quot;:</span>
+<span id="L145" class="line"><a href="#L145">145</a>             row = (h, int(round(area / covered)) if covered else held, lo, hi, covered, changes)</span>
+<span id="L146" class="line"><a href="#L146">146</a>             dense.append(row)</span>
+<span id="L147" class="line"><a href="#L147">147</a>             if changes or not sparse:</span>
+<span id="L148" class="line"><a href="#L148">148</a>                 sparse.append(row)</span>
+<span id="L149" class="line"><a href="#L149">149</a>         else:</span>
+<span id="L150" class="line"><a href="#L150">150</a>             for code, ms in sorted(durations.items()):</span>
+<span id="L151" class="line"><a href="#L151">151</a>                 dense.append((h, code, ms, changes))</span>
+<span id="L152" class="line"><a href="#L152">152</a>             if changes or not sparse:</span>
+<span id="L153" class="line"><a href="#L153">153</a>                 for code, ms in sorted(durations.items()):</span>
+<span id="L154" class="line"><a href="#L154">154</a>                     sparse.append((h, code, ms, changes))</span>
+<span id="L155" class="line"><a href="#L155">155</a>     return dense, sparse</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a> def days_of(hours, kind):</span>
+<span id="L159" class="line"><a href="#L159">159</a>     &quot;&quot;&quot;Jours depuis les heures (UTC, pour la mesure) : fusion pondérée par la couverture.&quot;&quot;&quot;</span>
+<span id="L160" class="line"><a href="#L160">160</a>     dense, sparse = [], []</span>
+<span id="L161" class="line"><a href="#L161">161</a>     if kind == &quot;measure&quot;:</span>
+<span id="L162" class="line"><a href="#L162">162</a>         by_day = {}</span>
+<span id="L163" class="line"><a href="#L163">163</a>         for h, mean, lo, hi, covered, changes in hours:</span>
+<span id="L164" class="line"><a href="#L164">164</a>             d = by_day.setdefault(h // 24, [0.0, None, None, 0, 0])</span>
+<span id="L165" class="line"><a href="#L165">165</a>             d[0] += mean * covered</span>
+<span id="L166" class="line"><a href="#L166">166</a>             d[1] = lo if d[1] is None else min(d[1], lo)</span>
+<span id="L167" class="line"><a href="#L167">167</a>             d[2] = hi if d[2] is None else max(d[2], hi)</span>
+<span id="L168" class="line"><a href="#L168">168</a>             d[3] += covered</span>
+<span id="L169" class="line"><a href="#L169">169</a>             d[4] += changes</span>
+<span id="L170" class="line"><a href="#L170">170</a>         for day, (area, lo, hi, covered, changes) in sorted(by_day.items()):</span>
+<span id="L171" class="line"><a href="#L171">171</a>             row = (day, int(round(area / covered)) if covered else 0, lo, hi, covered, changes)</span>
+<span id="L172" class="line"><a href="#L172">172</a>             dense.append(row)</span>
+<span id="L173" class="line"><a href="#L173">173</a>             if changes or not sparse:</span>
+<span id="L174" class="line"><a href="#L174">174</a>                 sparse.append(row)</span>
+<span id="L175" class="line"><a href="#L175">175</a>     else:</span>
+<span id="L176" class="line"><a href="#L176">176</a>         by_day = {}</span>
+<span id="L177" class="line"><a href="#L177">177</a>         for h, code, ms, changes in hours:</span>
+<span id="L178" class="line"><a href="#L178">178</a>             d = by_day.setdefault(h // 24, {})</span>
+<span id="L179" class="line"><a href="#L179">179</a>             d[code] = d.get(code, 0) + ms</span>
+<span id="L180" class="line"><a href="#L180">180</a>             d[&quot;_c&quot;] = d.get(&quot;_c&quot;, 0) + changes</span>
+<span id="L181" class="line"><a href="#L181">181</a>         for day, codes in sorted(by_day.items()):</span>
+<span id="L182" class="line"><a href="#L182">182</a>             changes = codes.pop(&quot;_c&quot;, 0)</span>
+<span id="L183" class="line"><a href="#L183">183</a>             for code, ms in sorted(codes.items()):</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 dense.append((day, code, ms, changes))</span>
+<span id="L185" class="line"><a href="#L185">185</a>                 if changes or not sparse:</span>
+<span id="L186" class="line"><a href="#L186">186</a>                     sparse.append((day, code, ms, changes))</span>
+<span id="L187" class="line"><a href="#L187">187</a>     return dense, sparse</span>
+<span id="L188" class="line"><a href="#L188">188</a> </span>
+<span id="L189" class="line"><a href="#L189">189</a> </span>
+<span id="L190" class="line"><a href="#L190">190</a> def write(path, tab, settings):</span>
+<span id="L191" class="line"><a href="#L191">191</a>     pq.write_table(tab, path, **settings)</span>
+<span id="L192" class="line"><a href="#L192">192</a>     return os.path.getsize(path)</span>
+<span id="L193" class="line"><a href="#L193">193</a> </span>
+<span id="L194" class="line"><a href="#L194">194</a> </span>
+<span id="L195" class="line"><a href="#L195">195</a> def payload_sample(p, ts, kind, v, seq):</span>
+<span id="L196" class="line"><a href="#L196">196</a>     return json.dumps({&quot;type&quot;: &quot;sample&quot;, &quot;seq&quot;: seq, &quot;point&quot;: POINT_NAME.format(p), &quot;ts&quot;: ts, &quot;kind&quot;: kind,</span>
+<span id="L197" class="line"><a href="#L197">197</a>                        &quot;num&quot;: v if kind != &quot;t&quot; else None, &quot;txt&quot;: ENUM_KEYS[v] if kind == &quot;t&quot; else None},</span>
+<span id="L198" class="line"><a href="#L198">198</a>                       separators=(&quot;,&quot;, &quot;:&quot;))</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> </span>
+<span id="L201" class="line"><a href="#L201">201</a> def payload_stat(p, h, mean, lo, hi, covered, changes):</span>
+<span id="L202" class="line"><a href="#L202">202</a>     stat = {&quot;start&quot;: H0 + h * HOUR, &quot;end&quot;: H0 + (h + 1) * HOUR,</span>
+<span id="L203" class="line"><a href="#L203">203</a>             &quot;aggregate&quot;: {&quot;TimeWeighted&quot;: {&quot;mean&quot;: mean / 100, &quot;min&quot;: lo / 100, &quot;max&quot;: hi / 100}},</span>
+<span id="L204" class="line"><a href="#L204">204</a>             &quot;covered_ms&quot;: covered, &quot;changes&quot;: changes, &quot;last&quot;: {&quot;value&quot;: mean / 100, &quot;ts&quot;: H0 + (h + 1) * HOUR - 1},</span>
+<span id="L205" class="line"><a href="#L205">205</a>             &quot;quality&quot;: &quot;Complete&quot; if covered == HOUR else &quot;Partial&quot;, &quot;origin&quot;: &quot;Recorded&quot;}</span>
+<span id="L206" class="line"><a href="#L206">206</a>     return json.dumps({&quot;point&quot;: POINT_NAME.format(p), &quot;source&quot;: &quot;Samples&quot;, &quot;catalog_revision&quot;: 3, &quot;stat&quot;: stat,</span>
+<span id="L207" class="line"><a href="#L207">207</a>                        &quot;known_cost_sum&quot;: 0.0, &quot;cost_hours_known&quot;: 0, &quot;hours_observed&quot;: 0, &quot;coverage&quot;: &quot;measured&quot;},</span>
+<span id="L208" class="line"><a href="#L208">208</a>                       separators=(&quot;,&quot;, &quot;:&quot;))</span>
+<span id="L209" class="line"><a href="#L209">209</a> </span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a> def main():</span>
+<span id="L212" class="line"><a href="#L212">212</a>     if len(sys.argv) not in (2, 3):</span>
+<span id="L213" class="line"><a href="#L213">213</a>         sys.exit(__doc__)</span>
+<span id="L214" class="line"><a href="#L214">214</a>     shape_path = pathlib.Path(sys.argv[1])</span>
+<span id="L215" class="line"><a href="#L215">215</a>     directory = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else ROOT / &quot;docs&quot; / &quot;reports&quot;</span>
+<span id="L216" class="line"><a href="#L216">216</a>     serie = datetime.datetime.now(datetime.timezone.utc).strftime(&quot;%Y-%m-%dT%H%M%SZ&quot;)</span>
+<span id="L217" class="line"><a href="#L217">217</a>     raw_bytes = shape_path.read_bytes()</span>
+<span id="L218" class="line"><a href="#L218">218</a>     series = json.loads(raw_bytes)[&quot;series&quot;]</span>
+<span id="L219" class="line"><a href="#L219">219</a>     rng = random.Random(11)</span>
+<span id="L220" class="line"><a href="#L220">220</a>     nat = natures(len(series), rng)</span>
+<span id="L221" class="line"><a href="#L221">221</a>     raws, deadband = generate(series, nat, rng)</span>
+<span id="L222" class="line"><a href="#L222">222</a>     measures = [p for p in range(len(series)) if nat[p] == &quot;measure&quot;]</span>
+<span id="L223" class="line"><a href="#L223">223</a>     states = [p for p in range(len(series)) if nat[p] != &quot;measure&quot;]</span>
+<span id="L224" class="line"><a href="#L224">224</a>     n_raw = sum(len(r) for r in raws.values())</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a>     # Formes</span>
+<span id="L227" class="line"><a href="#L227">227</a>     bands = {p: band(raws[p], deadband[p]) for p in measures}</span>
+<span id="L228" class="line"><a href="#L228">228</a>     hours_m = {p: hours_of(raws[p], &quot;measure&quot;) for p in measures}</span>
+<span id="L229" class="line"><a href="#L229">229</a>     hours_s = {p: hours_of(raws[p], &quot;state&quot;) for p in states}</span>
+<span id="L230" class="line"><a href="#L230">230</a>     days_m = {p: days_of(hours_m[p][0], &quot;measure&quot;) for p in measures}</span>
+<span id="L231" class="line"><a href="#L231">231</a>     days_s = {p: days_of(hours_s[p][0], &quot;state&quot;) for p in states}</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a>     results = {}</span>
+<span id="L234" class="line"><a href="#L234">234</a>     with tempfile.TemporaryDirectory(prefix=&quot;parquet-forms-&quot;) as tmp:</span>
+<span id="L235" class="line"><a href="#L235">235</a>         tmp = pathlib.Path(tmp)</span>
+<span id="L236" class="line"><a href="#L236">236</a>         # 1. archive_v1 : brut, format et réglages actuels, puis réglages seuls changés</span>
+<span id="L237" class="line"><a href="#L237">237</a>         ent, tss, seqs, kinds, payloads, nums, costs, cov = [], [], [], [], [], [], [], []</span>
+<span id="L238" class="line"><a href="#L238">238</a>         seq = 0</span>
+<span id="L239" class="line"><a href="#L239">239</a>         for p in range(len(series)):</span>
+<span id="L240" class="line"><a href="#L240">240</a>             kind = &quot;f&quot; if nat[p] == &quot;measure&quot; else &quot;t&quot; if nat[p] == &quot;enum&quot; else &quot;b&quot;</span>
+<span id="L241" class="line"><a href="#L241">241</a>             for ts, v in raws[p]:</span>
+<span id="L242" class="line"><a href="#L242">242</a>                 ent.append(POINT_NAME.format(p)); tss.append(ts); seqs.append(seq); kinds.append(&quot;s&quot;)</span>
+<span id="L243" class="line"><a href="#L243">243</a>                 payloads.append(payload_sample(p, ts, kind, v, seq))</span>
+<span id="L244" class="line"><a href="#L244">244</a>                 nums.append(None if kind == &quot;t&quot; else float(v)); costs.append(None); cov.append(0)</span>
+<span id="L245" class="line"><a href="#L245">245</a>                 seq += 1</span>
+<span id="L246" class="line"><a href="#L246">246</a>         v1 = pa.table({&quot;entity&quot;: ent, &quot;ts&quot;: pa.array(tss, pa.int64()), &quot;seq&quot;: pa.array(seqs, pa.int64()), &quot;kind&quot;: kinds,</span>
+<span id="L247" class="line"><a href="#L247">247</a>                        &quot;payload&quot;: payloads, &quot;num&quot;: pa.array(nums, pa.float64()), &quot;cost&quot;: pa.array(costs, pa.float64()),</span>
+<span id="L248" class="line"><a href="#L248">248</a>                        &quot;covered_ms&quot;: pa.array(cov, pa.int64())})</span>
+<span id="L249" class="line"><a href="#L249">249</a>         results[&quot;archive_v1 brut, réglages actuels&quot;] = (n_raw, write(tmp / &quot;v1.parquet&quot;, v1, V1))</span>
+<span id="L250" class="line"><a href="#L250">250</a>         results[&quot;archive_v1 brut, zstd + dictionnaire + grands groupes&quot;] = (n_raw, write(tmp / &quot;v1z.parquet&quot;, v1, V3))</span>
+<span id="L251" class="line"><a href="#L251">251</a>         del v1, ent, payloads</span>
+<span id="L252" class="line"><a href="#L252">252</a>         # 2. typé brut</span>
+<span id="L253" class="line"><a href="#L253">253</a>         pts, tss, vals = [], [], []</span>
+<span id="L254" class="line"><a href="#L254">254</a>         for p in measures:</span>
+<span id="L255" class="line"><a href="#L255">255</a>             for ts, v in raws[p]:</span>
+<span id="L256" class="line"><a href="#L256">256</a>                 pts.append(p); tss.append(ts); vals.append(v)</span>
+<span id="L257" class="line"><a href="#L257">257</a>         tm = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;ts&quot;: pa.array(tss, pa.int64()), &quot;val&quot;: pa.array(vals, pa.int32())})</span>
+<span id="L258" class="line"><a href="#L258">258</a>         pts, tss, vals = [], [], []</span>
+<span id="L259" class="line"><a href="#L259">259</a>         for p in states:</span>
+<span id="L260" class="line"><a href="#L260">260</a>             for ts, v in raws[p]:</span>
+<span id="L261" class="line"><a href="#L261">261</a>                 pts.append(p); tss.append(ts); vals.append(v)</span>
+<span id="L262" class="line"><a href="#L262">262</a>         te = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;ts&quot;: pa.array(tss, pa.int64()), &quot;code&quot;: pa.array(vals, pa.int16())})</span>
+<span id="L263" class="line"><a href="#L263">263</a>         results[&quot;typé brut : mesures + états&quot;] = (n_raw, write(tmp / &quot;tm.parquet&quot;, tm, V3) + write(tmp / &quot;te.parquet&quot;, te, V3))</span>
+<span id="L264" class="line"><a href="#L264">264</a>         # 3. typé à bande (mesures) + états bruts</span>
+<span id="L265" class="line"><a href="#L265">265</a>         pts, tss, vals, los, his, means, ns = [], [], [], [], [], [], []</span>
+<span id="L266" class="line"><a href="#L266">266</a>         for p in measures:</span>
+<span id="L267" class="line"><a href="#L267">267</a>             for ts, v, mean, lo, hi, n in bands[p]:</span>
+<span id="L268" class="line"><a href="#L268">268</a>                 pts.append(p); tss.append(ts); vals.append(v); means.append(mean); los.append(lo); his.append(hi); ns.append(n)</span>
+<span id="L269" class="line"><a href="#L269">269</a>         tb = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;ts&quot;: pa.array(tss, pa.int64()), &quot;val&quot;: pa.array(vals, pa.int32()),</span>
+<span id="L270" class="line"><a href="#L270">270</a>                        &quot;mean&quot;: pa.array(means, pa.int32()), &quot;lo&quot;: pa.array(los, pa.int32()), &quot;hi&quot;: pa.array(his, pa.int32()),</span>
+<span id="L271" class="line"><a href="#L271">271</a>                        &quot;n&quot;: pa.array(ns, pa.int32())})</span>
+<span id="L272" class="line"><a href="#L272">272</a>         n_band = len(pts) + te.num_rows</span>
+<span id="L273" class="line"><a href="#L273">273</a>         results[&quot;typé à bande : mesures à bande + états&quot;] = (n_band, write(tmp / &quot;tb.parquet&quot;, tb, V3) + os.path.getsize(tmp / &quot;te.parquet&quot;))</span>
+<span id="L274" class="line"><a href="#L274">274</a>         # 4. heures denses et creuses</span>
+<span id="L275" class="line"><a href="#L275">275</a>         for label, idx in ((&quot;heures denses&quot;, 0), (&quot;heures creuses&quot;, 1)):</span>
+<span id="L276" class="line"><a href="#L276">276</a>             pts, hs, means, los, his, covs, chs = [], [], [], [], [], [], []</span>
+<span id="L277" class="line"><a href="#L277">277</a>             for p in measures:</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 for h, mean, lo, hi, covered, changes in hours_m[p][idx]:</span>
+<span id="L279" class="line"><a href="#L279">279</a>                     pts.append(p); hs.append(h); means.append(mean); los.append(lo); his.append(hi); covs.append(covered); chs.append(changes)</span>
+<span id="L280" class="line"><a href="#L280">280</a>             th = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;hour&quot;: pa.array(hs, pa.int32()), &quot;mean&quot;: pa.array(means, pa.int32()),</span>
+<span id="L281" class="line"><a href="#L281">281</a>                            &quot;lo&quot;: pa.array(los, pa.int32()), &quot;hi&quot;: pa.array(his, pa.int32()), &quot;covered_ms&quot;: pa.array(covs, pa.int32()),</span>
+<span id="L282" class="line"><a href="#L282">282</a>                            &quot;changes&quot;: pa.array(chs, pa.int32())})</span>
+<span id="L283" class="line"><a href="#L283">283</a>             pts, hs, codes, mss, chs = [], [], [], [], []</span>
+<span id="L284" class="line"><a href="#L284">284</a>             for p in states:</span>
+<span id="L285" class="line"><a href="#L285">285</a>                 for h, code, ms, changes in hours_s[p][idx]:</span>
+<span id="L286" class="line"><a href="#L286">286</a>                     pts.append(p); hs.append(h); codes.append(code); mss.append(ms); chs.append(changes)</span>
+<span id="L287" class="line"><a href="#L287">287</a>             ts_ = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;hour&quot;: pa.array(hs, pa.int32()), &quot;code&quot;: pa.array(codes, pa.int16()),</span>
+<span id="L288" class="line"><a href="#L288">288</a>                             &quot;ms&quot;: pa.array(mss, pa.int32()), &quot;changes&quot;: pa.array(chs, pa.int32())})</span>
+<span id="L289" class="line"><a href="#L289">289</a>             results[f&quot;typé {label} : mesures + durées par état&quot;] = (th.num_rows + ts_.num_rows, write(tmp / f&quot;h{idx}.parquet&quot;, th, V3) + write(tmp / f&quot;s{idx}.parquet&quot;, ts_, V3))</span>
+<span id="L290" class="line"><a href="#L290">290</a>             if idx == 0:  # archive_v1 : les mêmes heures denses en JSON, réglages actuels</span>
+<span id="L291" class="line"><a href="#L291">291</a>                 ent, tss, seqs, kinds, payloads, nums, costs, cov = [], [], [], [], [], [], [], []</span>
+<span id="L292" class="line"><a href="#L292">292</a>                 for p in measures:</span>
+<span id="L293" class="line"><a href="#L293">293</a>                     for h, mean, lo, hi, covered, changes in hours_m[p][0]:</span>
+<span id="L294" class="line"><a href="#L294">294</a>                         ent.append(&quot;samples:&quot; + POINT_NAME.format(p)); tss.append(H0 + h * HOUR); seqs.append(3); kinds.append(&quot;hour&quot;)</span>
+<span id="L295" class="line"><a href="#L295">295</a>                         payloads.append(payload_stat(p, h, mean, lo, hi, covered, changes)); nums.append(mean / 100); costs.append(None); cov.append(covered)</span>
+<span id="L296" class="line"><a href="#L296">296</a>                 vs = pa.table({&quot;entity&quot;: ent, &quot;ts&quot;: pa.array(tss, pa.int64()), &quot;seq&quot;: pa.array(seqs, pa.int64()), &quot;kind&quot;: kinds,</span>
+<span id="L297" class="line"><a href="#L297">297</a>                                &quot;payload&quot;: payloads, &quot;num&quot;: pa.array(nums, pa.float64()), &quot;cost&quot;: pa.array(costs, pa.float64()),</span>
+<span id="L298" class="line"><a href="#L298">298</a>                                &quot;covered_ms&quot;: pa.array(cov, pa.int64())})</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 results[&quot;archive_v1 heures denses (mesures seulement), réglages actuels&quot;] = (vs.num_rows, write(tmp / &quot;vs.parquet&quot;, vs, V1))</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 del vs, payloads</span>
+<span id="L301" class="line"><a href="#L301">301</a>         # 5. jours denses et creux</span>
+<span id="L302" class="line"><a href="#L302">302</a>         for label, idx in ((&quot;jours denses&quot;, 0), (&quot;jours creux&quot;, 1)):</span>
+<span id="L303" class="line"><a href="#L303">303</a>             pts, ds, means, los, his, covs, chs = [], [], [], [], [], [], []</span>
+<span id="L304" class="line"><a href="#L304">304</a>             for p in measures:</span>
+<span id="L305" class="line"><a href="#L305">305</a>                 for d, mean, lo, hi, covered, changes in days_m[p][idx]:</span>
+<span id="L306" class="line"><a href="#L306">306</a>                     pts.append(p); ds.append(d); means.append(mean); los.append(lo); his.append(hi); covs.append(covered); chs.append(changes)</span>
+<span id="L307" class="line"><a href="#L307">307</a>             td = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;day&quot;: pa.array(ds, pa.int32()), &quot;mean&quot;: pa.array(means, pa.int32()),</span>
+<span id="L308" class="line"><a href="#L308">308</a>                            &quot;lo&quot;: pa.array(los, pa.int32()), &quot;hi&quot;: pa.array(his, pa.int32()), &quot;covered_ms&quot;: pa.array(covs, pa.int32()),</span>
+<span id="L309" class="line"><a href="#L309">309</a>                            &quot;changes&quot;: pa.array(chs, pa.int32())})</span>
+<span id="L310" class="line"><a href="#L310">310</a>             pts, ds, codes, mss, chs = [], [], [], [], []</span>
+<span id="L311" class="line"><a href="#L311">311</a>             for p in states:</span>
+<span id="L312" class="line"><a href="#L312">312</a>                 for d, code, ms, changes in days_s[p][idx]:</span>
+<span id="L313" class="line"><a href="#L313">313</a>                     pts.append(p); ds.append(d); codes.append(code); mss.append(ms); chs.append(changes)</span>
+<span id="L314" class="line"><a href="#L314">314</a>             tsd = pa.table({&quot;point&quot;: pa.array(pts, pa.int32()), &quot;day&quot;: pa.array(ds, pa.int32()), &quot;code&quot;: pa.array(codes, pa.int16()),</span>
+<span id="L315" class="line"><a href="#L315">315</a>                             &quot;ms&quot;: pa.array(mss, pa.int32()), &quot;changes&quot;: pa.array(chs, pa.int32())})</span>
+<span id="L316" class="line"><a href="#L316">316</a>             results[f&quot;typé {label} : mesures + durées par état&quot;] = (td.num_rows + tsd.num_rows, write(tmp / f&quot;d{idx}.parquet&quot;, td, V3) + write(tmp / f&quot;sd{idx}.parquet&quot;, tsd, V3))</span>
+<span id="L317" class="line"><a href="#L317">317</a> </span>
+<span id="L318" class="line"><a href="#L318">318</a>     band_rows = sum(len(b) for b in bands.values())</span>
+<span id="L319" class="line"><a href="#L319">319</a>     measure_rows = sum(len(raws[p]) for p in measures)</span>
+<span id="L320" class="line"><a href="#L320">320</a>     workload = {&quot;series&quot;: len(series), &quot;mesures&quot;: len(measures), &quot;etats&quot;: len(states), &quot;releves_7j&quot;: n_raw,</span>
+<span id="L321" class="line"><a href="#L321">321</a>                 &quot;releves_mesures_7j&quot;: measure_rows, &quot;lignes_bande_7j&quot;: band_rows,</span>
+<span id="L322" class="line"><a href="#L322">322</a>                 &quot;reduction_bande&quot;: round(measure_rows / band_rows, 1) if band_rows else None}</span>
+<span id="L323" class="line"><a href="#L323">323</a>     meta = {&quot;commit&quot;: git(&quot;rev-parse&quot;, &quot;--short&quot;, &quot;HEAD&quot;) or &quot;inconnu&quot;,</span>
+<span id="L324" class="line"><a href="#L324">324</a>             &quot;outil_etat&quot;: &quot;modifié ou non committé&quot; if git(&quot;status&quot;, &quot;--porcelain&quot;, &quot;--&quot;, str(TOOL)) else &quot;committé tel quel&quot;,</span>
+<span id="L325" class="line"><a href="#L325">325</a>             &quot;outil_sha256&quot;: hashlib.sha256(TOOL.read_bytes()).hexdigest(),</span>
+<span id="L326" class="line"><a href="#L326">326</a>             &quot;entree&quot;: shape_path.name, &quot;entree_sha256&quot;: hashlib.sha256(raw_bytes).hexdigest(),</span>
+<span id="L327" class="line"><a href="#L327">327</a>             &quot;env&quot;: environment(), &quot;pyarrow&quot;: pa.__version__}</span>
+<span id="L328" class="line"><a href="#L328">328</a>     rows = [(label, fr(n), fr(size / 1e6, 2), fr(size / n, 1) if n else &quot;—&quot;, fr(size * 52 / 1e6)) for label, (n, size) in results.items()]</span>
+<span id="L329" class="line"><a href="#L329">329</a>     out = directory / f&quot;formes-parquet-{serie}.md&quot;</span>
+<span id="L330" class="line"><a href="#L330">330</a>     out.write_text(f&quot;&quot;&quot;# Formes de l&#x27;historique en Parquet : série {serie}</span>
+<span id="L331" class="line"><a href="#L331">331</a> </span>
+<span id="L332" class="line"><a href="#L332">332</a> &gt; Rapport généré par [`tools/storage-writes/parquet_forms.py`](../../tools/storage-writes/parquet_forms.py) :</span>
+<span id="L333" class="line"><a href="#L333">333</a> &gt; ne pas le modifier à la main, relancer l&#x27;outil. Ses chiffres fondent la</span>
+<span id="L334" class="line"><a href="#L334">334</a> &gt; [V3 de la proposition](../proposition/valeurs-appareils-stockage-v3.md). Rapports voisins :</span>
+<span id="L335" class="line"><a href="#L335">335</a> &gt; [profil de l&#x27;historique](profil-historique-2026-10-21T151507Z.md),</span>
+<span id="L336" class="line"><a href="#L336">336</a> &gt; [mesure des écritures](mesure-ecritures-2026-10-21T114647Z.md).</span>
+<span id="L337" class="line"><a href="#L337">337</a> </span>
+<span id="L338" class="line"><a href="#L338">338</a> ## Série</span>
+<span id="L339" class="line"><a href="#L339">339</a> </span>
+<span id="L340" class="line"><a href="#L340">340</a> {table([&quot;Champ&quot;, &quot;Valeur&quot;], [</span>
+<span id="L341" class="line"><a href="#L341">341</a>         (&quot;Série&quot;, f&quot;`{serie}` : instant UTC du calcul&quot;),</span>
+<span id="L342" class="line"><a href="#L342">342</a>         (&quot;Dépôt&quot;, f&quot;`{meta[&#x27;commit&#x27;]}` ; outil {meta[&#x27;outil_etat&#x27;]}&quot;),</span>
+<span id="L343" class="line"><a href="#L343">343</a>         (&quot;Outil&quot;, f&quot;`tools/storage-writes/parquet_forms.py`, SHA-256 `{meta[&#x27;outil_sha256&#x27;]}`&quot;),</span>
+<span id="L344" class="line"><a href="#L344">344</a>         (&quot;Entrée&quot;, f&quot;`{meta[&#x27;entree&#x27;]}` de l&#x27;étude privée, hors dépôt : SHA-256 `{meta[&#x27;entree_sha256&#x27;]}`&quot;),</span>
+<span id="L345" class="line"><a href="#L345">345</a>         (&quot;Environnement&quot;, f&quot;Python {meta[&#x27;env&#x27;][&#x27;python&#x27;]}, pyarrow {meta[&#x27;pyarrow&#x27;]}, {meta[&#x27;env&#x27;][&#x27;systeme&#x27;]}, {meta[&#x27;env&#x27;][&#x27;processeur&#x27;] or &#x27;processeur inconnu&#x27;}&quot;),</span>
+<span id="L346" class="line"><a href="#L346">346</a>         (&quot;Commande&quot;, &quot;`python3 -I tools/storage-writes/parquet_forms.py &lt;dashboard-workload-shape.json&gt;`&quot;),</span>
+<span id="L347" class="line"><a href="#L347">347</a>     ])}</span>
+<span id="L348" class="line"><a href="#L348">348</a> </span>
+<span id="L349" class="line"><a href="#L349">349</a> ## Charge et valeurs</span>
+<span id="L350" class="line"><a href="#L350">350</a> </span>
+<span id="L351" class="line"><a href="#L351">351</a> - Comptes réels : {fr(workload[&#x27;series&#x27;])} séries, {fr(workload[&#x27;releves_7j&#x27;])} relevés en sept jours</span>
+<span id="L352" class="line"><a href="#L352">352</a>   ({fr(workload[&#x27;mesures&#x27;])} mesures, {fr(workload[&#x27;etats&#x27;])} états ou booléens, natures tirées au sort selon</span>
+<span id="L353" class="line"><a href="#L353">353</a>   le mélange de l&#x27;étude).</span>
+<span id="L354" class="line"><a href="#L354">354</a> - **Valeurs synthétiques** (graine fixe) : puissances bruitées (±3 W, sauts d&#x27;allumage) pour les séries</span>
+<span id="L355" class="line"><a href="#L355">355</a>   bavardes, mesures lentes (±0,02 °C, dérives) pour les autres, états à transitions fréquentes.</span>
+<span id="L356" class="line"><a href="#L356">356</a>   Les octets des formes à bande dépendent de ce modèle ; ceux des autres formes surtout de la forme.</span>
+<span id="L357" class="line"><a href="#L357">357</a> - Bande : seuil de 5 unités (5 W, 0,05 °C). Elle garde {fr(workload[&#x27;lignes_bande_7j&#x27;])} lignes de mesure sur</span>
+<span id="L358" class="line"><a href="#L358">358</a>   {fr(workload[&#x27;releves_mesures_7j&#x27;])}, soit {fr(workload[&#x27;reduction_bande&#x27;], 1)} fois moins.</span>
+<span id="L359" class="line"><a href="#L359">359</a> </span>
+<span id="L360" class="line"><a href="#L360">360</a> ## Octets par forme</span>
+<span id="L361" class="line"><a href="#L361">361</a> </span>
+<span id="L362" class="line"><a href="#L362">362</a> Sept jours ; « Mo par an » = taille × 52. Réglages actuels de l&#x27;archive : Snappy, dictionnaire coupé,</span>
+<span id="L363" class="line"><a href="#L363">363</a> groupes de 256 lignes. Réglages proposés : zstd, dictionnaire, groupes de 65 536 lignes.</span>
+<span id="L364" class="line"><a href="#L364">364</a> </span>
+<span id="L365" class="line"><a href="#L365">365</a> {table([&quot;Forme&quot;, &quot;Lignes (7 j)&quot;, &quot;Mo (7 j)&quot;, &quot;Octets par ligne&quot;, &quot;Mo par an&quot;], rows)}</span>
+<span id="L366" class="line"><a href="#L366">366</a> </span>
+<span id="L367" class="line"><a href="#L367">367</a> ## Lecture</span>
+<span id="L368" class="line"><a href="#L368">368</a> </span>
+<span id="L369" class="line"><a href="#L369">369</a> - Le format actuel de l&#x27;archive coûte surtout par sa forme, pas par ses réglages : la colonne</span>
+<span id="L370" class="line"><a href="#L370">370</a>   `payload` répète l&#x27;opération en JSON, `entity` répète le nom du point.</span>
+<span id="L371" class="line"><a href="#L371">371</a> - Une grille dense se compresse bien quand les séries ne changent pas (dictionnaire et répétitions) :</span>
+<span id="L372" class="line"><a href="#L372">372</a>   comparer « denses » et « creuses » en octets, pas seulement en lignes.</span>
+<span id="L373" class="line"><a href="#L373">373</a> - La bande réduit les lignes ; son gain en octets dépend du bruit réel des capteurs, que seules des</span>
+<span id="L374" class="line"><a href="#L374">374</a>   valeurs réelles donneront.</span>
+<span id="L375" class="line"><a href="#L375">375</a> </span>
+<span id="L376" class="line"><a href="#L376">376</a> ## Données brutes</span>
+<span id="L377" class="line"><a href="#L377">377</a> </span>
+<span id="L378" class="line"><a href="#L378">378</a> ```json</span>
+<span id="L379" class="line"><a href="#L379">379</a> {json.dumps({&quot;serie&quot;: serie, &quot;meta&quot;: meta, &quot;charge&quot;: workload, &quot;resultats&quot;: {k: {&quot;lignes&quot;: n, &quot;octets&quot;: s} for k, (n, s) in results.items()}}, indent=1, ensure_ascii=False)}</span>
+<span id="L380" class="line"><a href="#L380">380</a> ```</span>
+<span id="L381" class="line"><a href="#L381">381</a> &quot;&quot;&quot;, encoding=&quot;utf-8&quot;)</span>
+<span id="L382" class="line"><a href="#L382">382</a>     print(out)</span>
+<span id="L383" class="line"><a href="#L383">383</a> </span>
+<span id="L384" class="line"><a href="#L384">384</a> </span>
+<span id="L385" class="line"><a href="#L385">385</a> if __name__ == &quot;__main__&quot;:</span>
+<span id="L386" class="line"><a href="#L386">386</a>     main()</span></pre></body></html>

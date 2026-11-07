@@ -1,0 +1,111 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-netatmo/src/observed.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="observed.rs">Code brut</a></p><h1>crates/moli-netatmo/src/observed.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>f64ca43ea010f39162cf035934306478c792d4dfa7987828383dafb3e26bb57b</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Source-time freshness; reception timestamps remain the hub&#x27;s own clock.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use std::collections::{BTreeMap, BTreeSet};</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use moli_core::Value;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use moli_runtime::DriverCtx;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use crate::{Error, model::Weather};</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> #[derive(Default)]</span>
+<span id="L11" class="line"><a href="#L11">11</a> struct Seen {</span>
+<span id="L12" class="line"><a href="#L12">12</a>     measured_at: Option&lt;u64&gt;,</span>
+<span id="L13" class="line"><a href="#L13">13</a>     valid_until: u64,</span>
+<span id="L14" class="line"><a href="#L14">14</a>     online: bool,</span>
+<span id="L15" class="line"><a href="#L15">15</a>     keys: Vec&lt;String&gt;,</span>
+<span id="L16" class="line"><a href="#L16">16</a> }</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> #[derive(Default)]</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub(crate) struct Observed(BTreeMap&lt;String, Seen&gt;);</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> impl Observed {</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub fn apply(&amp;mut self, ctx: &amp;DriverCtx, weather: Weather, now: u64) -&gt; Result&lt;(), Error&gt; {</span>
+<span id="L23" class="line"><a href="#L23">23</a>         let mut known: BTreeSet&lt;_&gt; = ctx.devices().into_iter().collect();</span>
+<span id="L24" class="line"><a href="#L24">24</a>         for reading in &amp;weather.readings {</span>
+<span id="L25" class="line"><a href="#L25">25</a>             known.insert(ctx.device_id(&amp;reading.native));</span>
+<span id="L26" class="line"><a href="#L26">26</a>         }</span>
+<span id="L27" class="line"><a href="#L27">27</a>         if known.len() &gt; 128 {</span>
+<span id="L28" class="line"><a href="#L28">28</a>             return Err(Error::Invalid);</span>
+<span id="L29" class="line"><a href="#L29">29</a>         }</span>
+<span id="L30" class="line"><a href="#L30">30</a>         let present: BTreeSet&lt;_&gt; = weather.readings.iter().map(|r| r.native.clone()).collect();</span>
+<span id="L31" class="line"><a href="#L31">31</a>         for (native, seen) in &amp;mut self.0 {</span>
+<span id="L32" class="line"><a href="#L32">32</a>             if !present.contains(native) {</span>
+<span id="L33" class="line"><a href="#L33">33</a>                 offline(ctx, native, seen);</span>
+<span id="L34" class="line"><a href="#L34">34</a>             }</span>
+<span id="L35" class="line"><a href="#L35">35</a>         }</span>
+<span id="L36" class="line"><a href="#L36">36</a>         for reading in weather.readings {</span>
+<span id="L37" class="line"><a href="#L37">37</a>             ctx.upsert_device(reading.device(ctx.instance()));</span>
+<span id="L38" class="line"><a href="#L38">38</a>             let seen = self.0.entry(reading.native.clone()).or_default();</span>
+<span id="L39" class="line"><a href="#L39">39</a>             seen.keys = reading.values.keys().cloned().collect();</span>
+<span id="L40" class="line"><a href="#L40">40</a>             let newer = reading</span>
+<span id="L41" class="line"><a href="#L41">41</a>                 .measured_at</span>
+<span id="L42" class="line"><a href="#L42">42</a>                 .is_some_and(|at| seen.measured_at.is_none_or(|old| at &gt; old));</span>
+<span id="L43" class="line"><a href="#L43">43</a>             let not_older =</span>
+<span id="L44" class="line"><a href="#L44">44</a>                 reading.measured_at.is_some() &amp;&amp; reading.measured_at &gt;= seen.measured_at;</span>
+<span id="L45" class="line"><a href="#L45">45</a>             if newer {</span>
+<span id="L46" class="line"><a href="#L46">46</a>                 seen.measured_at = reading.measured_at;</span>
+<span id="L47" class="line"><a href="#L47">47</a>                 seen.valid_until = reading.valid_until;</span>
+<span id="L48" class="line"><a href="#L48">48</a>             }</span>
+<span id="L49" class="line"><a href="#L49">49</a>             if !reading.online || !not_older || now &gt; seen.valid_until {</span>
+<span id="L50" class="line"><a href="#L50">50</a>                 offline(ctx, &amp;reading.native, seen);</span>
+<span id="L51" class="line"><a href="#L51">51</a>                 continue;</span>
+<span id="L52" class="line"><a href="#L52">52</a>             }</span>
+<span id="L53" class="line"><a href="#L53">53</a>             let id = ctx.device_id(&amp;reading.native);</span>
+<span id="L54" class="line"><a href="#L54">54</a>             for (key, value) in reading.values {</span>
+<span id="L55" class="line"><a href="#L55">55</a>                 // Missing fields invalidate immediately. A cached timestamp</span>
+<span id="L56" class="line"><a href="#L56">56</a>                 // never introduces a new known value or renews its age.</span>
+<span id="L57" class="line"><a href="#L57">57</a>                 if newer || !seen.online || value == Value::Null {</span>
+<span id="L58" class="line"><a href="#L58">58</a>                     ctx.set_state(&amp;id, &amp;key, value);</span>
+<span id="L59" class="line"><a href="#L59">59</a>                 }</span>
+<span id="L60" class="line"><a href="#L60">60</a>             }</span>
+<span id="L61" class="line"><a href="#L61">61</a>             seen.online = true;</span>
+<span id="L62" class="line"><a href="#L62">62</a>             ctx.set_availability(&amp;id, true);</span>
+<span id="L63" class="line"><a href="#L63">63</a>         }</span>
+<span id="L64" class="line"><a href="#L64">64</a>         Ok(())</span>
+<span id="L65" class="line"><a href="#L65">65</a>     }</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub fn expire(&amp;mut self, ctx: &amp;DriverCtx, now: u64) {</span>
+<span id="L68" class="line"><a href="#L68">68</a>         for (native, seen) in &amp;mut self.0 {</span>
+<span id="L69" class="line"><a href="#L69">69</a>             if seen.online &amp;&amp; now &gt; seen.valid_until {</span>
+<span id="L70" class="line"><a href="#L70">70</a>                 offline(ctx, native, seen);</span>
+<span id="L71" class="line"><a href="#L71">71</a>             }</span>
+<span id="L72" class="line"><a href="#L72">72</a>         }</span>
+<span id="L73" class="line"><a href="#L73">73</a>     }</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub fn next_expiry(&amp;self) -&gt; Option&lt;u64&gt; {</span>
+<span id="L76" class="line"><a href="#L76">76</a>         self.0</span>
+<span id="L77" class="line"><a href="#L77">77</a>             .values()</span>
+<span id="L78" class="line"><a href="#L78">78</a>             .filter(|seen| seen.online)</span>
+<span id="L79" class="line"><a href="#L79">79</a>             .map(|seen| seen.valid_until.saturating_add(1))</span>
+<span id="L80" class="line"><a href="#L80">80</a>             .min()</span>
+<span id="L81" class="line"><a href="#L81">81</a>     }</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> fn offline(ctx: &amp;DriverCtx, native: &amp;str, seen: &amp;mut Seen) {</span>
+<span id="L85" class="line"><a href="#L85">85</a>     let id = ctx.device_id(native);</span>
+<span id="L86" class="line"><a href="#L86">86</a>     ctx.set_availability(&amp;id, false);</span>
+<span id="L87" class="line"><a href="#L87">87</a>     for key in &amp;seen.keys {</span>
+<span id="L88" class="line"><a href="#L88">88</a>         ctx.set_state(&amp;id, key, Value::Null);</span>
+<span id="L89" class="line"><a href="#L89">89</a>     }</span>
+<span id="L90" class="line"><a href="#L90">90</a>     seen.online = false;</span>
+<span id="L91" class="line"><a href="#L91">91</a> }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> /// Also invalidates devices left in the hub by a previous supervised run.</span>
+<span id="L94" class="line"><a href="#L94">94</a> pub(crate) fn invalidate_all(ctx: &amp;DriverCtx) {</span>
+<span id="L95" class="line"><a href="#L95">95</a>     for id in ctx.devices() {</span>
+<span id="L96" class="line"><a href="#L96">96</a>         ctx.set_availability(&amp;id, false);</span>
+<span id="L97" class="line"><a href="#L97">97</a>         for key in [</span>
+<span id="L98" class="line"><a href="#L98">98</a>             &quot;temperature&quot;,</span>
+<span id="L99" class="line"><a href="#L99">99</a>             &quot;humidity&quot;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>             &quot;co2&quot;,</span>
+<span id="L101" class="line"><a href="#L101">101</a>             &quot;pressure&quot;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>             &quot;noise&quot;,</span>
+<span id="L103" class="line"><a href="#L103">103</a>             &quot;battery&quot;,</span>
+<span id="L104" class="line"><a href="#L104">104</a>             &quot;rain&quot;,</span>
+<span id="L105" class="line"><a href="#L105">105</a>             &quot;rain_1h&quot;,</span>
+<span id="L106" class="line"><a href="#L106">106</a>             &quot;rain_24h&quot;,</span>
+<span id="L107" class="line"><a href="#L107">107</a>         ] {</span>
+<span id="L108" class="line"><a href="#L108">108</a>             ctx.set_state(&amp;id, key, Value::Null);</span>
+<span id="L109" class="line"><a href="#L109">109</a>         }</span>
+<span id="L110" class="line"><a href="#L110">110</a>     }</span>
+<span id="L111" class="line"><a href="#L111">111</a> }</span></pre></body></html>

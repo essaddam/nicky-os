@@ -1,0 +1,106 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/README.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="README.md">Code brut</a></p><h1>tools/haute-dispo-banc/README.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>19f196260746742a004953c0a3e03bcb3ff8b4e03b65560fb89d6d911dc1791b</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Banc de la haute disponibilité</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Le banc des propositions haute disponibilité : la [v2](../../docs/proposition/haute-disponibilite-v2.md)</span>
+<span id="L4" class="line"><a href="#L4">4</a> (+ [`.html`](../../docs/proposition/haute-disponibilite-v2.html)), une copie conforme sans journal sur</span>
+<span id="L5" class="line"><a href="#L5">5</a> disque, et la [v1](../../docs/proposition/haute-disponibilite.md) qu&#x27;elle remplace. Il sert à trois</span>
+<span id="L6" class="line"><a href="#L6">6</a> choses :</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> - **vérifier** les règles de la proposition : une copie de la mémoire par les sorties du hub est</span>
+<span id="L9" class="line"><a href="#L9">9</a>   exacte, une copie par les entrées ne l&#x27;est pas ; le pont maison ne perd rien sous des coupures, même</span>
+<span id="L10" class="line"><a href="#L10">10</a>   plus longues que sa file (l&#x27;état complet prend le relais), celui de `rumqttd` et celui de Mosquitto</span>
+<span id="L11" class="line"><a href="#L11">11</a>   si ; deux renouveleurs d&#x27;un jeton qui tourne se font révoquer ; une base qui dérive son historique</span>
+<span id="L12" class="line"><a href="#L12">12</a>   ne peut pas reprendre l&#x27;export ;</span>
+<span id="L13" class="line"><a href="#L13">13</a> - **mesurer** le pont (délai, rattrapage, octets), le retour d&#x27;un secours après une absence (v1 : en</span>
+<span id="L14" class="line"><a href="#L14">14</a>   rejouant un journal ; v2 : en recopiant l&#x27;état complet), sur un réseau local et sur un lien distant</span>
+<span id="L15" class="line"><a href="#L15">15</a>   qui bat, et l&#x27;instantané d&#x27;arrêt ;</span>
+<span id="L16" class="line"><a href="#L16">16</a> - **reproduire** les chiffres et les figures de la proposition.</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> Crate hors workspace (`[workspace]` vide), sans dépendance aux crates de Sarah Home. Il **inclut tels</span>
+<span id="L19" class="line"><a href="#L19">19</a> quels**, par `#[path]`, trois fichiers du [banc mémoire](../memoire-banc/) : `outils.rs`, `maison.rs`</span>
+<span id="L20" class="line"><a href="#L20">20</a> et `valeurs.rs`. La réplique tient donc exactement la mémoire des valeurs de l&#x27;étude mémoire v2.</span>
+<span id="L21" class="line"><a href="#L21">21</a> Toutes ses dépendances (`rumqttd` 0.20, `rumqttc` 0.25, `tokio`, `sha2`, `crc32fast`,</span>
+<span id="L22" class="line"><a href="#L22">22</a> `chacha20poly1305`, `lz4_flex`) sont dans le registre local.</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> ## Contenu</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> | Fichier | Rôle |</span>
+<span id="L27" class="line"><a href="#L27">27</a> | --- | --- |</span>
+<span id="L28" class="line"><a href="#L28">28</a> | `src/flux.rs` | les sorties critiques (`val/`, `vu/`, et `wf/` : l&#x27;état d&#x27;une exécution) dans un seul rang `s` ; l&#x27;actif ; la réplique ; l&#x27;état complet (le construire, le relire) ; l&#x27;empreinte par blocs, exécutions comprises |</span>
+<span id="L29" class="line"><a href="#L29">29</a> | `src/copie.rs` | une heure de la maison copiée par les sorties et par les entrées ; les attentes de la v2 revérifiées après une bascule |</span>
+<span id="L30" class="line"><a href="#L30">30</a> | `src/relais.rs` | un relais TCP qui imite le lien : coupure, délai, gigue, débit |</span>
+<span id="L31" class="line"><a href="#L31">31</a> | `src/pont.rs` | deux vrais courtiers `rumqttd` ; le pont maison à deux bouts : côté actif, la file en mémoire, les tronçons, « hors file », l&#x27;état complet en morceaux de 4 Kio, le battement ; côté secours, la remise en ordre, les demandes, la mémoire du secours et sa file ; une réplique abonnée au secours ; le pont de `rumqttd` pour comparer ; le réseau local, une coupure plus longue que la file, le lien distant, le retour après une absence (file sans limite, comme un journal, ou bornée) |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | `src/instantane.rs` | l&#x27;instantané d&#x27;arrêt : format, écriture avec `fsync`, relecture, reprise sur une horloge neuve |</span>
+<span id="L33" class="line"><a href="#L33">33</a> | `src/jetons.rs` | un fournisseur qui suit la RFC 9700 § 4.14.2 ; quatre façons de tenir un compte à deux machines |</span>
+<span id="L34" class="line"><a href="#L34">34</a> | `src/stockage.rs` | le rang d&#x27;export de D13 : une base dérivée contre une base qui reçoit les opérations |</span>
+<span id="L35" class="line"><a href="#L35">35</a> | `scripts/linux.sh` | la série en Linux musl, chaque mesure dans trois conteneurs neufs de 2 CPU et 128 Mio |</span>
+<span id="L36" class="line"><a href="#L36">36</a> | `scripts/mosquitto.sh` | un vrai pont Mosquitto 2 entre deux conteneurs, coupé 10 s : sa file en mémoire, par défaut, grande, puis courtier redémarré |</span>
+<span id="L37" class="line"><a href="#L37">37</a> | `sorties/linux/` | la série publiée, citée par la v2 (avec `mosquitto.txt`) |</span>
+<span id="L38" class="line"><a href="#L38">38</a> | `sorties/linux-v1/` | la première série, citée par la v1 (extraite de son annexe) |</span>
+<span id="L39" class="line"><a href="#L39">39</a> | `rendu/` | v2 : `relief.py` (la boîte à outils des schémas en relief : cartes ombrées, blocs en perspective, flux animés) et `figures_v2.py` (lit `sorties/linux/`), `gabarit-v2.html` ; v1 : `figures.py` (lit `sorties/linux-v1/`), `gabarit.html` ; `build.py` (celui du banc mémoire, recopié, qui remplace aussi les images du Markdown par le schéma intégré) |</span>
+<span id="L40" class="line"><a href="#L40">40</a> | `../../docs/proposition/haute-disponibilite-v2/` | les schémas de la v2 en SVG autonomes (légende comprise), que le Markdown affiche comme des images |</span>
+<span id="L41" class="line"><a href="#L41">41</a> | `../../docs/proposition/haute-disponibilite/` | les 21 schémas de la v1 |</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> ## Lancer</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> ```</span>
+<span id="L46" class="line"><a href="#L46">46</a> # Les tests (quelques secondes) :</span>
+<span id="L47" class="line"><a href="#L47">47</a> cargo test --release --offline --manifest-path tools/haute-dispo-banc/Cargo.toml</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> # Une section, en natif :</span>
+<span id="L50" class="line"><a href="#L50">50</a> cargo run --release --offline --manifest-path tools/haute-dispo-banc/Cargo.toml -- pont 1</span>
+<span id="L51" class="line"><a href="#L51">51</a> # Un seul cas d&#x27;une section, avec les traces du pont et du relais :</span>
+<span id="L52" class="line"><a href="#L52">52</a> HD_DIAG=1 HD_CAS=coupures cargo run --release --offline --manifest-path tools/haute-dispo-banc/Cargo.toml -- pont 1</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> # La série complète (Docker ou Colima ; environ 30 min), puis le pont Mosquitto (3 min) :</span>
+<span id="L55" class="line"><a href="#L55">55</a> sh tools/haute-dispo-banc/scripts/linux.sh</span>
+<span id="L56" class="line"><a href="#L56">56</a> sh tools/haute-dispo-banc/scripts/mosquitto.sh</span>
+<span id="L57" class="line"><a href="#L57">57</a> # … ou seulement quelques sections :</span>
+<span id="L58" class="line"><a href="#L58">58</a> sh tools/haute-dispo-banc/scripts/linux.sh pont resync</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> # v2 : les schémas (fragments dans rendu/fig2, SVG autonomes dans docs/proposition/haute-disponibilite-v2), puis la page :</span>
+<span id="L61" class="line"><a href="#L61">61</a> python3 -I tools/haute-dispo-banc/rendu/figures_v2.py</span>
+<span id="L62" class="line"><a href="#L62">62</a> python3 -I tools/haute-dispo-banc/rendu/build.py docs/proposition/haute-disponibilite-v2.md docs/proposition/haute-disponibilite-v2.html tools/haute-dispo-banc/rendu/gabarit-v2.html tools/haute-dispo-banc/rendu/fig2 haute-disponibilite-v2</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> # v1 : depuis sa propre série</span>
+<span id="L65" class="line"><a href="#L65">65</a> python3 -I tools/haute-dispo-banc/rendu/figures.py tools/haute-dispo-banc/sorties/linux-v1</span>
+<span id="L66" class="line"><a href="#L66">66</a> python3 -I tools/haute-dispo-banc/rendu/build.py docs/proposition/haute-disponibilite.md docs/proposition/haute-disponibilite.html tools/haute-dispo-banc/rendu/gabarit.html</span>
+<span id="L67" class="line"><a href="#L67">67</a> ```</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> Il faut Rust 1.88 ou plus récent (édition 2024) ; le dépôt valide avec 1.99.1. La page demande</span>
+<span id="L70" class="line"><a href="#L70">70</a> `pandoc` et Python 3.</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> ## Les sections</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> | Section | Ce qu&#x27;elle mesure |</span>
+<span id="L75" class="line"><a href="#L75">75</a> | --- | --- |</span>
+<span id="L76" class="line"><a href="#L76">76</a> | `copie` | une heure de la maison, pont coupé 30 s : la copie par les sorties et par les entrées ; appliquer une sortie ; l&#x27;empreinte |</span>
+<span id="L77" class="line"><a href="#L77">77</a> | `pont` | réseau local, 200 messages par seconde : le régime ; deux coupures (5 s, 10 s), dans la file ; une coupure de 60 s, plus longue que la file (l&#x27;état complet) ; le pont de `rumqttd` sous les coupures courtes |</span>
+<span id="L78" class="line"><a href="#L78">78</a> | `distant` | 40 ms ± 20 ms à 1 Mbit/s, coupé 3 s toutes les 15 s ; la cadence moyenne de la maison sur le même lien |</span>
+<span id="L79" class="line"><a href="#L79">79</a> | `rattrapage` | v1 : le secours revient après une heure, une journée (réseau local, 10 Mbit/s, 1 Mbit/s) et rejoue tout (une file sans limite, comme un journal) |</span>
+<span id="L80" class="line"><a href="#L80">80</a> | `resync` | v2 : les mêmes retours, avec la file bornée à 10 000 sorties ; au-delà, l&#x27;état complet |</span>
+<span id="L81" class="line"><a href="#L81">81</a> | `instantane` | l&#x27;instantané d&#x27;arrêt à ×1 et ×10 : taille, figer, écrire avec `fsync`, relire et reprendre ; le JSON d&#x27;aujourd&#x27;hui pour comparer |</span>
+<span id="L82" class="line"><a href="#L82">82</a> | `jetons` | deux renouveleurs ; un renouveleur avec copie (local, distant hors ligne 1 h par jour) ; une autorisation par machine ; sceller un jeton |</span>
+<span id="L83" class="line"><a href="#L83">83</a> | `stockage` | une heure d&#x27;opérations de `moli.db` : base dérivée contre base qui reçoit ; reprise de l&#x27;export |</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> ## Ce que les leçons de `rumqttd` ont coûté au banc</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> Elles sont dans la proposition (v2 § 6.9), et chacune a d&#x27;abord fait échouer le banc :</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> - l&#x27;ordre entre deux filtres n&#x27;est pas gardé : le rattrapeur attend 200 ms avant de demander un trou ;</span>
+<span id="L90" class="line"><a href="#L90">90</a> - un abonné local en retard saute en avant sans le savoir : la réplique comble par la copie du</span>
+<span id="L91" class="line"><a href="#L91">91</a>   journal ;</span>
+<span id="L92" class="line"><a href="#L92">92</a> - un lien local mis en pause (`Unschedule`) ne reçoit plus rien tant qu&#x27;il ne répond pas `wake` ;</span>
+<span id="L93" class="line"><a href="#L93">93</a> - une boucle `rumqttc` interrompue en pleine reconnexion laisse des connexions à moitié ouvertes,</span>
+<span id="L94" class="line"><a href="#L94">94</a>   jusqu&#x27;à `max_connections` : la boucle vit dans sa propre tâche ;</span>
+<span id="L95" class="line"><a href="#L95">95</a> - un trou ne se voit qu&#x27;à la sortie suivante : un secours revenu par l&#x27;état complet attendait une</span>
+<span id="L96" class="line"><a href="#L96">96</a>   sortie qui ne venait pas ; d&#x27;où le battement (`repl/bout`, toutes les 500 ms).</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> ## Règles</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> - La série publiée est celle de `sorties/linux/` (la v1 cite `sorties/linux-v1/`). Chaque mesure y est la médiane de trois essais dans</span>
+<span id="L101" class="line"><a href="#L101">101</a>   trois conteneurs neufs, et le pire des trois pour un pire cas (`_max`). Relancer `scripts/linux.sh`</span>
+<span id="L102" class="line"><a href="#L102">102</a>   écrit une nouvelle série à la place. Un document cite la série qui a produit ses chiffres ; on ne</span>
+<span id="L103" class="line"><a href="#L103">103</a>   corrige jamais une sortie à la main.</span>
+<span id="L104" class="line"><a href="#L104">104</a> - Le banc n&#x27;est pas Sarah Home : c&#x27;est la conception de la proposition, écrite pour être vérifiée.</span>
+<span id="L105" class="line"><a href="#L105">105</a> - Les deux courtiers, le pont et le relais partagent un processus et 2 CPU : le délai local mesure</span>
+<span id="L106" class="line"><a href="#L106">106</a>   le logiciel, pas un réseau. Les mesures sont faites sur un Apple M4 partagé (`sorties/linux/machine.txt`).</span></pre></body></html>

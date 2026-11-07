@@ -1,0 +1,873 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/monitoring.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="monitoring.md">Code brut</a></p><h1>docs/proposition/monitoring.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>b88bd3dd9a34a8dc8002204bfdcbc596ce751e5f926d2c9bc60e893d918336b7</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Monitoring — Sarah Home : ce que consomme chaque équipement, chaque processus, chaque module ; et des modules dans le cœur ou isolés</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Date : 23 octobre 2026. Statut : **proposition, aucune modification du code**. Base analysée : `main` au</span>
+<span id="L4" class="line"><a href="#L4">4</a> commit `a835893`, et les sources de `rumqttd` 0.20.0, `tokio` 1.54.1 et `rustix` 1.1.5, lues là où la</span>
+<span id="L5" class="line"><a href="#L5">5</a> proposition s&#x27;appuie sur elles.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> Proposition à part. Elle complète l&#x27;[analyse V7](isolation-reactivite-runtime-v7.md) (le courtier, § 6 ;</span>
+<span id="L8" class="line"><a href="#L8">8</a> l&#x27;isolation des modules, § 9.4 ; un fil par pilote, § 20.1), l&#x27;[étude de haute disponibilité</span>
+<span id="L9" class="line"><a href="#L9">9</a> v2](haute-disponibilite-v2.md) (le pont maison) et la [critique des workflows](critique-workflow.md) (la</span>
+<span id="L10" class="line"><a href="#L10">10</a> zone de travail). Ta seconde idée, redémarrer le moteur sans rien perdre, a son propre document :</span>
+<span id="L11" class="line"><a href="#L11">11</a> [Redémarrage à chaud](redemarrage-a-chaud.md).</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> Ta demande :</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> 1. **Connaître la mémoire utilisée par les équipements, le CPU de l&#x27;ensemble, le CPU par module.**</span>
+<span id="L16" class="line"><a href="#L16">16</a> 2. **La mémoire de chaque module** : celui qui gère le pont, les modules API, et les autres.</span>
+<span id="L17" class="line"><a href="#L17">17</a> 3. **Le nombre de messages MQTT par module**, et le reste : mémoire, CPU…</span>
+<span id="L18" class="line"><a href="#L18">18</a> 4. Hors monitoring : **qu&#x27;un module tourne dans le cœur quand il a été validé, ou à part** ; et qu&#x27;on</span>
+<span id="L19" class="line"><a href="#L19">19</a>    puisse **le relancer isolé, ou dans le cœur**, comme on le souhaite.</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> Les questions, reformulées pour être tranchables (« comment pourrait-on… ») :</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> | # | Comment pourrait-on… | § |</span>
+<span id="L24" class="line"><a href="#L24">24</a> |---|---|---|</span>
+<span id="L25" class="line"><a href="#L25">25</a> | 1 | savoir ce que consomme chaque équipement, chaque processus et chaque module, **sans que la mesure coûte plus que ce qu&#x27;elle mesure** ? | 4, 5, 8 |</span>
+<span id="L26" class="line"><a href="#L26">26</a> | 2 | attribuer à un module **la mémoire et le CPU qu&#x27;il prend quand il partage le processus du cœur** ? | 5, 6 |</span>
+<span id="L27" class="line"><a href="#L27">27</a> | 3 | compter les messages MQTT **de chaque module**, alors que les modules du cœur partagent un seul lien avec le courtier ? | 7 |</span>
+<span id="L28" class="line"><a href="#L28">28</a> | 4 | voir venir une dérive (une fuite, une boucle, une rafale) **avant qu&#x27;elle ne touche la maison**, sans réveiller personne pour rien ? | 3, 10 |</span>
+<span id="L29" class="line"><a href="#L29">29</a> | 5 | décider **où tourne un module**, et le faire passer du cœur à l&#x27;isolé, ou l&#x27;inverse, **sans redémarrer le cœur ni perdre un ordre** ? | 11 |</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> Méthode, et techniques employées, nommées au fil du texte :</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> - **lecture du code** : ce que Sarah Home mesure déjà, preuves `fichier:ligne` (§ 2, annexe B) ;</span>
+<span id="L34" class="line"><a href="#L34">34</a> - **premiers principes** : quelles mesures brutes donnent toutes les autres (§ 4) ;</span>
+<span id="L35" class="line"><a href="#L35">35</a> - **remue-méninges inversé** : « comment rendre le monitoring nuisible ? » ; chaque réponse, retournée,</span>
+<span id="L36" class="line"><a href="#L36">36</a>   devient une règle (§ 3) ;</span>
+<span id="L37" class="line"><a href="#L37">37</a> - **questions en étoile** : qui mesure, quoi, où, quand, comment, pour qui (§ 4) ;</span>
+<span id="L38" class="line"><a href="#L38">38</a> - **analyse morphologique** : les façons de mesurer la mémoire d&#x27;un module qui partage le tas du cœur,</span>
+<span id="L39" class="line"><a href="#L39">39</a>   côte à côte (§ 6) ;</span>
+<span id="L40" class="line"><a href="#L40">40</a> - **analogies** : Erlang, dont chaque processus a son tas et se mesure exactement ; Vector, qui</span>
+<span id="L41" class="line"><a href="#L41">41</a>   étiquette chaque allocation de son composant ; Zigbee2MQTT, qui publie sa propre santé ; Home Assistant,</span>
+<span id="L42" class="line"><a href="#L42">42</a>   qui n&#x27;attribue rien par intégration (§ 6, § 7, annexe A) ;</span>
+<span id="L43" class="line"><a href="#L43">43</a> - **méthode Disney** (rêveur, réaliste, critique) sur le passage d&#x27;un module du cœur à l&#x27;isolé (§ 11.6) ;</span>
+<span id="L44" class="line"><a href="#L44">44</a> - **convergence à critères visibles** : exactitude, coût au repos, mémoire, `unsafe`, effort (§ 12) ;</span>
+<span id="L45" class="line"><a href="#L45">45</a> - **une vérification dans un conteneur** : les fichiers `/proc` et le montage des cgroups, dans un</span>
+<span id="L46" class="line"><a href="#L46">46</a>   conteneur Docker ordinaire (alpine, noyau 6.8), pour savoir ce qu&#x27;on peut lire sans privilège.</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> Vocabulaire :</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> - un **équipement** est une machine (celle de Sarah Home, la secours, un ordinateur de la maison, le</span>
+<span id="L51" class="line"><a href="#L51">51</a>   routeur) ou un appareil qui sait dire sa propre charge (Frigate, Zigbee2MQTT) ;</span>
+<span id="L52" class="line"><a href="#L52">52</a> - un **processus** est un programme qui tourne avec sa propre mémoire : le cœur (`moli-os serve`), un</span>
+<span id="L53" class="line"><a href="#L53">53</a>   module isolé (`moli-os module run &lt;id&gt;`, V7 § 9.4.2), un voisin (Zigbee2MQTT, `moli-archive`, Wyoming) ;</span>
+<span id="L54" class="line"><a href="#L54">54</a> - un **module** est une brique de Sarah Home qui a son code et sa place dans le contrat MQTT (V7 § 3) :</span>
+<span id="L55" class="line"><a href="#L55">55</a>   un module api-to-mqtt (une intégration, ce que tu appelles les modules API), le hub, le courtier, le</span>
+<span id="L56" class="line"><a href="#L56">56</a>   moteur des workflows, le pont maison, le module WebSocket, la base, Sarah ;</span>
+<span id="L57" class="line"><a href="#L57">57</a> - **dans le cœur** : le module tourne dans le processus du cœur, sur son fil et son runtime (V7 § 20.1) ;</span>
+<span id="L58" class="line"><a href="#L58">58</a>   aujourd&#x27;hui, sur le runtime partagé ;</span>
+<span id="L59" class="line"><a href="#L59">59</a> - **isolé** : le module tourne dans son propre processus et parle au courtier par l&#x27;écouteur local (V7</span>
+<span id="L60" class="line"><a href="#L60">60</a>   § 9.4.2). À ne pas confondre avec le mode « isolé » d&#x27;une machine dans l&#x27;étude de haute disponibilité</span>
+<span id="L61" class="line"><a href="#L61">61</a>   v2 (§ 4), qui désigne une machine coupée de ses pairs ;</span>
+<span id="L62" class="line"><a href="#L62">62</a> - **le pont** a deux sens dans les études : le **pont maison**, qui copie la mémoire vers les secours</span>
+<span id="L63" class="line"><a href="#L63">63</a>   (HA v2 § 6.4), et les **ponts radio** (Zigbee2MQTT, demain Matter). Les deux sont mesurés ici ;</span>
+<span id="L64" class="line"><a href="#L64">64</a> - l&#x27;**observatoire** est le module qui relève les mesures, les range et les sert. Il porte un nom à part</span>
+<span id="L65" class="line"><a href="#L65">65</a>   pour ne pas le confondre avec le **superviseur**, qui relance les pilotes (`supervisor.rs`) ;</span>
+<span id="L66" class="line"><a href="#L66">66</a> - l&#x27;**astreinte** est la personne qui reçoit les alertes techniques, le propriétaire, et pas la famille</span>
+<span id="L67" class="line"><a href="#L67">67</a>   (ARCHITECTURE, « l&#x27;astreinte lira ce journal ») ;</span>
+<span id="L68" class="line"><a href="#L68">68</a> - le **gardien** est le petit processus qui reste quand le cœur redémarre : il lance les modules isolés</span>
+<span id="L69" class="line"><a href="#L69">69</a>   et garde ce qui doit survivre. Il est décrit dans le document [Redémarrage à chaud](redemarrage-a-chaud.md).</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> ## 1. Le verdict en bref</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> - **Trois étages, une source de vérité chacun.** L&#x27;**équipement** se lit dans `/proc` et `/sys`, ce que</span>
+<span id="L74" class="line"><a href="#L74">74</a>   fait déjà `moli-host` toutes les 15 s. Le **processus** se lit dans `/proc/&lt;pid&gt;`, exactement, sans une</span>
+<span id="L75" class="line"><a href="#L75">75</a>   ligne de code dans le programme mesuré. Le **module** se lit selon sa place : isolé, c&#x27;est son</span>
+<span id="L76" class="line"><a href="#L76">76</a>   processus ; dans le cœur, c&#x27;est son fil, ses compteurs et, pour la mémoire seulement, une estimation ou</span>
+<span id="L77" class="line"><a href="#L77">77</a>   une étiquette.</span>
+<span id="L78" class="line"><a href="#L78">78</a> - **Le CPU par module est exact dès qu&#x27;un module a son fil.** C&#x27;est la couche 1 de la V7 (un fil et un</span>
+<span id="L79" class="line"><a href="#L79">79</a>   runtime par pilote, § 20.1). Le noyau compte alors le temps de chaque fil, en nanosecondes</span>
+<span id="L80" class="line"><a href="#L80">80</a>   (`/proc/self/task/&lt;tid&gt;/schedstat`), et `tokio` 1.54 donne, sans option instable sur une machine</span>
+<span id="L81" class="line"><a href="#L81">81</a>   64 bits, le temps occupé et le nombre de réveils de chaque runtime. Tant que tous les pilotes partagent</span>
+<span id="L82" class="line"><a href="#L82">82</a>   le runtime, comme aujourd&#x27;hui, `TaskMonitor` (décision D8, jamais faite) donne une approximation.</span>
+<span id="L83" class="line"><a href="#L83">83</a> - **La mémoire par module est la seule mesure difficile.** Un tas partagé ne sait pas à qui appartient</span>
+<span id="L84" class="line"><a href="#L84">84</a>   un octet, et un octet alloué par un module est souvent libéré par un autre fil : le courtier garde les</span>
+<span id="L85" class="line"><a href="#L85">85</a>   messages dans ses segments. Je propose quatre niveaux :</span>
+<span id="L86" class="line"><a href="#L86">86</a>   - **toujours**, la mémoire de ce que le kit tient pour le module : files, voies, caches ;</span>
+<span id="L87" class="line"><a href="#L87">87</a>   - **toujours**, la part que ces comptes n&#x27;expliquent pas, entre ce total et la mémoire anonyme du</span>
+<span id="L88" class="line"><a href="#L88">88</a>     cœur ;</span>
+<span id="L89" class="line"><a href="#L89">89</a>   - **en option de construction**, une étiquette d&#x27;un octet par allocation, comme Vector, à mesurer sur</span>
+<span id="L90" class="line"><a href="#L90">90</a>     le Pi ;</span>
+<span id="L91" class="line"><a href="#L91">91</a>   - **la vérité de terrain, à la demande** : relancer le module isolé et lire sa mémoire exacte.</span>
+<span id="L92" class="line"><a href="#L92">92</a> - **Les messages MQTT par module, sans rien ajouter au chemin des messages.**</span>
+<span id="L93" class="line"><a href="#L93">93</a>   - Isolé : le courtier compte sur sa connexion. `rumqttd` 0.20 tient déjà un compteur d&#x27;entrée par</span>
+<span id="L94" class="line"><a href="#L94">94</a>     connexion, mais ne l&#x27;expose pas, et sa table par sujet fuit. Notre version le corrige.</span>
+<span id="L95" class="line"><a href="#L95">95</a>   - Dans le cœur : le kit compte, par une addition atomique par message.</span>
+<span id="L96" class="line"><a href="#L96">96</a>   - Zigbee2MQTT publie déjà ses propres comptes sur `bridge/health`, que `moli-z2m` reçoit sans le lire.</span>
+<span id="L97" class="line"><a href="#L97">97</a>   - Montrer **la pire rafale**, pas seulement le débit : la V7 a montré que c&#x27;est elle qui fait décrocher</span>
+<span id="L98" class="line"><a href="#L98">98</a>     (§ 17.1.2).</span>
+<span id="L99" class="line"><a href="#L99">99</a> - **La mesure ne réveille rien et n&#x27;écrit presque rien.**</span>
+<span id="L100" class="line"><a href="#L100">100</a>   - Un relevé par minute ; toutes les 10 s seulement quand quelqu&#x27;un regarde la page Système.</span>
+<span id="L101" class="line"><a href="#L101">101</a>   - Les modules ne sont jamais réveillés : on les lit de l&#x27;extérieur.</span>
+<span id="L102" class="line"><a href="#L102">102</a>   - En mémoire, ≈ 342 Kio de courbes pour 40 modules, 24 h au pas de 5 min.</span>
+<span id="L103" class="line"><a href="#L103">103</a>   - Sur la carte : des agrégats de 15 min dans la famille `diagnostic` de l&#x27;historique, 7 jours, jamais</span>
+<span id="L104" class="line"><a href="#L104">104</a>     archivés.</span>
+<span id="L105" class="line"><a href="#L105">105</a> - **Où tourne un module : dans le cœur une fois validé, isolé sinon.** C&#x27;est ta règle. Elle tient sur les</span>
+<span id="L106" class="line"><a href="#L106">106</a>   critères de la V7 (§ 9.4.2), avec des preuves pour « validé » : relu, vérifié par le catalogue, 7 jours</span>
+<span id="L107" class="line"><a href="#L107">107</a>   isolé sans incident et dans son budget.</span>
+<span id="L108" class="line"><a href="#L108">108</a>   - **Isolé** : un module nouveau, écrit par un agent, en code tiers ou en FFI, déjà planté, ou au-dessus</span>
+<span id="L109" class="line"><a href="#L109">109</a>     de son budget.</span>
+<span id="L110" class="line"><a href="#L110">110</a>   - **Dans le cœur, toujours** : le hub, le courtier, le moteur, l&#x27;API, et les modules qui partagent la</span>
+<span id="L111" class="line"><a href="#L111">111</a>     passerelle HTTP de l&#x27;API.</span>
+<span id="L112" class="line"><a href="#L112">112</a>   - **Rentrer dans le cœur** demande un humain. **Retourner à l&#x27;isolé** peut être automatique : c&#x27;est le</span>
+<span id="L113" class="line"><a href="#L113">113</a>     sens sûr.</span>
+<span id="L114" class="line"><a href="#L114">114</a> - **Passer d&#x27;une place à l&#x27;autre se fait à chaud, sans redémarrer le cœur**, parce que le même code est</span>
+<span id="L115" class="line"><a href="#L115">115</a>   dans le binaire (V7 § 9.4.2).</span>
+<span id="L116" class="line"><a href="#L116">116</a>   - Le hub retient les ordres dans leurs voies.</span>
+<span id="L117" class="line"><a href="#L117">117</a>   - L&#x27;ancienne instance finit et rend un petit état (≤ 4 Kio), puis la nouvelle démarre dans l&#x27;autre</span>
+<span id="L118" class="line"><a href="#L118">118</a>     mode.</span>
+<span id="L119" class="line"><a href="#L119">119</a>   - Les appareils restent « en bascule », jamais « hors ligne », et aucun ordre n&#x27;est rejoué après son</span>
+<span id="L120" class="line"><a href="#L120">120</a>     échéance.</span>
+<span id="L121" class="line"><a href="#L121">121</a> - **Un module isolé est lancé par le gardien, pas par le cœur** : il survit ainsi au redémarrage du</span>
+<span id="L122" class="line"><a href="#L122">122</a>   cœur. C&#x27;est le lien avec ta seconde idée, et le sujet du document</span>
+<span id="L123" class="line"><a href="#L123">123</a>   [Redémarrage à chaud](redemarrage-a-chaud.md).</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> ## 2. Ce qui existe aujourd&#x27;hui</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> | Mesure | Où | Rythme | Limite |</span>
+<span id="L128" class="line"><a href="#L128">128</a> |---|---|---|---|</span>
+<span id="L129" class="line"><a href="#L129">129</a> | CPU de la machine, charge, mémoire, échange, températures, réseau, durée de marche, cœurs | `moli-host` (`crates/moli-host/src/lib.rs`) : points `cpu`, `load`, `ram`, `ram_used`, `ram_total`, `swap`, `cpu_temperature`, `disk_temperature`, `net_down`, `net_up`, `uptime`, `cores` | 15 s (`POLL`, `lib.rs:21`) | la machine de Moli seulement ; « disques et conteneurs » sont laissés à un script de l&#x27;hôte (`data/infra.json`) |</span>
+<span id="L130" class="line"><a href="#L130">130</a> | Les ordinateurs de la maison | l&#x27;agent Moli (`moli-host/src/agents.rs`) : CPU, mémoire, GPU, disque, réseau | au rapport de l&#x27;agent | seulement les machines qui ont l&#x27;agent |</span>
+<span id="L131" class="line"><a href="#L131">131</a> | Routeurs | ASUSWRT (`cpu`, `memory`, `memory_total`, `memory_used`, `memory_free`), Netgear (`cpu`, `memory`) | au sondage du pilote | — |</span>
+<span id="L132" class="line"><a href="#L132">132</a> | Frigate | `cpu_load` (`moli-frigate/src/lib.rs:246`, `:287`) | — | — |</span>
+<span id="L133" class="line"><a href="#L133">133</a> | Le processus de Moli | `Stats` : `uptime_ms`, `devices`, `points`, `drivers`, `drivers_running`, `rss_bytes` ; ce dernier vient de `VmRSS` dans `/proc/self/status` (`moli-runtime/src/stats.rs:14-20`) | à la demande (`/api/health`, `/api/system`) | `VmRSS` compte aussi les pages du binaire ; aucune ventilation |</span>
+<span id="L134" class="line"><a href="#L134">134</a> | Les pilotes | statut (`starting`, `running`, `waiting`, `backoff`, `stopped`), appareils, points, hors ligne, caméras (`moli-api/src/system.rs:95`, `:135-163`) | à la demande | ni CPU, ni mémoire, ni messages |</span>
+<span id="L135" class="line"><a href="#L135">135</a> | Face à Home Assistant | `data/perf.jsonl`, écrit par un script de l&#x27;hôte (mémoire anonyme du cgroup, CPU sur 30 s) ; les 20 dernières lignes servies par `/api/system` (`system.rs:103`, `:166-176`) | à chaque déploiement | hors du dépôt ; pas une mesure continue |</span>
+<span id="L136" class="line"><a href="#L136">136</a> | Décidé, pas fait | D8 : « `tokio-metrics` `TaskMonitor` par tâche supervisée, part de CPU et `0 poll` affichés sur la page Système » (ARCHITECTURE) | — | `tokio-metrics` n&#x27;est pas dans les dépendances du dépôt |</span>
+<span id="L137" class="line"><a href="#L137">137</a> | Le superviseur | `spawn_driver` (`supervisor.rs:22-68`) : `tokio::spawn` sur le runtime partagé (`:31`), relance de 1 s à 60 s (`:16-19`, `:64`) | — | tous les pilotes partagent le runtime : un temps CPU par pilote n&#x27;existe pas encore |</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a> Trois conclusions :</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> - **L&#x27;étage de l&#x27;équipement est déjà là**, pour la machine de Moli, les PC équipés de l&#x27;agent, deux</span>
+<span id="L142" class="line"><a href="#L142">142</a>   routeurs et Frigate. Il manque la pression (le temps où l&#x27;on attend), les écritures sur la carte, le</span>
+<span id="L143" class="line"><a href="#L143">143</a>   bridage du Pi et la santé de Zigbee2MQTT.</span>
+<span id="L144" class="line"><a href="#L144">144</a> - **L&#x27;étage du processus se réduit à `VmRSS`**, une mesure qui ne correspond pas au budget : celui-ci</span>
+<span id="L145" class="line"><a href="#L145">145</a>   compte la mémoire anonyme (PERFORMANCE.md).</span>
+<span id="L146" class="line"><a href="#L146">146</a> - **L&#x27;étage du module n&#x27;existe pas.** Rien ne dit aujourd&#x27;hui ce que coûte Tuya plutôt que Hue.</span>
+<span id="L147" class="line"><a href="#L147">147</a> </span>
+<span id="L148" class="line"><a href="#L148">148</a> ## 3. Remue-méninges inversé : comment rendre le monitoring nuisible ?</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> La question à l&#x27;envers fait sortir les règles plus vite que la question à l&#x27;endroit. Chaque idée pour</span>
+<span id="L151" class="line"><a href="#L151">151</a> **nuire** devient une règle, en la retournant :</span>
+<span id="L152" class="line"><a href="#L152">152</a> </span>
+<span id="L153" class="line"><a href="#L153">153</a> | # | Pour nuire, on pourrait… | La règle qui en sort |</span>
+<span id="L154" class="line"><a href="#L154">154</a> |---|---|---|</span>
+<span id="L155" class="line"><a href="#L155">155</a> | N1 | relever tout chaque seconde, et réveiller chaque module pour qu&#x27;il se mesure | un relevé par minute ; 10 s seulement quand la page Système est ouverte ; les modules se lisent de l&#x27;extérieur, jamais réveillés |</span>
+<span id="L156" class="line"><a href="#L156">156</a> | N2 | écrire chaque relevé sur la carte SD | le fin en mémoire, 24 h ; en base, seulement des agrégats de 15 min, 7 jours, famille `diagnostic`, jamais archivés |</span>
+<span id="L157" class="line"><a href="#L157">157</a> | N3 | prendre plus de mémoire que les modules mesurés | un budget fixe : ≈ 342 Kio pour 40 modules ; des entiers de 16 bits, pas des flottants de 64 |</span>
+<span id="L158" class="line"><a href="#L158">158</a> | N4 | afficher `VmRSS` et l&#x27;appeler « mémoire » | la mémoire anonyme, comme le budget ; `Pss` quand des processus partagent le binaire |</span>
+<span id="L159" class="line"><a href="#L159">159</a> | N5 | attribuer à un module ce qu&#x27;un autre a libéré, et voir une fuite qui n&#x27;existe pas | une mémoire par module est mesurée, étiquetée ou estimée, et l&#x27;écran dit laquelle |</span>
+<span id="L160" class="line"><a href="#L160">160</a> | N6 | montrer un module « à 0 % » parce qu&#x27;il est mort | un module mort est mort, pas sobre : statut d&#x27;abord, mesures ensuite |</span>
+<span id="L161" class="line"><a href="#L161">161</a> | N7 | moyenner sur 5 min et rater la rafale de 5 000 messages qui fait décrocher le moteur | la pire rafale sur 100 ms est une mesure à part entière (V7 § 17.1.2) |</span>
+<span id="L162" class="line"><a href="#L162">162</a> | N8 | alerter la famille à 3 h du matin parce qu&#x27;un nuage a répondu lentement | les alertes vont à l&#x27;astreinte, groupées par incident ; rien aux heures calmes, sauf si l&#x27;alarme, une serrure ou un détecteur est touché |</span>
+<span id="L163" class="line"><a href="#L163">163</a> | N9 | laisser un compteur déborder et repartir de zéro, pour faire croire à une chute | des compteurs de 64 bits qui ne font que monter ; les débits se calculent par différence |</span>
+<span id="L164" class="line"><a href="#L164">164</a> | N10 | perdre toutes les courbes à chaque redémarrage | elles passent au cœur suivant par le relais du gardien (document Redémarrage à chaud) |</span>
+<span id="L165" class="line"><a href="#L165">165</a> | N11 | laisser un agent changer la place d&#x27;un module | lire : oui ; changer : une demande, qu&#x27;un humain valide (la garde, 202) |</span>
+<span id="L166" class="line"><a href="#L166">166</a> | N12 | mesurer avec une sonde qui exige `root` ou le socket Docker | uniquement ce qu&#x27;un processus non privilégié lit : `/proc`, `/sys`, son propre cgroup |</span>
+<span id="L167" class="line"><a href="#L167">167</a> | N13 | montrer cent courbes, et aucune réponse à « est-ce que la maison tient ? » | une ligne en tête : la maison tient, ou non, et pourquoi ; le détail ensuite |</span>
+<span id="L168" class="line"><a href="#L168">168</a> | N14 | taire une perte de messages, comme `rumqttd` 0.20 au-delà de ~1 400 messages de retard (V7 § 6.1) | toute perte signalée par le courtier déclenche une alerte, dès la première |</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> ## 4. Trois étages, et ce qu&#x27;on mesure à chacun</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> &lt;!-- FIGURE:etages --&gt;</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> **Premiers principes.** Toutes les mesures se déduisent de cinq grandeurs brutes, que le noyau ou nos</span>
+<span id="L175" class="line"><a href="#L175">175</a> propres compteurs donnent sans calcul :</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a> 1. **un temps passé sur le processeur**, en nanosecondes, par fil ou par processus ;</span>
+<span id="L178" class="line"><a href="#L178">178</a> 2. **une mémoire résidente**, en octets, par processus, anonyme d&#x27;un côté, fichier de l&#x27;autre ;</span>
+<span id="L179" class="line"><a href="#L179">179</a> 3. **des octets alloués**, par module, quand le module partage le tas du cœur ;</span>
+<span id="L180" class="line"><a href="#L180">180</a> 4. **des compteurs qui ne font que monter** : messages, octets, appels, erreurs, relances ;</span>
+<span id="L181" class="line"><a href="#L181">181</a> 5. **l&#x27;heure du relevé**.</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a> Les pourcentages, les débits, les tendances et les alertes se calculent ensuite, par différence entre</span>
+<span id="L184" class="line"><a href="#L184">184</a> deux relevés. **Questions en étoile** sur chaque mesure : qui la produit, qui la lit, où elle vit,</span>
+<span id="L185" class="line"><a href="#L185">185</a> combien de temps, à quel rythme, pour qui. Les tableaux qui suivent y répondent.</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a> ### 4.1 L&#x27;équipement</span>
+<span id="L188" class="line"><a href="#L188">188</a> </span>
+<span id="L189" class="line"><a href="#L189">189</a> La machine de Sarah Home et la secours :</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> | Mesure | Source | Déjà lue ? | Rythme | Pourquoi |</span>
+<span id="L192" class="line"><a href="#L192">192</a> |---|---|---|---|---|</span>
+<span id="L193" class="line"><a href="#L193">193</a> | Processeur, total et par cœur | `/proc/stat` (lignes `cpu` et `cpuN`) | le total, oui | 15 s | — |</span>
+<span id="L194" class="line"><a href="#L194">194</a> | Charge | `/proc/loadavg` | oui (`load`) | 15 s | — |</span>
+<span id="L195" class="line"><a href="#L195">195</a> | Mémoire totale, disponible, échange | `/proc/meminfo` | oui | 15 s | — |</span>
+<span id="L196" class="line"><a href="#L196">196</a> | **Pression** : la part du temps où une tâche attendait le processeur, la mémoire ou le disque | `/proc/pressure/cpu`, `memory`, `io` (`some avg10`, `avg60`) | non | 15 s | le meilleur signal de saturation : il dit « on attend », pas « on est occupé ». Le noyau peut la désactiver par défaut (`CONFIG_PSI_DEFAULT_DISABLED`, réactivée par `psi=1` au démarrage) : à vérifier sur le Pi, par `ls /proc/pressure` |</span>
+<span id="L197" class="line"><a href="#L197">197</a> | **Octets écrits sur la carte**, par jour | `/proc/diskstats` (secteurs écrits × 512) | non | 15 min | l&#x27;usure de la carte SD est le vrai coût du Pi (V7 § 21.3) ; l&#x27;étude HA v2 compte les écritures (§ 10) : la mesure les vérifie |</span>
+<span id="L198" class="line"><a href="#L198">198</a> | Températures | `/sys/class/hwmon` | oui | 15 s | — |</span>
+<span id="L199" class="line"><a href="#L199">199</a> | **Bridage du Pi** : sous-tension, fréquence plafonnée, bridage thermique, en cours et depuis l&#x27;allumage | la propriété `get_throttled` du micrologiciel : les 16 bits bas disent l&#x27;état en cours, les 16 bits hauts ce qui s&#x27;est produit depuis l&#x27;allumage | non | 15 s | un Pi mal alimenté ralentit sans rien dire ; le fichier où le noyau du Pi l&#x27;expose est à vérifier sur la carte |</span>
+<span id="L200" class="line"><a href="#L200">200</a> | Espace libre du dossier de données | `statvfs` | oui (`/api/system`, `free_bytes`) | à la demande | — |</span>
+<span id="L201" class="line"><a href="#L201">201</a> | Réseau | `/proc/net/dev` | oui | 15 s | — |</span>
+<span id="L202" class="line"><a href="#L202">202</a> | Un saut de l&#x27;horloge murale | le détecteur du hub (mémoire v2 § 6.5) | avec la mémoire v2 | à chaque saut | une horloge qui saute fausse les instants rangés |</span>
+<span id="L203" class="line"><a href="#L203">203</a> </span>
+<span id="L204" class="line"><a href="#L204">204</a> Les autres équipements, qui disent eux-mêmes leur charge :</span>
+<span id="L205" class="line"><a href="#L205">205</a> </span>
+<span id="L206" class="line"><a href="#L206">206</a> | Équipement | Ce qu&#x27;il dit de lui | Par | État |</span>
+<span id="L207" class="line"><a href="#L207">207</a> |---|---|---|---|</span>
+<span id="L208" class="line"><a href="#L208">208</a> | Routeur ASUSWRT | processeur, mémoire totale, utilisée, libre | `moli-asuswrt` | lu |</span>
+<span id="L209" class="line"><a href="#L209">209</a> | Routeur Netgear | processeur, mémoire | `moli-netgear` | lu |</span>
+<span id="L210" class="line"><a href="#L210">210</a> | Frigate | charge du processeur | `moli-frigate` | lu |</span>
+<span id="L211" class="line"><a href="#L211">211</a> | Ordinateurs de la maison | processeur, mémoire, GPU, disque, réseau | l&#x27;agent Moli | lu |</span>
+<span id="L212" class="line"><a href="#L212">212</a> | **Zigbee2MQTT** | la charge et la mémoire de sa machine ; sa propre mémoire et sa durée de marche ; ses messages MQTT publiés, reçus, en file ; **par appareil** : messages, messages par seconde, départs du réseau, changements d&#x27;adresse | `zigbee2mqtt/bridge/health`, toutes les 10 min par défaut (`health.interval`) | **reçu, pas lu** : `moli-z2m` s&#x27;abonne à `{base}/#` (`lib.rs:110`) mais n&#x27;en fait rien |</span>
+<span id="L213" class="line"><a href="#L213">213</a> | La machine de secours | la même chose que la machine principale | son propre `moli-host`, publié sur `sys/` (HA v2) | avec la haute disponibilité |</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a> ### 4.2 Le processus</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> Pour le cœur, chaque module isolé, et le gardien :</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a> | Mesure | Source (Linux) | Rythme | Remarque |</span>
+<span id="L220" class="line"><a href="#L220">220</a> |---|---|---|---|</span>
+<span id="L221" class="line"><a href="#L221">221</a> | Temps processeur | `/proc/&lt;pid&gt;/stat` (`utime`, `stime`, en tics de 10 ms) ; plus fin, `/proc/&lt;pid&gt;/schedstat` (nanosecondes sur le processeur) | 60 s, 10 s regardé | — |</span>
+<span id="L222" class="line"><a href="#L222">222</a> | Mémoire résidente, anonyme, fichier, pic | `/proc/&lt;pid&gt;/status` : `VmRSS`, `RssAnon`, `RssFile`, `VmHWM` | 60 s | `RssAnon` est la mesure du budget ; `VmRSS`, que lit `stats.rs` aujourd&#x27;hui, compte aussi le binaire |</span>
+<span id="L223" class="line"><a href="#L223">223</a> | La juste part des pages partagées | `/proc/&lt;pid&gt;/smaps_rollup` : `Pss`, `Pss_Anon` | 5 min | les modules isolés partagent le même binaire : `Rss` compterait son code autant de fois qu&#x27;il y a de processus. Plus coûteux à lire (le noyau parcourt les tables de pages) |</span>
+<span id="L224" class="line"><a href="#L224">224</a> | Mémoire anonyme du conteneur | `/sys/fs/cgroup/memory.stat` (`anon`) | 60 s | **la définition même du budget** (PERFORMANCE.md), lisible depuis le conteneur : le budget devient une mesure continue, plus seulement une mesure de déploiement |</span>
+<span id="L225" class="line"><a href="#L225">225</a> | Fils, descripteurs | `Threads:` dans `status` ; les entrées de `/proc/&lt;pid&gt;/fd` | 60 s | une fuite de connexions se voit là d&#x27;abord |</span>
+<span id="L226" class="line"><a href="#L226">226</a> | Disque | `/proc/&lt;pid&gt;/io` (`read_bytes`, `write_bytes`) | 60 s | qui écrit sur la carte |</span>
+<span id="L227" class="line"><a href="#L227">227</a> | Relances, dernier code de sortie, dernier signal | celui qui l&#x27;a lancé : le gardien | à chaque fin | — |</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a> Ce que j&#x27;ai vérifié dans un conteneur Docker ordinaire (alpine 3.20, noyau 6.8, sans privilège) :</span>
+<span id="L230" class="line"><a href="#L230">230</a> `smaps_rollup`, le `schedstat` d&#x27;un fil, `io` et `/proc/pressure` répondent. Le système de fichiers des</span>
+<span id="L231" class="line"><a href="#L231">231</a> cgroups est monté **en lecture seule** : `mkdir /sys/fs/cgroup/essai` répond *Read-only file system*.</span>
+<span id="L232" class="line"><a href="#L232">232</a> Dans Docker, on ne peut donc pas créer un cgroup par module isolé. On mesure son processus par `/proc`, et</span>
+<span id="L233" class="line"><a href="#L233">233</a> sa limite de mémoire passe par `setrlimit` (V7 § 9.4.2 prévoyait « cgroup ou `RLIMIT_AS` »). Sous</span>
+<span id="L234" class="line"><a href="#L234">234</a> systemd, le gardien peut recevoir un sous-arbre de cgroups (`Delegate=yes`) et donner à chaque module</span>
+<span id="L235" class="line"><a href="#L235">235</a> isolé le sien, avec sa propre limite.</span>
+<span id="L236" class="line"><a href="#L236">236</a> </span>
+<span id="L237" class="line"><a href="#L237">237</a> ### 4.3 Le module</span>
+<span id="L238" class="line"><a href="#L238">238</a> </span>
+<span id="L239" class="line"><a href="#L239">239</a> | Mesure | Dans le cœur | Isolé |</span>
+<span id="L240" class="line"><a href="#L240">240</a> |---|---|---|</span>
+<span id="L241" class="line"><a href="#L241">241</a> | Processeur | **son fil** : `/proc/self/task/&lt;tid&gt;/schedstat`, en nanosecondes ; **son runtime** : temps occupé et réveils (§ 5) | son processus (§ 4.2) |</span>
+<span id="L242" class="line"><a href="#L242">242</a> | Mémoire | estimée, ou étiquetée (§ 6) | **exacte** : `Pss_Anon` |</span>
+<span id="L243" class="line"><a href="#L243">243</a> | Messages MQTT | comptés par le kit (§ 7) | comptés par le courtier, sur sa connexion (§ 7) |</span>
+<span id="L244" class="line"><a href="#L244">244</a> | Appels d&#x27;API | comptés par `moli-net`, la couche HTTP que partagent les pilotes | idem, dans son processus |</span>
+<span id="L245" class="line"><a href="#L245">245</a> | Ordres et issues | comptés par le kit : reçus, issues par sorte (V7 § 5.6), durée de l&#x27;ordre à l&#x27;issue | idem |</span>
+<span id="L246" class="line"><a href="#L246">246</a> | Santé | statut, relances, dernière erreur (le superviseur) | idem, plus le code de sortie |</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a> ### 4.4 Ce que chaque module montre en plus</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> Le CPU, la mémoire et les messages valent pour tous. Chaque module a, en plus, ce qui dit s&#x27;il fait bien</span>
+<span id="L251" class="line"><a href="#L251">251</a> son travail :</span>
+<span id="L252" class="line"><a href="#L252">252</a> </span>
+<span id="L253" class="line"><a href="#L253">253</a> | Module | Où il tourne | Ses mesures propres |</span>
+<span id="L254" class="line"><a href="#L254">254</a> |---|---|---|</span>
+<span id="L255" class="line"><a href="#L255">255</a> | **Hub** | dans le cœur, toujours | valeurs entrées par seconde, valeurs refusées par leur spécification, occupation du tampon d&#x27;entrée et fusions (V7 § 20.5), demandes retenues par la garde, époque, rang `s` |</span>
+<span id="L256" class="line"><a href="#L256">256</a> | **Courtier** (`moli-courtier`) | dans le cœur, toujours | connexions, publications par seconde, échecs, **pertes signalées**, mémoire des segments par filtre (V7 § 6.4) |</span>
+<span id="L257" class="line"><a href="#L257">257</a> | **Moteur des workflows** | dans le cœur, toujours | exécutions en cours, attentes, file (n au plus, critique § 3.9), occupation de la zone de travail par rapport à son plafond, réveils |</span>
+<span id="L258" class="line"><a href="#L258">258</a> | **Pont maison** (HA v2 § 6.4) | dans le cœur | occupation de la file (sur 10 000 sorties), retard de chaque secours en rang et en secondes, âge du dernier battement, tronçons servis, états complets envoyés |</span>
+<span id="L259" class="line"><a href="#L259">259</a> | **API et écrans** (WebSocket, REST, MCP) | dans le cœur, toujours | écrans connectés, file par écran, instantanés servis, requêtes par seconde, p95 |</span>
+<span id="L260" class="line"><a href="#L260">260</a> | **Base d&#x27;historique** | dans le cœur | lots par seconde, `fsync` par seconde, retard `seq`, lignes de l&#x27;outbox en attente, taille du fichier |</span>
+<span id="L261" class="line"><a href="#L261">261</a> | **Sarah** (l&#x27;assistant) | isolé conseillé | appels au modèle, jetons en entrée et en sortie, coût estimé, durée, « trop long », réponses coupées à leur borne (critique § 3.9) |</span>
+<span id="L262" class="line"><a href="#L262">262</a> | **Modules api-to-mqtt** (les intégrations) | dans le cœur si validés, isolés sinon | appels d&#x27;API (nombre ; erreurs : délai, refus, panne, transport ; réponses 429), durée p50 et p95, connexions ouvertes, **connexions au cloud par jour**, valeurs publiées, doublons écartés, ordres et issues, disjoncteur ouvert (V7 § 9.2) |</span>
+<span id="L263" class="line"><a href="#L263">263</a> | **Ponts radio** : Zigbee2MQTT (voisin, client extérieur) | son propre processus | par `bridge/health` : sa mémoire, ses messages, sa file ; par appareil : messages, départs du réseau |</span>
+<span id="L264" class="line"><a href="#L264">264</a> | **Gardien** (document Redémarrage à chaud) | son propre processus | redémarrages du cœur, durée du dernier, taille et âge du relais en mémoire |</span>
+<span id="L265" class="line"><a href="#L265">265</a> </span>
+<span id="L266" class="line"><a href="#L266">266</a> Les connexions au cloud par jour méritent une ligne à part. Un module qui se reconnecte en boucle peut</span>
+<span id="L267" class="line"><a href="#L267">267</a> faire bloquer le compte de la maison par le fabricant. C&#x27;est une panne qui ne se voit ni au CPU ni à la</span>
+<span id="L268" class="line"><a href="#L268">268</a> mémoire.</span>
+<span id="L269" class="line"><a href="#L269">269</a> </span>
+<span id="L270" class="line"><a href="#L270">270</a> ## 5. Le CPU d&#x27;un module dans le cœur</span>
+<span id="L271" class="line"><a href="#L271">271</a> </span>
+<span id="L272" class="line"><a href="#L272">272</a> **Aujourd&#x27;hui, une approximation.** Tous les pilotes partagent le runtime (`supervisor.rs:31`). Le noyau</span>
+<span id="L273" class="line"><a href="#L273">273</a> ne voit que les fils de `tokio`, pas les pilotes. `TaskMonitor` de `tokio-metrics` (0.5.2), décidé par D8,</span>
+<span id="L274" class="line"><a href="#L274">274</a> instrumente une tâche et donne, entre autres, la durée moyenne d&#x27;un `poll`, la part des `poll` lents, la</span>
+<span id="L275" class="line"><a href="#L275">275</a> durée moyenne d&#x27;attente et d&#x27;inactivité. La somme des durées de `poll` d&#x27;un pilote est une bonne</span>
+<span id="L276" class="line"><a href="#L276">276</a> approximation de son CPU, avec deux défauts :</span>
+<span id="L277" class="line"><a href="#L277">277</a> </span>
+<span id="L278" class="line"><a href="#L278">278</a> - un appel bloquant fait dans un `poll` compte comme du calcul ;</span>
+<span id="L279" class="line"><a href="#L279">279</a> - un fil que le système suspend au milieu d&#x27;un `poll` compte aussi.</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a> **Avec un fil par module (V7 § 20.1), une mesure exacte.** Chaque module a son fil, nommé</span>
+<span id="L282" class="line"><a href="#L282">282</a> `pilote-&lt;instance&gt;`, et son runtime `current_thread`. Deux mesures en sortent :</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a> - **le noyau** compte le temps de ce fil sur le processeur, en nanosecondes ; l&#x27;observatoire le lit de</span>
+<span id="L285" class="line"><a href="#L285">285</a>   l&#x27;extérieur, sans réveiller le module ;</span>
+<span id="L286" class="line"><a href="#L286">286</a> - **`tokio` 1.54** donne pour ce runtime le temps occupé (`worker_total_busy_duration`) et le nombre de</span>
+<span id="L287" class="line"><a href="#L287">287</a>   fois où il s&#x27;est endormi puis réveillé (`worker_park_unpark_count`). Dans les sources de `tokio`</span>
+<span id="L288" class="line"><a href="#L288">288</a>   1.54.1, ces deux mesures sont sous `cfg_64bit_metrics!` : stables, sans `tokio_unstable`, sur une</span>
+<span id="L289" class="line"><a href="#L289">289</a>   machine 64 bits comme le Pi Zero 2 W sous un système 64 bits. Le reste des métriques par worker</span>
+<span id="L290" class="line"><a href="#L290">290</a>   demande `tokio_unstable` (`runtime/metrics/runtime.rs:104-249`).</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> Les réveils sont la mesure qui prouve la règle « une brique inactive ne coûte rien » (PERFORMANCE.md) :</span>
+<span id="L293" class="line"><a href="#L293">293</a> un module au repos ne se réveille pas. D8 le visait avec « `0 poll` » ; le fil par module le donne</span>
+<span id="L294" class="line"><a href="#L294">294</a> directement.</span>
+<span id="L295" class="line"><a href="#L295">295</a> </span>
+<span id="L296" class="line"><a href="#L296">296</a> **Le CPU qu&#x27;un module fait dépenser aux autres.** Un module qui publie beaucoup fait travailler le</span>
+<span id="L297" class="line"><a href="#L297">297</a> courtier (3,3 µs de CPU du routeur par message, V7 § 11.4.5) et le hub. Ce coût n&#x27;est pas sur son fil.</span>
+<span id="L298" class="line"><a href="#L298">298</a> L&#x27;écran le montre à part, comme **coût induit** : messages × coût unitaire mesuré. Il n&#x27;est jamais ajouté</span>
+<span id="L299" class="line"><a href="#L299">299</a> à son CPU propre.</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> Bloc technique — lire le CPU d&#x27;un module dans le cœur (proposé) :</span>
+<span id="L302" class="line"><a href="#L302">302</a> </span>
+<span id="L303" class="line"><a href="#L303">303</a> ```rust</span>
+<span id="L304" class="line"><a href="#L304">304</a> /// Le temps passé sur le processeur par le fil d&#x27;un module, en nanosecondes.</span>
+<span id="L305" class="line"><a href="#L305">305</a> /// `/proc/self/task/&lt;tid&gt;/schedstat` : « temps sur le processeur, temps d&#x27;attente, tranches ».</span>
+<span id="L306" class="line"><a href="#L306">306</a> /// Lu par l&#x27;observatoire : le module n&#x27;est pas réveillé pour ça.</span>
+<span id="L307" class="line"><a href="#L307">307</a> fn cpu_ns(tid: i32) -&gt; Option&lt;u64&gt; {</span>
+<span id="L308" class="line"><a href="#L308">308</a>     let ligne = std::fs::read_to_string(format!(&quot;/proc/self/task/{tid}/schedstat&quot;)).ok()?;</span>
+<span id="L309" class="line"><a href="#L309">309</a>     ligne.split_whitespace().next()?.parse().ok()</span>
+<span id="L310" class="line"><a href="#L310">310</a> }</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> // Au lancement du fil d&#x27;un module (V7 § 20.1), le kit note son numéro de fil</span>
+<span id="L313" class="line"><a href="#L313">313</a> // (`rustix::thread::gettid()`, sans `unsafe`) et garde le `Handle` de son runtime.</span>
+<span id="L314" class="line"><a href="#L314">314</a> // À chaque relevé, l&#x27;observatoire lit, pour ce runtime `current_thread` (un seul worker, le n° 0) :</span>
+<span id="L315" class="line"><a href="#L315">315</a> let m = handle.metrics();</span>
+<span id="L316" class="line"><a href="#L316">316</a> let occupe = m.worker_total_busy_duration(0);  // stable en 64 bits (tokio 1.54)</span>
+<span id="L317" class="line"><a href="#L317">317</a> let reveils = m.worker_park_unpark_count(0);   // idem : un module au repos ne se réveille pas</span>
+<span id="L318" class="line"><a href="#L318">318</a> ```</span>
+<span id="L319" class="line"><a href="#L319">319</a> </span>
+<span id="L320" class="line"><a href="#L320">320</a> ## 6. La mémoire d&#x27;un module dans le cœur : la seule mesure difficile</span>
+<span id="L321" class="line"><a href="#L321">321</a> </span>
+<span id="L322" class="line"><a href="#L322">322</a> **Pourquoi c&#x27;est difficile.** Dans le cœur, tous les modules partagent un tas et un allocateur : celui de</span>
+<span id="L323" class="line"><a href="#L323">323</a> musl, que la V7 garde (§ 11.4.6). Un octet ne sait pas qui l&#x27;a demandé. Pire, il change souvent de main :</span>
+<span id="L324" class="line"><a href="#L324">324</a> un module construit un message, et c&#x27;est le fil du courtier qui le libère, quand le segment qui le garde</span>
+<span id="L325" class="line"><a href="#L325">325</a> tourne. Un compteur par fil se trompe donc dans les deux sens : le module semble fuir, le courtier</span>
+<span id="L326" class="line"><a href="#L326">326</a> semble rendre de la mémoire qu&#x27;il n&#x27;a jamais prise.</span>
+<span id="L327" class="line"><a href="#L327">327</a> </span>
+<span id="L328" class="line"><a href="#L328">328</a> **Analogie : Erlang.** Chaque processus Erlang a son propre tas. `process_info(Pid, memory)` donne « la</span>
+<span id="L329" class="line"><a href="#L329">329</a> taille en octets du processus », pile, tas et structures internes comprises, et `reductions` le travail</span>
+<span id="L330" class="line"><a href="#L330">330</a> qu&#x27;il a fait. La mesure est simple parce que les tas sont séparés, pas parce que l&#x27;instrument est plus</span>
+<span id="L331" class="line"><a href="#L331">331</a> fin. La leçon vaut ici : **la mémoire d&#x27;un module n&#x27;est exacte que s&#x27;il</span>
+<span id="L332" class="line"><a href="#L332">332</a> a sa propre mémoire**, c&#x27;est-à-dire s&#x27;il est isolé.</span>
+<span id="L333" class="line"><a href="#L333">333</a> </span>
+<span id="L334" class="line"><a href="#L334">334</a> **Analyse morphologique** : les façons de mesurer, côte à côte.</span>
+<span id="L335" class="line"><a href="#L335">335</a> </span>
+<span id="L336" class="line"><a href="#L336">336</a> | Option | Comment | Exactitude | Coût | Verdict |</span>
+<span id="L337" class="line"><a href="#L337">337</a> |---|---|---|---|---|</span>
+<span id="L338" class="line"><a href="#L338">338</a> | A. **La mémoire tenue par le kit** | le kit additionne ce qu&#x27;il tient pour le module : files, voies, caches d&#x27;appareils (longueur × taille) | partielle : ne voit pas une fuite hors du kit | presque rien | **toujours** |</span>
+<span id="L339" class="line"><a href="#L339">339</a> | B. Un compteur par fil, sans étiquette | l&#x27;allocateur ajoute à son fil ce qu&#x27;il alloue, retire ce qu&#x27;il libère | fausse dès qu&#x27;un octet change de fil (ci-dessus) | une ou deux nanosecondes par allocation | **seulement comme débit** : les octets alloués par seconde, qui disent qu&#x27;un module « brasse » |</span>
+<span id="L340" class="line"><a href="#L340">340</a> | C. **Une étiquette par allocation**, à la façon de Vector | un octet placé après chaque allocation porte le numéro du module qui l&#x27;a faite ; la libération le relit, quel que soit le fil qui libère | exacte, même quand un autre fil libère | un octet, arrondi à l&#x27;alignement, par allocation vivante ; quelques nanosecondes par allocation ; Vector annonce environ 20 % de débit en moins sur ses tests, et rien quand c&#x27;est éteint | **en option de construction**, après mesure sur le Pi |</span>
+<span id="L341" class="line"><a href="#L341">341</a> | D. Une arène par module (`jemalloc`, `thread.arena`) | chaque fil alloue dans son arène ; les statistiques sont tenues par arène | exacte | un autre allocateur : la V7 garde celui de musl, `mimalloc` y coûtait +0,5 à +2,6 Mio (§ 11.4.6) | non |</span>
+<span id="L342" class="line"><a href="#L342">342</a> | E. **Isoler pour mesurer** | relancer le module dans son processus et lire `Pss_Anon` | exacte | 577 Kio de plus pendant la mesure (V3, Linux musl), et une bascule (§ 11.4) | **la vérité de terrain, à la demande** |</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> **Ce que je propose.**</span>
+<span id="L345" class="line"><a href="#L345">345</a> </span>
+<span id="L346" class="line"><a href="#L346">346</a> 1. **Toujours, la mémoire tenue par le kit (A) et le débit d&#x27;allocation (B).** Pour chaque module, l&#x27;écran</span>
+<span id="L347" class="line"><a href="#L347">347</a>    affiche « estimée » à côté du chiffre.</span>
+<span id="L348" class="line"><a href="#L348">348</a> 2. **Toujours, la part non expliquée.** C&#x27;est la mémoire anonyme du cœur, lue dans le cgroup comme le</span>
+<span id="L349" class="line"><a href="#L349">349</a>    budget, moins ce que les comptes expliquent : les modules (A) et les structures du hub, dont la V7</span>
+<span id="L350" class="line"><a href="#L350">350</a>    donne la taille (§ 11.4). Tant qu&#x27;elle reste plate, rien à dire. Si elle monte, un module fuit hors de</span>
+<span id="L351" class="line"><a href="#L351">351</a>    ce que le kit voit, et l&#x27;observatoire propose l&#x27;étape 4.</span>
+<span id="L352" class="line"><a href="#L352">352</a> 3. **En option de construction, l&#x27;étiquette (C)**, telle que Vector l&#x27;a faite (v0.27.0, décembre 2022,</span>
+<span id="L353" class="line"><a href="#L353">353</a>    `--allocation-tracing`) : un octet de numéro de module après chaque allocation.</span>
+<span id="L354" class="line"><a href="#L354">354</a>    - L&#x27;interrupteur est fixé **à la construction** du binaire, pas pendant la marche. Le code de Vector</span>
+<span id="L355" class="line"><a href="#L355">355</a>      lit son interrupteur à chaque allocation et à chaque libération : si on l&#x27;allume en route, un bloc</span>
+<span id="L356" class="line"><a href="#L356">356</a>      alloué avant sera libéré comme s&#x27;il portait une étiquette qu&#x27;il n&#x27;a pas.</span>
+<span id="L357" class="line"><a href="#L357">357</a>    - Passer au binaire de mesure coûte un redémarrage, qui ne perd rien avec le document Redémarrage à</span>
+<span id="L358" class="line"><a href="#L358">358</a>      chaud.</span>
+<span id="L359" class="line"><a href="#L359">359</a>    - L&#x27;écran affiche alors « étiquetée ».</span>
+<span id="L360" class="line"><a href="#L360">360</a>    - Une limite, comme chez Vector : la mémoire est comptée **à qui l&#x27;a allouée**, même si un autre la</span>
+<span id="L361" class="line"><a href="#L361">361</a>      garde. Un message construit par un module et gardé par le courtier reste compté au module. C&#x27;est la</span>
+<span id="L362" class="line"><a href="#L362">362</a>      bonne réponse à « qu&#x27;est-ce que ce module fait garder ? ».</span>
+<span id="L363" class="line"><a href="#L363">363</a> 4. **À la demande, isoler pour mesurer (E).** « Mesurer exactement pendant 24 h » relance le module isolé,</span>
+<span id="L364" class="line"><a href="#L364">364</a>    lit sa mémoire exacte, puis le remet à sa place. L&#x27;écran affiche « mesurée ».</span>
+<span id="L365" class="line"><a href="#L365">365</a> </span>
+<span id="L366" class="line"><a href="#L366">366</a> **Une exception à une règle du dépôt.** Un allocateur global s&#x27;écrit avec `unsafe`</span>
+<span id="L367" class="line"><a href="#L367">367</a> (`unsafe impl GlobalAlloc`), et l&#x27;espace de travail l&#x27;interdit (`unsafe_code = &quot;forbid&quot;`,</span>
+<span id="L368" class="line"><a href="#L368">368</a> `Cargo.toml:110`). Deux voies :</span>
+<span id="L369" class="line"><a href="#L369">369</a> </span>
+<span id="L370" class="line"><a href="#L370">370</a> - une crate à nous d&#x27;une soixantaine de lignes, seule exception nommée, relue et passée sous Miri ;</span>
+<span id="L371" class="line"><a href="#L371">371</a> - la crate `tracking-allocator` (0.4.0), qui porte l&#x27;`unsafe` à notre place.</span>
+<span id="L372" class="line"><a href="#L372">372</a> </span>
+<span id="L373" class="line"><a href="#L373">373</a> Comme l&#x27;option ne vit que dans le binaire de mesure, le binaire de production reste sans `unsafe`.</span>
+<span id="L374" class="line"><a href="#L374">374</a> </span>
+<span id="L375" class="line"><a href="#L375">375</a> Bloc technique — l&#x27;étiquette d&#x27;un octet, dans le binaire de mesure seulement (esquisse) :</span>
+<span id="L376" class="line"><a href="#L376">376</a> </span>
+<span id="L377" class="line"><a href="#L377">377</a> ```rust</span>
+<span id="L378" class="line"><a href="#L378">378</a> // moli-alloc : la seule crate qui contient `unsafe`, compilée avec la fonction « mesure-memoire ».</span>
+<span id="L379" class="line"><a href="#L379">379</a> // Un octet après chaque allocation porte le numéro du module qui l&#x27;a faite (0 : le cœur lui-même).</span>
+<span id="L380" class="line"><a href="#L380">380</a> thread_local! { static MODULE: Cell&lt;u8&gt; = const { Cell::new(0) }; }  // posé au lancement du fil du module</span>
+<span id="L381" class="line"><a href="#L381">381</a> static VIVANTS: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];</span>
+<span id="L382" class="line"><a href="#L382">382</a> </span>
+<span id="L383" class="line"><a href="#L383">383</a> unsafe impl GlobalAlloc for Etiquete {</span>
+<span id="L384" class="line"><a href="#L384">384</a>     unsafe fn alloc(&amp;self, l: Layout) -&gt; *mut u8 {</span>
+<span id="L385" class="line"><a href="#L385">385</a>         let (env, ici) = enveloppe(l);                        // l étendu d&#x27;un octet, puis aligné</span>
+<span id="L386" class="line"><a href="#L386">386</a>         let p = unsafe { System.alloc(env) };</span>
+<span id="L387" class="line"><a href="#L387">387</a>         if !p.is_null() {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             let m = MODULE.with(Cell::get);</span>
+<span id="L389" class="line"><a href="#L389">389</a>             unsafe { p.add(ici).write(m) };</span>
+<span id="L390" class="line"><a href="#L390">390</a>             VIVANTS[usize::from(m)].fetch_add(env.size() as i64, Relaxed);</span>
+<span id="L391" class="line"><a href="#L391">391</a>         }</span>
+<span id="L392" class="line"><a href="#L392">392</a>         p</span>
+<span id="L393" class="line"><a href="#L393">393</a>     }</span>
+<span id="L394" class="line"><a href="#L394">394</a>     unsafe fn dealloc(&amp;self, p: *mut u8, l: Layout) {</span>
+<span id="L395" class="line"><a href="#L395">395</a>         let (env, ici) = enveloppe(l);</span>
+<span id="L396" class="line"><a href="#L396">396</a>         let m = unsafe { p.add(ici).read() };                 // qui l&#x27;a faite, pas qui la libère</span>
+<span id="L397" class="line"><a href="#L397">397</a>         VIVANTS[usize::from(m)].fetch_sub(env.size() as i64, Relaxed);</span>
+<span id="L398" class="line"><a href="#L398">398</a>         unsafe { System.dealloc(p, env) };</span>
+<span id="L399" class="line"><a href="#L399">399</a>     }</span>
+<span id="L400" class="line"><a href="#L400">400</a>     // `realloc` garde l&#x27;étiquette d&#x27;origine ; la version par défaut passerait par alloc et dealloc.</span>
+<span id="L401" class="line"><a href="#L401">401</a> }</span>
+<span id="L402" class="line"><a href="#L402">402</a> ```</span>
+<span id="L403" class="line"><a href="#L403">403</a> </span>
+<span id="L404" class="line"><a href="#L404">404</a> ## 7. Les messages MQTT, module par module</span>
+<span id="L405" class="line"><a href="#L405">405</a> </span>
+<span id="L406" class="line"><a href="#L406">406</a> &lt;!-- FIGURE:compter --&gt;</span>
+<span id="L407" class="line"><a href="#L407">407</a> </span>
+<span id="L408" class="line"><a href="#L408">408</a> **Les modules isolés : le courtier compte, sur leur connexion.** Chacun a sa connexion à l&#x27;écouteur local</span>
+<span id="L409" class="line"><a href="#L409">409</a> (V7 § 9.4.2). Ce que `rumqttd` 0.20.0 fait, lu dans ses sources :</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a> - un compteur d&#x27;entrée **par connexion** existe : chaque publication reçue passe par</span>
+<span id="L412" class="line"><a href="#L412">412</a>   `IncomingMeter::register_publish` (`router/routing.rs:641-642`), qui tient un total en nombre et en</span>
+<span id="L413" class="line"><a href="#L413">413</a>   octets, **et une table par sujet**, la fuite relevée par la V7 (« chaque connexion garde un compteur</span>
+<span id="L414" class="line"><a href="#L414">414</a>   par sujet publié, 73 o », § 6.1) ;</span>
+<span id="L415" class="line"><a href="#L415">415</a> - **la sortie n&#x27;est pas comptée** : la ligne qui ajouterait la taille est commentée</span>
+<span id="L416" class="line"><a href="#L416">416</a>   (`routing.rs:702-703`) ;</span>
+<span id="L417" class="line"><a href="#L417">417</a> - **rien de cela n&#x27;est exposé** : `send_meters` ne publie que le compteur du routeur (connexions,</span>
+<span id="L418" class="line"><a href="#L418">418</a>   abonnements, publications et échecs, ces deux derniers remis à zéro à chaque lecture) et un compteur</span>
+<span id="L419" class="line"><a href="#L419">419</a>   par filtre d&#x27;abonnement (`routing.rs:1152-1160`, `router/mod.rs:272-279`, `:307-312`) ;</span>
+<span id="L420" class="line"><a href="#L420">420</a> - l&#x27;alerte de perte `CursorJump { filter, lost }` existe (`router/alertlog.rs:8-10`), mais la V7 a mesuré</span>
+<span id="L421" class="line"><a href="#L421">421</a>   que son `lost` reste à 0.</span>
+<span id="L422" class="line"><a href="#L422">422</a> </span>
+<span id="L423" class="line"><a href="#L423">423</a> Dans `moli-courtier`, notre version : garder les totaux par connexion, dans les deux sens, en nombre et en</span>
+<span id="L424" class="line"><a href="#L424">424</a> octets ; supprimer la table par sujet ; exposer ces compteurs au hub ; corriger `lost`. Ce sont des</span>
+<span id="L425" class="line"><a href="#L425">425</a> endroits que la V7 touche déjà pour les ACL et le signal de perte (§ 6.1).</span>
+<span id="L426" class="line"><a href="#L426">426</a> </span>
+<span id="L427" class="line"><a href="#L427">427</a> **Les modules du cœur : le kit compte.** Ils partagent un seul lien avec le courtier (« les modules du</span>
+<span id="L428" class="line"><a href="#L428">428</a> binaire partagent un seul lien abonné à `cmd/#` ; le kit répartit par module », V7 § 6.4). Le courtier ne</span>
+<span id="L429" class="line"><a href="#L429">429</a> peut donc pas les distinguer. Le kit le peut : chaque publication et chaque ordre réparti passent par lui.</span>
+<span id="L430" class="line"><a href="#L430">430</a> Coût : une addition atomique `Relaxed` par message, de l&#x27;ordre de la nanoseconde, à 239 messages par</span>
+<span id="L431" class="line"><a href="#L431">431</a> seconde à la pointe des deux maisons (V7).</span>
+<span id="L432" class="line"><a href="#L432">432</a> </span>
+<span id="L433" class="line"><a href="#L433">433</a> **Les clients extérieurs** (Zigbee2MQTT, appareils MQTT) : leur connexion, comme un module isolé, et ce</span>
+<span id="L434" class="line"><a href="#L434">434</a> qu&#x27;ils disent d&#x27;eux-mêmes (`bridge/health` pour Zigbee2MQTT, § 4.1).</span>
+<span id="L435" class="line"><a href="#L435">435</a> </span>
+<span id="L436" class="line"><a href="#L436">436</a> **Par famille de sujets.** `in/`, `val/`, `cmd/`, `req/`, `res/`, `evt/`, `wf/`, `sys/`, `repl/` :</span>
+<span id="L437" class="line"><a href="#L437">437</a> `rumqttd` tient déjà un compteur par filtre d&#x27;abonnement (`SubscriptionMeter`, nombre et taille). Notre</span>
+<span id="L438" class="line"><a href="#L438">438</a> version l&#x27;expose tel quel.</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> **La rafale, plus que le débit.** La V7 l&#x27;a mesuré : « ce n&#x27;est pas le débit qui fait décrocher le moteur</span>
+<span id="L441" class="line"><a href="#L441">441</a> actuel, c&#x27;est la profondeur d&#x27;une rafale instantanée » (§ 17.1.2). Le kit garde donc, pour chaque module,</span>
+<span id="L442" class="line"><a href="#L442">442</a> **le plus grand nombre de messages publiés en 100 ms** depuis le dernier relevé. Un pont qui republie tout</span>
+<span id="L443" class="line"><a href="#L443">443</a> à sa reconnexion se voit tout de suite.</span>
+<span id="L444" class="line"><a href="#L444">444</a> </span>
+<span id="L445" class="line"><a href="#L445">445</a> Bloc technique — ce que le kit compte pour chaque module (proposé) :</span>
+<span id="L446" class="line"><a href="#L446">446</a> </span>
+<span id="L447" class="line"><a href="#L447">447</a> ```rust</span>
+<span id="L448" class="line"><a href="#L448">448</a> /// Des compteurs qui ne font que monter, écrits par le module, lus par l&#x27;observatoire.</span>
+<span id="L449" class="line"><a href="#L449">449</a> /// 64 bits : jamais de retour à zéro ; les débits se calculent par différence entre deux relevés.</span>
+<span id="L450" class="line"><a href="#L450">450</a> #[derive(Debug, Default)]</span>
+<span id="L451" class="line"><a href="#L451">451</a> pub struct Compteurs {</span>
+<span id="L452" class="line"><a href="#L452">452</a>     pub publies: AtomicU64,        // in/, avail/, res/, $vu</span>
+<span id="L453" class="line"><a href="#L453">453</a>     pub octets_publies: AtomicU64,</span>
+<span id="L454" class="line"><a href="#L454">454</a>     pub recus: AtomicU64,          // ordres reçus sur cmd/</span>
+<span id="L455" class="line"><a href="#L455">455</a>     pub ecartes: AtomicU64,        // doublons écartés par le kit (V7 § 5.2)</span>
+<span id="L456" class="line"><a href="#L456">456</a>     pub appels: AtomicU64,         // appels d&#x27;API, comptés par moli-net</span>
+<span id="L457" class="line"><a href="#L457">457</a>     pub erreurs: [AtomicU64; 4],   // délai, refus (4xx et 429), panne (5xx), transport</span>
+<span id="L458" class="line"><a href="#L458">458</a>     pub connexions: AtomicU64,     // connexions ouvertes vers l&#x27;appareil ou le cloud</span>
+<span id="L459" class="line"><a href="#L459">459</a>     pub issues: [AtomicU64; 9],    // les neuf issues d&#x27;un ordre (V7 § 5.6)</span>
+<span id="L460" class="line"><a href="#L460">460</a>     pub rafale_max: AtomicU32,     // le plus de messages publiés en 100 ms depuis le dernier relevé</span>
+<span id="L461" class="line"><a href="#L461">461</a> }</span>
+<span id="L462" class="line"><a href="#L462">462</a> ```</span>
+<span id="L463" class="line"><a href="#L463">463</a> </span>
+<span id="L464" class="line"><a href="#L464">464</a> ## 8. Ce que la mesure coûte</span>
+<span id="L465" class="line"><a href="#L465">465</a> </span>
+<span id="L466" class="line"><a href="#L466">466</a> Le budget de Sarah Home est de 0,5 % de CPU au repos et de 32 Mio de mémoire anonyme (PERFORMANCE.md).</span>
+<span id="L467" class="line"><a href="#L467">467</a> La mesure doit tenir dans une petite part de ce budget.</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a> | Poste | Coût | Nature |</span>
+<span id="L470" class="line"><a href="#L470">470</a> |---|---|---|</span>
+<span id="L471" class="line"><a href="#L471">471</a> | Relevé à 60 s : une quarantaine de petits fichiers de `/proc` (40 fils, 5 processus) | de 10 à 30 µs par fichier dans le conteneur de production, 8 à 10 fois plus sur un Pi (V7 § 21.3) : ≈ 9 ms par minute sur le Pi, **0,015 % d&#x27;un cœur** | estimé ; à mesurer (exp. M1) |</span>
+<span id="L472" class="line"><a href="#L472">472</a> | Le même relevé à 10 s, page Système ouverte | ≈ 0,09 % sur le Pi | estimé ; seulement quand quelqu&#x27;un regarde |</span>
+<span id="L473" class="line"><a href="#L473">473</a> | `smaps_rollup`, toutes les 5 min, pour 5 processus | quelques millisecondes | estimé |</span>
+<span id="L474" class="line"><a href="#L474">474</a> | Compteurs du kit | une addition atomique par message | invisible au rythme de la maison |</span>
+<span id="L475" class="line"><a href="#L475">475</a> | Étiquette mémoire (option C) | quelques nanosecondes par allocation ; la mémoire, à mesurer | exp. M3 |</span>
+<span id="L476" class="line"><a href="#L476">476</a> | Courbes en mémoire | ≈ 342 Kio pour 40 modules (tableau ci-dessous) | calculé |</span>
+<span id="L477" class="line"><a href="#L477">477</a> | Écritures sur la carte | les agrégats de 15 min : 40 modules × 6 courbes × 96 = **23 040 lignes par jour**, dans les lots de la base (D13 : 100 ms ou 500 opérations au plus), famille `diagnostic` (7 jours, jamais archivée) | calculé ; le volume en octets est à mesurer |</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a> Les courbes, rangées en entiers de 16 bits : le CPU en millièmes d&#x27;un cœur, la mémoire en pages de</span>
+<span id="L480" class="line"><a href="#L480">480</a> 4 Kio (jusqu&#x27;à 256 Mio), les messages en dixièmes par seconde (jusqu&#x27;à 6 553 par seconde).</span>
+<span id="L481" class="line"><a href="#L481">481</a> </span>
+<span id="L482" class="line"><a href="#L482">482</a> | Étage | Pas | Durée | Courbes par module | Octets par courbe | Pour 40 modules |</span>
+<span id="L483" class="line"><a href="#L483">483</a> |---|---|---|---|---|---|</span>
+<span id="L484" class="line"><a href="#L484">484</a> | Direct | 10 s | 30 min | 3 : CPU, mémoire, messages | 180 × 2 o = 360 o | 42 Kio |</span>
+<span id="L485" class="line"><a href="#L485">485</a> | Jour | 5 min | 24 h | 6, moyenne et pointe | 288 × 2 × 2 o = 1 152 o | 270 Kio |</span>
+<span id="L486" class="line"><a href="#L486">486</a> | Semaine | 15 min | 7 jours | 6 | en base | 0 |</span>
+<span id="L487" class="line"><a href="#L487">487</a> | La machine | 10 s et 5 min | 30 min et 24 h | 20 | 1 512 o | 30 Kio |</span>
+<span id="L488" class="line"><a href="#L488">488</a> | **Total en mémoire** | | | | | **≈ 342 Kio** |</span>
+<span id="L489" class="line"><a href="#L489">489</a> </span>
+<span id="L490" class="line"><a href="#L490">490</a> **La mesure ne réveille rien.** L&#x27;observatoire a une seule minuterie, toutes les 60 s, ou 10 s quand un</span>
+<span id="L491" class="line"><a href="#L491">491</a> écran regarde la page Système. Il lit les fichiers du noyau et des compteurs atomiques, sans jamais</span>
+<span id="L492" class="line"><a href="#L492">492</a> réveiller un module. Un module au repos reste à zéro réveil.</span>
+<span id="L493" class="line"><a href="#L493">493</a> </span>
+<span id="L494" class="line"><a href="#L494">494</a> ## 9. Ce qu&#x27;on voit, et qui le voit</span>
+<span id="L495" class="line"><a href="#L495">495</a> </span>
+<span id="L496" class="line"><a href="#L496">496</a> &lt;!-- FIGURE:systeme --&gt;</span>
+<span id="L497" class="line"><a href="#L497">497</a> </span>
+<span id="L498" class="line"><a href="#L498">498</a> **La page Système** (`#/systeme`, `web/src/maison/pages/Systeme.svelte`) garde sa carte vivante et son</span>
+<span id="L499" class="line"><a href="#L499">499</a> duel avec Home Assistant. Elle gagne trois choses :</span>
+<span id="L500" class="line"><a href="#L500">500</a> </span>
+<span id="L501" class="line"><a href="#L501">501</a> - **une ligne en tête** : « la maison tient » ou non, et pourquoi (le budget, la pression, une alerte en</span>
+<span id="L502" class="line"><a href="#L502">502</a>   cours) ;</span>
+<span id="L503" class="line"><a href="#L503">503</a> - **la liste des modules** : place (cœur ou isolé), état, CPU, mémoire avec sa nature (mesurée,</span>
+<span id="L504" class="line"><a href="#L504">504</a>   étiquetée, estimée), messages, pire rafale, appels et erreurs, relances sur 24 h, et une barre par</span>
+<span id="L505" class="line"><a href="#L505">505</a>   rapport au budget ;</span>
+<span id="L506" class="line"><a href="#L506">506</a> - **la fiche d&#x27;un module** : ses courbes, ses dernières erreurs, ses connexions, et trois gestes :</span>
+<span id="L507" class="line"><a href="#L507">507</a>   « Relancer », « Relancer isolé » ou « Relancer dans le cœur », « Mesurer exactement (24 h) ».</span>
+<span id="L508" class="line"><a href="#L508">508</a> </span>
+<span id="L509" class="line"><a href="#L509">509</a> **Les surfaces**, en REST et en MCP, comme tout le reste (règle 8) :</span>
+<span id="L510" class="line"><a href="#L510">510</a> </span>
+<span id="L511" class="line"><a href="#L511">511</a> - `GET /api/system/modules`, la liste ;</span>
+<span id="L512" class="line"><a href="#L512">512</a> - `GET /api/system/modules/{id}/courbes?etage=jour`, les courbes ;</span>
+<span id="L513" class="line"><a href="#L513">513</a> - `POST /api/system/modules/{id}/relancer` avec `{&quot;mode&quot;: &quot;coeur&quot; | &quot;isole&quot; | &quot;inchange&quot;}` ;</span>
+<span id="L514" class="line"><a href="#L514">514</a> - en MCP, `systeme_modules` en lecture et `relancer_module`.</span>
+<span id="L515" class="line"><a href="#L515">515</a> </span>
+<span id="L516" class="line"><a href="#L516">516</a> **Qui peut quoi.**</span>
+<span id="L517" class="line"><a href="#L517">517</a> </span>
+<span id="L518" class="line"><a href="#L518">518</a> - **Lire** : tout le foyer, et les agents.</span>
+<span id="L519" class="line"><a href="#L519">519</a> - **Relancer un module dans le même mode, l&#x27;isoler, le mesurer** : comme une commande du foyer. Un agent</span>
+<span id="L520" class="line"><a href="#L520">520</a>   passe par la garde : sa demande devient une approbation qu&#x27;un humain valide (202).</span>
+<span id="L521" class="line"><a href="#L521">521</a> - **Rentrer un module dans le cœur** : une session PIN, comme valider un automatisme, parce que c&#x27;est</span>
+<span id="L522" class="line"><a href="#L522">522</a>   donner sa confiance à un code.</span>
+<span id="L523" class="line"><a href="#L523">523</a> - Tous les textes passent par `t(&#x27;systeme.…&#x27;)` et `tr!(&quot;systeme.…&quot;)`, en français et en anglais</span>
+<span id="L524" class="line"><a href="#L524">524</a>   (traduction.md).</span>
+<span id="L525" class="line"><a href="#L525">525</a> </span>
+<span id="L526" class="line"><a href="#L526">526</a> ## 10. Les alertes</span>
+<span id="L527" class="line"><a href="#L527">527</a> </span>
+<span id="L528" class="line"><a href="#L528">528</a> Une alerte va à **l&#x27;astreinte** : le propriétaire, par une notice et par son bot Telegram, le canal qui</span>
+<span id="L529" class="line"><a href="#L529">529</a> existe déjà. Jamais à un invité ni à un enfant. Elle est groupée par incident : un message qui dit ce qui</span>
+<span id="L530" class="line"><a href="#L530">530</a> se passe et quoi faire, pas un message par relevé. Aux heures calmes, elle attend le matin, sauf si un</span>
+<span id="L531" class="line"><a href="#L531">531</a> module important est touché : l&#x27;alarme, une serrure, un détecteur de fumée.</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a> | Règle | Seuil de départ (à régler) | Ce qui suit |</span>
+<span id="L534" class="line"><a href="#L534">534</a> |---|---|---|</span>
+<span id="L535" class="line"><a href="#L535">535</a> | Une perte de messages signalée par le courtier | dès la première | alerte tout de suite |</span>
+<span id="L536" class="line"><a href="#L536">536</a> | Un module relancé 3 fois en 10 min | — | alerte, avec la dernière erreur |</span>
+<span id="L537" class="line"><a href="#L537">537</a> | La mémoire d&#x27;un module au-dessus de son budget | 15 min au-dessus | alerte ; à **deux fois** le budget, il est isolé à sa prochaine relance (§ 11.2) |</span>
+<span id="L538" class="line"><a href="#L538">538</a> | Une mémoire qui monte sans redescendre | un nouveau maximum chaque heure, 6 h de suite | alerte « fuite probable » ; l&#x27;observatoire propose « Mesurer exactement » |</span>
+<span id="L539" class="line"><a href="#L539">539</a> | La part non expliquée du cœur qui monte | idem | idem, sans nom de module : la fuite est hors du kit |</span>
+<span id="L540" class="line"><a href="#L540">540</a> | Le CPU d&#x27;un module au-dessus de son budget | 15 min | alerte |</span>
+<span id="L541" class="line"><a href="#L541">541</a> | La pression processeur ou mémoire de la machine | `some avg60` au-dessus de 20 % pendant 5 min | alerte |</span>
+<span id="L542" class="line"><a href="#L542">542</a> | La mémoire disponible de la machine | sous 15 % | alerte |</span>
+<span id="L543" class="line"><a href="#L543">543</a> | Le bridage du Pi | en cours ; ou une sous-tension depuis l&#x27;allumage | alerte |</span>
+<span id="L544" class="line"><a href="#L544">544</a> | Les écritures sur la carte | au-dessus du budget du jour (à fixer avec l&#x27;étude HA v2 : l&#x27;instantané horaire y fait 5,7 Mo par jour) | alerte |</span>
+<span id="L545" class="line"><a href="#L545">545</a> | Une rafale au-dessus du budget du module | — | alerte, avec le module et l&#x27;heure |</span>
+<span id="L546" class="line"><a href="#L546">546</a> | Le budget de la maison | mémoire anonyme au-dessus de 32 Mio ; CPU au repos au-dessus de 0,5 % sur 30 min, aucun écran ouvert | alerte : c&#x27;est la règle de PERFORMANCE.md, mesurée en continu |</span>
+<span id="L547" class="line"><a href="#L547">547</a> </span>
+<span id="L548" class="line"><a href="#L548">548</a> Le budget de chaque module se déclare dans son paquet, à côté de son manifeste. L&#x27;observatoire le</span>
+<span id="L549" class="line"><a href="#L549">549</a> mesure : au bout de 7 jours, il propose un budget mesuré, qu&#x27;un humain accepte.</span>
+<span id="L550" class="line"><a href="#L550">550</a> </span>
+<span id="L551" class="line"><a href="#L551">551</a> Bloc technique — le budget d&#x27;un module, dans son paquet (proposé) :</span>
+<span id="L552" class="line"><a href="#L552">552</a> </span>
+<span id="L553" class="line"><a href="#L553">553</a> ```toml</span>
+<span id="L554" class="line"><a href="#L554">554</a> # integrations/&lt;id&gt;/integration.toml</span>
+<span id="L555" class="line"><a href="#L555">555</a> [budget]</span>
+<span id="L556" class="line"><a href="#L556">556</a> memoire = &quot;6MiB&quot;      # au-delà 15 min : alerte ; deux fois au-delà : isolé à la prochaine relance</span>
+<span id="L557" class="line"><a href="#L557">557</a> cpu = &quot;1%&quot;            # d&#x27;un cœur, en moyenne sur 5 min</span>
+<span id="L558" class="line"><a href="#L558">558</a> messages = &quot;20/s&quot;     # publiés, en moyenne sur 5 min</span>
+<span id="L559" class="line"><a href="#L559">559</a> rafale = 500          # messages publiés en 100 ms, au plus</span>
+<span id="L560" class="line"><a href="#L560">560</a> ```</span>
+<span id="L561" class="line"><a href="#L561">561</a> </span>
+<span id="L562" class="line"><a href="#L562">562</a> ## 11. Dans le cœur ou isolé : où tourne un module</span>
+<span id="L563" class="line"><a href="#L563">563</a> </span>
+<span id="L564" class="line"><a href="#L564">564</a> ### 11.1 Ce que chaque place arrête, et ce qu&#x27;elle coûte</span>
+<span id="L565" class="line"><a href="#L565">565</a> </span>
+<span id="L566" class="line"><a href="#L566">566</a> La V7 l&#x27;a établi (§ 9.4.1), en bref :</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a> | Défaillance d&#x27;un module | Dans le cœur, sur son fil | Isolé, dans son processus |</span>
+<span id="L569" class="line"><a href="#L569">569</a> |---|---|---|</span>
+<span id="L570" class="line"><a href="#L570">570</a> | Panique | arrêtée : `catch_unwind` du superviseur (`supervisor.rs:38`) | arrêtée |</span>
+<span id="L571" class="line"><a href="#L571">571</a> | Appel bloquant, boucle sans attente, calcul long | arrêtés pour les autres (V2 C1, V4) | arrêtés |</span>
+<span id="L572" class="line"><a href="#L572">572</a> | `abort`, débordement de pile, bibliothèque C qui écrit hors de sa mémoire | **non** : tout le processus tombe | **arrêtés** |</span>
+<span id="L573" class="line"><a href="#L573">573</a> | Fuite de mémoire | **non** : elle mange le budget de tous | **arrêtée**, avec une limite de mémoire |</span>
+<span id="L574" class="line"><a href="#L574">574</a> | Coût | **19 Kio** par fil (Linux musl) | **577 Kio** par processus minimal (V3), trente fois plus ; avec MQTT au centre, c&#x27;est le seul coût, plus un passage par TCP local au lieu d&#x27;un lien en mémoire (V7 § 9.4.2) |</span>
+<span id="L575" class="line"><a href="#L575">575</a> </span>
+<span id="L576" class="line"><a href="#L576">576</a> Isoler un module ne change rien à la confiance : notre code est de confiance dans les deux places (V7</span>
+<span id="L577" class="line"><a href="#L577">577</a> § 6.2). On paie de la mémoire et un passage par TCP local. Sur un Pi de 512 Mo, on isole les modules qui</span>
+<span id="L578" class="line"><a href="#L578">578</a> le méritent, pas tous.</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a> ### 11.2 La règle : dans le cœur quand il est validé</span>
+<span id="L581" class="line"><a href="#L581">581</a> </span>
+<span id="L582" class="line"><a href="#L582">582</a> | Situation | Place par défaut | Pourquoi |</span>
+<span id="L583" class="line"><a href="#L583">583</a> |---|---|---|</span>
+<span id="L584" class="line"><a href="#L584">584</a> | Un module nouveau, ou écrit par un agent (la forge, D6), pas encore validé | **isolé** | la règle 9 le charge après validation ; isolé, il ne peut abattre que lui |</span>
+<span id="L585" class="line"><a href="#L585">585</a> | Une nouvelle version d&#x27;un module déjà validé | **isolée**, le temps de faire ses preuves | une version validée n&#x27;est pas la suivante |</span>
+<span id="L586" class="line"><a href="#L586">586</a> | Code tiers, FFI, SDK de fabricant, décodeur | **isolé, toujours** | un `abort` emporterait le cœur (V7 § 9.4.2) |</span>
+<span id="L587" class="line"><a href="#L587">587</a> | Gros consommateur de mémoire : analyse d&#x27;images, modèle local | **isolé, avec un plafond** | V7 § 9.4.2 |</span>
+<span id="L588" class="line"><a href="#L588">588</a> | Sarah (l&#x27;assistant) | **isolé conseillé** | elle attend un modèle pendant des secondes ; isolée, sa réponse survit à un redémarrage du cœur (critique § 3.11) |</span>
+<span id="L589" class="line"><a href="#L589">589</a> | Un module validé : relu, vérifié par le catalogue, 7 jours isolé sans incident et dans son budget | **dans le cœur** | 19 Kio au lieu de 577, aucun passage par TCP |</span>
+<span id="L590" class="line"><a href="#L590">590</a> | Un module du cœur qui a planté le processus, dépassé deux fois son budget, ou fui | **retourne à l&#x27;isolé** | le sens sûr ; voir plus bas |</span>
+<span id="L591" class="line"><a href="#L591">591</a> | Le hub, le courtier, le moteur, l&#x27;API et les écrans ; les modules qui montent une passerelle HTTP partagée avec l&#x27;API (Cast, Android TV, téléphones, ordinateurs, Netatmo) | **dans le cœur, toujours** | ils sont le cœur, ou ils en partagent la porte (V7 § 9.4.2, crible G4) |</span>
+<span id="L592" class="line"><a href="#L592">592</a> </span>
+<span id="L593" class="line"><a href="#L593">593</a> Un module isolé garde ses besoins de service (le coffre, l&#x27;attente d&#x27;un humain, les images, les saisies</span>
+<span id="L594" class="line"><a href="#L594">594</a> privées). Il y accède par la socket locale authentifiée de la V7, jamais par le courtier (§ 9.4.2).</span>
+<span id="L595" class="line"><a href="#L595">595</a> </span>
+<span id="L596" class="line"><a href="#L596">596</a> **Rentrer dans le cœur est un geste humain, en sortir peut être automatique.** C&#x27;est la même logique que</span>
+<span id="L597" class="line"><a href="#L597">597</a> le plancher de la critique des workflows : le sens risqué demande une personne, le sens sûr peut se faire</span>
+<span id="L598" class="line"><a href="#L598">598</a> seul. L&#x27;observatoire propose (« ce module tient depuis 7 jours dans son budget : le rentrer dans le</span>
+<span id="L599" class="line"><a href="#L599">599</a> cœur ? »), un humain valide avec son PIN. Le retour à l&#x27;isolé, lui, peut être automatique dans trois cas :</span>
+<span id="L600" class="line"><a href="#L600">600</a> </span>
+<span id="L601" class="line"><a href="#L601">601</a> - **le cœur a planté et le dernier souffle désigne le module.** Une panique nomme son fil. Le message de</span>
+<span id="L602" class="line"><a href="#L602">602</a>   débordement de pile aussi (« thread &#x27;…&#x27; has overflowed its stack »), quand la plateforme le produit :</span>
+<span id="L603" class="line"><a href="#L603">603</a>   sur musl et hors x86, un débordement peut finir en simple faute de segmentation, à vérifier sur la</span>
+<span id="L604" class="line"><a href="#L604">604</a>   carte. Le gardien garde les dernières lignes de la sortie d&#x27;erreur du cœur pour les lire. Sans dernier</span>
+<span id="L605" class="line"><a href="#L605">605</a>   souffle, le doute profite à la maison : les modules entrés dans le cœur depuis moins de 7 jours</span>
+<span id="L606" class="line"><a href="#L606">606</a>   retournent à l&#x27;isolé, et l&#x27;astreinte décide ;</span>
+<span id="L607" class="line"><a href="#L607">607</a> - **sa mémoire dépasse deux fois son budget** ;</span>
+<span id="L608" class="line"><a href="#L608">608</a> - **il a été relancé 3 fois en 10 min.**</span>
+<span id="L609" class="line"><a href="#L609">609</a> </span>
+<span id="L610" class="line"><a href="#L610">610</a> ### 11.3 Ce que « validé » veut dire</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a> Une liste de preuves, gardées avec la version exacte du module (l&#x27;empreinte du binaire) :</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> 1. **relu** : un humain l&#x27;a validé, avec son PIN (règle 9) ;</span>
+<span id="L615" class="line"><a href="#L615">615</a> 2. **vérifié** : `moli-os catalogue check` passe, fixtures rejouées ;</span>
+<span id="L616" class="line"><a href="#L616">616</a> 3. **observé** : 7 jours isolé, sans panique ni relance anormale ;</span>
+<span id="L617" class="line"><a href="#L617">617</a> 4. **dans son budget** : mémoire, CPU, messages, rafale ;</span>
+<span id="L618" class="line"><a href="#L618">618</a> 5. **stable** : aucune mémoire qui monte sans redescendre sur la période ;</span>
+<span id="L619" class="line"><a href="#L619">619</a> 6. **sans `unsafe` ni FFI**, ou alors il reste isolé quoi qu&#x27;il arrive.</span>
+<span id="L620" class="line"><a href="#L620">620</a> </span>
+<span id="L621" class="line"><a href="#L621">621</a> Une nouvelle version repart de l&#x27;étape 3 : elle tourne isolée pendant que l&#x27;ancienne a cédé sa place. Le</span>
+<span id="L622" class="line"><a href="#L622">622</a> document Redémarrage à chaud montre qu&#x27;une version neuve d&#x27;un module peut même tourner isolée à côté d&#x27;un</span>
+<span id="L623" class="line"><a href="#L623">623</a> cœur resté à l&#x27;ancienne version, tant que le contrat `moli/v1/` ne change pas.</span>
+<span id="L624" class="line"><a href="#L624">624</a> </span>
+<span id="L625" class="line"><a href="#L625">625</a> ### 11.4 Passer de l&#x27;un à l&#x27;autre, à chaud</span>
+<span id="L626" class="line"><a href="#L626">626</a> </span>
+<span id="L627" class="line"><a href="#L627">627</a> &lt;!-- FIGURE:bascule --&gt;</span>
+<span id="L628" class="line"><a href="#L628">628</a> </span>
+<span id="L629" class="line"><a href="#L629">629</a> **Pas besoin de redémarrer le cœur.** Le même module est compilé dans le binaire et tourne aussi dans un</span>
+<span id="L630" class="line"><a href="#L630">630</a> petit exécutable (V7 § 9.4.2). Changer de place, c&#x27;est arrêter une instance et démarrer l&#x27;autre :</span>
+<span id="L631" class="line"><a href="#L631">631</a> </span>
+<span id="L632" class="line"><a href="#L632">632</a> 1. **Retenir.** Le hub marque le module « en bascule ».</span>
+<span id="L633" class="line"><a href="#L633">633</a>    - Ses ordres attendent dans leurs voies, avec leur échéance inchangée.</span>
+<span id="L634" class="line"><a href="#L634">634</a>    - Ses appareils gardent leur valeur et leur qualité.</span>
+<span id="L635" class="line"><a href="#L635">635</a>    - La santé suspend leur échéance « muet » le temps de la bascule, 10 s au plus. Aucun automatisme ne</span>
+<span id="L636" class="line"><a href="#L636">636</a>      voit un appareil « hors ligne ».</span>
+<span id="L637" class="line"><a href="#L637">637</a> 2. **Finir.** L&#x27;ancienne instance cesse de prendre des ordres.</span>
+<span id="L638" class="line"><a href="#L638">638</a>    - Elle finit l&#x27;ordre en vol en 1 s au plus ; au-delà, son issue est « incertaine » (V7 § 20.7).</span>
+<span id="L639" class="line"><a href="#L639">639</a>    - Elle vide son tampon de sortie : valeurs, occurrences, issues.</span>
+<span id="L640" class="line"><a href="#L640">640</a> 3. **Passer.** Elle rend son **état de module**, 4 Kio au plus (des curseurs, des abonnements, ce qu&#x27;elle</span>
+<span id="L641" class="line"><a href="#L641">641</a>    veut retrouver), et s&#x27;arrête : son fil est rejoint, ou son processus sort. **Jamais un secret** : les</span>
+<span id="L642" class="line"><a href="#L642">642</a>    secrets restent au coffre, et chaque instance les relit.</span>
+<span id="L643" class="line"><a href="#L643">643</a> 4. **Lancer.** La nouvelle instance démarre dans l&#x27;autre mode, avec cet état.</span>
+<span id="L644" class="line"><a href="#L644">644</a> 5. **Reprendre.** Elle se reconnecte à ses appareils, republie sa disponibilité et ses valeurs (`$vu`). Le</span>
+<span id="L645" class="line"><a href="#L645">645</a>    hub libère les ordres en attente dont l&#x27;échéance court encore. Ceux qui sont échus sont refusés, jamais</span>
+<span id="L646" class="line"><a href="#L646">646</a>    rejoués : c&#x27;est la règle de toujours.</span>
+<span id="L647" class="line"><a href="#L647">647</a> </span>
+<span id="L648" class="line"><a href="#L648">648</a> **Jamais deux instances à la fois.** Deux instances seraient deux écrivains pour les mêmes appareils, et</span>
+<span id="L649" class="line"><a href="#L649">649</a> certains modules prennent un identifiant MQTT fixe : deux instances « se chassent du courtier » (HA v2</span>
+<span id="L650" class="line"><a href="#L650">650</a> § 2.4, pour Bambu, Frigate et Zigbee2MQTT).</span>
+<span id="L651" class="line"><a href="#L651">651</a> </span>
+<span id="L652" class="line"><a href="#L652">652</a> **La durée** est celle de la reconnexion du module à ses appareils : d&#x27;une fraction de seconde pour un</span>
+<span id="L653" class="line"><a href="#L653">653</a> appareil local à quelques secondes pour un cloud. L&#x27;écran l&#x27;annonce avant le geste : « environ 2 s sans</span>
+<span id="L654" class="line"><a href="#L654">654</a> ordre pour 4 appareils ».</span>
+<span id="L655" class="line"><a href="#L655">655</a> </span>
+<span id="L656" class="line"><a href="#L656">656</a> Bloc technique — la place d&#x27;un module et sa bascule (proposé) :</span>
+<span id="L657" class="line"><a href="#L657">657</a> </span>
+<span id="L658" class="line"><a href="#L658">658</a> ```rust</span>
+<span id="L659" class="line"><a href="#L659">659</a> /// Où tourne un module. La valeur par défaut vient de `moli.toml` (V7 § 9.4.2) ;</span>
+<span id="L660" class="line"><a href="#L660">660</a> /// la page Système la change, et la configuration vivante (`data/bricks.json`, D3) la garde.</span>
+<span id="L661" class="line"><a href="#L661">661</a> pub enum Place {</span>
+<span id="L662" class="line"><a href="#L662">662</a>     Coeur,                       // son fil et son runtime, dans le processus du cœur (V7 § 20.1)</span>
+<span id="L663" class="line"><a href="#L663">663</a>     Isole { memoire_max: u64 },  // son processus, lancé par le gardien ; limite par cgroup ou setrlimit</span>
+<span id="L664" class="line"><a href="#L664">664</a> }</span>
+<span id="L665" class="line"><a href="#L665">665</a> </span>
+<span id="L666" class="line"><a href="#L666">666</a> /// Ce qu&#x27;une instance passe à la suivante, dans une place ou dans l&#x27;autre. 4 Kio au plus.</span>
+<span id="L667" class="line"><a href="#L667">667</a> /// Jamais un secret : ils restent au coffre ; chaque instance les relit.</span>
+<span id="L668" class="line"><a href="#L668">668</a> pub struct EtatDeModule {</span>
+<span id="L669" class="line"><a href="#L669">669</a>     pub format: u16,             // la version du format propre à ce module</span>
+<span id="L670" class="line"><a href="#L670">670</a>     pub octets: Vec&lt;u8&gt;,         // curseurs, abonnements, sessions ouvertes : ce qu&#x27;il veut retrouver</span>
+<span id="L671" class="line"><a href="#L671">671</a> }</span>
+<span id="L672" class="line"><a href="#L672">672</a> </span>
+<span id="L673" class="line"><a href="#L673">673</a> /// Les étapes, dans l&#x27;ordre. Le hub tient les voies du module pendant toute la bascule.</span>
+<span id="L674" class="line"><a href="#L674">674</a> pub enum Bascule {</span>
+<span id="L675" class="line"><a href="#L675">675</a>     Retenir,    // ordres en attente dans leurs voies ; appareils « en bascule », pas « hors ligne »</span>
+<span id="L676" class="line"><a href="#L676">676</a>     Finir,      // l&#x27;ordre en vol aboutit en 1 s, sinon issue « incertaine » ; le tampon de sortie se vide</span>
+<span id="L677" class="line"><a href="#L677">677</a>     Passer,     // l&#x27;EtatDeModule est rendu ; fil rejoint ou processus sorti</span>
+<span id="L678" class="line"><a href="#L678">678</a>     Lancer,     // la nouvelle instance démarre dans l&#x27;autre place, avec l&#x27;état</span>
+<span id="L679" class="line"><a href="#L679">679</a>     Reprendre,  // disponibilité et valeurs republiées ; ordres encore valables libérés, échus refusés</span>
+<span id="L680" class="line"><a href="#L680">680</a> }</span>
+<span id="L681" class="line"><a href="#L681">681</a> ```</span>
+<span id="L682" class="line"><a href="#L682">682</a> </span>
+<span id="L683" class="line"><a href="#L683">683</a> Bloc technique — la place par défaut, dans `moli.toml` (la forme de la V7, § 9.4.2) :</span>
+<span id="L684" class="line"><a href="#L684">684</a> </span>
+<span id="L685" class="line"><a href="#L685">685</a> ```toml</span>
+<span id="L686" class="line"><a href="#L686">686</a> [[module]]</span>
+<span id="L687" class="line"><a href="#L687">687</a> id = &quot;cloud-x&quot;</span>
+<span id="L688" class="line"><a href="#L688">688</a> kind = &quot;cloud-x&quot;</span>
+<span id="L689" class="line"><a href="#L689">689</a> isolation = &quot;processus&quot;     # « dans le cœur » : &quot;thread&quot;, la valeur par défaut d&#x27;un module validé</span>
+<span id="L690" class="line"><a href="#L690">690</a> memoire_max = &quot;48MiB&quot;       # isolé seulement : la limite de son processus</span>
+<span id="L691" class="line"><a href="#L691">691</a> ```</span>
+<span id="L692" class="line"><a href="#L692">692</a> </span>
+<span id="L693" class="line"><a href="#L693">693</a> ### 11.5 Qui lance un module isolé</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> **Le gardien, pas le cœur.** Si le cœur lançait ses modules isolés, ils seraient ses enfants. Dans un</span>
+<span id="L696" class="line"><a href="#L696">696</a> conteneur, la mort du processus principal arrête tous les autres, et ils mourraient avec lui. Lancés par</span>
+<span id="L697" class="line"><a href="#L697">697</a> le gardien, ils survivent au redémarrage du cœur. Ils gardent leurs connexions aux appareils et leurs</span>
+<span id="L698" class="line"><a href="#L698">698</a> tampons, et se reconnectent au courtier dès qu&#x27;il revient. C&#x27;est ce qui rend possible ta seconde idée,</span>
+<span id="L699" class="line"><a href="#L699">699</a> décrite dans [Redémarrage à chaud](redemarrage-a-chaud.md).</span>
+<span id="L700" class="line"><a href="#L700">700</a> </span>
+<span id="L701" class="line"><a href="#L701">701</a> Le gardien lance un module avec son compte auprès du courtier. Il lui passe un **jeton par lancement**,</span>
+<span id="L702" class="line"><a href="#L702">702</a> par un tube hérité, jamais dans l&#x27;environnement ni sur la ligne de commande : les deux se lisent dans</span>
+<span id="L703" class="line"><a href="#L703">703</a> `/proc`. C&#x27;est la règle des secrets du dépôt (« par un tube, jamais au clavier ni affiché »). Le gardien</span>
+<span id="L704" class="line"><a href="#L704">704</a> le relance s&#x27;il meurt, avec la même attente croissante que le superviseur, de 1 s à 60 s.</span>
+<span id="L705" class="line"><a href="#L705">705</a> </span>
+<span id="L706" class="line"><a href="#L706">706</a> ### 11.6 La bascule, vue par le rêveur, le réaliste et le critique</span>
+<span id="L707" class="line"><a href="#L707">707</a> </span>
+<span id="L708" class="line"><a href="#L708">708</a> **Méthode Disney.**</span>
+<span id="L709" class="line"><a href="#L709">709</a> </span>
+<span id="L710" class="line"><a href="#L710">710</a> - **Le rêveur** : chaque module change de place d&#x27;un geste, à tout moment, sans que personne ne le</span>
+<span id="L711" class="line"><a href="#L711">711</a>   remarque. On essaie la version neuve d&#x27;un module isolée, à côté de l&#x27;ancienne, et l&#x27;on bascule quand</span>
+<span id="L712" class="line"><a href="#L712">712</a>   elle a fait ses preuves.</span>
+<span id="L713" class="line"><a href="#L713">713</a> - **Le réaliste** :</span>
+<span id="L714" class="line"><a href="#L714">714</a>   - les modules qui partagent la passerelle HTTP de l&#x27;API ne sortent pas du cœur ;</span>
+<span id="L715" class="line"><a href="#L715">715</a>   - un processus coûte 577 Kio ;</span>
+<span id="L716" class="line"><a href="#L716">716</a>   - une reconnexion au cloud prend quelques secondes et compte dans les limites du fabricant ;</span>
+<span id="L717" class="line"><a href="#L717">717</a>   - deux instances du même module ne doivent jamais tourner ensemble, donc « à côté » veut dire « l&#x27;une</span>
+<span id="L718" class="line"><a href="#L718">718</a>     après l&#x27;autre ».</span>
+<span id="L719" class="line"><a href="#L719">719</a> - **Le critique** :</span>
+<span id="L720" class="line"><a href="#L720">720</a>   - une bascule qui échoue au milieu laisse un module nulle part. Il faut donc un retour automatique à</span>
+<span id="L721" class="line"><a href="#L721">721</a>     l&#x27;ancienne place si la nouvelle instance n&#x27;est pas prête en 30 s ;</span>
+<span id="L722" class="line"><a href="#L722">722</a>   - une bascule pendant une rafale prolonge la rafale. Elle attend donc que le tampon d&#x27;entrée soit</span>
+<span id="L723" class="line"><a href="#L723">723</a>     vide ;</span>
+<span id="L724" class="line"><a href="#L724">724</a>   - une bascule aux heures calmes réveille des appareils. Le geste les signale et propose d&#x27;attendre.</span>
+<span id="L725" class="line"><a href="#L725">725</a> </span>
+<span id="L726" class="line"><a href="#L726">726</a> Ce qui en reste, dans le § 11.4 : arrêt puis départ, jamais en parallèle ; retour à l&#x27;ancienne place</span>
+<span id="L727" class="line"><a href="#L727">727</a> après 30 s sans nouvelle instance prête ; pas de bascule pendant une rafale.</span>
+<span id="L728" class="line"><a href="#L728">728</a> </span>
+<span id="L729" class="line"><a href="#L729">729</a> ## 12. Les choix, à critères visibles</span>
+<span id="L730" class="line"><a href="#L730">730</a> </span>
+<span id="L731" class="line"><a href="#L731">731</a> **La mémoire d&#x27;un module du cœur** (✓ bon, ~ moyen, ✗ mauvais) :</span>
+<span id="L732" class="line"><a href="#L732">732</a> </span>
+<span id="L733" class="line"><a href="#L733">733</a> | Option | Exacte | Coût au repos | Mémoire en plus | Sans `unsafe` en production | Effort | Retenue |</span>
+<span id="L734" class="line"><a href="#L734">734</a> |---|---|---|---|---|---|---|</span>
+<span id="L735" class="line"><a href="#L735">735</a> | A. Tenue par le kit | ~ | ✓ | ✓ | ✓ | ✓ | **toujours** |</span>
+<span id="L736" class="line"><a href="#L736">736</a> | B. Compteur par fil | ✗ (débit : ✓) | ✓ | ✓ | ✗ | ~ | comme débit, dans le binaire de mesure |</span>
+<span id="L737" class="line"><a href="#L737">737</a> | C. Étiquette d&#x27;un octet | ✓ | ~ | ~ à mesurer | ✓ (option de construction) | ~ | **option de construction** |</span>
+<span id="L738" class="line"><a href="#L738">738</a> | D. Une arène par module | ✓ | ~ | ✗ | ✓ | ✗ | non |</span>
+<span id="L739" class="line"><a href="#L739">739</a> | E. Isoler pour mesurer | ✓ | ✓ | ~ (577 Kio, le temps de la mesure) | ✓ | ✓ (avec la bascule) | **à la demande** |</span>
+<span id="L740" class="line"><a href="#L740">740</a> </span>
+<span id="L741" class="line"><a href="#L741">741</a> **Où ranger les courbes** :</span>
+<span id="L742" class="line"><a href="#L742">742</a> </span>
+<span id="L743" class="line"><a href="#L743">743</a> | Option | Écritures | Survit à un redémarrage | Mémoire | Retenue |</span>
+<span id="L744" class="line"><a href="#L744">744</a> |---|---|---|---|---|</span>
+<span id="L745" class="line"><a href="#L745">745</a> | En mémoire seulement | 0 | non | ✓ | — |</span>
+<span id="L746" class="line"><a href="#L746">746</a> | En base, chaque relevé | ✗ (40 × 6 par minute) | oui | ✓ | non |</span>
+<span id="L747" class="line"><a href="#L747">747</a> | Dans l&#x27;instantané horaire (HA v2) | ~ (il quintuplerait : de 233 Kio à plus d&#x27;1 Mio) | oui | ✓ | non |</span>
+<span id="L748" class="line"><a href="#L748">748</a> | **24 h en mémoire, passées par le relais ; agrégats de 15 min en base** | ✓ (23 040 lignes par jour, en lots) | oui (à chaud : tout ; à froid : les agrégats) | ✓ (≈ 342 Kio) | **oui** |</span>
+<span id="L749" class="line"><a href="#L749">749</a> </span>
+<span id="L750" class="line"><a href="#L750">750</a> **Le rythme** : fixe à 10 s (✗ au repos), fixe à 60 s (✓ au repos, ~ pour diagnostiquer en direct),</span>
+<span id="L751" class="line"><a href="#L751">751</a> **adaptatif : 60 s, 10 s quand on regarde** (✓ et ✓). Retenu : adaptatif.</span>
+<span id="L752" class="line"><a href="#L752">752</a> </span>
+<span id="L753" class="line"><a href="#L753">753</a> **Changer de place** : redémarrer le cœur (✗ : tout s&#x27;arrête), **arrêt puis départ, à chaud** (✓),</span>
+<span id="L754" class="line"><a href="#L754">754</a> deux instances en parallèle (✗ : deux écrivains). Retenu : arrêt puis départ.</span>
+<span id="L755" class="line"><a href="#L755">755</a> </span>
+<span id="L756" class="line"><a href="#L756">756</a> **Qui lance un module isolé** : le cœur (✗ : il meurt avec lui), **le gardien** (✓ : un seul mécanisme,</span>
+<span id="L757" class="line"><a href="#L757">757</a> sous Docker et sous systemd), une unité systemd par module (~ : parfait sur le Pi, impossible sous</span>
+<span id="L758" class="line"><a href="#L758">758</a> Docker, et il faudrait piloter systemd depuis le cœur). Retenu : le gardien ; sous systemd, il reçoit un</span>
+<span id="L759" class="line"><a href="#L759">759</a> sous-arbre de cgroups pour donner à chaque module isolé sa limite et ses comptes.</span>
+<span id="L760" class="line"><a href="#L760">760</a> </span>
+<span id="L761" class="line"><a href="#L761">761</a> ## 13. Le plan</span>
+<span id="L762" class="line"><a href="#L762">762</a> </span>
+<span id="L763" class="line"><a href="#L763">763</a> Chaque marche est utile seule, dans l&#x27;ordre :</span>
+<span id="L764" class="line"><a href="#L764">764</a> </span>
+<span id="L765" class="line"><a href="#L765">765</a> 1. **Lire ce que le noyau donne déjà** (aucun changement d&#x27;architecture) :</span>
+<span id="L766" class="line"><a href="#L766">766</a>    - `RssAnon` et `VmHWM` à la place de `VmRSS` ;</span>
+<span id="L767" class="line"><a href="#L767">767</a>    - la mémoire anonyme du cgroup, pour suivre le budget en continu ;</span>
+<span id="L768" class="line"><a href="#L768">768</a>    - `/proc/self/io` ;</span>
+<span id="L769" class="line"><a href="#L769">769</a>    - la pression, les écritures sur la carte, le bridage du Pi ;</span>
+<span id="L770" class="line"><a href="#L770">770</a>    - `bridge/health` de Zigbee2MQTT.</span>
+<span id="L771" class="line"><a href="#L771">771</a> 2. **Un fil par module** (V7 § 20.1). Le CPU par module devient exact : le temps noyau de chaque fil, le</span>
+<span id="L772" class="line"><a href="#L772">772</a>    temps occupé et les réveils de son runtime. Avant cela, `TaskMonitor` (D8) donne une approximation.</span>
+<span id="L773" class="line"><a href="#L773">773</a> 3. **Les compteurs du kit et de `moli-net`** : messages, octets, pire rafale, appels, erreurs, issues.</span>
+<span id="L774" class="line"><a href="#L774">774</a> 4. **L&#x27;observatoire** :</span>
+<span id="L775" class="line"><a href="#L775">775</a>    - ses courbes en mémoire ;</span>
+<span id="L776" class="line"><a href="#L776">776</a>    - ses agrégats dans la famille `diagnostic` ;</span>
+<span id="L777" class="line"><a href="#L777">777</a>    - `/api/system/modules` ;</span>
+<span id="L778" class="line"><a href="#L778">778</a>    - la page Système, et l&#x27;outil MCP.</span>
+<span id="L779" class="line"><a href="#L779">779</a> 5. **Les compteurs par connexion dans `moli-courtier`**, avec la V7 (§ 6.1).</span>
+<span id="L780" class="line"><a href="#L780">780</a> 6. **Le gardien, et la place d&#x27;un module** : `moli-os module run`, la bascule à chaud, l&#x27;état de module, la</span>
+<span id="L781" class="line"><a href="#L781">781</a>    rétrogradation automatique (document Redémarrage à chaud, pour le gardien).</span>
+<span id="L782" class="line"><a href="#L782">782</a> 7. **Les alertes à l&#x27;astreinte**, et les budgets dans les paquets.</span>
+<span id="L783" class="line"><a href="#L783">783</a> 8. **L&#x27;étiquette mémoire**, en option de construction, après la mesure M3 sur le Pi.</span>
+<span id="L784" class="line"><a href="#L784">784</a> </span>
+<span id="L785" class="line"><a href="#L785">785</a> ## 14. Les expériences</span>
+<span id="L786" class="line"><a href="#L786">786</a> </span>
+<span id="L787" class="line"><a href="#L787">787</a> | # | Expérience | Réussi si |</span>
+<span id="L788" class="line"><a href="#L788">788</a> |---|---|---|</span>
+<span id="L789" class="line"><a href="#L789">789</a> | M1 | Le relevé complet (40 fils, 5 processus) sur un Pi Zero 2 W, à 60 s puis à 10 s | moins de 0,05 % d&#x27;un cœur à 60 s, moins de 0,2 % à 10 s |</span>
+<span id="L790" class="line"><a href="#L790">790</a> | M2 | Un module au repos pendant une heure | zéro réveil de son runtime ; le CPU de son fil n&#x27;avance pas |</span>
+<span id="L791" class="line"><a href="#L791">791</a> | M3 | Le binaire de mesure (étiquette) contre le binaire de production, même maison simulée, sur le Pi | mémoire en plus et débit en moins mesurés ; la somme des étiquettes égale la mémoire anonyme du cœur à 5 % près |</span>
+<span id="L792" class="line"><a href="#L792">792</a> | M4 | Une fuite injectée dans un module du cœur (1 Kio par minute, hors du kit) | la part non expliquée monte ; l&#x27;alerte « fuite probable » part en moins de 6 h ; « Mesurer exactement » désigne le bon module |</span>
+<span id="L793" class="line"><a href="#L793">793</a> | M5 | Une rafale de 5 000 messages d&#x27;un pont qui se reconnecte | la pire rafale du module la montre ; l&#x27;alerte de rafale part |</span>
+<span id="L794" class="line"><a href="#L794">794</a> | M6 | Le courtier perd des messages (abonné en retard de plus de 1 400 messages) | une alerte, dès la première perte, avec le nombre perdu (et plus `lost = 0`) |</span>
+<span id="L795" class="line"><a href="#L795">795</a> | M7 | Bascule d&#x27;un module du cœur vers l&#x27;isolé, puis retour, pendant que des ordres arrivent | aucun ordre perdu ni rejoué après son échéance ; aucun appareil « hors ligne » ; durée de la reconnexion du module, plus 0,1 s au plus |</span>
+<span id="L796" class="line"><a href="#L796">796</a> | M8 | Un module isolé plante en boucle (3 fois en 10 min) | une alerte groupée ; il reste isolé ; la maison continue |</span>
+<span id="L797" class="line"><a href="#L797">797</a> | M9 | Un `abort` dans un module du cœur | le cœur redémarre ; le dernier souffle désigne le module, ou les modules entrés depuis moins de 7 jours sont isolés ; une alerte |</span>
+<span id="L798" class="line"><a href="#L798">798</a> | M10 | Un agent demande `relancer_module` vers le cœur | la demande est retenue ; un humain la valide avec son PIN |</span>
+<span id="L799" class="line"><a href="#L799">799</a> </span>
+<span id="L800" class="line"><a href="#L800">800</a> ## 15. Décidé ici, et à trancher</span>
+<span id="L801" class="line"><a href="#L801">801</a> </span>
+<span id="L802" class="line"><a href="#L802">802</a> Décidé ici, parce que ta demande, le code ou une étude antérieure le tranche :</span>
+<span id="L803" class="line"><a href="#L803">803</a> </span>
+<span id="L804" class="line"><a href="#L804">804</a> | Sujet | Décision | Pourquoi |</span>
+<span id="L805" class="line"><a href="#L805">805</a> |---|---|---|</span>
+<span id="L806" class="line"><a href="#L806">806</a> | La mémoire mesurée | la mémoire anonyme, comme le budget ; `Pss` entre processus qui partagent le binaire | PERFORMANCE.md ; § 4.2 |</span>
+<span id="L807" class="line"><a href="#L807">807</a> | Le CPU par module | le temps noyau du fil de chaque module, dès que la V7 lui donne son fil | § 5 |</span>
+<span id="L808" class="line"><a href="#L808">808</a> | Les messages par module | le courtier pour une connexion à soi, le kit pour les modules du cœur | V7 § 6.4 ; § 7 |</span>
+<span id="L809" class="line"><a href="#L809">809</a> | La rafale | une mesure à part entière | V7 § 17.1.2 |</span>
+<span id="L810" class="line"><a href="#L810">810</a> | Le rythme | 60 s, 10 s quand on regarde ; aucun module réveillé | budget au repos |</span>
+<span id="L811" class="line"><a href="#L811">811</a> | Les courbes | 24 h en mémoire, agrégats de 15 min en base (`diagnostic`, 7 jours) | § 8, § 12 |</span>
+<span id="L812" class="line"><a href="#L812">812</a> | La place d&#x27;un module | dans le cœur une fois validé ; isolé sinon | ta demande ; V7 § 9.4.2 |</span>
+<span id="L813" class="line"><a href="#L813">813</a> | Changer de place | à chaud, arrêt puis départ, sans redémarrer le cœur | § 11.4 |</span>
+<span id="L814" class="line"><a href="#L814">814</a> | Qui lance un module isolé | le gardien | § 11.5 |</span>
+<span id="L815" class="line"><a href="#L815">815</a> </span>
+<span id="L816" class="line"><a href="#L816">816</a> À trancher :</span>
+<span id="L817" class="line"><a href="#L817">817</a> </span>
+<span id="L818" class="line"><a href="#L818">818</a> | Question | Ma recommandation |</span>
+<span id="L819" class="line"><a href="#L819">819</a> |---|---|</span>
+<span id="L820" class="line"><a href="#L820">820</a> | La durée d&#x27;observation avant d&#x27;entrer dans le cœur | 7 jours sans incident et dans le budget |</span>
+<span id="L821" class="line"><a href="#L821">821</a> | Le retour automatique à l&#x27;isolé sur incident | oui, dans les trois cas du § 11.2 ; l&#x27;entrée dans le cœur jamais automatique |</span>
+<span id="L822" class="line"><a href="#L822">822</a> | L&#x27;étiquette mémoire | option de construction (binaire de mesure), après M3 ; toujours présente seulement si M3 la trouve invisible |</span>
+<span id="L823" class="line"><a href="#L823">823</a> | L&#x27;exception à `unsafe_code = &quot;forbid&quot;` | une crate à nous, d&#x27;une soixantaine de lignes, relue et passée sous Miri, plutôt qu&#x27;une dépendance |</span>
+<span id="L824" class="line"><a href="#L824">824</a> | Le budget d&#x27;un module | déclaré dans son paquet par son auteur ; mesuré et proposé par l&#x27;observatoire après 7 jours |</span>
+<span id="L825" class="line"><a href="#L825">825</a> | Qui reçoit les alertes, et comment | le propriétaire, par notice et par son bot Telegram, groupées, rien aux heures calmes sauf l&#x27;alarme, les serrures et les détecteurs |</span>
+<span id="L826" class="line"><a href="#L826">826</a> | La page Système | lecture pour tout le foyer ; « rentrer dans le cœur » avec un PIN |</span>
+<span id="L827" class="line"><a href="#L827">827</a> | La pression sur le Pi | l&#x27;activer (`psi=1`) si le noyau la désactive par défaut, après mesure de son coût |</span>
+<span id="L828" class="line"><a href="#L828">828</a> </span>
+<span id="L829" class="line"><a href="#L829">829</a> ## Annexe A — Sources</span>
+<span id="L830" class="line"><a href="#L830">830</a> </span>
+<span id="L831" class="line"><a href="#L831">831</a> - systemd, le dépôt de descripteurs (pour le gardien et les cgroups délégués) :</span>
+<span id="L832" class="line"><a href="#L832">832</a>   &lt;https://systemd.io/FILE_DESCRIPTOR_STORE/&gt;</span>
+<span id="L833" class="line"><a href="#L833">833</a> - `tokio-metrics` 0.5.2, `TaskMonitor` : &lt;https://docs.rs/tokio-metrics/latest/tokio_metrics/struct.TaskMonitor.html&gt;,</span>
+<span id="L834" class="line"><a href="#L834">834</a>   et la crate : &lt;https://docs.rs/tokio-metrics/latest/tokio_metrics/&gt; (« some metrics require `tokio_unstable` » pour</span>
+<span id="L835" class="line"><a href="#L835">835</a>   `RuntimeMonitor`)</span>
+<span id="L836" class="line"><a href="#L836">836</a> - Vector, la mémoire par composant : &lt;https://vector.dev/blog/tracking-allocations/&gt; (v0.27.0, 14 décembre 2022,</span>
+<span id="L837" class="line"><a href="#L837">837</a>   `--allocation-tracing`, « ~20% reduction in throughput », aucun suivi de la propriété entre composants) ; son</span>
+<span id="L838" class="line"><a href="#L838">838</a>   allocateur : &lt;https://github.com/vectordotdev/vector/blob/master/src/internal_telemetry/allocations/allocator/tracing_allocator.rs&gt;</span>
+<span id="L839" class="line"><a href="#L839">839</a>   (un octet de groupe après l&#x27;objet, l&#x27;interrupteur `TRACK_ALLOCATIONS` lu à l&#x27;allocation et à la libération)</span>
+<span id="L840" class="line"><a href="#L840">840</a> - `tracking-allocator` : &lt;https://docs.rs/tracking-allocator&gt;</span>
+<span id="L841" class="line"><a href="#L841">841</a> - Zigbee2MQTT, `bridge/health` : &lt;https://www.zigbee2mqtt.io/guide/usage/health.html&gt; (`health.interval` : 10 min par</span>
+<span id="L842" class="line"><a href="#L842">842</a>   défaut ; `reset_on_check` : faux)</span>
+<span id="L843" class="line"><a href="#L843">843</a> - Erlang, `process_info/2` (`memory` : « the size in bytes of the process. This includes call stack, heap, and</span>
+<span id="L844" class="line"><a href="#L844">844</a>   internal structures ») : &lt;https://www.erlang.org/doc/apps/erts/erlang.html&gt;</span>
+<span id="L845" class="line"><a href="#L845">845</a> - Home Assistant, l&#x27;intégration Profiler (aucune attribution par intégration annoncée) :</span>
+<span id="L846" class="line"><a href="#L846">846</a>   &lt;https://www.home-assistant.io/integrations/profiler/&gt;</span>
+<span id="L847" class="line"><a href="#L847">847</a> - La pression (PSI) et `psi=1` : le correctif du texte d&#x27;aide du noyau, &lt;https://lkml.rescloud.iu.edu/1812.0/00299.html&gt;</span>
+<span id="L848" class="line"><a href="#L848">848</a> - Le bridage du Pi (`get_throttled` : « lower 16-bits are the live value, upper 16-bits are the history ») : le</span>
+<span id="L849" class="line"><a href="#L849">849</a>   correctif du noyau,</span>
+<span id="L850" class="line"><a href="#L850">850</a>   &lt;https://android-kvm.googlesource.com/linux/+/74d1e007915fab590f8be9dc647b19511260210c%5E&gt;</span>
+<span id="L851" class="line"><a href="#L851">851</a> - Le message de débordement de pile de Rust, et le cas de musl et des architectures sans sondes de pile :</span>
+<span id="L852" class="line"><a href="#L852">852</a>   &lt;https://users.rust-lang.org/t/is-rust-guaranteed-to-detect-stack-overflows/52593&gt;</span>
+<span id="L853" class="line"><a href="#L853">853</a> </span>
+<span id="L854" class="line"><a href="#L854">854</a> ## Annexe B — Preuves dans le code</span>
+<span id="L855" class="line"><a href="#L855">855</a> </span>
+<span id="L856" class="line"><a href="#L856">856</a> | Fait | Où |</span>
+<span id="L857" class="line"><a href="#L857">857</a> |---|---|</span>
+<span id="L858" class="line"><a href="#L858">858</a> | `moli-host` relève toutes les 15 s | `crates/moli-host/src/lib.rs:21` |</span>
+<span id="L859" class="line"><a href="#L859">859</a> | ses points : `cpu`, `load`, `ram`, `ram_used`, `ram_total`, `swap`, températures, réseau, `uptime`, `cores` | `crates/moli-host/src/lib.rs`, `fn device` |</span>
+<span id="L860" class="line"><a href="#L860">860</a> | `rss_bytes` vient de `VmRSS` | `crates/moli-runtime/src/stats.rs:14-20` |</span>
+<span id="L861" class="line"><a href="#L861">861</a> | `/api/system` : `stats`, `drivers`, `perf` (les 20 dernières lignes de `perf.jsonl`) | `crates/moli-api/src/system.rs:94-103`, `:166-176` |</span>
+<span id="L862" class="line"><a href="#L862">862</a> | `/api/health` : `stats`, `guard`, `drivers`, `journal_failures` | `crates/moli-api/src/rest.rs:22-34` |</span>
+<span id="L863" class="line"><a href="#L863">863</a> | le superviseur lance chaque pilote par `tokio::spawn`, relance de 1 s à 60 s, capture les paniques | `crates/moli-runtime/src/supervisor.rs:16-19`, `:31`, `:38`, `:64` (`spawn_driver` : `:22-68`) |</span>
+<span id="L864" class="line"><a href="#L864">864</a> | `moli-z2m` s&#x27;abonne à tout son arbre, `bridge/health` compris, sans le lire | `crates/moli-z2m/src/lib.rs:110` |</span>
+<span id="L865" class="line"><a href="#L865">865</a> | Frigate publie `cpu_load` | `crates/moli-frigate/src/lib.rs:246`, `:287` |</span>
+<span id="L866" class="line"><a href="#L866">866</a> | l&#x27;espace de travail interdit `unsafe` | `Cargo.toml:110` |</span>
+<span id="L867" class="line"><a href="#L867">867</a> | `rustix` : fonctions `fs` et `std` seulement aujourd&#x27;hui | `Cargo.toml:86` |</span>
+<span id="L868" class="line"><a href="#L868">868</a> | `rumqttd` 0.20.0 : compteur d&#x27;entrée par connexion, avec une table par sujet | `src/router/routing.rs:641-642`, `src/router/mod.rs` (`IncomingMeter`) |</span>
+<span id="L869" class="line"><a href="#L869">869</a> | `rumqttd` 0.20.0 : la sortie n&#x27;est pas comptée | `src/router/routing.rs:702-703` |</span>
+<span id="L870" class="line"><a href="#L870">870</a> | `rumqttd` 0.20.0 : seuls le routeur et les filtres sont publiés | `src/router/routing.rs:1152-1160`, `src/router/mod.rs:272-279` |</span>
+<span id="L871" class="line"><a href="#L871">871</a> | `rumqttd` 0.20.0 : l&#x27;alerte de perte | `src/router/alertlog.rs:8-10` |</span>
+<span id="L872" class="line"><a href="#L872">872</a> | `tokio` 1.54.1 : temps occupé et réveils stables en 64 bits | `src/runtime/metrics/runtime.rs:104-249` |</span>
+<span id="L873" class="line"><a href="#L873">873</a> | `rustix` 1.1.5 : `gettid`, `clock_gettime` avec `ThreadCPUTime`, sans `unsafe` | `src/thread/id.rs:59`, `src/time/clock.rs:60`, `src/clockid.rs:63` |</span></pre></body></html>

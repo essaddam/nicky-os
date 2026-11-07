@@ -1,0 +1,357 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-energy/src/meter.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="meter.rs">Code brut</a></p><h1>crates/moli-energy/src/meter.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>fe29ef94aa50f1e233c87cc18bb1c68c7d795992952bd3f62e2e5b7309e1034a</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! From counter readings to energy per hour. Pure: no clock, no storage.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A meter is a cumulative counter. Energy is the difference between two</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! readings; it was consumed somewhere between them, so it is spread over</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! the hours they span (in proportion to time, or only over the time its</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! tariff period was active). That smooths coarse counters (a Linky index</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! moves by whole kWh) and fills the gap honestly when Moli was stopped.</span>
+<span id="L8" class="line"><a href="#L8">8</a> //!</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! Readings are not trusted blindly: an impossible jump (more than the</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! home&#x27;s maximum power could draw) or a fall is held as *suspect* until</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! the next readings tell a glitch from a real change.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> use crate::config::Reset;</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> pub const HOUR_MS: u64 = 3_600_000;</span>
+<span id="L16" class="line"><a href="#L16">16</a> /// A longer gap is crammed into its last 31 days (better than nothing).</span>
+<span id="L17" class="line"><a href="#L17">17</a> const MAX_SPREAD_MS: u64 = 31 * 24 * HOUR_MS;</span>
+<span id="L18" class="line"><a href="#L18">18</a> /// Allowance for coarse counters: a Linky index moves by a whole kWh.</span>
+<span id="L19" class="line"><a href="#L19">19</a> const SLACK_KWH: f64 = 1.0;</span>
+<span id="L20" class="line"><a href="#L20">20</a> /// Consistent abnormal readings after which the counter is believed</span>
+<span id="L21" class="line"><a href="#L21">21</a> /// (replaced meter, recalibration): rebased, nothing counted.</span>
+<span id="L22" class="line"><a href="#L22">22</a> const REBASE_AFTER: u32 = 3;</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> #[derive(Clone, Copy, Debug, PartialEq)]</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub struct Reading {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub kwh: f64,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub ts: u64,</span>
+<span id="L28" class="line"><a href="#L28">28</a> }</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> /// What a new reading means for the meter.</span>
+<span id="L31" class="line"><a href="#L31">31</a> #[derive(Clone, Copy, Debug, PartialEq)]</span>
+<span id="L32" class="line"><a href="#L32">32</a> pub enum Outcome {</span>
+<span id="L33" class="line"><a href="#L33">33</a>     /// `kwh` consumed since `from` (the previous reading&#x27;s time).</span>
+<span id="L34" class="line"><a href="#L34">34</a>     Consumed { from: u64, kwh: f64 },</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// Nothing to count: unchanged, stale, or suspect (held for now).</span>
+<span id="L36" class="line"><a href="#L36">36</a>     Hold,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     /// The counter jumped to a new baseline: follow it, count nothing.</span>
+<span id="L38" class="line"><a href="#L38">38</a>     Rebase,</span>
+<span id="L39" class="line"><a href="#L39">39</a> }</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> /// A meter&#x27;s memory: its last accepted reading and a pending suspect one.</span>
+<span id="L42" class="line"><a href="#L42">42</a> #[derive(Clone, Copy, Debug, PartialEq)]</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub struct Tracker {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub last: Reading,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     suspect: Option&lt;(Reading, u32)&gt;,</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> #[allow(clippy::cast_precision_loss)] // ms spans: far below 2^52</span>
+<span id="L49" class="line"><a href="#L49">49</a> fn plausible(kwh: f64, from: u64, to: u64, max_kw: f64) -&gt; bool {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     let hours = to.saturating_sub(from) as f64 / HOUR_MS as f64;</span>
+<span id="L51" class="line"><a href="#L51">51</a>     kwh &lt;= max_kw * hours + SLACK_KWH</span>
+<span id="L52" class="line"><a href="#L52">52</a> }</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> impl Tracker {</span>
+<span id="L55" class="line"><a href="#L55">55</a>     #[must_use]</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub fn new(last: Reading) -&gt; Self {</span>
+<span id="L57" class="line"><a href="#L57">57</a>         Self {</span>
+<span id="L58" class="line"><a href="#L58">58</a>             last,</span>
+<span id="L59" class="line"><a href="#L59">59</a>             suspect: None,</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>     }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a>     /// Takes `next` into account; `self.last` follows unless held.</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub fn observe(&amp;mut self, next: Reading, reset: Reset, max_kw: f64) -&gt; Outcome {</span>
+<span id="L65" class="line"><a href="#L65">65</a>         let last = self.last;</span>
+<span id="L66" class="line"><a href="#L66">66</a>         if next.ts &lt;= last.ts || !next.kwh.is_finite() || next.kwh &lt; 0.0 {</span>
+<span id="L67" class="line"><a href="#L67">67</a>             return Outcome::Hold;</span>
+<span id="L68" class="line"><a href="#L68">68</a>         }</span>
+<span id="L69" class="line"><a href="#L69">69</a>         let delta = next.kwh - last.kwh;</span>
+<span id="L70" class="line"><a href="#L70">70</a>         if delta &gt;= 0.0 &amp;&amp; plausible(delta, last.ts, next.ts, max_kw) {</span>
+<span id="L71" class="line"><a href="#L71">71</a>             // Normal (a pending suspect was a glitch).</span>
+<span id="L72" class="line"><a href="#L72">72</a>             self.suspect = None;</span>
+<span id="L73" class="line"><a href="#L73">73</a>             if delta == 0.0 {</span>
+<span id="L74" class="line"><a href="#L74">74</a>                 // Keep the older reading: the next change is spread over</span>
+<span id="L75" class="line"><a href="#L75">75</a>                 // the whole time it took.</span>
+<span id="L76" class="line"><a href="#L76">76</a>                 return Outcome::Hold;</span>
+<span id="L77" class="line"><a href="#L77">77</a>             }</span>
+<span id="L78" class="line"><a href="#L78">78</a>             self.last = next;</span>
+<span id="L79" class="line"><a href="#L79">79</a>             return Outcome::Consumed {</span>
+<span id="L80" class="line"><a href="#L80">80</a>                 from: last.ts,</span>
+<span id="L81" class="line"><a href="#L81">81</a>                 kwh: delta,</span>
+<span id="L82" class="line"><a href="#L82">82</a>             };</span>
+<span id="L83" class="line"><a href="#L83">83</a>         }</span>
+<span id="L84" class="line"><a href="#L84">84</a>         // Abnormal: a fall, or more than the home could draw.</span>
+<span id="L85" class="line"><a href="#L85">85</a>         let Some((suspect, seen)) = self.suspect else {</span>
+<span id="L86" class="line"><a href="#L86">86</a>             self.suspect = Some((next, 1));</span>
+<span id="L87" class="line"><a href="#L87">87</a>             return Outcome::Hold;</span>
+<span id="L88" class="line"><a href="#L88">88</a>         };</span>
+<span id="L89" class="line"><a href="#L89">89</a>         let consistent = next.kwh &gt;= suspect.kwh</span>
+<span id="L90" class="line"><a href="#L90">90</a>             &amp;&amp; plausible(next.kwh - suspect.kwh, suspect.ts, next.ts, max_kw);</span>
+<span id="L91" class="line"><a href="#L91">91</a>         if !consistent {</span>
+<span id="L92" class="line"><a href="#L92">92</a>             self.suspect = Some((next, 1));</span>
+<span id="L93" class="line"><a href="#L93">93</a>             return Outcome::Hold;</span>
+<span id="L94" class="line"><a href="#L94">94</a>         }</span>
+<span id="L95" class="line"><a href="#L95">95</a>         // Confirmed restart from zero (daily, monthly counter; reboot).</span>
+<span id="L96" class="line"><a href="#L96">96</a>         if reset == Reset::Auto</span>
+<span id="L97" class="line"><a href="#L97">97</a>             &amp;&amp; suspect.kwh &lt; last.kwh / 2.0</span>
+<span id="L98" class="line"><a href="#L98">98</a>             &amp;&amp; plausible(next.kwh, last.ts, next.ts, max_kw)</span>
+<span id="L99" class="line"><a href="#L99">99</a>         {</span>
+<span id="L100" class="line"><a href="#L100">100</a>             self.suspect = None;</span>
+<span id="L101" class="line"><a href="#L101">101</a>             self.last = next;</span>
+<span id="L102" class="line"><a href="#L102">102</a>             return Outcome::Consumed {</span>
+<span id="L103" class="line"><a href="#L103">103</a>                 from: last.ts,</span>
+<span id="L104" class="line"><a href="#L104">104</a>                 kwh: next.kwh,</span>
+<span id="L105" class="line"><a href="#L105">105</a>             };</span>
+<span id="L106" class="line"><a href="#L106">106</a>         }</span>
+<span id="L107" class="line"><a href="#L107">107</a>         if seen + 1 &gt;= REBASE_AFTER {</span>
+<span id="L108" class="line"><a href="#L108">108</a>             self.suspect = None;</span>
+<span id="L109" class="line"><a href="#L109">109</a>             self.last = next;</span>
+<span id="L110" class="line"><a href="#L110">110</a>             return Outcome::Rebase;</span>
+<span id="L111" class="line"><a href="#L111">111</a>         }</span>
+<span id="L112" class="line"><a href="#L112">112</a>         self.suspect = Some((next, seen + 1));</span>
+<span id="L113" class="line"><a href="#L113">113</a>         Outcome::Hold</span>
+<span id="L114" class="line"><a href="#L114">114</a>     }</span>
+<span id="L115" class="line"><a href="#L115">115</a> }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> #[must_use]</span>
+<span id="L118" class="line"><a href="#L118">118</a> pub fn hour_of(ts: u64) -&gt; u64 {</span>
+<span id="L119" class="line"><a href="#L119">119</a>     ts - ts % HOUR_MS</span>
+<span id="L120" class="line"><a href="#L120">120</a> }</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a> /// `kwh` consumed between `from` and `to`, split over the hours spanned in</span>
+<span id="L123" class="line"><a href="#L123">123</a> /// proportion to time.</span>
+<span id="L124" class="line"><a href="#L124">124</a> #[must_use]</span>
+<span id="L125" class="line"><a href="#L125">125</a> pub fn spread(kwh: f64, from: u64, to: u64) -&gt; Vec&lt;(u64, f64)&gt; {</span>
+<span id="L126" class="line"><a href="#L126">126</a>     spread_weighted(kwh, from, to, |a, b| b - a)</span>
+<span id="L127" class="line"><a href="#L127">127</a> }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> /// Same, in proportion to `eligible(a, b)`: the ms of `[a, b)` during which</span>
+<span id="L130" class="line"><a href="#L130">130</a> /// the energy could have been consumed (a « heures creuses » index only</span>
+<span id="L131" class="line"><a href="#L131">131</a> /// moves in HC time). No eligible time at all: in proportion to time.</span>
+<span id="L132" class="line"><a href="#L132">132</a> #[must_use]</span>
+<span id="L133" class="line"><a href="#L133">133</a> #[allow(clippy::cast_precision_loss)] // ms spans</span>
+<span id="L134" class="line"><a href="#L134">134</a> pub fn spread_weighted(</span>
+<span id="L135" class="line"><a href="#L135">135</a>     kwh: f64,</span>
+<span id="L136" class="line"><a href="#L136">136</a>     from: u64,</span>
+<span id="L137" class="line"><a href="#L137">137</a>     to: u64,</span>
+<span id="L138" class="line"><a href="#L138">138</a>     eligible: impl Fn(u64, u64) -&gt; u64,</span>
+<span id="L139" class="line"><a href="#L139">139</a> ) -&gt; Vec&lt;(u64, f64)&gt; {</span>
+<span id="L140" class="line"><a href="#L140">140</a>     let from = from.max(to.saturating_sub(MAX_SPREAD_MS));</span>
+<span id="L141" class="line"><a href="#L141">141</a>     if to &lt;= from {</span>
+<span id="L142" class="line"><a href="#L142">142</a>         return vec![(hour_of(to), kwh)];</span>
+<span id="L143" class="line"><a href="#L143">143</a>     }</span>
+<span id="L144" class="line"><a href="#L144">144</a>     let mut pieces = Vec::new();</span>
+<span id="L145" class="line"><a href="#L145">145</a>     let mut t = from;</span>
+<span id="L146" class="line"><a href="#L146">146</a>     while t &lt; to {</span>
+<span id="L147" class="line"><a href="#L147">147</a>         let hour = hour_of(t);</span>
+<span id="L148" class="line"><a href="#L148">148</a>         let end = (hour + HOUR_MS).min(to);</span>
+<span id="L149" class="line"><a href="#L149">149</a>         pieces.push((hour, t, end));</span>
+<span id="L150" class="line"><a href="#L150">150</a>         t = end;</span>
+<span id="L151" class="line"><a href="#L151">151</a>     }</span>
+<span id="L152" class="line"><a href="#L152">152</a>     let weights: Vec&lt;u64&gt; = pieces</span>
+<span id="L153" class="line"><a href="#L153">153</a>         .iter()</span>
+<span id="L154" class="line"><a href="#L154">154</a>         .map(|&amp;(_, a, b)| eligible(a, b).min(b - a))</span>
+<span id="L155" class="line"><a href="#L155">155</a>         .collect();</span>
+<span id="L156" class="line"><a href="#L156">156</a>     let total: u64 = weights.iter().sum();</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pieces</span>
+<span id="L158" class="line"><a href="#L158">158</a>         .iter()</span>
+<span id="L159" class="line"><a href="#L159">159</a>         .zip(&amp;weights)</span>
+<span id="L160" class="line"><a href="#L160">160</a>         .map(|(&amp;(hour, a, b), &amp;w)| {</span>
+<span id="L161" class="line"><a href="#L161">161</a>             let share = if total == 0 {</span>
+<span id="L162" class="line"><a href="#L162">162</a>                 (b - a) as f64 / (to - from) as f64</span>
+<span id="L163" class="line"><a href="#L163">163</a>             } else {</span>
+<span id="L164" class="line"><a href="#L164">164</a>                 w as f64 / total as f64</span>
+<span id="L165" class="line"><a href="#L165">165</a>             };</span>
+<span id="L166" class="line"><a href="#L166">166</a>             (hour, kwh * share)</span>
+<span id="L167" class="line"><a href="#L167">167</a>         })</span>
+<span id="L168" class="line"><a href="#L168">168</a>         .filter(|&amp;(_, k)| k &gt; 0.0)</span>
+<span id="L169" class="line"><a href="#L169">169</a>         .collect()</span>
+<span id="L170" class="line"><a href="#L170">170</a> }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> /// The longest a power is held between two readings: beyond, the reading</span>
+<span id="L173" class="line"><a href="#L173">173</a> /// was missed (Moli busy, a lag), not steady. A tick holds it every few</span>
+<span id="L174" class="line"><a href="#L174">174</a> /// minutes anyway.</span>
+<span id="L175" class="line"><a href="#L175">175</a> pub const MAX_HOLD_MS: u64 = 15 * 60 * 1000;</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a> /// A meter that measures power, not energy: Moli adds power × time.</span>
+<span id="L178" class="line"><a href="#L178">178</a> #[derive(Clone, Copy, Debug, Default, PartialEq)]</span>
+<span id="L179" class="line"><a href="#L179">179</a> pub struct Integral {</span>
+<span id="L180" class="line"><a href="#L180">180</a>     /// Energy so far, a counter that never restarts.</span>
+<span id="L181" class="line"><a href="#L181">181</a>     pub kwh: f64,</span>
+<span id="L182" class="line"><a href="#L182">182</a>     /// The power held (kW) and since when; `None`: unknown (offline,</span>
+<span id="L183" class="line"><a href="#L183">183</a>     /// never seen since Moli started).</span>
+<span id="L184" class="line"><a href="#L184">184</a>     pub held: Option&lt;(f64, u64)&gt;,</span>
+<span id="L185" class="line"><a href="#L185">185</a> }</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a> impl Integral {</span>
+<span id="L188" class="line"><a href="#L188">188</a>     #[must_use]</span>
+<span id="L189" class="line"><a href="#L189">189</a>     pub fn new(kwh: f64) -&gt; Self {</span>
+<span id="L190" class="line"><a href="#L190">190</a>         Self { kwh, held: None }</span>
+<span id="L191" class="line"><a href="#L191">191</a>     }</span>
+<span id="L192" class="line"><a href="#L192">192</a> </span>
+<span id="L193" class="line"><a href="#L193">193</a>     /// The power is `kw` at `ts`: what was held until now counts. Times</span>
+<span id="L194" class="line"><a href="#L194">194</a>     /// before `floor` (Moli&#x27;s start) are never counted.</span>
+<span id="L195" class="line"><a href="#L195">195</a>     #[allow(clippy::cast_precision_loss)] // ms spans</span>
+<span id="L196" class="line"><a href="#L196">196</a>     pub fn observe(&amp;mut self, kw: Option&lt;f64&gt;, ts: u64, floor: u64) -&gt; Reading {</span>
+<span id="L197" class="line"><a href="#L197">197</a>         let ts = ts.max(floor);</span>
+<span id="L198" class="line"><a href="#L198">198</a>         if let Some((was, since)) = self.held {</span>
+<span id="L199" class="line"><a href="#L199">199</a>             let span = ts.saturating_sub(since).min(MAX_HOLD_MS);</span>
+<span id="L200" class="line"><a href="#L200">200</a>             self.kwh += was.max(0.0) * span as f64 / HOUR_MS as f64;</span>
+<span id="L201" class="line"><a href="#L201">201</a>         }</span>
+<span id="L202" class="line"><a href="#L202">202</a>         self.held = kw.filter(|kw| kw.is_finite()).map(|kw| (kw, ts));</span>
+<span id="L203" class="line"><a href="#L203">203</a>         Reading { kwh: self.kwh, ts }</span>
+<span id="L204" class="line"><a href="#L204">204</a>     }</span>
+<span id="L205" class="line"><a href="#L205">205</a> }</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> #[cfg(test)]</span>
+<span id="L208" class="line"><a href="#L208">208</a> mod tests {</span>
+<span id="L209" class="line"><a href="#L209">209</a>     use super::*;</span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a>     const H: u64 = HOUR_MS;</span>
+<span id="L212" class="line"><a href="#L212">212</a>     const KW: f64 = 36.0;</span>
+<span id="L213" class="line"><a href="#L213">213</a> </span>
+<span id="L214" class="line"><a href="#L214">214</a>     fn r(kwh: f64, ts: u64) -&gt; Reading {</span>
+<span id="L215" class="line"><a href="#L215">215</a>         Reading { kwh, ts }</span>
+<span id="L216" class="line"><a href="#L216">216</a>     }</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a>     fn feed(start: Reading, reset: Reset, readings: &amp;[(f64, u64)]) -&gt; (Vec&lt;Outcome&gt;, Reading) {</span>
+<span id="L219" class="line"><a href="#L219">219</a>         let mut t = Tracker::new(start);</span>
+<span id="L220" class="line"><a href="#L220">220</a>         let out = readings</span>
+<span id="L221" class="line"><a href="#L221">221</a>             .iter()</span>
+<span id="L222" class="line"><a href="#L222">222</a>             .map(|&amp;(kwh, ts)| t.observe(r(kwh, ts), reset, KW))</span>
+<span id="L223" class="line"><a href="#L223">223</a>             .collect();</span>
+<span id="L224" class="line"><a href="#L224">224</a>         (out, t.last)</span>
+<span id="L225" class="line"><a href="#L225">225</a>     }</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a>     fn counted(out: &amp;[Outcome]) -&gt; f64 {</span>
+<span id="L228" class="line"><a href="#L228">228</a>         out.iter()</span>
+<span id="L229" class="line"><a href="#L229">229</a>             .map(|o| match o {</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 Outcome::Consumed { kwh, .. } =&gt; *kwh,</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 _ =&gt; 0.0,</span>
+<span id="L232" class="line"><a href="#L232">232</a>             })</span>
+<span id="L233" class="line"><a href="#L233">233</a>             .sum()</span>
+<span id="L234" class="line"><a href="#L234">234</a>     }</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a>     #[test]</span>
+<span id="L237" class="line"><a href="#L237">237</a>     fn counts_up_and_keeps_the_older_reading_when_unchanged() {</span>
+<span id="L238" class="line"><a href="#L238">238</a>         let (out, last) = feed(r(10.0, 0), Reset::Auto, &amp;[(10.0, H), (12.5, 2 * H)]);</span>
+<span id="L239" class="line"><a href="#L239">239</a>         assert_eq!(out[0], Outcome::Hold);</span>
+<span id="L240" class="line"><a href="#L240">240</a>         assert_eq!(out[1], Outcome::Consumed { from: 0, kwh: 2.5 });</span>
+<span id="L241" class="line"><a href="#L241">241</a>         assert_eq!(last, r(12.5, 2 * H));</span>
+<span id="L242" class="line"><a href="#L242">242</a>         // Old, simultaneous or broken readings.</span>
+<span id="L243" class="line"><a href="#L243">243</a>         let (out, _) = feed(</span>
+<span id="L244" class="line"><a href="#L244">244</a>             r(1.0, 5 * H),</span>
+<span id="L245" class="line"><a href="#L245">245</a>             Reset::Auto,</span>
+<span id="L246" class="line"><a href="#L246">246</a>             &amp;[(2.0, 5 * H), (f64::NAN, 6 * H), (-1.0, 6 * H)],</span>
+<span id="L247" class="line"><a href="#L247">247</a>         );</span>
+<span id="L248" class="line"><a href="#L248">248</a>         assert!(out.iter().all(|o| *o == Outcome::Hold));</span>
+<span id="L249" class="line"><a href="#L249">249</a>     }</span>
+<span id="L250" class="line"><a href="#L250">250</a> </span>
+<span id="L251" class="line"><a href="#L251">251</a>     #[test]</span>
+<span id="L252" class="line"><a href="#L252">252</a>     fn a_daily_restart_counts_once_confirmed() {</span>
+<span id="L253" class="line"><a href="#L253">253</a>         let (out, last) = feed(r(12.0, 0), Reset::Auto, &amp;[(0.25, H), (0.5, 2 * H)]);</span>
+<span id="L254" class="line"><a href="#L254">254</a>         assert_eq!(out[0], Outcome::Hold);</span>
+<span id="L255" class="line"><a href="#L255">255</a>         assert_eq!(out[1], Outcome::Consumed { from: 0, kwh: 0.5 });</span>
+<span id="L256" class="line"><a href="#L256">256</a>         assert_eq!(last, r(0.5, 2 * H));</span>
+<span id="L257" class="line"><a href="#L257">257</a>     }</span>
+<span id="L258" class="line"><a href="#L258">258</a> </span>
+<span id="L259" class="line"><a href="#L259">259</a>     #[test]</span>
+<span id="L260" class="line"><a href="#L260">260</a>     fn glitches_count_nothing() {</span>
+<span id="L261" class="line"><a href="#L261">261</a>         // A low reading, then back to normal.</span>
+<span id="L262" class="line"><a href="#L262">262</a>         let (out, _) = feed(r(300.0, 0), Reset::Auto, &amp;[(5.0, H), (300.2, 2 * H)]);</span>
+<span id="L263" class="line"><a href="#L263">263</a>         assert!((counted(&amp;out) - 0.2).abs() &lt; 1e-9);</span>
+<span id="L264" class="line"><a href="#L264">264</a>         // An impossible jump (a Linky index read as 4 million), then normal.</span>
+<span id="L265" class="line"><a href="#L265">265</a>         let (out, last) = feed(</span>
+<span id="L266" class="line"><a href="#L266">266</a>             r(12_000.0, 0),</span>
+<span id="L267" class="line"><a href="#L267">267</a>             Reset::Never,</span>
+<span id="L268" class="line"><a href="#L268">268</a>             &amp;[(4_294_967.0, H), (12_001.0, 2 * H)],</span>
+<span id="L269" class="line"><a href="#L269">269</a>         );</span>
+<span id="L270" class="line"><a href="#L270">270</a>         assert_eq!(counted(&amp;out), 1.0);</span>
+<span id="L271" class="line"><a href="#L271">271</a>         assert_eq!(last, r(12_001.0, 2 * H));</span>
+<span id="L272" class="line"><a href="#L272">272</a>         // An index never restarts: a fall is a glitch.</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let (out, _) = feed(r(12.0, 0), Reset::Never, &amp;[(0.25, H), (12.5, 2 * H)]);</span>
+<span id="L274" class="line"><a href="#L274">274</a>         assert_eq!(counted(&amp;out), 0.5);</span>
+<span id="L275" class="line"><a href="#L275">275</a>     }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a>     #[test]</span>
+<span id="L278" class="line"><a href="#L278">278</a>     fn a_new_baseline_is_followed_without_counting() {</span>
+<span id="L279" class="line"><a href="#L279">279</a>         // A monthly counter after a month away: 300 → 180, 181, 182.</span>
+<span id="L280" class="line"><a href="#L280">280</a>         let (out, last) = feed(</span>
+<span id="L281" class="line"><a href="#L281">281</a>             r(300.0, 0),</span>
+<span id="L282" class="line"><a href="#L282">282</a>             Reset::Auto,</span>
+<span id="L283" class="line"><a href="#L283">283</a>             &amp;[(180.0, 500 * H), (181.0, 501 * H), (182.0, 502 * H)],</span>
+<span id="L284" class="line"><a href="#L284">284</a>         );</span>
+<span id="L285" class="line"><a href="#L285">285</a>         assert_eq!(out, vec![Outcome::Hold, Outcome::Hold, Outcome::Rebase]);</span>
+<span id="L286" class="line"><a href="#L286">286</a>         assert_eq!(last, r(182.0, 502 * H));</span>
+<span id="L287" class="line"><a href="#L287">287</a>         // A replaced meter with a bigger index: believed after 3 readings.</span>
+<span id="L288" class="line"><a href="#L288">288</a>         let (out, _) = feed(</span>
+<span id="L289" class="line"><a href="#L289">289</a>             r(10.0, 0),</span>
+<span id="L290" class="line"><a href="#L290">290</a>             Reset::Never,</span>
+<span id="L291" class="line"><a href="#L291">291</a>             &amp;[(9_000.0, H), (9_001.0, 2 * H), (9_002.0, 3 * H)],</span>
+<span id="L292" class="line"><a href="#L292">292</a>         );</span>
+<span id="L293" class="line"><a href="#L293">293</a>         assert_eq!(out[2], Outcome::Rebase);</span>
+<span id="L294" class="line"><a href="#L294">294</a>         assert_eq!(counted(&amp;out), 0.0);</span>
+<span id="L295" class="line"><a href="#L295">295</a>     }</span>
+<span id="L296" class="line"><a href="#L296">296</a> </span>
+<span id="L297" class="line"><a href="#L297">297</a>     #[test]</span>
+<span id="L298" class="line"><a href="#L298">298</a>     fn spreads_over_hours_in_proportion() {</span>
+<span id="L299" class="line"><a href="#L299">299</a>         let close = |got: &amp;[(u64, f64)], want: &amp;[(u64, f64)]| {</span>
+<span id="L300" class="line"><a href="#L300">300</a>             got.len() == want.len()</span>
+<span id="L301" class="line"><a href="#L301">301</a>                 &amp;&amp; got</span>
+<span id="L302" class="line"><a href="#L302">302</a>                     .iter()</span>
+<span id="L303" class="line"><a href="#L303">303</a>                     .zip(want)</span>
+<span id="L304" class="line"><a href="#L304">304</a>                     .all(|(g, w)| g.0 == w.0 &amp;&amp; (g.1 - w.1).abs() &lt; 1e-9)</span>
+<span id="L305" class="line"><a href="#L305">305</a>         };</span>
+<span id="L306" class="line"><a href="#L306">306</a>         // 3 kWh from 10:30 to 13:00: ½ h, 1 h, 1 h.</span>
+<span id="L307" class="line"><a href="#L307">307</a>         let s = spread(3.0, 10 * H + H / 2, 13 * H);</span>
+<span id="L308" class="line"><a href="#L308">308</a>         assert!(</span>
+<span id="L309" class="line"><a href="#L309">309</a>             close(&amp;s, &amp;[(10 * H, 0.6), (11 * H, 1.2), (12 * H, 1.2)]),</span>
+<span id="L310" class="line"><a href="#L310">310</a>             &quot;{s:?}&quot;</span>
+<span id="L311" class="line"><a href="#L311">311</a>         );</span>
+<span id="L312" class="line"><a href="#L312">312</a>         assert_eq!(spread(0.5, 10 * H + 1, 10 * H + 9), vec![(10 * H, 0.5)]);</span>
+<span id="L313" class="line"><a href="#L313">313</a>         assert!(spread(1.0, 0, 400 * 24 * H).len() &lt;= 31 * 24);</span>
+<span id="L314" class="line"><a href="#L314">314</a>     }</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a>     #[test]</span>
+<span id="L317" class="line"><a href="#L317">317</a>     fn spreads_only_over_eligible_time() {</span>
+<span id="L318" class="line"><a href="#L318">318</a>         // From 20:00 to 24:00, eligible only from 22:00 (heures creuses).</span>
+<span id="L319" class="line"><a href="#L319">319</a>         let s = spread_weighted(2.0, 20 * H, 24 * H, |a, b| b.saturating_sub(a.max(22 * H)));</span>
+<span id="L320" class="line"><a href="#L320">320</a>         assert_eq!(s, vec![(22 * H, 1.0), (23 * H, 1.0)]);</span>
+<span id="L321" class="line"><a href="#L321">321</a>         // Nothing eligible: by time.</span>
+<span id="L322" class="line"><a href="#L322">322</a>         let s = spread_weighted(2.0, 20 * H, 22 * H, |_, _| 0);</span>
+<span id="L323" class="line"><a href="#L323">323</a>         assert_eq!(s, vec![(20 * H, 1.0), (21 * H, 1.0)]);</span>
+<span id="L324" class="line"><a href="#L324">324</a>     }</span>
+<span id="L325" class="line"><a href="#L325">325</a> </span>
+<span id="L326" class="line"><a href="#L326">326</a>     #[test]</span>
+<span id="L327" class="line"><a href="#L327">327</a>     fn power_held_over_time_becomes_energy() {</span>
+<span id="L328" class="line"><a href="#L328">328</a>         let min = 60_000;</span>
+<span id="L329" class="line"><a href="#L329">329</a>         let mut i = Integral::new(10.0);</span>
+<span id="L330" class="line"><a href="#L330">330</a>         // First seen: nothing counted yet.</span>
+<span id="L331" class="line"><a href="#L331">331</a>         assert_eq!(i.observe(Some(0.1), 0, 0), r(10.0, 0));</span>
+<span id="L332" class="line"><a href="#L332">332</a>         // 100 W for 6 minutes (a tick re-reads the same power).</span>
+<span id="L333" class="line"><a href="#L333">333</a>         assert_eq!(i.observe(Some(0.1), 6 * min, 0).kwh, 10.0 + 0.01);</span>
+<span id="L334" class="line"><a href="#L334">334</a>         // Then 1 kW for 3 minutes: the 100 W counted until the change.</span>
+<span id="L335" class="line"><a href="#L335">335</a>         let after = i.observe(Some(1.0), 9 * min, 0).kwh;</span>
+<span id="L336" class="line"><a href="#L336">336</a>         assert!((after - (10.01 + 0.005)).abs() &lt; 1e-9, &quot;{after}&quot;);</span>
+<span id="L337" class="line"><a href="#L337">337</a>         let after = i.observe(Some(0.0), 12 * min, 0).kwh;</span>
+<span id="L338" class="line"><a href="#L338">338</a>         assert!((after - (10.015 + 0.05)).abs() &lt; 1e-9, &quot;{after}&quot;);</span>
+<span id="L339" class="line"><a href="#L339">339</a>     }</span>
+<span id="L340" class="line"><a href="#L340">340</a> </span>
+<span id="L341" class="line"><a href="#L341">341</a>     #[test]</span>
+<span id="L342" class="line"><a href="#L342">342</a>     fn gaps_offline_time_and_moli_stopped_are_not_counted() {</span>
+<span id="L343" class="line"><a href="#L343">343</a>         let min = 60_000;</span>
+<span id="L344" class="line"><a href="#L344">344</a>         let mut i = Integral::new(0.0);</span>
+<span id="L345" class="line"><a href="#L345">345</a>         i.observe(Some(1.0), 0, 0);</span>
+<span id="L346" class="line"><a href="#L346">346</a>         // A reading missed for 2 h: at most 15 min held.</span>
+<span id="L347" class="line"><a href="#L347">347</a>         assert!((i.observe(Some(1.0), 120 * min, 0).kwh - 0.25).abs() &lt; 1e-9);</span>
+<span id="L348" class="line"><a href="#L348">348</a>         // Offline: what was held until then counts, nothing after.</span>
+<span id="L349" class="line"><a href="#L349">349</a>         let at_off = i.observe(None, 125 * min, 0).kwh;</span>
+<span id="L350" class="line"><a href="#L350">350</a>         assert!((at_off - (0.25 + 1.0 / 12.0)).abs() &lt; 1e-9);</span>
+<span id="L351" class="line"><a href="#L351">351</a>         assert!((i.observe(Some(1.0), 200 * min, 0).kwh - at_off).abs() &lt; 1e-9);</span>
+<span id="L352" class="line"><a href="#L352">352</a>         // A power known from before Moli started counts from the start only.</span>
+<span id="L353" class="line"><a href="#L353">353</a>         let mut j = Integral::new(0.0);</span>
+<span id="L354" class="line"><a href="#L354">354</a>         j.observe(Some(1.0), 0, 60 * min);</span>
+<span id="L355" class="line"><a href="#L355">355</a>         assert!((j.observe(Some(1.0), 66 * min, 60 * min).kwh - 0.1).abs() &lt; 1e-9);</span>
+<span id="L356" class="line"><a href="#L356">356</a>     }</span>
+<span id="L357" class="line"><a href="#L357">357</a> }</span></pre></body></html>

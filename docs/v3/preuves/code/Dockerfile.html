@@ -1,0 +1,29 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : Dockerfile</title><link rel="stylesheet" href="../../assets/lecture.css"></head><body class="code-view"><p><a href="../../tests/README.html">Tests et preuves</a> · <a href="Dockerfile">Code brut</a></p><h1>Dockerfile</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>2ffc2d664ff579ec5fbe15b694b6a0725e62b114b7e822aa27ec9d9f6d802fe9</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # syntax=docker/dockerfile:1</span>
+<span id="L2" class="line"><a href="#L2">2</a> # Release image: static musl binary with the dashboard embedded, on scratch.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> FROM node:24-alpine AS web</span>
+<span id="L5" class="line"><a href="#L5">5</a> WORKDIR /web</span>
+<span id="L6" class="line"><a href="#L6">6</a> COPY web/package.json web/package-lock.json ./</span>
+<span id="L7" class="line"><a href="#L7">7</a> RUN npm ci --no-audit --no-fund</span>
+<span id="L8" class="line"><a href="#L8">8</a> COPY web/ ./</span>
+<span id="L9" class="line"><a href="#L9">9</a> # The words (shared with the server): web/src/lib/i18n.svelte.js reads ../../../locales.</span>
+<span id="L10" class="line"><a href="#L10">10</a> COPY locales/ /locales/</span>
+<span id="L11" class="line"><a href="#L11">11</a> RUN npm run build</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> FROM rust:1-alpine AS build</span>
+<span id="L14" class="line"><a href="#L14">14</a> RUN apk add --no-cache musl-dev</span>
+<span id="L15" class="line"><a href="#L15">15</a> WORKDIR /src</span>
+<span id="L16" class="line"><a href="#L16">16</a> COPY . .</span>
+<span id="L17" class="line"><a href="#L17">17</a> COPY --from=web /web/dist web/dist</span>
+<span id="L18" class="line"><a href="#L18">18</a> RUN --mount=type=cache,target=/usr/local/cargo/registry \</span>
+<span id="L19" class="line"><a href="#L19">19</a>     --mount=type=cache,target=/src/target \</span>
+<span id="L20" class="line"><a href="#L20">20</a>     cargo build --release --locked -p moli-os &amp;&amp; cp target/release/moli-os /moli-os</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> FROM scratch</span>
+<span id="L23" class="line"><a href="#L23">23</a> COPY --from=build /moli-os /moli-os</span>
+<span id="L24" class="line"><a href="#L24">24</a> ENV MOLI_CONFIG=/data/moli.toml</span>
+<span id="L25" class="line"><a href="#L25">25</a> WORKDIR /data</span>
+<span id="L26" class="line"><a href="#L26">26</a> USER 1000:1000</span>
+<span id="L27" class="line"><a href="#L27">27</a> EXPOSE 8790</span>
+<span id="L28" class="line"><a href="#L28">28</a> ENTRYPOINT [&quot;/moli-os&quot;]</span>
+<span id="L29" class="line"><a href="#L29">29</a> CMD [&quot;serve&quot;]</span></pre></body></html>

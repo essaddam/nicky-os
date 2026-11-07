@@ -1,0 +1,93 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/compteurs.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="compteurs.md">Code brut</a></p><h1>docs/components/compteurs.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>e53fef15d6ea4a972e984cc1ff282303f8392e95514c73ffdf0656fb2ec80711</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Aides compteur (AUTO-H2)</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Une aide `counter` expose une valeur entière `value` en lecture seule et deux</span>
+<span id="L4" class="line"><a href="#L4">4</a> commandes à `null`, `increment` et `reset`. La garde et le journal du hub s&#x27;appliquent</span>
+<span id="L5" class="line"><a href="#L5">5</a> aux deux commandes. Aucun LLM ni appareil physique ne participe au calcul.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> ```toml</span>
+<span id="L8" class="line"><a href="#L8">8</a> [[driver.options.helper]]</span>
+<span id="L9" class="line"><a href="#L9">9</a> id = &quot;cycles&quot;</span>
+<span id="L10" class="line"><a href="#L10">10</a> name = &quot;Cycles&quot;</span>
+<span id="L11" class="line"><a href="#L11">11</a> kind = &quot;counter&quot;</span>
+<span id="L12" class="line"><a href="#L12">12</a> initial = 7</span>
+<span id="L13" class="line"><a href="#L13">13</a> step = 2</span>
+<span id="L14" class="line"><a href="#L14">14</a> min = 0</span>
+<span id="L15" class="line"><a href="#L15">15</a> max = 1000</span>
+<span id="L16" class="line"><a href="#L16">16</a> ```</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> `initial` vaut 0 et `step` vaut 1 par défaut. Les bornes omises sont</span>
+<span id="L19" class="line"><a href="#L19">19</a> −9007199254740991 et 9007199254740991. Les quatre paramètres sont des entiers exacts,</span>
+<span id="L20" class="line"><a href="#L20">20</a> sans conversion par flottant ; `1.0` n&#x27;est pas un entier de configuration. Le pas</span>
+<span id="L21" class="line"><a href="#L21">21</a> peut être négatif mais jamais nul. `min ≤ initial ≤ max` et tous les paramètres</span>
+<span id="L22" class="line"><a href="#L22">22</a> restent dans cette plage exactement représentable par les clients JSON.</span>
+<span id="L23" class="line"><a href="#L23">23</a> Un incrément hors bornes ou en dépassement arithmétique est refusé sans changer la</span>
+<span id="L24" class="line"><a href="#L24">24</a> valeur ; `reset` revient à l&#x27;initial configuré, même non nul.</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> ## Ordre, identité et rejeu</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> L&#x27;ordre effectif est celui de l&#x27;admission par le rédacteur commun **après** la</span>
+<span id="L29" class="line"><a href="#L29">29</a> garde ; les numéros de requête et l&#x27;ordre des clics ne constituent pas une horloge</span>
+<span id="L30" class="line"><a href="#L30">30</a> d&#x27;exécution. Deux commandes distinctes retenues restent deux demandes à approuver.</span>
+<span id="L31" class="line"><a href="#L31">31</a> Un retry identifié retrouve sa demande en attente.</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> Les mêmes surfaces REST, MCP et CLI transportent `request_id` sous la forme</span>
+<span id="L34" class="line"><a href="#L34">34</a> `&lt;client hexadécimal de 32 caractères&gt;:&lt;séquence positive&gt;`, comme AUTO-H4.</span>
+<span id="L35" class="line"><a href="#L35">35</a> Une nouvelle identité signifie une nouvelle intention. Un retry réutilise exactement</span>
+<span id="L36" class="line"><a href="#L36">36</a> l&#x27;identité et le point d&#x27;origine. Sans identité, chaque appel admis est une nouvelle</span>
+<span id="L37" class="line"><a href="#L37">37</a> opération et n&#x27;offre aucune déduplication après une perte de réponse.</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> L&#x27;espace d&#x27;identités des compteurs est global à leurs instances : utiliser la même</span>
+<span id="L40" class="line"><a href="#L40">40</a> identité sur un autre compteur ou une autre opération est un conflit. Il est distinct</span>
+<span id="L41" class="line"><a href="#L41">41</a> de celui des boutons AUTO-H4 ; les clients partagent néanmoins leur générateur de</span>
+<span id="L42" class="line"><a href="#L42">42</a> séquences pour éviter une réutilisation accidentelle entre types.</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> Valeur et reçu sont un seul commit. Le reçu d&#x27;un refus de bornes ou de dépassement arithmétique est aussi durable :</span>
+<span id="L45" class="line"><a href="#L45">45</a> une incrémentation refusée à la borne ne devient pas une réussite si on la rejoue</span>
+<span id="L46" class="line"><a href="#L46">46</a> après un reset. Rejouer une réussite n&#x27;applique ni ne republie sa valeur historique :</span>
+<span id="L47" class="line"><a href="#L47">47</a> `increment A → reset B → retry A` laisse l&#x27;initial de B ;</span>
+<span id="L48" class="line"><a href="#L48">48</a> `reset A → increment B → retry A` laisse la valeur de B.</span>
+<span id="L49" class="line"><a href="#L49">49</a> Les réponses n&#x27;exposent aucune valeur historique ; lire `value` pour l&#x27;état courant.</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> ## Persistance et reprise</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> Un seul propriétaire au niveau du hub écrit `data/helper-counters.json` pour toutes</span>
+<span id="L54" class="line"><a href="#L54">54</a> les instances. Le format est versionné, borné à 1 Mio, 128 compteurs au total,</span>
+<span id="L55" class="line"><a href="#L55">55</a> 64 clients et une fenêtre des 32 dernières séquences par client. Aucun client n&#x27;est</span>
+<span id="L56" class="line"><a href="#L56">56</a> évincé ; une séquence sortie de la fenêtre est refusée, jamais exécutée à nouveau.</span>
+<span id="L57" class="line"><a href="#L57">57</a> Les compteurs retirés de la configuration conservent leur valeur dans ce plafond.</span>
+<span id="L58" class="line"><a href="#L58">58</a> La file de commandes du pilote et l&#x27;échéance du hub restent les limites d&#x27;admission.</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> Chaque commit écrit l&#x27;état entier en temporaire, le synchronise, le renomme puis</span>
+<span id="L61" class="line"><a href="#L61">61</a> synchronise son répertoire. L&#x27;acquittement et la publication de la valeur attendent</span>
+<span id="L62" class="line"><a href="#L62">62</a> ce commit. Une erreur avant renommage laisse l&#x27;ancienne valeur ; après renommage,</span>
+<span id="L63" class="line"><a href="#L63">63</a> l&#x27;issue est incertaine : erreur visible, aucune valeur présentée comme confirmée,</span>
+<span id="L64" class="line"><a href="#L64">64</a> mutations clôturées jusqu&#x27;au redémarrage puis reprise du fichier validé. Une perte</span>
+<span id="L65" class="line"><a href="#L65">65</a> du demandeur après engagement ne coupe pas le suivi du commit : s&#x27;il réussit, la</span>
+<span id="L66" class="line"><a href="#L66">66</a> nouvelle valeur est publiée. Avant engagement, abandon et échéance sont revérifiés</span>
+<span id="L67" class="line"><a href="#L67">67</a> après l&#x27;attente du propriétaire et avant la première écriture. L&#x27;arrêt du pilote</span>
+<span id="L68" class="line"><a href="#L68">68</a> est aussi revérifié à cette frontière ; il ne coupe pas un commit déjà engagé.</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> Le résultat métier final possède aussi une entrée `counter` au journal avec la</span>
+<span id="L71" class="line"><a href="#L71">71</a> corrélation de la demande, même lorsque la réponse de transport est perdue.</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> Le cache périodique du hub n&#x27;est jamais l&#x27;autorité du compteur. Un fichier abîmé,</span>
+<span id="L74" class="line"><a href="#L74">74</a> une version inconnue ou une valeur restaurée incompatible avec la configuration</span>
+<span id="L75" class="line"><a href="#L75">75</a> produisent une erreur explicite, sans clamp ni remise à zéro silencieuse.</span>
+<span id="L76" class="line"><a href="#L76">76</a> Sauvegarde et restauration emportent valeurs et reçus dans le même fichier ;</span>
+<span id="L77" class="line"><a href="#L77">77</a> restaurer une sauvegarde ancienne restaure aussi son horizon de déduplication.</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> Les quatre aides historiques (`select`, `switch`, `number`, `text`) et le bouton</span>
+<span id="L80" class="line"><a href="#L80">80</a> AUTO-H4 gardent leurs comportements. Aucune tâche ni lecture de ce fichier n&#x27;est</span>
+<span id="L81" class="line"><a href="#L81">81</a> démarrée lorsque les compteurs ne sont pas configurés.</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> ## Surfaces</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> - REST : `POST /api/command` avec `{&quot;point&quot;:&quot;helpers:cycles/increment&quot;,&quot;value&quot;:null,&quot;request_id&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1&quot;}` ; même forme pour `/reset`.</span>
+<span id="L86" class="line"><a href="#L86">86</a> - MCP : outil `command`, mêmes champs et mêmes erreurs métier.</span>
+<span id="L87" class="line"><a href="#L87">87</a> - CLI : `moli-os counter helpers:cycles increment --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1` ; remplacer `increment` par `reset` pour revenir à l&#x27;initial. La CLI contacte le serveur déjà lancé, sans second pilote ni rédacteur.</span>
+<span id="L88" class="line"><a href="#L88">88</a> - Tableau de bord : valeur courante, incrément et retour à l&#x27;initial ; une réponse perdue se réessaie avec la même identité. Un 202 reste en attente d&#x27;approbation. Une issue incertaine (409, `retryable: true`) conserve la demande à réessayer après réparation/redémarrage ; les conflits et requêtes trop anciennes restent refusés.</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> La description de `value` porte `kind: {&quot;type&quot;:&quot;counter&quot;,&quot;spec&quot;:{&quot;initial&quot;:7,&quot;step&quot;:2,&quot;min&quot;:0,&quot;max&quot;:1000}}`</span>
+<span id="L91" class="line"><a href="#L91">91</a> et `access: {&quot;read&quot;:true,&quot;write&quot;:false}`. Les opérations portent</span>
+<span id="L92" class="line"><a href="#L92">92</a> `kind: {&quot;type&quot;:&quot;counter_command&quot;,&quot;operation&quot;:&quot;increment&quot;}` (ou `reset`),</span>
+<span id="L93" class="line"><a href="#L93">93</a> avec `access: {&quot;read&quot;:false,&quot;write&quot;:true}`. Leur dernier état n&#x27;est jamais mis en cache.</span></pre></body></html>

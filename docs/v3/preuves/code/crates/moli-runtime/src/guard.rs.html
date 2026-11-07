@@ -1,0 +1,444 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/guard.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="guard.rs">Code brut</a></p><h1>crates/moli-runtime/src/guard.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>90fd2e5018c37994f4b9861ba77f3fcb7a577104b7296d4425208a6b3ea284e4</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Guard: where and when agents may act on their own.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A human clicking in the dashboard is always obeyed. Anyone else (an agent</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! over MCP, a script over the API, the CLI) acting on a *protected room*,</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! or on a guarded room during *quiet hours*, does not act: the order becomes</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! a request a human approves or denies. The household&#x27;s dashboard without</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! a code (`Origin::Household`) sits in between: quiet hours keep agents</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! quiet, not the family, but a protected room wants the code (anyone on the</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! home network can claim to be the dashboard). The policy lives in the</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! configuration file, which only humans edit — no surface can change it.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use jiff::Timestamp;</span>
+<span id="L13" class="line"><a href="#L13">13</a> use jiff::civil::Time;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use jiff::tz::TimeZone;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use moli_core::Origin;</span>
+<span id="L16" class="line"><a href="#L16">16</a> use serde::{Deserialize, Serialize};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use unicode_normalization::UnicodeNormalization as _;</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> #[derive(Clone, Debug, Default)]</span>
+<span id="L20" class="line"><a href="#L20">20</a> pub struct GuardPolicy {</span>
+<span id="L21" class="line"><a href="#L21">21</a>     /// Rooms where agents never act without a human&#x27;s approval.</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub protected_rooms: Vec&lt;String&gt;,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     pub quiet_hours: Option&lt;QuietHours&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     /// Treat devices with no room at all as protected (nobody can tell</span>
+<span id="L25" class="line"><a href="#L25">25</a>     /// where they are, so nobody should act on them unattended).</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub protect_unassigned: bool,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     /// Who the dashboard is: the household (no code to command), or only a</span>
+<span id="L28" class="line"><a href="#L28">28</a>     /// person with a PIN session.</span>
+<span id="L29" class="line"><a href="#L29">29</a>     pub dashboard: Dashboard,</span>
+<span id="L30" class="line"><a href="#L30">30</a> }</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> /// How the dashboard is recognized as the family (`[guard] dashboard`).</span>
+<span id="L33" class="line"><a href="#L33">33</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L34" class="line"><a href="#L34">34</a> #[serde(rename_all = &quot;lowercase&quot;)]</span>
+<span id="L35" class="line"><a href="#L35">35</a> pub enum Dashboard {</span>
+<span id="L36" class="line"><a href="#L36">36</a>     /// The home network, or a person Cloudflare Access let in: obeyed</span>
+<span id="L37" class="line"><a href="#L37">37</a>     /// without a code. The PIN is kept for approving automations and</span>
+<span id="L38" class="line"><a href="#L38">38</a>     /// releasing what an agent asked for.</span>
+<span id="L39" class="line"><a href="#L39">39</a>     #[default]</span>
+<span id="L40" class="line"><a href="#L40">40</a>     Trusted,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     /// Only a PIN session commands from the dashboard.</span>
+<span id="L42" class="line"><a href="#L42">42</a>     Pin,</span>
+<span id="L43" class="line"><a href="#L43">43</a> }</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> #[derive(Clone, Debug)]</span>
+<span id="L46" class="line"><a href="#L46">46</a> pub struct QuietHours {</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub from: Time,</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub to: Time,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub tz: TimeZone,</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub tz_name: String,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     /// Rooms concerned; empty = the whole home.</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub rooms: Vec&lt;String&gt;,</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> /// What the guard says about one order.</span>
+<span id="L56" class="line"><a href="#L56">56</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L57" class="line"><a href="#L57">57</a> pub enum Verdict {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     Allow,</span>
+<span id="L59" class="line"><a href="#L59">59</a>     /// Needs a human: the reason, in words the human will read.</span>
+<span id="L60" class="line"><a href="#L60">60</a>     Approval(String),</span>
+<span id="L61" class="line"><a href="#L61">61</a> }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> /// Policy summary for the surfaces (dashboard badges, agents).</span>
+<span id="L64" class="line"><a href="#L64">64</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L65" class="line"><a href="#L65">65</a> pub struct GuardStatus {</span>
+<span id="L66" class="line"><a href="#L66">66</a>     pub protected_rooms: Vec&lt;String&gt;,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     /// Protected rooms matching no device: protection silently not applying.</span>
+<span id="L68" class="line"><a href="#L68">68</a>     #[serde(skip_serializing_if = &quot;Vec::is_empty&quot;)]</span>
+<span id="L69" class="line"><a href="#L69">69</a>     pub unmatched_protected_rooms: Vec&lt;String&gt;,</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub protect_unassigned: bool,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     pub dashboard: Dashboard,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L73" class="line"><a href="#L73">73</a>     pub quiet_hours: Option&lt;QuietStatus&gt;,</span>
+<span id="L74" class="line"><a href="#L74">74</a> }</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L77" class="line"><a href="#L77">77</a> pub struct QuietStatus {</span>
+<span id="L78" class="line"><a href="#L78">78</a>     pub from: String,</span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub to: String,</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub timezone: String,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     pub rooms: Vec&lt;String&gt;,</span>
+<span id="L82" class="line"><a href="#L82">82</a>     pub active: bool,</span>
+<span id="L83" class="line"><a href="#L83">83</a> }</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> /// Room names compare case-insensitively, ignoring surrounding and repeated</span>
+<span id="L86" class="line"><a href="#L86">86</a> /// spaces, and accents (typed or not, in whatever Unicode form): « Petite</span>
+<span id="L87" class="line"><a href="#L87">87</a> /// chambre » is « petite  chambre », « Chambre a coucher » is « Chambre à</span>
+<span id="L88" class="line"><a href="#L88">88</a> /// coucher ». Erring towards a match only ever protects more.</span>
+<span id="L89" class="line"><a href="#L89">89</a> pub(crate) fn same_room(a: &amp;str, b: &amp;str) -&gt; bool {</span>
+<span id="L90" class="line"><a href="#L90">90</a>     // Decompose, then drop the accents: « Chambre a coucher » typed without</span>
+<span id="L91" class="line"><a href="#L91">91</a>     // its accent is still « Chambre à coucher ».</span>
+<span id="L92" class="line"><a href="#L92">92</a>     let norm = |s: &amp;str| {</span>
+<span id="L93" class="line"><a href="#L93">93</a>         s.nfd()</span>
+<span id="L94" class="line"><a href="#L94">94</a>             .filter(|c| !unicode_normalization::char::is_combining_mark(*c))</span>
+<span id="L95" class="line"><a href="#L95">95</a>             .collect::&lt;String&gt;()</span>
+<span id="L96" class="line"><a href="#L96">96</a>             .split_whitespace()</span>
+<span id="L97" class="line"><a href="#L97">97</a>             .collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L98" class="line"><a href="#L98">98</a>             .join(&quot; &quot;)</span>
+<span id="L99" class="line"><a href="#L99">99</a>             .to_lowercase()</span>
+<span id="L100" class="line"><a href="#L100">100</a>     };</span>
+<span id="L101" class="line"><a href="#L101">101</a>     norm(a) == norm(b)</span>
+<span id="L102" class="line"><a href="#L102">102</a> }</span>
+<span id="L103" class="line"><a href="#L103">103</a> </span>
+<span id="L104" class="line"><a href="#L104">104</a> impl QuietHours {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     /// Whether `now` falls in the window. A window may cross midnight</span>
+<span id="L106" class="line"><a href="#L106">106</a>     /// (21:00 → 07:30); `from == to` means all day. Local time follows</span>
+<span id="L107" class="line"><a href="#L107">107</a>     /// daylight saving.</span>
+<span id="L108" class="line"><a href="#L108">108</a>     #[must_use]</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub fn contains(&amp;self, now: Timestamp) -&gt; bool {</span>
+<span id="L110" class="line"><a href="#L110">110</a>         let local = now.to_zoned(self.tz.clone()).time();</span>
+<span id="L111" class="line"><a href="#L111">111</a>         match self.from.cmp(&amp;self.to) {</span>
+<span id="L112" class="line"><a href="#L112">112</a>             std::cmp::Ordering::Equal =&gt; true,</span>
+<span id="L113" class="line"><a href="#L113">113</a>             std::cmp::Ordering::Less =&gt; self.from &lt;= local &amp;&amp; local &lt; self.to,</span>
+<span id="L114" class="line"><a href="#L114">114</a>             std::cmp::Ordering::Greater =&gt; local &gt;= self.from || local &lt; self.to,</span>
+<span id="L115" class="line"><a href="#L115">115</a>         }</span>
+<span id="L116" class="line"><a href="#L116">116</a>     }</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a>     fn covers(&amp;self, rooms: &amp;[&amp;str]) -&gt; bool {</span>
+<span id="L119" class="line"><a href="#L119">119</a>         self.rooms.is_empty()</span>
+<span id="L120" class="line"><a href="#L120">120</a>             || rooms</span>
+<span id="L121" class="line"><a href="#L121">121</a>                 .iter()</span>
+<span id="L122" class="line"><a href="#L122">122</a>                 .any(|r| self.rooms.iter().any(|q| same_room(q, r)))</span>
+<span id="L123" class="line"><a href="#L123">123</a>     }</span>
+<span id="L124" class="line"><a href="#L124">124</a> }</span>
+<span id="L125" class="line"><a href="#L125">125</a> </span>
+<span id="L126" class="line"><a href="#L126">126</a> impl GuardPolicy {</span>
+<span id="L127" class="line"><a href="#L127">127</a>     /// `rooms`: every room the device belongs to (the user&#x27;s label *and* the</span>
+<span id="L128" class="line"><a href="#L128">128</a>     /// source system&#x27;s own room). Protection applies if *any* matches, so</span>
+<span id="L129" class="line"><a href="#L129">129</a>     /// relabelling a device cannot take it out of a protected room.</span>
+<span id="L130" class="line"><a href="#L130">130</a>     #[must_use]</span>
+<span id="L131" class="line"><a href="#L131">131</a>     pub fn check(&amp;self, rooms: &amp;[&amp;str], origin: Origin, now: Timestamp) -&gt; Verdict {</span>
+<span id="L132" class="line"><a href="#L132">132</a>         // Humans, the system itself, and automations a human approved.</span>
+<span id="L133" class="line"><a href="#L133">133</a>         if matches!(origin, Origin::Ui | Origin::System | Origin::Automation) {</span>
+<span id="L134" class="line"><a href="#L134">134</a>             return Verdict::Allow;</span>
+<span id="L135" class="line"><a href="#L135">135</a>         }</span>
+<span id="L136" class="line"><a href="#L136">136</a>         if let Some(protected) = self.protected(rooms) {</span>
+<span id="L137" class="line"><a href="#L137">137</a>             return Verdict::Approval(moli_i18n::tr!(</span>
+<span id="L138" class="line"><a href="#L138">138</a>                 &quot;serveur.garde.piece_protegee&quot;,</span>
+<span id="L139" class="line"><a href="#L139">139</a>                 room = protected</span>
+<span id="L140" class="line"><a href="#L140">140</a>             ));</span>
+<span id="L141" class="line"><a href="#L141">141</a>         }</span>
+<span id="L142" class="line"><a href="#L142">142</a>         if self.protect_unassigned &amp;&amp; rooms.is_empty() {</span>
+<span id="L143" class="line"><a href="#L143">143</a>             return Verdict::Approval(moli_i18n::tr!(&quot;serveur.garde.sans_piece_connue&quot;));</span>
+<span id="L144" class="line"><a href="#L144">144</a>         }</span>
+<span id="L145" class="line"><a href="#L145">145</a>         // Quiet hours keep agents quiet, not the family at its dashboard.</span>
+<span id="L146" class="line"><a href="#L146">146</a>         if origin == Origin::Household {</span>
+<span id="L147" class="line"><a href="#L147">147</a>             return Verdict::Allow;</span>
+<span id="L148" class="line"><a href="#L148">148</a>         }</span>
+<span id="L149" class="line"><a href="#L149">149</a>         if let Some(quiet) = &amp;self.quiet_hours</span>
+<span id="L150" class="line"><a href="#L150">150</a>             &amp;&amp; quiet.covers(rooms)</span>
+<span id="L151" class="line"><a href="#L151">151</a>             &amp;&amp; quiet.contains(now)</span>
+<span id="L152" class="line"><a href="#L152">152</a>         {</span>
+<span id="L153" class="line"><a href="#L153">153</a>             return Verdict::Approval(moli_i18n::tr!(</span>
+<span id="L154" class="line"><a href="#L154">154</a>                 &quot;serveur.garde.heures_calmes&quot;,</span>
+<span id="L155" class="line"><a href="#L155">155</a>                 from = quiet.from.strftime(&quot;%H:%M&quot;),</span>
+<span id="L156" class="line"><a href="#L156">156</a>                 to = quiet.to.strftime(&quot;%H:%M&quot;)</span>
+<span id="L157" class="line"><a href="#L157">157</a>             ));</span>
+<span id="L158" class="line"><a href="#L158">158</a>         }</span>
+<span id="L159" class="line"><a href="#L159">159</a>         Verdict::Allow</span>
+<span id="L160" class="line"><a href="#L160">160</a>     }</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a>     /// Whether moving a device currently in `rooms` would let an agent</span>
+<span id="L163" class="line"><a href="#L163">163</a>     /// escape a rule: protected room, unassigned device (when protected),</span>
+<span id="L164" class="line"><a href="#L164">164</a>     /// or a room under room-specific quiet hours. Returns why.</span>
+<span id="L165" class="line"><a href="#L165">165</a>     #[must_use]</span>
+<span id="L166" class="line"><a href="#L166">166</a>     pub fn room_change_needs_human(&amp;self, rooms: &amp;[&amp;str]) -&gt; Option&lt;String&gt; {</span>
+<span id="L167" class="line"><a href="#L167">167</a>         if let Some(room) = self.protected(rooms) {</span>
+<span id="L168" class="line"><a href="#L168">168</a>             return Some(moli_i18n::tr!(</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 &quot;serveur.garde.deplacer.piece_protegee&quot;,</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 room = room</span>
+<span id="L171" class="line"><a href="#L171">171</a>             ));</span>
+<span id="L172" class="line"><a href="#L172">172</a>         }</span>
+<span id="L173" class="line"><a href="#L173">173</a>         if self.protect_unassigned &amp;&amp; rooms.is_empty() {</span>
+<span id="L174" class="line"><a href="#L174">174</a>             return Some(moli_i18n::tr!(&quot;serveur.garde.deplacer.sans_piece&quot;));</span>
+<span id="L175" class="line"><a href="#L175">175</a>         }</span>
+<span id="L176" class="line"><a href="#L176">176</a>         if let Some(quiet) = &amp;self.quiet_hours</span>
+<span id="L177" class="line"><a href="#L177">177</a>             &amp;&amp; !quiet.rooms.is_empty()</span>
+<span id="L178" class="line"><a href="#L178">178</a>             &amp;&amp; quiet.covers(rooms)</span>
+<span id="L179" class="line"><a href="#L179">179</a>         {</span>
+<span id="L180" class="line"><a href="#L180">180</a>             return Some(moli_i18n::tr!(&quot;serveur.garde.deplacer.heures_calmes&quot;));</span>
+<span id="L181" class="line"><a href="#L181">181</a>         }</span>
+<span id="L182" class="line"><a href="#L182">182</a>         None</span>
+<span id="L183" class="line"><a href="#L183">183</a>     }</span>
+<span id="L184" class="line"><a href="#L184">184</a> </span>
+<span id="L185" class="line"><a href="#L185">185</a>     /// The protected room among `rooms`, if any.</span>
+<span id="L186" class="line"><a href="#L186">186</a>     #[must_use]</span>
+<span id="L187" class="line"><a href="#L187">187</a>     pub fn protected(&amp;self, rooms: &amp;[&amp;str]) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L188" class="line"><a href="#L188">188</a>         self.protected_rooms</span>
+<span id="L189" class="line"><a href="#L189">189</a>             .iter()</span>
+<span id="L190" class="line"><a href="#L190">190</a>             .find(|p| rooms.iter().any(|r| same_room(p, r)))</span>
+<span id="L191" class="line"><a href="#L191">191</a>             .map(String::as_str)</span>
+<span id="L192" class="line"><a href="#L192">192</a>     }</span>
+<span id="L193" class="line"><a href="#L193">193</a> </span>
+<span id="L194" class="line"><a href="#L194">194</a>     #[must_use]</span>
+<span id="L195" class="line"><a href="#L195">195</a>     pub fn status(&amp;self, now: Timestamp) -&gt; GuardStatus {</span>
+<span id="L196" class="line"><a href="#L196">196</a>         GuardStatus {</span>
+<span id="L197" class="line"><a href="#L197">197</a>             protected_rooms: self.protected_rooms.clone(),</span>
+<span id="L198" class="line"><a href="#L198">198</a>             unmatched_protected_rooms: Vec::new(),</span>
+<span id="L199" class="line"><a href="#L199">199</a>             protect_unassigned: self.protect_unassigned,</span>
+<span id="L200" class="line"><a href="#L200">200</a>             dashboard: self.dashboard,</span>
+<span id="L201" class="line"><a href="#L201">201</a>             quiet_hours: self.quiet_hours.as_ref().map(|q| QuietStatus {</span>
+<span id="L202" class="line"><a href="#L202">202</a>                 from: q.from.strftime(&quot;%H:%M&quot;).to_string(),</span>
+<span id="L203" class="line"><a href="#L203">203</a>                 to: q.to.strftime(&quot;%H:%M&quot;).to_string(),</span>
+<span id="L204" class="line"><a href="#L204">204</a>                 timezone: q.tz_name.clone(),</span>
+<span id="L205" class="line"><a href="#L205">205</a>                 rooms: q.rooms.clone(),</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 active: q.contains(now),</span>
+<span id="L207" class="line"><a href="#L207">207</a>             }),</span>
+<span id="L208" class="line"><a href="#L208">208</a>         }</span>
+<span id="L209" class="line"><a href="#L209">209</a>     }</span>
+<span id="L210" class="line"><a href="#L210">210</a> }</span>
+<span id="L211" class="line"><a href="#L211">211</a> </span>
+<span id="L212" class="line"><a href="#L212">212</a> impl QuietHours {</span>
+<span id="L213" class="line"><a href="#L213">213</a>     /// Parses `&quot;HH:MM&quot;` bounds and an IANA time zone (`Europe/Paris`).</span>
+<span id="L214" class="line"><a href="#L214">214</a>     pub fn parse(from: &amp;str, to: &amp;str, tz: &amp;str, rooms: Vec&lt;String&gt;) -&gt; Result&lt;Self, String&gt; {</span>
+<span id="L215" class="line"><a href="#L215">215</a>         let time = |s: &amp;str| {</span>
+<span id="L216" class="line"><a href="#L216">216</a>             Time::strptime(&quot;%H:%M&quot;, s.trim()).map_err(|e| {</span>
+<span id="L217" class="line"><a href="#L217">217</a>                 moli_i18n::tr!(</span>
+<span id="L218" class="line"><a href="#L218">218</a>                     &quot;serveur.garde.heure_invalide&quot;,</span>
+<span id="L219" class="line"><a href="#L219">219</a>                     heure = format!(&quot;{s:?}&quot;),</span>
+<span id="L220" class="line"><a href="#L220">220</a>                     error = e</span>
+<span id="L221" class="line"><a href="#L221">221</a>                 )</span>
+<span id="L222" class="line"><a href="#L222">222</a>             })</span>
+<span id="L223" class="line"><a href="#L223">223</a>         };</span>
+<span id="L224" class="line"><a href="#L224">224</a>         Ok(Self {</span>
+<span id="L225" class="line"><a href="#L225">225</a>             from: time(from)?,</span>
+<span id="L226" class="line"><a href="#L226">226</a>             to: time(to)?,</span>
+<span id="L227" class="line"><a href="#L227">227</a>             tz: TimeZone::get(tz).map_err(|e| {</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 moli_i18n::tr!(</span>
+<span id="L229" class="line"><a href="#L229">229</a>                     &quot;serveur.garde.fuseau_inconnu&quot;,</span>
+<span id="L230" class="line"><a href="#L230">230</a>                     fuseau = format!(&quot;{tz:?}&quot;),</span>
+<span id="L231" class="line"><a href="#L231">231</a>                     error = e</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 )</span>
+<span id="L233" class="line"><a href="#L233">233</a>             })?,</span>
+<span id="L234" class="line"><a href="#L234">234</a>             tz_name: tz.to_owned(),</span>
+<span id="L235" class="line"><a href="#L235">235</a>             rooms,</span>
+<span id="L236" class="line"><a href="#L236">236</a>         })</span>
+<span id="L237" class="line"><a href="#L237">237</a>     }</span>
+<span id="L238" class="line"><a href="#L238">238</a> }</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a> #[cfg(test)]</span>
+<span id="L241" class="line"><a href="#L241">241</a> mod tests {</span>
+<span id="L242" class="line"><a href="#L242">242</a>     use super::*;</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a>     fn at(rfc3339: &amp;str) -&gt; Timestamp {</span>
+<span id="L245" class="line"><a href="#L245">245</a>         rfc3339.parse().unwrap()</span>
+<span id="L246" class="line"><a href="#L246">246</a>     }</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a>     fn policy() -&gt; GuardPolicy {</span>
+<span id="L249" class="line"><a href="#L249">249</a>         GuardPolicy {</span>
+<span id="L250" class="line"><a href="#L250">250</a>             protected_rooms: vec![&quot;Chambre à coucher&quot;.into(), &quot;Petite chambre&quot;.into()],</span>
+<span id="L251" class="line"><a href="#L251">251</a>             quiet_hours: Some(QuietHours::parse(&quot;21:00&quot;, &quot;07:30&quot;, &quot;Europe/Paris&quot;, vec![]).unwrap()),</span>
+<span id="L252" class="line"><a href="#L252">252</a>             protect_unassigned: false,</span>
+<span id="L253" class="line"><a href="#L253">253</a>             dashboard: Dashboard::Trusted,</span>
+<span id="L254" class="line"><a href="#L254">254</a>         }</span>
+<span id="L255" class="line"><a href="#L255">255</a>     }</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a>     #[test]</span>
+<span id="L258" class="line"><a href="#L258">258</a>     fn humans_are_always_obeyed() {</span>
+<span id="L259" class="line"><a href="#L259">259</a>         let night = at(&quot;2026-10-02T23:00:00Z&quot;);</span>
+<span id="L260" class="line"><a href="#L260">260</a>         assert_eq!(</span>
+<span id="L261" class="line"><a href="#L261">261</a>             policy().check(&amp;[&quot;Petite chambre&quot;], Origin::Ui, night),</span>
+<span id="L262" class="line"><a href="#L262">262</a>             Verdict::Allow</span>
+<span id="L263" class="line"><a href="#L263">263</a>         );</span>
+<span id="L264" class="line"><a href="#L264">264</a>     }</span>
+<span id="L265" class="line"><a href="#L265">265</a> </span>
+<span id="L266" class="line"><a href="#L266">266</a>     #[test]</span>
+<span id="L267" class="line"><a href="#L267">267</a>     fn protected_rooms_need_approval_day_and_night() {</span>
+<span id="L268" class="line"><a href="#L268">268</a>         let noon = at(&quot;2026-10-03T10:00:00Z&quot;);</span>
+<span id="L269" class="line"><a href="#L269">269</a>         let verdict = policy().check(&amp;[&quot;petite CHAMBRE&quot;], Origin::Mcp, noon);</span>
+<span id="L270" class="line"><a href="#L270">270</a>         assert!(matches!(verdict, Verdict::Approval(r) if r.contains(&quot;protégée&quot;)));</span>
+<span id="L271" class="line"><a href="#L271">271</a>         assert_eq!(</span>
+<span id="L272" class="line"><a href="#L272">272</a>             policy().check(&amp;[&quot;Salon&quot;], Origin::Mcp, noon),</span>
+<span id="L273" class="line"><a href="#L273">273</a>             Verdict::Allow</span>
+<span id="L274" class="line"><a href="#L274">274</a>         );</span>
+<span id="L275" class="line"><a href="#L275">275</a>     }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a>     #[test]</span>
+<span id="L278" class="line"><a href="#L278">278</a>     fn the_dashboard_without_a_code_needs_it_for_protected_rooms_only() {</span>
+<span id="L279" class="line"><a href="#L279">279</a>         let night = at(&quot;2026-10-02T23:00:00Z&quot;);</span>
+<span id="L280" class="line"><a href="#L280">280</a>         // Anyone on the home network can claim to be the dashboard: a</span>
+<span id="L281" class="line"><a href="#L281">281</a>         // bedroom wants the code…</span>
+<span id="L282" class="line"><a href="#L282">282</a>         assert!(matches!(</span>
+<span id="L283" class="line"><a href="#L283">283</a>             policy().check(&amp;[&quot;Petite chambre&quot;], Origin::Household, night),</span>
+<span id="L284" class="line"><a href="#L284">284</a>             Verdict::Approval(r) if r.contains(&quot;protégée&quot;)</span>
+<span id="L285" class="line"><a href="#L285">285</a>         ));</span>
+<span id="L286" class="line"><a href="#L286">286</a>         // …the rest of the house does not, even during quiet hours.</span>
+<span id="L287" class="line"><a href="#L287">287</a>         assert_eq!(</span>
+<span id="L288" class="line"><a href="#L288">288</a>             policy().check(&amp;[&quot;Salon&quot;], Origin::Household, night),</span>
+<span id="L289" class="line"><a href="#L289">289</a>             Verdict::Allow</span>
+<span id="L290" class="line"><a href="#L290">290</a>         );</span>
+<span id="L291" class="line"><a href="#L291">291</a>         let unassigned = GuardPolicy {</span>
+<span id="L292" class="line"><a href="#L292">292</a>             protect_unassigned: true,</span>
+<span id="L293" class="line"><a href="#L293">293</a>             ..policy()</span>
+<span id="L294" class="line"><a href="#L294">294</a>         };</span>
+<span id="L295" class="line"><a href="#L295">295</a>         assert!(matches!(</span>
+<span id="L296" class="line"><a href="#L296">296</a>             unassigned.check(&amp;[], Origin::Household, night),</span>
+<span id="L297" class="line"><a href="#L297">297</a>             Verdict::Approval(_)</span>
+<span id="L298" class="line"><a href="#L298">298</a>         ));</span>
+<span id="L299" class="line"><a href="#L299">299</a>     }</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a>     #[test]</span>
+<span id="L302" class="line"><a href="#L302">302</a>     fn approved_automations_carry_a_humans_intent() {</span>
+<span id="L303" class="line"><a href="#L303">303</a>         let night = at(&quot;2026-10-02T23:00:00Z&quot;);</span>
+<span id="L304" class="line"><a href="#L304">304</a>         assert_eq!(</span>
+<span id="L305" class="line"><a href="#L305">305</a>             policy().check(&amp;[&quot;Petite chambre&quot;], Origin::Automation, night),</span>
+<span id="L306" class="line"><a href="#L306">306</a>             Verdict::Allow</span>
+<span id="L307" class="line"><a href="#L307">307</a>         );</span>
+<span id="L308" class="line"><a href="#L308">308</a>     }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a>     #[test]</span>
+<span id="L311" class="line"><a href="#L311">311</a>     fn the_assistant_is_an_agent_like_any_other() {</span>
+<span id="L312" class="line"><a href="#L312">312</a>         let noon = at(&quot;2026-10-03T10:00:00Z&quot;);</span>
+<span id="L313" class="line"><a href="#L313">313</a>         let night = at(&quot;2026-10-02T23:00:00Z&quot;);</span>
+<span id="L314" class="line"><a href="#L314">314</a>         assert!(matches!(</span>
+<span id="L315" class="line"><a href="#L315">315</a>             policy().check(&amp;[&quot;Petite chambre&quot;], Origin::Assistant, noon),</span>
+<span id="L316" class="line"><a href="#L316">316</a>             Verdict::Approval(_)</span>
+<span id="L317" class="line"><a href="#L317">317</a>         ));</span>
+<span id="L318" class="line"><a href="#L318">318</a>         assert!(matches!(</span>
+<span id="L319" class="line"><a href="#L319">319</a>             policy().check(&amp;[&quot;Salon&quot;], Origin::Assistant, night),</span>
+<span id="L320" class="line"><a href="#L320">320</a>             Verdict::Approval(_)</span>
+<span id="L321" class="line"><a href="#L321">321</a>         ));</span>
+<span id="L322" class="line"><a href="#L322">322</a>     }</span>
+<span id="L323" class="line"><a href="#L323">323</a> </span>
+<span id="L324" class="line"><a href="#L324">324</a>     #[test]</span>
+<span id="L325" class="line"><a href="#L325">325</a>     fn quiet_hours_cross_midnight_and_follow_daylight_saving() {</span>
+<span id="L326" class="line"><a href="#L326">326</a>         let p = policy();</span>
+<span id="L327" class="line"><a href="#L327">327</a>         // 23:00 Paris in summer time (UTC+2) = 21:00Z: inside.</span>
+<span id="L328" class="line"><a href="#L328">328</a>         assert!(matches!(</span>
+<span id="L329" class="line"><a href="#L329">329</a>             p.check(&amp;[&quot;Salon&quot;], Origin::Api, at(&quot;2026-10-02T21:00:00Z&quot;)),</span>
+<span id="L330" class="line"><a href="#L330">330</a>             Verdict::Approval(_)</span>
+<span id="L331" class="line"><a href="#L331">331</a>         ));</span>
+<span id="L332" class="line"><a href="#L332">332</a>         // 07:29 Paris = 05:29Z (summer): inside; 07:31 = 05:31Z: outside.</span>
+<span id="L333" class="line"><a href="#L333">333</a>         assert!(matches!(</span>
+<span id="L334" class="line"><a href="#L334">334</a>             p.check(&amp;[&quot;Salon&quot;], Origin::Api, at(&quot;2026-10-03T05:29:00Z&quot;)),</span>
+<span id="L335" class="line"><a href="#L335">335</a>             Verdict::Approval(_)</span>
+<span id="L336" class="line"><a href="#L336">336</a>         ));</span>
+<span id="L337" class="line"><a href="#L337">337</a>         assert_eq!(</span>
+<span id="L338" class="line"><a href="#L338">338</a>             p.check(&amp;[&quot;Salon&quot;], Origin::Api, at(&quot;2026-10-03T05:31:00Z&quot;)),</span>
+<span id="L339" class="line"><a href="#L339">339</a>             Verdict::Allow</span>
+<span id="L340" class="line"><a href="#L340">340</a>         );</span>
+<span id="L341" class="line"><a href="#L341">341</a>         // Winter time (UTC+1): 20:30Z = 21:30 Paris → inside; 19:30Z = 20:30 → outside.</span>
+<span id="L342" class="line"><a href="#L342">342</a>         assert!(matches!(</span>
+<span id="L343" class="line"><a href="#L343">343</a>             p.check(&amp;[], Origin::Cli, at(&quot;2026-12-01T20:30:00Z&quot;)),</span>
+<span id="L344" class="line"><a href="#L344">344</a>             Verdict::Approval(_)</span>
+<span id="L345" class="line"><a href="#L345">345</a>         ));</span>
+<span id="L346" class="line"><a href="#L346">346</a>         assert_eq!(</span>
+<span id="L347" class="line"><a href="#L347">347</a>             p.check(&amp;[], Origin::Cli, at(&quot;2026-12-01T19:30:00Z&quot;)),</span>
+<span id="L348" class="line"><a href="#L348">348</a>             Verdict::Allow</span>
+<span id="L349" class="line"><a href="#L349">349</a>         );</span>
+<span id="L350" class="line"><a href="#L350">350</a>     }</span>
+<span id="L351" class="line"><a href="#L351">351</a> </span>
+<span id="L352" class="line"><a href="#L352">352</a>     #[test]</span>
+<span id="L353" class="line"><a href="#L353">353</a>     fn quiet_hours_can_target_rooms() {</span>
+<span id="L354" class="line"><a href="#L354">354</a>         let p = GuardPolicy {</span>
+<span id="L355" class="line"><a href="#L355">355</a>             protected_rooms: vec![],</span>
+<span id="L356" class="line"><a href="#L356">356</a>             quiet_hours: Some(</span>
+<span id="L357" class="line"><a href="#L357">357</a>                 QuietHours::parse(&quot;21:00&quot;, &quot;07:30&quot;, &quot;Europe/Paris&quot;, vec![&quot;Salon&quot;.into()]).unwrap(),</span>
+<span id="L358" class="line"><a href="#L358">358</a>             ),</span>
+<span id="L359" class="line"><a href="#L359">359</a>             protect_unassigned: false,</span>
+<span id="L360" class="line"><a href="#L360">360</a>             dashboard: Dashboard::Trusted,</span>
+<span id="L361" class="line"><a href="#L361">361</a>         };</span>
+<span id="L362" class="line"><a href="#L362">362</a>         let night = at(&quot;2026-10-02T21:30:00Z&quot;);</span>
+<span id="L363" class="line"><a href="#L363">363</a>         assert!(matches!(</span>
+<span id="L364" class="line"><a href="#L364">364</a>             p.check(&amp;[&quot;salon&quot;], Origin::Mcp, night),</span>
+<span id="L365" class="line"><a href="#L365">365</a>             Verdict::Approval(_)</span>
+<span id="L366" class="line"><a href="#L366">366</a>         ));</span>
+<span id="L367" class="line"><a href="#L367">367</a>         assert_eq!(p.check(&amp;[&quot;Grenier&quot;], Origin::Mcp, night), Verdict::Allow);</span>
+<span id="L368" class="line"><a href="#L368">368</a>         assert_eq!(p.check(&amp;[], Origin::Mcp, night), Verdict::Allow);</span>
+<span id="L369" class="line"><a href="#L369">369</a>     }</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a>     #[test]</span>
+<span id="L372" class="line"><a href="#L372">372</a>     fn relabelling_cannot_escape_protection() {</span>
+<span id="L373" class="line"><a href="#L373">373</a>         let noon = at(&quot;2026-10-03T10:00:00Z&quot;);</span>
+<span id="L374" class="line"><a href="#L374">374</a>         // Label says &quot;Salon&quot;, the source system says &quot;Petite chambre&quot;: protected.</span>
+<span id="L375" class="line"><a href="#L375">375</a>         let verdict = policy().check(&amp;[&quot;Salon&quot;, &quot;Petite  chambre &quot;], Origin::Mcp, noon);</span>
+<span id="L376" class="line"><a href="#L376">376</a>         assert!(matches!(verdict, Verdict::Approval(_)));</span>
+<span id="L377" class="line"><a href="#L377">377</a>     }</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a>     #[test]</span>
+<span id="L380" class="line"><a href="#L380">380</a>     fn unicode_forms_and_unassigned_devices() {</span>
+<span id="L381" class="line"><a href="#L381">381</a>         let noon = at(&quot;2026-10-03T10:00:00Z&quot;);</span>
+<span id="L382" class="line"><a href="#L382">382</a>         // « à » typed as « a » + combining grave accent (U+0300).</span>
+<span id="L383" class="line"><a href="#L383">383</a>         let decomposed = &quot;Chambre a\u{300} coucher&quot;;</span>
+<span id="L384" class="line"><a href="#L384">384</a>         assert!(matches!(</span>
+<span id="L385" class="line"><a href="#L385">385</a>             policy().check(&amp;[decomposed], Origin::Mcp, noon),</span>
+<span id="L386" class="line"><a href="#L386">386</a>             Verdict::Approval(_)</span>
+<span id="L387" class="line"><a href="#L387">387</a>         ));</span>
+<span id="L388" class="line"><a href="#L388">388</a> </span>
+<span id="L389" class="line"><a href="#L389">389</a>         let strict = GuardPolicy {</span>
+<span id="L390" class="line"><a href="#L390">390</a>             protect_unassigned: true,</span>
+<span id="L391" class="line"><a href="#L391">391</a>             ..policy()</span>
+<span id="L392" class="line"><a href="#L392">392</a>         };</span>
+<span id="L393" class="line"><a href="#L393">393</a>         assert!(matches!(</span>
+<span id="L394" class="line"><a href="#L394">394</a>             strict.check(&amp;[], Origin::Mcp, noon),</span>
+<span id="L395" class="line"><a href="#L395">395</a>             Verdict::Approval(_)</span>
+<span id="L396" class="line"><a href="#L396">396</a>         ));</span>
+<span id="L397" class="line"><a href="#L397">397</a>         assert_eq!(policy().check(&amp;[], Origin::Mcp, noon), Verdict::Allow);</span>
+<span id="L398" class="line"><a href="#L398">398</a>     }</span>
+<span id="L399" class="line"><a href="#L399">399</a> </span>
+<span id="L400" class="line"><a href="#L400">400</a>     #[test]</span>
+<span id="L401" class="line"><a href="#L401">401</a>     fn moving_devices_out_of_any_rule_needs_a_human() {</span>
+<span id="L402" class="line"><a href="#L402">402</a>         assert!(</span>
+<span id="L403" class="line"><a href="#L403">403</a>             policy()</span>
+<span id="L404" class="line"><a href="#L404">404</a>                 .room_change_needs_human(&amp;[&quot;Petite chambre&quot;])</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 .is_some()</span>
+<span id="L406" class="line"><a href="#L406">406</a>         );</span>
+<span id="L407" class="line"><a href="#L407">407</a>         assert!(policy().room_change_needs_human(&amp;[&quot;Salon&quot;]).is_none());</span>
+<span id="L408" class="line"><a href="#L408">408</a>         let strict = GuardPolicy {</span>
+<span id="L409" class="line"><a href="#L409">409</a>             protect_unassigned: true,</span>
+<span id="L410" class="line"><a href="#L410">410</a>             ..policy()</span>
+<span id="L411" class="line"><a href="#L411">411</a>         };</span>
+<span id="L412" class="line"><a href="#L412">412</a>         assert!(strict.room_change_needs_human(&amp;[]).is_some());</span>
+<span id="L413" class="line"><a href="#L413">413</a>         let quiet_salon = GuardPolicy {</span>
+<span id="L414" class="line"><a href="#L414">414</a>             protected_rooms: vec![],</span>
+<span id="L415" class="line"><a href="#L415">415</a>             quiet_hours: Some(</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 QuietHours::parse(&quot;21:00&quot;, &quot;07:30&quot;, &quot;Europe/Paris&quot;, vec![&quot;Salon&quot;.into()]).unwrap(),</span>
+<span id="L417" class="line"><a href="#L417">417</a>             ),</span>
+<span id="L418" class="line"><a href="#L418">418</a>             protect_unassigned: false,</span>
+<span id="L419" class="line"><a href="#L419">419</a>             dashboard: Dashboard::Trusted,</span>
+<span id="L420" class="line"><a href="#L420">420</a>         };</span>
+<span id="L421" class="line"><a href="#L421">421</a>         assert!(quiet_salon.room_change_needs_human(&amp;[&quot;salon&quot;]).is_some());</span>
+<span id="L422" class="line"><a href="#L422">422</a>         assert!(quiet_salon.room_change_needs_human(&amp;[&quot;Grenier&quot;]).is_none());</span>
+<span id="L423" class="line"><a href="#L423">423</a>     }</span>
+<span id="L424" class="line"><a href="#L424">424</a> </span>
+<span id="L425" class="line"><a href="#L425">425</a>     #[test]</span>
+<span id="L426" class="line"><a href="#L426">426</a>     fn equal_bounds_mean_all_day() {</span>
+<span id="L427" class="line"><a href="#L427">427</a>         let p = GuardPolicy {</span>
+<span id="L428" class="line"><a href="#L428">428</a>             protected_rooms: vec![],</span>
+<span id="L429" class="line"><a href="#L429">429</a>             quiet_hours: Some(QuietHours::parse(&quot;00:00&quot;, &quot;00:00&quot;, &quot;Europe/Paris&quot;, vec![]).unwrap()),</span>
+<span id="L430" class="line"><a href="#L430">430</a>             protect_unassigned: false,</span>
+<span id="L431" class="line"><a href="#L431">431</a>             dashboard: Dashboard::Trusted,</span>
+<span id="L432" class="line"><a href="#L432">432</a>         };</span>
+<span id="L433" class="line"><a href="#L433">433</a>         assert!(matches!(</span>
+<span id="L434" class="line"><a href="#L434">434</a>             p.check(&amp;[], Origin::Mcp, at(&quot;2026-10-03T12:00:00Z&quot;)),</span>
+<span id="L435" class="line"><a href="#L435">435</a>             Verdict::Approval(_)</span>
+<span id="L436" class="line"><a href="#L436">436</a>         ));</span>
+<span id="L437" class="line"><a href="#L437">437</a>     }</span>
+<span id="L438" class="line"><a href="#L438">438</a> </span>
+<span id="L439" class="line"><a href="#L439">439</a>     #[test]</span>
+<span id="L440" class="line"><a href="#L440">440</a>     fn bad_config_is_explained() {</span>
+<span id="L441" class="line"><a href="#L441">441</a>         assert!(QuietHours::parse(&quot;25:00&quot;, &quot;07:00&quot;, &quot;Europe/Paris&quot;, vec![]).is_err());</span>
+<span id="L442" class="line"><a href="#L442">442</a>         assert!(QuietHours::parse(&quot;21:00&quot;, &quot;07:00&quot;, &quot;Mars/Olympus&quot;, vec![]).is_err());</span>
+<span id="L443" class="line"><a href="#L443">443</a>     }</span>
+<span id="L444" class="line"><a href="#L444">444</a> }</span></pre></body></html>

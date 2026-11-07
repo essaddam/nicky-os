@@ -1,0 +1,322 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-samsung/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-samsung/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>137b0e562796bc62bfa4eefd047a6940fe5762bacf800108ae7c6e5b0731edf0</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Samsung Tizen TVs: pinned local remote and UPnP audio.</span>
+<span id="L2" class="line"><a href="#L2">2</a> mod model;</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> mod audio;</span>
+<span id="L5" class="line"><a href="#L5">5</a> mod device;</span>
+<span id="L6" class="line"><a href="#L6">6</a> mod polling;</span>
+<span id="L7" class="line"><a href="#L7">7</a> mod queue;</span>
+<span id="L8" class="line"><a href="#L8">8</a> mod transport;</span>
+<span id="L9" class="line"><a href="#L9">9</a> #[cfg(test)]</span>
+<span id="L10" class="line"><a href="#L10">10</a> use queue::commands;</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use moli_runtime::{BoxFuture, CommandRequest, DriverCtx};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use std::sync::Arc;</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> trait CommandSink: Send + Sync + &#x27;static {</span>
+<span id="L16" class="line"><a href="#L16">16</a>     fn send&lt;&#x27;a&gt;(&amp;&#x27;a self, command: &amp;&#x27;a CommandRequest) -&gt; BoxFuture&lt;&#x27;a, Result&lt;(), String&gt;&gt;;</span>
+<span id="L17" class="line"><a href="#L17">17</a> }</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> #[cfg(test)]</span>
+<span id="L20" class="line"><a href="#L20">20</a> mod command_tests;</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> use anyhow::Context as _;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use moli_runtime::Driver;</span>
+<span id="L24" class="line"><a href="#L24">24</a> use serde::Deserialize;</span>
+<span id="L25" class="line"><a href="#L25">25</a> use tokio::sync::Mutex;</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L28" class="line"><a href="#L28">28</a> #[serde(deny_unknown_fields)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> pub struct Config {</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub host: String,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub port: u16,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     #[serde(default = &quot;default_upnp&quot;)]</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub upnp_port: u16,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     #[serde(default)]</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub mac: Option&lt;String&gt;,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     #[serde(default = &quot;default_every&quot;)]</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub every: u64,</span>
+<span id="L39" class="line"><a href="#L39">39</a> }</span>
+<span id="L40" class="line"><a href="#L40">40</a> fn default_port() -&gt; u16 {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     8002</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> fn default_upnp() -&gt; u16 {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     9197</span>
+<span id="L45" class="line"><a href="#L45">45</a> }</span>
+<span id="L46" class="line"><a href="#L46">46</a> fn default_every() -&gt; u64 {</span>
+<span id="L47" class="line"><a href="#L47">47</a>     30</span>
+<span id="L48" class="line"><a href="#L48">48</a> }</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> #[derive(Debug)]</span>
+<span id="L51" class="line"><a href="#L51">51</a> pub struct Samsung {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     config: Config,</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> impl Samsung {</span>
+<span id="L55" class="line"><a href="#L55">55</a>     pub fn new(config: Config) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L56" class="line"><a href="#L56">56</a>         anyhow::ensure!(</span>
+<span id="L57" class="line"><a href="#L57">57</a>             !config.host.is_empty()</span>
+<span id="L58" class="line"><a href="#L58">58</a>                 &amp;&amp; config.host.len() &lt;= 253</span>
+<span id="L59" class="line"><a href="#L59">59</a>                 &amp;&amp; config</span>
+<span id="L60" class="line"><a href="#L60">60</a>                     .host</span>
+<span id="L61" class="line"><a href="#L61">61</a>                     .bytes()</span>
+<span id="L62" class="line"><a href="#L62">62</a>                     .all(|b| b.is_ascii_alphanumeric() || b&quot;.-:&quot;.contains(&amp;b)),</span>
+<span id="L63" class="line"><a href="#L63">63</a>             moli_i18n::tr!(&quot;pilotes.samsung.hote_invalide&quot;)</span>
+<span id="L64" class="line"><a href="#L64">64</a>         );</span>
+<span id="L65" class="line"><a href="#L65">65</a>         anyhow::ensure!(</span>
+<span id="L66" class="line"><a href="#L66">66</a>             config.port != 0 &amp;&amp; config.upnp_port != 0 &amp;&amp; (10..=3600).contains(&amp;config.every),</span>
+<span id="L67" class="line"><a href="#L67">67</a>             moli_i18n::tr!(&quot;pilotes.samsung.options_invalides&quot;)</span>
+<span id="L68" class="line"><a href="#L68">68</a>         );</span>
+<span id="L69" class="line"><a href="#L69">69</a>         if let Some(mac) = &amp;config.mac {</span>
+<span id="L70" class="line"><a href="#L70">70</a>             moli_net::wol::packet(mac)</span>
+<span id="L71" class="line"><a href="#L71">71</a>                 .map_err(|_| anyhow::anyhow!(moli_i18n::tr!(&quot;pilotes.samsung.mac_invalide&quot;)))?;</span>
+<span id="L72" class="line"><a href="#L72">72</a>         }</span>
+<span id="L73" class="line"><a href="#L73">73</a>         Ok(Self { config })</span>
+<span id="L74" class="line"><a href="#L74">74</a>     }</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> impl Driver for Samsung {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L78" class="line"><a href="#L78">78</a>         &quot;samsung&quot;</span>
+<span id="L79" class="line"><a href="#L79">79</a>     }</span>
+<span id="L80" class="line"><a href="#L80">80</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L81" class="line"><a href="#L81">81</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L82" class="line"><a href="#L82">82</a>     }</span>
+<span id="L83" class="line"><a href="#L83">83</a> }</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> struct Tv {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     config: Config,</span>
+<span id="L87" class="line"><a href="#L87">87</a>     remote: Mutex&lt;transport::Remote&gt;,</span>
+<span id="L88" class="line"><a href="#L88">88</a> }</span>
+<span id="L89" class="line"><a href="#L89">89</a> impl CommandSink for Tv {</span>
+<span id="L90" class="line"><a href="#L90">90</a>     fn send&lt;&#x27;a&gt;(&amp;&#x27;a self, c: &amp;&#x27;a CommandRequest) -&gt; BoxFuture&lt;&#x27;a, Result&lt;(), String&gt;&gt; {</span>
+<span id="L91" class="line"><a href="#L91">91</a>         Box::pin(async move {</span>
+<span id="L92" class="line"><a href="#L92">92</a>             if model::action(&amp;c.key, &amp;c.value).is_none() {</span>
+<span id="L93" class="line"><a href="#L93">93</a>                 return Err(moli_i18n::tr!(&quot;pilotes.samsung.non_valide&quot;));</span>
+<span id="L94" class="line"><a href="#L94">94</a>             }</span>
+<span id="L95" class="line"><a href="#L95">95</a>             if model::action(&amp;c.key, &amp;c.value) == Some(model::Action::Wake)</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 &amp;&amp; self.config.mac.is_none()</span>
+<span id="L97" class="line"><a href="#L97">97</a>             {</span>
+<span id="L98" class="line"><a href="#L98">98</a>                 return Err(moli_i18n::tr!(&quot;pilotes.samsung.mac_requise&quot;));</span>
+<span id="L99" class="line"><a href="#L99">99</a>             }</span>
+<span id="L100" class="line"><a href="#L100">100</a>             self.apply(c).await.map_err(|e| {</span>
+<span id="L101" class="line"><a href="#L101">101</a>                 if e.is::&lt;moli_net::NotSent&gt;() {</span>
+<span id="L102" class="line"><a href="#L102">102</a>                     moli_i18n::tr!(&quot;pilotes.samsung.expire&quot;)</span>
+<span id="L103" class="line"><a href="#L103">103</a>                 } else {</span>
+<span id="L104" class="line"><a href="#L104">104</a>                     moli_i18n::tr!(&quot;pilotes.samsung.non_confirme&quot;)</span>
+<span id="L105" class="line"><a href="#L105">105</a>                 }</span>
+<span id="L106" class="line"><a href="#L106">106</a>             })</span>
+<span id="L107" class="line"><a href="#L107">107</a>         })</span>
+<span id="L108" class="line"><a href="#L108">108</a>     }</span>
+<span id="L109" class="line"><a href="#L109">109</a> }</span>
+<span id="L110" class="line"><a href="#L110">110</a> impl Tv {</span>
+<span id="L111" class="line"><a href="#L111">111</a>     async fn apply(&amp;self, c: &amp;CommandRequest) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L112" class="line"><a href="#L112">112</a>         let action = model::action(&amp;c.key, &amp;c.value).context(&quot;invalid command&quot;)?;</span>
+<span id="L113" class="line"><a href="#L113">113</a>         if c.abandoned() {</span>
+<span id="L114" class="line"><a href="#L114">114</a>             return Err(moli_net::NotSent.into());</span>
+<span id="L115" class="line"><a href="#L115">115</a>         }</span>
+<span id="L116" class="line"><a href="#L116">116</a>         match action {</span>
+<span id="L117" class="line"><a href="#L117">117</a>             model::Action::Volume(v) =&gt; {</span>
+<span id="L118" class="line"><a href="#L118">118</a>                 audio::call(</span>
+<span id="L119" class="line"><a href="#L119">119</a>                     &amp;self.config.host,</span>
+<span id="L120" class="line"><a href="#L120">120</a>                     self.config.upnp_port,</span>
+<span id="L121" class="line"><a href="#L121">121</a>                     &quot;SetVolume&quot;,</span>
+<span id="L122" class="line"><a href="#L122">122</a>                     Some(&amp;v.to_string()),</span>
+<span id="L123" class="line"><a href="#L123">123</a>                     Some(c),</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 )</span>
+<span id="L125" class="line"><a href="#L125">125</a>                 .await?;</span>
+<span id="L126" class="line"><a href="#L126">126</a>             }</span>
+<span id="L127" class="line"><a href="#L127">127</a>             model::Action::Mute(v) =&gt; {</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 audio::call(</span>
+<span id="L129" class="line"><a href="#L129">129</a>                     &amp;self.config.host,</span>
+<span id="L130" class="line"><a href="#L130">130</a>                     self.config.upnp_port,</span>
+<span id="L131" class="line"><a href="#L131">131</a>                     &quot;SetMute&quot;,</span>
+<span id="L132" class="line"><a href="#L132">132</a>                     Some(if v { &quot;1&quot; } else { &quot;0&quot; }),</span>
+<span id="L133" class="line"><a href="#L133">133</a>                     Some(c),</span>
+<span id="L134" class="line"><a href="#L134">134</a>                 )</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 .await?;</span>
+<span id="L136" class="line"><a href="#L136">136</a>             }</span>
+<span id="L137" class="line"><a href="#L137">137</a>             model::Action::Wake =&gt; {</span>
+<span id="L138" class="line"><a href="#L138">138</a>                 let packet =</span>
+<span id="L139" class="line"><a href="#L139">139</a>                     moli_net::wol::packet(self.config.mac.as_deref().context(&quot;missing mac&quot;)?)?;</span>
+<span id="L140" class="line"><a href="#L140">140</a>                 let udp = tokio::net::UdpSocket::bind(&quot;0.0.0.0:0&quot;).await?;</span>
+<span id="L141" class="line"><a href="#L141">141</a>                 udp.set_broadcast(true)?;</span>
+<span id="L142" class="line"><a href="#L142">142</a>                 if c.abandoned() {</span>
+<span id="L143" class="line"><a href="#L143">143</a>                     return Err(moli_net::NotSent.into());</span>
+<span id="L144" class="line"><a href="#L144">144</a>                 }</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 // One packet only; no delayed/repeated wake after caller departure.</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 udp.send_to(&amp;packet, (std::net::Ipv4Addr::BROADCAST, 9))</span>
+<span id="L147" class="line"><a href="#L147">147</a>                     .await?;</span>
+<span id="L148" class="line"><a href="#L148">148</a>             }</span>
+<span id="L149" class="line"><a href="#L149">149</a>             action @ (model::Action::Key(_) | model::Action::Launch(_)) =&gt; {</span>
+<span id="L150" class="line"><a href="#L150">150</a>                 let payload = match action {</span>
+<span id="L151" class="line"><a href="#L151">151</a>                     model::Action::Key(key) =&gt; {</span>
+<span id="L152" class="line"><a href="#L152">152</a>                         serde_json::json!({&quot;method&quot;:&quot;ms.remote.control&quot;,&quot;params&quot;:{&quot;Cmd&quot;:&quot;Click&quot;,&quot;DataOfCmd&quot;:key,&quot;Option&quot;:&quot;false&quot;,&quot;TypeOfRemote&quot;:&quot;SendRemoteKey&quot;}})</span>
+<span id="L153" class="line"><a href="#L153">153</a>                     }</span>
+<span id="L154" class="line"><a href="#L154">154</a>                     model::Action::Launch(app) =&gt; {</span>
+<span id="L155" class="line"><a href="#L155">155</a>                         serde_json::json!({&quot;method&quot;:&quot;ms.channel.emit&quot;,&quot;params&quot;:{&quot;event&quot;:&quot;ed.apps.launch&quot;,&quot;to&quot;:&quot;host&quot;,&quot;data&quot;:{&quot;action_type&quot;:&quot;DEEP_LINK&quot;,&quot;appId&quot;:app,&quot;metaTag&quot;:&quot;&quot;}}})</span>
+<span id="L156" class="line"><a href="#L156">156</a>                     }</span>
+<span id="L157" class="line"><a href="#L157">157</a>                     _ =&gt; unreachable!(),</span>
+<span id="L158" class="line"><a href="#L158">158</a>                 };</span>
+<span id="L159" class="line"><a href="#L159">159</a>                 self.remote.lock().await.send(&amp;payload, c).await?;</span>
+<span id="L160" class="line"><a href="#L160">160</a>             }</span>
+<span id="L161" class="line"><a href="#L161">161</a>         }</span>
+<span id="L162" class="line"><a href="#L162">162</a>         Ok(())</span>
+<span id="L163" class="line"><a href="#L163">163</a>     }</span>
+<span id="L164" class="line"><a href="#L164">164</a> }</span>
+<span id="L165" class="line"><a href="#L165">165</a> </span>
+<span id="L166" class="line"><a href="#L166">166</a> async fn initialize(</span>
+<span id="L167" class="line"><a href="#L167">167</a>     config: &amp;Config,</span>
+<span id="L168" class="line"><a href="#L168">168</a>     ctx: &amp;DriverCtx,</span>
+<span id="L169" class="line"><a href="#L169">169</a> ) -&gt; anyhow::Result&lt;(Tv, Arc&lt;moli_net::PinnedHttps&gt;, String)&gt; {</span>
+<span id="L170" class="line"><a href="#L170">170</a>     anyhow::ensure!(</span>
+<span id="L171" class="line"><a href="#L171">171</a>         ctx.can_store_secrets(),</span>
+<span id="L172" class="line"><a href="#L172">172</a>         moli_i18n::tr!(&quot;pilotes.samsung.coffre&quot;)</span>
+<span id="L173" class="line"><a href="#L173">173</a>     );</span>
+<span id="L174" class="line"><a href="#L174">174</a>     // A fully paired TV can start asleep: the cached native identity lets</span>
+<span id="L175" class="line"><a href="#L175">175</a>     // the hub offer Wake-on-LAN without requiring a network connection.</span>
+<span id="L176" class="line"><a href="#L176">176</a>     let cached = ctx</span>
+<span id="L177" class="line"><a href="#L177">177</a>         .secret(&quot;native_id&quot;)</span>
+<span id="L178" class="line"><a href="#L178">178</a>         .filter(|id| model::native_id(&amp;serde_json::json!({&quot;device&quot;:{&quot;id&quot;:id}})).is_some());</span>
+<span id="L179" class="line"><a href="#L179">179</a>     let (http, native) = if let (Some(pin), Some(token), Some(native)) =</span>
+<span id="L180" class="line"><a href="#L180">180</a>         (ctx.secret(&quot;cert&quot;), ctx.secret(&quot;token&quot;), cached)</span>
+<span id="L181" class="line"><a href="#L181">181</a>     {</span>
+<span id="L182" class="line"><a href="#L182">182</a>         anyhow::ensure!(model::valid_token(&amp;token), &quot;invalid stored token&quot;);</span>
+<span id="L183" class="line"><a href="#L183">183</a>         (</span>
+<span id="L184" class="line"><a href="#L184">184</a>             moli_net::PinnedHttps::new(&amp;config.host, config.port, Some(pin))?,</span>
+<span id="L185" class="line"><a href="#L185">185</a>             native,</span>
+<span id="L186" class="line"><a href="#L186">186</a>         )</span>
+<span id="L187" class="line"><a href="#L187">187</a>     } else {</span>
+<span id="L188" class="line"><a href="#L188">188</a>         let (socket, http) = transport::pair(ctx, &amp;config.host, config.port).await?;</span>
+<span id="L189" class="line"><a href="#L189">189</a>         drop(socket);</span>
+<span id="L190" class="line"><a href="#L190">190</a>         let info = polling::info(&amp;http).await?;</span>
+<span id="L191" class="line"><a href="#L191">191</a>         let native = model::native_id(&amp;info).context(&quot;missing native identity&quot;)?;</span>
+<span id="L192" class="line"><a href="#L192">192</a>         ctx.store_secret(&quot;native_id&quot;, &amp;native).await?;</span>
+<span id="L193" class="line"><a href="#L193">193</a>         (http, native)</span>
+<span id="L194" class="line"><a href="#L194">194</a>     };</span>
+<span id="L195" class="line"><a href="#L195">195</a>     let remote = transport::Remote {</span>
+<span id="L196" class="line"><a href="#L196">196</a>         host: config.host.clone(),</span>
+<span id="L197" class="line"><a href="#L197">197</a>         port: config.port,</span>
+<span id="L198" class="line"><a href="#L198">198</a>         tls: moli_net::PinnedTls::new(ctx.secret(&quot;cert&quot;))?,</span>
+<span id="L199" class="line"><a href="#L199">199</a>         token: ctx.secret(&quot;token&quot;).context(&quot;missing token&quot;)?,</span>
+<span id="L200" class="line"><a href="#L200">200</a>     };</span>
+<span id="L201" class="line"><a href="#L201">201</a>     Ok((</span>
+<span id="L202" class="line"><a href="#L202">202</a>         Tv {</span>
+<span id="L203" class="line"><a href="#L203">203</a>             config: config.clone(),</span>
+<span id="L204" class="line"><a href="#L204">204</a>             remote: Mutex::new(remote),</span>
+<span id="L205" class="line"><a href="#L205">205</a>         },</span>
+<span id="L206" class="line"><a href="#L206">206</a>         Arc::new(http),</span>
+<span id="L207" class="line"><a href="#L207">207</a>         native,</span>
+<span id="L208" class="line"><a href="#L208">208</a>     ))</span>
+<span id="L209" class="line"><a href="#L209">209</a> }</span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L212" class="line"><a href="#L212">212</a>     let initialized = tokio::select! {</span>
+<span id="L213" class="line"><a href="#L213">213</a>         ()=ctx.cancelled()=&gt;return Ok(()),</span>
+<span id="L214" class="line"><a href="#L214">214</a>         result=initialize(config,ctx)=&gt;result,</span>
+<span id="L215" class="line"><a href="#L215">215</a>     };</span>
+<span id="L216" class="line"><a href="#L216">216</a>     let (tv, http, native) = match initialized {</span>
+<span id="L217" class="line"><a href="#L217">217</a>         Ok(initialized) =&gt; initialized,</span>
+<span id="L218" class="line"><a href="#L218">218</a>         Err(e) =&gt; {</span>
+<span id="L219" class="line"><a href="#L219">219</a>             if !ctx.can_store_secrets() || format!(&quot;{e:#}&quot;).contains(moli_net::PIN_MISMATCH) {</span>
+<span id="L220" class="line"><a href="#L220">220</a>                 let reason = if ctx.can_store_secrets() {</span>
+<span id="L221" class="line"><a href="#L221">221</a>                     moli_i18n::tr!(</span>
+<span id="L222" class="line"><a href="#L222">222</a>                         &quot;pilotes.samsung.certificat&quot;,</span>
+<span id="L223" class="line"><a href="#L223">223</a>                         instance = ctx.instance().as_str()</span>
+<span id="L224" class="line"><a href="#L224">224</a>                     )</span>
+<span id="L225" class="line"><a href="#L225">225</a>                 } else {</span>
+<span id="L226" class="line"><a href="#L226">226</a>                     moli_i18n::tr!(&quot;pilotes.samsung.coffre&quot;)</span>
+<span id="L227" class="line"><a href="#L227">227</a>                 };</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 ctx.wait_for(reason);</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 ctx.cancelled().await;</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 return Ok(());</span>
+<span id="L231" class="line"><a href="#L231">231</a>             }</span>
+<span id="L232" class="line"><a href="#L232">232</a>             anyhow::bail!(moli_i18n::tr!(&quot;pilotes.samsung.indisponible&quot;));</span>
+<span id="L233" class="line"><a href="#L233">233</a>         }</span>
+<span id="L234" class="line"><a href="#L234">234</a>     };</span>
+<span id="L235" class="line"><a href="#L235">235</a>     let id = ctx.device_id(&amp;native);</span>
+<span id="L236" class="line"><a href="#L236">236</a>     ctx.upsert_device(device::device(ctx, &amp;id));</span>
+<span id="L237" class="line"><a href="#L237">237</a>     ctx.set_availability(&amp;id, false);</span>
+<span id="L238" class="line"><a href="#L238">238</a>     ctx.ready();</span>
+<span id="L239" class="line"><a href="#L239">239</a>     queue::serve(ctx, &amp;id, Arc::new(tv), Some((http, config.clone(), native))).await;</span>
+<span id="L240" class="line"><a href="#L240">240</a>     Ok(())</span>
+<span id="L241" class="line"><a href="#L241">241</a> }</span>
+<span id="L242" class="line"><a href="#L242">242</a> </span>
+<span id="L243" class="line"><a href="#L243">243</a> #[cfg(test)]</span>
+<span id="L244" class="line"><a href="#L244">244</a> mod configuration_tests {</span>
+<span id="L245" class="line"><a href="#L245">245</a>     use super::*;</span>
+<span id="L246" class="line"><a href="#L246">246</a>     use moli_core::{DeviceId, InstanceId};</span>
+<span id="L247" class="line"><a href="#L247">247</a>     use moli_runtime::{Hub, HubOptions, MasterKey};</span>
+<span id="L248" class="line"><a href="#L248">248</a>     use serde_json::json;</span>
+<span id="L249" class="line"><a href="#L249">249</a>     use tokio_util::sync::CancellationToken;</span>
+<span id="L250" class="line"><a href="#L250">250</a> </span>
+<span id="L251" class="line"><a href="#L251">251</a>     #[test]</span>
+<span id="L252" class="line"><a href="#L252">252</a>     fn configuration_rejects_urls_secrets_unknown_fields_and_unbounded_polling() {</span>
+<span id="L253" class="line"><a href="#L253">253</a>         for value in [</span>
+<span id="L254" class="line"><a href="#L254">254</a>             json!({&quot;host&quot;:&quot;https://example.com&quot;}),</span>
+<span id="L255" class="line"><a href="#L255">255</a>             json!({&quot;host&quot;:&quot;example.com/path&quot;}),</span>
+<span id="L256" class="line"><a href="#L256">256</a>             json!({&quot;host&quot;:&quot;example.com\r\n&quot;}),</span>
+<span id="L257" class="line"><a href="#L257">257</a>             json!({&quot;host&quot;:&quot;127.0.0.1&quot;,&quot;token&quot;:&quot;1234&quot;}),</span>
+<span id="L258" class="line"><a href="#L258">258</a>             json!({&quot;host&quot;:&quot;127.0.0.1&quot;,&quot;every&quot;:1}),</span>
+<span id="L259" class="line"><a href="#L259">259</a>             json!({&quot;host&quot;:&quot;127.0.0.1&quot;,&quot;port&quot;:0}),</span>
+<span id="L260" class="line"><a href="#L260">260</a>             json!({&quot;host&quot;:&quot;127.0.0.1&quot;,&quot;mac&quot;:&quot;not-a-mac&quot;}),</span>
+<span id="L261" class="line"><a href="#L261">261</a>         ] {</span>
+<span id="L262" class="line"><a href="#L262">262</a>             let result = serde_json::from_value::&lt;Config&gt;(value)</span>
+<span id="L263" class="line"><a href="#L263">263</a>                 .map_err(anyhow::Error::from)</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 .and_then(Samsung::new);</span>
+<span id="L265" class="line"><a href="#L265">265</a>             assert!(result.is_err());</span>
+<span id="L266" class="line"><a href="#L266">266</a>         }</span>
+<span id="L267" class="line"><a href="#L267">267</a>         assert!(Samsung::new(serde_json::from_value(json!({&quot;host&quot;:&quot;127.0.0.1&quot;})).unwrap()).is_ok());</span>
+<span id="L268" class="line"><a href="#L268">268</a>     }</span>
+<span id="L269" class="line"><a href="#L269">269</a> </span>
+<span id="L270" class="line"><a href="#L270">270</a>     #[tokio::test]</span>
+<span id="L271" class="line"><a href="#L271">271</a>     async fn paired_tv_is_published_while_asleep_without_waiting_for_network() {</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-samsung-cached-{}&quot;, std::process::id()));</span>
+<span id="L273" class="line"><a href="#L273">273</a>         tokio::fs::create_dir_all(&amp;dir).await.unwrap();</span>
+<span id="L274" class="line"><a href="#L274">274</a>         let hub = Hub::new(HubOptions {</span>
+<span id="L275" class="line"><a href="#L275">275</a>             secrets: Some((dir.join(&quot;secrets.enc&quot;), MasterKey::new(&quot;01&quot;.repeat(32)))),</span>
+<span id="L276" class="line"><a href="#L276">276</a>             ..HubOptions::default()</span>
+<span id="L277" class="line"><a href="#L277">277</a>         })</span>
+<span id="L278" class="line"><a href="#L278">278</a>         .unwrap();</span>
+<span id="L279" class="line"><a href="#L279">279</a>         let instance = InstanceId::from(&quot;tv&quot;);</span>
+<span id="L280" class="line"><a href="#L280">280</a>         for (key, value) in [</span>
+<span id="L281" class="line"><a href="#L281">281</a>             (&quot;cert&quot;, &quot;00&quot;.repeat(32)),</span>
+<span id="L282" class="line"><a href="#L282">282</a>             (&quot;token&quot;, &quot;12345678&quot;.into()),</span>
+<span id="L283" class="line"><a href="#L283">283</a>             (&quot;native_id&quot;, &quot;00000000-0000-0000-0000-000000000001&quot;.into()),</span>
+<span id="L284" class="line"><a href="#L284">284</a>         ] {</span>
+<span id="L285" class="line"><a href="#L285">285</a>             hub.store_secret(&amp;instance, key, &amp;value).await.unwrap();</span>
+<span id="L286" class="line"><a href="#L286">286</a>         }</span>
+<span id="L287" class="line"><a href="#L287">287</a>         let config =</span>
+<span id="L288" class="line"><a href="#L288">288</a>             serde_json::from_value(json!({&quot;host&quot;:&quot;127.0.0.1&quot;,&quot;port&quot;:1,&quot;upnp_port&quot;:1})).unwrap();</span>
+<span id="L289" class="line"><a href="#L289">289</a>         let cancel = CancellationToken::new();</span>
+<span id="L290" class="line"><a href="#L290">290</a>         let driver = moli_runtime::spawn_driver(</span>
+<span id="L291" class="line"><a href="#L291">291</a>             &amp;hub,</span>
+<span id="L292" class="line"><a href="#L292">292</a>             instance,</span>
+<span id="L293" class="line"><a href="#L293">293</a>             Arc::new(Samsung::new(config).unwrap()),</span>
+<span id="L294" class="line"><a href="#L294">294</a>             cancel.clone(),</span>
+<span id="L295" class="line"><a href="#L295">295</a>         );</span>
+<span id="L296" class="line"><a href="#L296">296</a>         let id = DeviceId::from(&quot;tv:00000000-0000-0000-0000-000000000001&quot;);</span>
+<span id="L297" class="line"><a href="#L297">297</a>         for _ in 0..200 {</span>
+<span id="L298" class="line"><a href="#L298">298</a>             if let Some((device, _)) = hub.describe(&amp;id) {</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 assert!(!device.point(&quot;app&quot;).unwrap().access.read);</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 assert!(</span>
+<span id="L301" class="line"><a href="#L301">301</a>                     hub.state(&amp;moli_core::PointId::from(format!(&quot;{id}/power&quot;)))</span>
+<span id="L302" class="line"><a href="#L302">302</a>                         .is_none_or(|s| s.value == moli_core::Value::Null)</span>
+<span id="L303" class="line"><a href="#L303">303</a>                 );</span>
+<span id="L304" class="line"><a href="#L304">304</a>                 cancel.cancel();</span>
+<span id="L305" class="line"><a href="#L305">305</a>                 driver.await.unwrap();</span>
+<span id="L306" class="line"><a href="#L306">306</a>                 assert!(</span>
+<span id="L307" class="line"><a href="#L307">307</a>                     hub.snapshot()</span>
+<span id="L308" class="line"><a href="#L308">308</a>                         .devices</span>
+<span id="L309" class="line"><a href="#L309">309</a>                         .iter()</span>
+<span id="L310" class="line"><a href="#L310">310</a>                         .any(|d| d.device.id == id &amp;&amp; d.online == Some(false))</span>
+<span id="L311" class="line"><a href="#L311">311</a>                 );</span>
+<span id="L312" class="line"><a href="#L312">312</a>                 tokio::fs::remove_dir_all(dir).await.unwrap();</span>
+<span id="L313" class="line"><a href="#L313">313</a>                 return;</span>
+<span id="L314" class="line"><a href="#L314">314</a>             }</span>
+<span id="L315" class="line"><a href="#L315">315</a>             tokio::time::sleep(std::time::Duration::from_millis(1)).await;</span>
+<span id="L316" class="line"><a href="#L316">316</a>         }</span>
+<span id="L317" class="line"><a href="#L317">317</a>         cancel.cancel();</span>
+<span id="L318" class="line"><a href="#L318">318</a>         driver.await.unwrap();</span>
+<span id="L319" class="line"><a href="#L319">319</a>         tokio::fs::remove_dir_all(dir).await.unwrap();</span>
+<span id="L320" class="line"><a href="#L320">320</a>         panic!(&quot;cached identity not published&quot;);</span>
+<span id="L321" class="line"><a href="#L321">321</a>     }</span>
+<span id="L322" class="line"><a href="#L322">322</a> }</span></pre></body></html>

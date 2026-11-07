@@ -1,0 +1,206 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/nettoyage-banc/src/moteur.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="moteur.rs">Code brut</a></p><h1>tools/nettoyage-banc/src/moteur.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>62f0eadaba171645cbf54142407b6c03f68c4fa96120bcf503c3e0aa97388369</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Ce qui cite un numéro hors de la mémoire des valeurs : le programme (compilé depuis les noms),</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! les exécutions (cause, cible), les attentes des déclencheurs à durée, la file des exécutions</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! finies que montre l&#x27;écran ; et un client qui garde les noms en cache d&#x27;une connexion à l&#x27;autre.</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Le moteur de référence de la mémoire v2, réduit à ce qu&#x27;un retrait peut casser.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::collections::HashMap;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use crate::memoire::{Demenagement, Memoire};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use crate::numeros::Numero;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use crate::outils::Temps;</span>
+<span id="L11" class="line"><a href="#L11">11</a> use crate::valeurs::qualite;</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> /// Un automatisme, par les noms : « quand `declencheur` passe à `vers` (pendant `pendant_s`),</span>
+<span id="L14" class="line"><a href="#L14">14</a> /// attendre `attendre_s`, puis mettre `cible` à `ordre` ».</span>
+<span id="L15" class="line"><a href="#L15">15</a> #[derive(Clone, Debug)]</span>
+<span id="L16" class="line"><a href="#L16">16</a> pub struct Automatisme {</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub declencheur: String,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     pub vers: i64,</span>
+<span id="L19" class="line"><a href="#L19">19</a>     pub pendant_s: u32,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     pub attendre_s: u32,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     pub cible: String,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub ordre: i64,</span>
+<span id="L23" class="line"><a href="#L23">23</a> }</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> #[derive(Clone, Copy, Debug)]</span>
+<span id="L26" class="line"><a href="#L26">26</a> pub struct Regle {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub auto: u32,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     pub declencheur: Numero,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     pub vers: i64,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub pendant_s: u32,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub attendre_s: u32,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub cible: Numero,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub ordre: i64,</span>
+<span id="L34" class="line"><a href="#L34">34</a> }</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> #[derive(Default)]</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub struct Programme {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub regles: Vec&lt;Regle&gt;,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     /// Les automatismes qui citent un point retiré, libéré ou inconnu : à revoir par un humain.</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub a_revoir: Vec&lt;u32&gt;,</span>
+<span id="L41" class="line"><a href="#L41">41</a> }</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> /// Le compilateur ne lit que les noms, à chaque validation, retrait, lot ou déménagement (mémoire v2</span>
+<span id="L44" class="line"><a href="#L44">44</a> /// § 8.3 : 0,45 ms à ×1). Un point qui n&#x27;est plus en service ni absent met l&#x27;automatisme « à revoir ».</span>
+<span id="L45" class="line"><a href="#L45">45</a> pub fn compiler(defs: &amp;[Automatisme], m: &amp;Memoire) -&gt; Programme {</span>
+<span id="L46" class="line"><a href="#L46">46</a>     let mut prog = Programme::default();</span>
+<span id="L47" class="line"><a href="#L47">47</a>     let trouver = |nom: &amp;str| m.points.numero(nom).filter(|&amp;n| m.points.vivant(n));</span>
+<span id="L48" class="line"><a href="#L48">48</a>     for (i, a) in defs.iter().enumerate() {</span>
+<span id="L49" class="line"><a href="#L49">49</a>         match (trouver(&amp;a.declencheur), trouver(&amp;a.cible)) {</span>
+<span id="L50" class="line"><a href="#L50">50</a>             (Some(declencheur), Some(cible)) =&gt; prog.regles.push(Regle {</span>
+<span id="L51" class="line"><a href="#L51">51</a>                 auto: i as u32,</span>
+<span id="L52" class="line"><a href="#L52">52</a>                 declencheur,</span>
+<span id="L53" class="line"><a href="#L53">53</a>                 vers: a.vers,</span>
+<span id="L54" class="line"><a href="#L54">54</a>                 pendant_s: a.pendant_s,</span>
+<span id="L55" class="line"><a href="#L55">55</a>                 attendre_s: a.attendre_s,</span>
+<span id="L56" class="line"><a href="#L56">56</a>                 cible,</span>
+<span id="L57" class="line"><a href="#L57">57</a>                 ordre: a.ordre,</span>
+<span id="L58" class="line"><a href="#L58">58</a>             }),</span>
+<span id="L59" class="line"><a href="#L59">59</a>             _ =&gt; prog.a_revoir.push(i as u32),</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>     }</span>
+<span id="L62" class="line"><a href="#L62">62</a>     prog</span>
+<span id="L63" class="line"><a href="#L63">63</a> }</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> /// Une exécution en cours : elle garde sa cause et sa cible par numéro (la fiche de 64 o de la v2).</span>
+<span id="L66" class="line"><a href="#L66">66</a> #[derive(Clone, Copy, Debug)]</span>
+<span id="L67" class="line"><a href="#L67">67</a> pub struct Execution {</span>
+<span id="L68" class="line"><a href="#L68">68</a>     pub id: u32,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     pub auto: u32,</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub cause: Numero,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     pub reveil: u32,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     pub cible: Numero,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     pub ordre: i64,</span>
+<span id="L74" class="line"><a href="#L74">74</a> }</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> /// L&#x27;attente d&#x27;un déclencheur à durée (24 o en v2) : revérifiée à l&#x27;échéance par l&#x27;instant « changé ».</span>
+<span id="L77" class="line"><a href="#L77">77</a> #[derive(Clone, Copy, Debug)]</span>
+<span id="L78" class="line"><a href="#L78">78</a> pub struct Attente {</span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub auto: u32,</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub point: Numero,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     pub depuis_ms: u64,</span>
+<span id="L82" class="line"><a href="#L82">82</a>     pub echeance: u32,</span>
+<span id="L83" class="line"><a href="#L83">83</a> }</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L86" class="line"><a href="#L86">86</a> pub struct Ordre {</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub t_ms: u64,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     pub auto: u32,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub cible: Numero,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     pub nom: String,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     pub valeur: i64,</span>
+<span id="L92" class="line"><a href="#L92">92</a> }</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> #[derive(Default)]</span>
+<span id="L95" class="line"><a href="#L95">95</a> pub struct Moteur {</span>
+<span id="L96" class="line"><a href="#L96">96</a>     pub prog: Programme,</span>
+<span id="L97" class="line"><a href="#L97">97</a>     pub ex: Vec&lt;Execution&gt;,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     pub attentes: Vec&lt;Attente&gt;,</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub ordres: Vec&lt;Ordre&gt;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     /// Les exécutions finies, comme la file courte que montre l&#x27;écran : (id, cause par numéro).</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub finies: Vec&lt;(u32, Numero)&gt;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// Les exécutions lancées : (id, automatisme, nom de la cause au départ, instant).</span>
+<span id="L103" class="line"><a href="#L103">103</a>     pub lancees: Vec&lt;(u32, u32, String, u64)&gt;,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// Exécutions arrivées au bout sans cible en service : aucun ordre n&#x27;est parti.</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub sans_cible: u32,</span>
+<span id="L106" class="line"><a href="#L106">106</a> }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a> impl Moteur {</span>
+<span id="L109" class="line"><a href="#L109">109</a>     /// Une nouvelle valeur d&#x27;un point : les règles de ce point partent, ou arment leur attente.</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub fn changement(&amp;mut self, m: &amp;Memoire, n: Numero, v: i64, t: Temps) {</span>
+<span id="L111" class="line"><a href="#L111">111</a>         for i in 0..self.prog.regles.len() {</span>
+<span id="L112" class="line"><a href="#L112">112</a>             let r = self.prog.regles[i];</span>
+<span id="L113" class="line"><a href="#L113">113</a>             if r.declencheur != n || r.vers != v {</span>
+<span id="L114" class="line"><a href="#L114">114</a>                 continue;</span>
+<span id="L115" class="line"><a href="#L115">115</a>             }</span>
+<span id="L116" class="line"><a href="#L116">116</a>             let change_ms = m.vifs[n.place()].change_ms;</span>
+<span id="L117" class="line"><a href="#L117">117</a>             if r.pendant_s == 0 {</span>
+<span id="L118" class="line"><a href="#L118">118</a>                 self.lancer(m, &amp;r, t);</span>
+<span id="L119" class="line"><a href="#L119">119</a>             } else {</span>
+<span id="L120" class="line"><a href="#L120">120</a>                 // Une case par déclencheur à durée : la nouvelle transition remplace l&#x27;ancienne.</span>
+<span id="L121" class="line"><a href="#L121">121</a>                 self.attentes.retain(|a| a.auto != r.auto);</span>
+<span id="L122" class="line"><a href="#L122">122</a>                 self.attentes.push(Attente { auto: r.auto, point: n, depuis_ms: change_ms, echeance: t.mono + r.pendant_s });</span>
+<span id="L123" class="line"><a href="#L123">123</a>             }</span>
+<span id="L124" class="line"><a href="#L124">124</a>         }</span>
+<span id="L125" class="line"><a href="#L125">125</a>     }</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a>     fn lancer(&amp;mut self, m: &amp;Memoire, r: &amp;Regle, t: Temps) {</span>
+<span id="L128" class="line"><a href="#L128">128</a>         let id = self.lancees.len() as u32;</span>
+<span id="L129" class="line"><a href="#L129">129</a>         self.lancees.push((id, r.auto, m.points.nom(r.declencheur).unwrap_or(&quot;?&quot;).to_owned(), t.mur_ms));</span>
+<span id="L130" class="line"><a href="#L130">130</a>         self.ex.push(Execution { id, auto: r.auto, cause: r.declencheur, reveil: t.mono + r.attendre_s, cible: r.cible, ordre: r.ordre });</span>
+<span id="L131" class="line"><a href="#L131">131</a>     }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>     /// Le réveil : attentes échues, puis exécutions dont l&#x27;heure est venue.</span>
+<span id="L134" class="line"><a href="#L134">134</a>     pub fn tic(&amp;mut self, m: &amp;Memoire, t: Temps) {</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let (dues, gardees): (Vec&lt;Attente&gt;, Vec&lt;Attente&gt;) = self.attentes.drain(..).partition(|a| a.echeance &lt;= t.mono);</span>
+<span id="L136" class="line"><a href="#L136">136</a>         self.attentes = gardees;</span>
+<span id="L137" class="line"><a href="#L137">137</a>         for a in dues {</span>
+<span id="L138" class="line"><a href="#L138">138</a>             // L&#x27;instant « changé » n&#x27;a pas bougé (mémoire v2 § 8.5), ET la valeur se lit encore : un</span>
+<span id="L139" class="line"><a href="#L139">139</a>             // numéro inerte, un appareil absent ou muet ne fait rien partir.</span>
+<span id="L140" class="line"><a href="#L140">140</a>             let lisible = m.lire(a.point).is_some_and(|(_, q)| q != qualite::MAUVAISE);</span>
+<span id="L141" class="line"><a href="#L141">141</a>             if lisible &amp;&amp; m.vifs[a.point.place()].change_ms == a.depuis_ms {</span>
+<span id="L142" class="line"><a href="#L142">142</a>                 if let Some(r) = self.prog.regles.iter().find(|r| r.auto == a.auto).copied() {</span>
+<span id="L143" class="line"><a href="#L143">143</a>                     self.lancer(m, &amp;r, t);</span>
+<span id="L144" class="line"><a href="#L144">144</a>                 }</span>
+<span id="L145" class="line"><a href="#L145">145</a>             }</span>
+<span id="L146" class="line"><a href="#L146">146</a>         }</span>
+<span id="L147" class="line"><a href="#L147">147</a>         let (dues, gardees): (Vec&lt;Execution&gt;, Vec&lt;Execution&gt;) = self.ex.drain(..).partition(|e| e.reveil &lt;= t.mono);</span>
+<span id="L148" class="line"><a href="#L148">148</a>         self.ex = gardees;</span>
+<span id="L149" class="line"><a href="#L149">149</a>         for e in dues {</span>
+<span id="L150" class="line"><a href="#L150">150</a>             if m.points.vivant(e.cible) {</span>
+<span id="L151" class="line"><a href="#L151">151</a>                 let nom = m.points.nom(e.cible).unwrap_or(&quot;?&quot;).to_owned();</span>
+<span id="L152" class="line"><a href="#L152">152</a>                 self.ordres.push(Ordre { t_ms: t.mur_ms, auto: e.auto, cible: e.cible, nom, valeur: e.ordre });</span>
+<span id="L153" class="line"><a href="#L153">153</a>             } else {</span>
+<span id="L154" class="line"><a href="#L154">154</a>                 self.sans_cible += 1;</span>
+<span id="L155" class="line"><a href="#L155">155</a>             }</span>
+<span id="L156" class="line"><a href="#L156">156</a>             self.finies.push((e.id, e.cause));</span>
+<span id="L157" class="line"><a href="#L157">157</a>         }</span>
+<span id="L158" class="line"><a href="#L158">158</a>     }</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a>     /// Au retrait : les attentes des points qui ne se lisent plus s&#x27;en vont (elles ne partiraient pas).</span>
+<span id="L161" class="line"><a href="#L161">161</a>     pub fn retrait(&amp;mut self, m: &amp;Memoire) {</span>
+<span id="L162" class="line"><a href="#L162">162</a>         self.attentes.retain(|a| m.points.vivant(a.point));</span>
+<span id="L163" class="line"><a href="#L163">163</a>     }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a>     /// Au déménagement : chaque numéro cité suit son point. Le programme, lui, se recompile.</span>
+<span id="L166" class="line"><a href="#L166">166</a>     pub fn renumeroter(&amp;mut self, dm: &amp;Demenagement) {</span>
+<span id="L167" class="line"><a href="#L167">167</a>         let t = dm.table_points();</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let suivre = |n: &amp;mut Numero| {</span>
+<span id="L169" class="line"><a href="#L169">169</a>             if let Some(&amp;b) = t.get(&amp;n.0) {</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 *n = b;</span>
+<span id="L171" class="line"><a href="#L171">171</a>             }</span>
+<span id="L172" class="line"><a href="#L172">172</a>         };</span>
+<span id="L173" class="line"><a href="#L173">173</a>         for e in &amp;mut self.ex {</span>
+<span id="L174" class="line"><a href="#L174">174</a>             suivre(&amp;mut e.cause);</span>
+<span id="L175" class="line"><a href="#L175">175</a>             suivre(&amp;mut e.cible);</span>
+<span id="L176" class="line"><a href="#L176">176</a>         }</span>
+<span id="L177" class="line"><a href="#L177">177</a>         for a in &amp;mut self.attentes {</span>
+<span id="L178" class="line"><a href="#L178">178</a>             suivre(&amp;mut a.point);</span>
+<span id="L179" class="line"><a href="#L179">179</a>         }</span>
+<span id="L180" class="line"><a href="#L180">180</a>         for f in &amp;mut self.finies {</span>
+<span id="L181" class="line"><a href="#L181">181</a>             suivre(&amp;mut f.1);</span>
+<span id="L182" class="line"><a href="#L182">182</a>         }</span>
+<span id="L183" class="line"><a href="#L183">183</a>     }</span>
+<span id="L184" class="line"><a href="#L184">184</a> }</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> /// Un client (écran, application) qui garde en cache le nom de chaque numéro d&#x27;une connexion à</span>
+<span id="L187" class="line"><a href="#L187">187</a> /// l&#x27;autre, et ne lit que `val/`. La règle de la mémoire v2 § 4.4 : un numéro inconnu → `meta/`.</span>
+<span id="L188" class="line"><a href="#L188">188</a> #[derive(Default)]</span>
+<span id="L189" class="line"><a href="#L189">189</a> pub struct Client {</span>
+<span id="L190" class="line"><a href="#L190">190</a>     pub cache: HashMap&lt;u32, String&gt;,</span>
+<span id="L191" class="line"><a href="#L191">191</a>     pub demandes_meta: u32,</span>
+<span id="L192" class="line"><a href="#L192">192</a> }</span>
+<span id="L193" class="line"><a href="#L193">193</a> </span>
+<span id="L194" class="line"><a href="#L194">194</a> impl Client {</span>
+<span id="L195" class="line"><a href="#L195">195</a>     /// Le nom sous lequel le client range une nouvelle du numéro `n`.</span>
+<span id="L196" class="line"><a href="#L196">196</a>     pub fn nom(&amp;mut self, n: Numero, meta: impl Fn(Numero) -&gt; Option&lt;String&gt;) -&gt; String {</span>
+<span id="L197" class="line"><a href="#L197">197</a>         let cle = n.0;</span>
+<span id="L198" class="line"><a href="#L198">198</a>         if let Some(nom) = self.cache.get(&amp;cle) {</span>
+<span id="L199" class="line"><a href="#L199">199</a>             return nom.clone();</span>
+<span id="L200" class="line"><a href="#L200">200</a>         }</span>
+<span id="L201" class="line"><a href="#L201">201</a>         self.demandes_meta += 1;</span>
+<span id="L202" class="line"><a href="#L202">202</a>         let nom = meta(n).unwrap_or_default();</span>
+<span id="L203" class="line"><a href="#L203">203</a>         self.cache.insert(cle, nom.clone());</span>
+<span id="L204" class="line"><a href="#L204">204</a>         nom</span>
+<span id="L205" class="line"><a href="#L205">205</a>     }</span>
+<span id="L206" class="line"><a href="#L206">206</a> }</span></pre></body></html>

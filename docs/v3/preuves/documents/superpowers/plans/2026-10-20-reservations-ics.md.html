@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Réservations ICS — plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-20-reservations-ics.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes-globales">Contraintes globales</a><a class="h2" href="#points-de-revue">Points de revue</a><a class="h2" href="#1-parseur-et-fenêtres-purs">1. Parseur et fenêtres purs</a><a class="h2" href="#2-instantanés-et-reprise">2. Instantanés et reprise</a><a class="h2" href="#3-client-paquet-et-binaire">3. Client, paquet et binaire</a><a class="h2" href="#4-politique-invitée">4. Politique invitée</a><a class="h2" href="#5-livraison">5. Livraison</a><a class="h2" href="#validation-de-soumission">Validation de soumission</a><a class="h2" href="#correction-de-revue-ics-r1-001">Correction de revue ICS-R1-001</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="réservations-ics--plan-dimplémentation">Réservations ICS — plan d’implémentation</h1>
+<p><strong>Objectif :</strong> un calendrier choisi par l’humain, ses occurrences et des fenêtres invitées
+vérifiées à chaque accès, sans liaison directe avec une serrure.
+<strong>Architecture :</strong> domaine pur borné, pilote en lecture seule, instantané éphémère du hub
+et politique invitée facultative. Réutiliser Jiff, le coffre, moli-net et la garde.
+<strong>Pile :</strong> Rust 1.99.1 en deux jobs pour les contrôles natifs, MSRV du dépôt conservée, Tokio/Jiff/Serde.
+<strong>Spécification :</strong> <a href="../specs/2026-10-20-reservations-ics-design.md.html">contrat ICS</a>.
+Exécution dans cette console ; revue finale indépendante avant intégration.</p>
+<h2 id="contraintes-globales">Contraintes globales</h2>
+<ul>
+<li>Aucun calendrier réel, URL choisie par un agent, commande physique ou push.</li>
+<li>Corps 1 Mio, ligne 4096 octets, 512 événements, UID 512 octets, 4096 occurrences,
+3660 pas d’expansion. Refus intégral en cas d’entrée temporelle inconnue ou trop grande.</li>
+<li>Accès <code>[début, fin)</code>, refus hors ligne/expiré ; pas d’événement de rattrapage au démarrage.</li>
+<li>Textes visibles fr/en, fixtures fictives, aucun titre ou participant publié.</li>
+</ul>
+<h2 id="points-de-revue">Points de revue</h2>
+<p>L’heure locale n’existe pas ou existe deux fois ; une exception annule une seule instance ;
+un calendrier malformé remplace un calendrier valide ; une session invitée survit à la fin
+de sa fenêtre ; un arrêt couvre entièrement une réservation. Chaque cas reçoit un test.</p>
+<h2 id="1-parseur-et-fenêtres-purs">1. Parseur et fenêtres purs</h2>
+<p>Fichiers : <code>crates/moli-reservations/{Cargo.toml,src/lib.rs,src/calendar.rs,src/recurrence.rs}</code>,
+<code>crates/moli-reservations/tests/calendar.rs</code> et fixtures du paquet.
+Interface : <code>parse(&amp;str, &amp;str, Timestamp) -&gt; Result&lt;Vec&lt;Reservation&gt;, CalendarError&gt;</code> ;
+<code>Reservation { id, start, end }</code>, <code>allows(Timestamp) -&gt; bool</code>.</p>
+<ul>
+<li>[x] Écrire et exécuter le rouge UTC/TZID/DATE et bornes exactes.</li>
+<li>[x] Implémenter dépliage/validation des composants et dates Jiff, faire passer ces tests.</li>
+<li>[x] Ajouter le rouge puis le vert DAILY/WEEKLY/COUNT/UNTIL/EXDATE/RDATE et annulations.</li>
+<li>[x] Tester limites, doublons/versions, exceptions, heures locales impossibles et ambiguës.</li>
+</ul>
+<h2 id="2-instantanés-et-reprise">2. Instantanés et reprise</h2>
+<p>Fichiers : <code>crates/moli-core/src/access_window.rs</code>, <code>crates/moli-runtime/src/reservations.rs</code>,
+<code>driver.rs</code> et <code>hub.rs</code> ; <code>crates/moli-reservations/src/{timeline.rs,runtime.rs}</code>.
+Interfaces : fenêtre validée, remplacement atomique par instance et lecture refusant
+un pilote hors ligne ou une échéance dépassée ; transitions sans rejeu initial.</p>
+<ul>
+<li>[x] Tests avant/au début/à la fin, expiration et suppression/remplacement du pilote.</li>
+<li>[x] Tests purs premier calcul, arrêt couvrant toute la fenêtre, recul d’horloge et réconciliation.</li>
+<li>[x] Révocation des droits dans le vrai hub et les sessions.</li>
+<li>[x] Tests du vrai hub pour statuts/restarts et du registre avec instants contrôlés.</li>
+</ul>
+<h2 id="3-client-paquet-et-binaire">3. Client, paquet et binaire</h2>
+<p>Fichiers : <code>crates/moli-reservations/src/{lib.rs,client.rs,runtime.rs}</code>, <code>Cargo.toml</code>,
+<code>crates/moli-os/{Cargo.toml,src/main.rs}</code>, <code>integrations/reservations/</code> et locales.</p>
+<ul>
+<li>[x] Tests transport local simulé : corps trop grand, délai, redirection, secret absent,
+aucune fuite de l’URL dans les erreurs ; aucun contact d’URL hors du banc de test.</li>
+<li>[x] Lire uniquement <code>url</code> au coffre ; publier les cinq prochaines réservations et cycle.</li>
+<li>[x] Ajouter registre, manifeste, onboarding, fixtures et documentation de configuration.</li>
+</ul>
+<h2 id="4-politique-invitée">4. Politique invitée</h2>
+<p>Fichiers : <code>crates/moli-api/src/people.rs</code>, tests HTTP et documentation d’API ; éditeur des
+personnes si nécessaire pour une liaison humaine utilisable, avec traductions fr/en.</p>
+<ul>
+<li>[x] Tests HTTP d’une session existante avant la fenêtre, active, hors ligne et annulée ;
+flux encore ouvert et commande suspendue au transport au moment de la fermeture.</li>
+<li>[x] Ajouter la liaison facultative à une réservation ; préserver l’expiration existante,
+les pièces autorisées et la garde lock. Aucun droit créé depuis le seul calendrier.</li>
+<li>[x] Vérifier les invités sans liaison et les comptes propriétaire/membre.</li>
+</ul>
+<h2 id="5-livraison">5. Livraison</h2>
+<ul>
+<li>[x] Tests ciblés natifs, format, Clippy, catalogue, fuites, web/i18n si modifié.</li>
+<li>[x] Préparer le commit du ticket et le dossier de revue avec commandes et résumé PASS/FAIL.</li>
+<li>[ ] Revue indépendante approuvée.</li>
+<li>[ ] Après approbation : rebase, contrôle complet dans la file, fusion locale sans push.</li>
+</ul>
+<h2 id="validation-de-soumission">Validation de soumission</h2>
+<ul>
+<li>231 tests Rust uniques couverts sur les sept crates concernées, en natif Rust 1.99.1,
+<code>-j 2</code> et un thread de test ; dont 37 dans <code>moli-reservations</code>.</li>
+<li>La première passe conserve deux échecs ConnectionReset des clients HTTP préexistants
+(demo et invité). Les deux mêmes binaires ont ensuite repassé leurs suites complètes
+(1 et 19 tests), sans exclusion. Les contrôles nouveaux de session/SSE/transport passent.</li>
+<li>Format et Clippy workspace/all-targets avec <code>-D warnings</code> verts ; 31 tests web, build et
+contrôle i18n 3003 clés verts. Catalogue 33 paquets, six avertissements antérieurs ;
+contrôle de fuites générique propre, sans liste privée disponible.</li>
+<li>Le contrôle complet du workspace est réservé au créneau de fusion après approbation,
+conformément à la règle propriétaire ; aucun push, calendrier réel ou appareil utilisé.</li>
+</ul>
+<h2 id="correction-de-revue-ics-r1-001">Correction de revue ICS-R1-001</h2>
+<p>Le droit vivant du parent accompagne les enfants du luminaire et la reprise différée
+après alimentation, borné aux membres déclarés. La portée du parent reste évaluée : une
+ampoule physique sans pièce ne reçoit pas de nouveau droit indépendant. L’origine interne
+System et le suivi/journal d’un ordre déjà émis restent conservés.</p>
+<p>Sept tests du vrai Hub/Fixtures : quatre garanties étaient rouges (calendrier révoqué,
+ampoule/relais à fin de fenêtre, continuation différée), trois témoins verts ; sept verts
+après correction. Un test runtime vérifie la portée des membres et le droit après réponse.
+84 tests runtime/luminaires/Nuki verts, Clippy workspace/all-targets et format verts,
+fuites génériques propres. Tokio io-util est explicitement déclaré par le runtime pour
+sa compilation isolée. Les contrôles web et domaine précédemment relus ne sont pas rejoués.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-20-reservations-ics.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

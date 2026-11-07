@@ -1,0 +1,129 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/dependencies.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="dependencies.rs">Code brut</a></p><h1>crates/moli-api/src/dependencies.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>58a021b07fc38032ff971aa1108ac25269ab2348f66734bad68fd72dc08e86cd</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Executable definitions. Every client edits a draft; only a verified PIN</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! session publishes the exact preview, including affected graph identities.</span>
+<span id="L3" class="line"><a href="#L3">3</a> use crate::{caller::Caller, session::Sessions};</span>
+<span id="L4" class="line"><a href="#L4">4</a> use axum::{</span>
+<span id="L5" class="line"><a href="#L5">5</a>     Extension, Json, Router,</span>
+<span id="L6" class="line"><a href="#L6">6</a>     extract::{DefaultBodyLimit, Path, State},</span>
+<span id="L7" class="line"><a href="#L7">7</a>     http::{HeaderMap, StatusCode},</span>
+<span id="L8" class="line"><a href="#L8">8</a>     response::{IntoResponse, Response},</span>
+<span id="L9" class="line"><a href="#L9">9</a>     routing::{get, post},</span>
+<span id="L10" class="line"><a href="#L10">10</a> };</span>
+<span id="L11" class="line"><a href="#L11">11</a> use moli_core::{DependencyKind, DependencyRef};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use moli_runtime::{DependencyDefinition, DependencyError, DependencyPreview, Hub};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use serde::Deserialize;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use serde_json::json;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use std::sync::Arc;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> pub(crate) fn routes() -&gt; Router&lt;Hub&gt; {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     Router::new()</span>
+<span id="L19" class="line"><a href="#L19">19</a>         .route(&quot;/api/dependencies&quot;, get(list))</span>
+<span id="L20" class="line"><a href="#L20">20</a>         .route(&quot;/api/durations/{id}&quot;, get(duration))</span>
+<span id="L21" class="line"><a href="#L21">21</a>         .route(&quot;/api/dependencies/{kind}/{id}&quot;, get(read).put(stage))</span>
+<span id="L22" class="line"><a href="#L22">22</a>         .route(&quot;/api/dependencies/{kind}/{id}/preview&quot;, get(preview))</span>
+<span id="L23" class="line"><a href="#L23">23</a>         .route(</span>
+<span id="L24" class="line"><a href="#L24">24</a>             &quot;/api/dependencies/{kind}/{id}/approve&quot;,</span>
+<span id="L25" class="line"><a href="#L25">25</a>             post(approve).layer(DefaultBodyLimit::max(512 * 1024)),</span>
+<span id="L26" class="line"><a href="#L26">26</a>         )</span>
+<span id="L27" class="line"><a href="#L27">27</a> }</span>
+<span id="L28" class="line"><a href="#L28">28</a> fn reference((kind, id): (DependencyKind, String)) -&gt; DependencyRef {</span>
+<span id="L29" class="line"><a href="#L29">29</a>     DependencyRef {</span>
+<span id="L30" class="line"><a href="#L30">30</a>         kind,</span>
+<span id="L31" class="line"><a href="#L31">31</a>         id: id.into(),</span>
+<span id="L32" class="line"><a href="#L32">32</a>     }</span>
+<span id="L33" class="line"><a href="#L33">33</a> }</span>
+<span id="L34" class="line"><a href="#L34">34</a> fn failure(error: DependencyError) -&gt; Response {</span>
+<span id="L35" class="line"><a href="#L35">35</a>     let code = match error {</span>
+<span id="L36" class="line"><a href="#L36">36</a>         DependencyError::Unknown =&gt; StatusCode::NOT_FOUND,</span>
+<span id="L37" class="line"><a href="#L37">37</a>         DependencyError::Definition</span>
+<span id="L38" class="line"><a href="#L38">38</a>         | DependencyError::Cycle</span>
+<span id="L39" class="line"><a href="#L39">39</a>         | DependencyError::Units</span>
+<span id="L40" class="line"><a href="#L40">40</a>         | DependencyError::Budget =&gt; StatusCode::UNPROCESSABLE_ENTITY,</span>
+<span id="L41" class="line"><a href="#L41">41</a>         DependencyError::Human =&gt; StatusCode::FORBIDDEN,</span>
+<span id="L42" class="line"><a href="#L42">42</a>         DependencyError::Conflict =&gt; StatusCode::CONFLICT,</span>
+<span id="L43" class="line"><a href="#L43">43</a>         DependencyError::Capacity =&gt; StatusCode::INSUFFICIENT_STORAGE,</span>
+<span id="L44" class="line"><a href="#L44">44</a>         DependencyError::Corrupt</span>
+<span id="L45" class="line"><a href="#L45">45</a>         | DependencyError::Uncertain</span>
+<span id="L46" class="line"><a href="#L46">46</a>         | DependencyError::Consumers</span>
+<span id="L47" class="line"><a href="#L47">47</a>         | DependencyError::Projection =&gt; StatusCode::SERVICE_UNAVAILABLE,</span>
+<span id="L48" class="line"><a href="#L48">48</a>         DependencyError::Storage =&gt; StatusCode::INTERNAL_SERVER_ERROR,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     };</span>
+<span id="L50" class="line"><a href="#L50">50</a>     (code, Json(json!({&quot;error&quot;: error.to_string()}))).into_response()</span>
+<span id="L51" class="line"><a href="#L51">51</a> }</span>
+<span id="L52" class="line"><a href="#L52">52</a> pub(crate) async fn list(State(hub): State&lt;Hub&gt;) -&gt; Response {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     match hub.dependencies().await {</span>
+<span id="L54" class="line"><a href="#L54">54</a>         Ok(views) =&gt; Json(json!({&quot;dependencies&quot;: views})).into_response(),</span>
+<span id="L55" class="line"><a href="#L55">55</a>         Err(e) =&gt; failure(e),</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> async fn read(State(hub): State&lt;Hub&gt;, Path(path): Path&lt;(DependencyKind, String)&gt;) -&gt; Response {</span>
+<span id="L59" class="line"><a href="#L59">59</a>     match hub.dependency(&amp;reference(path)).await {</span>
+<span id="L60" class="line"><a href="#L60">60</a>         Ok(view) =&gt; Json(view).into_response(),</span>
+<span id="L61" class="line"><a href="#L61">61</a>         Err(e) =&gt; failure(e),</span>
+<span id="L62" class="line"><a href="#L62">62</a>     }</span>
+<span id="L63" class="line"><a href="#L63">63</a> }</span>
+<span id="L64" class="line"><a href="#L64">64</a> #[derive(Debug, Deserialize)]</span>
+<span id="L65" class="line"><a href="#L65">65</a> #[serde(deny_unknown_fields)]</span>
+<span id="L66" class="line"><a href="#L66">66</a> struct Draft {</span>
+<span id="L67" class="line"><a href="#L67">67</a>     expected: u64,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     definition: DependencyDefinition,</span>
+<span id="L69" class="line"><a href="#L69">69</a> }</span>
+<span id="L70" class="line"><a href="#L70">70</a> async fn stage(</span>
+<span id="L71" class="line"><a href="#L71">71</a>     State(hub): State&lt;Hub&gt;,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     caller: Caller,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     Extension(humans): Extension&lt;Arc&lt;Sessions&gt;&gt;,</span>
+<span id="L74" class="line"><a href="#L74">74</a>     Path(path): Path&lt;(DependencyKind, String)&gt;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     headers: HeaderMap,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     Json(draft): Json&lt;Draft&gt;,</span>
+<span id="L77" class="line"><a href="#L77">77</a> ) -&gt; Response {</span>
+<span id="L78" class="line"><a href="#L78">78</a>     match hub</span>
+<span id="L79" class="line"><a href="#L79">79</a>         .stage_dependency(</span>
+<span id="L80" class="line"><a href="#L80">80</a>             reference(path),</span>
+<span id="L81" class="line"><a href="#L81">81</a>             draft.expected,</span>
+<span id="L82" class="line"><a href="#L82">82</a>             draft.definition,</span>
+<span id="L83" class="line"><a href="#L83">83</a>             crate::rest::origin(&amp;hub, &amp;headers, &amp;humans, &amp;caller),</span>
+<span id="L84" class="line"><a href="#L84">84</a>             Some(caller.describe()),</span>
+<span id="L85" class="line"><a href="#L85">85</a>         )</span>
+<span id="L86" class="line"><a href="#L86">86</a>         .await</span>
+<span id="L87" class="line"><a href="#L87">87</a>     {</span>
+<span id="L88" class="line"><a href="#L88">88</a>         Ok(view) =&gt; Json(view).into_response(),</span>
+<span id="L89" class="line"><a href="#L89">89</a>         Err(e) =&gt; failure(e),</span>
+<span id="L90" class="line"><a href="#L90">90</a>     }</span>
+<span id="L91" class="line"><a href="#L91">91</a> }</span>
+<span id="L92" class="line"><a href="#L92">92</a> async fn preview(State(hub): State&lt;Hub&gt;, Path(path): Path&lt;(DependencyKind, String)&gt;) -&gt; Response {</span>
+<span id="L93" class="line"><a href="#L93">93</a>     match hub.preview_dependency(&amp;reference(path)).await {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         Ok(preview) =&gt; Json(preview).into_response(),</span>
+<span id="L95" class="line"><a href="#L95">95</a>         Err(e) =&gt; failure(e),</span>
+<span id="L96" class="line"><a href="#L96">96</a>     }</span>
+<span id="L97" class="line"><a href="#L97">97</a> }</span>
+<span id="L98" class="line"><a href="#L98">98</a> async fn approve(</span>
+<span id="L99" class="line"><a href="#L99">99</a>     State(hub): State&lt;Hub&gt;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     caller: Caller,</span>
+<span id="L101" class="line"><a href="#L101">101</a>     Extension(humans): Extension&lt;Arc&lt;Sessions&gt;&gt;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     Path(path): Path&lt;(DependencyKind, String)&gt;,</span>
+<span id="L103" class="line"><a href="#L103">103</a>     headers: HeaderMap,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     Json(preview): Json&lt;DependencyPreview&gt;,</span>
+<span id="L105" class="line"><a href="#L105">105</a> ) -&gt; Response {</span>
+<span id="L106" class="line"><a href="#L106">106</a>     if preview.reference != reference(path) {</span>
+<span id="L107" class="line"><a href="#L107">107</a>         return failure(DependencyError::Conflict);</span>
+<span id="L108" class="line"><a href="#L108">108</a>     }</span>
+<span id="L109" class="line"><a href="#L109">109</a>     let human = humans.is_human(&amp;headers, &amp;caller.key);</span>
+<span id="L110" class="line"><a href="#L110">110</a>     match hub</span>
+<span id="L111" class="line"><a href="#L111">111</a>         .publish_dependency(</span>
+<span id="L112" class="line"><a href="#L112">112</a>             preview,</span>
+<span id="L113" class="line"><a href="#L113">113</a>             human,</span>
+<span id="L114" class="line"><a href="#L114">114</a>             crate::rest::origin(&amp;hub, &amp;headers, &amp;humans, &amp;caller),</span>
+<span id="L115" class="line"><a href="#L115">115</a>             Some(caller.describe()),</span>
+<span id="L116" class="line"><a href="#L116">116</a>         )</span>
+<span id="L117" class="line"><a href="#L117">117</a>         .await</span>
+<span id="L118" class="line"><a href="#L118">118</a>     {</span>
+<span id="L119" class="line"><a href="#L119">119</a>         Ok(view) =&gt; Json(view).into_response(),</span>
+<span id="L120" class="line"><a href="#L120">120</a>         Err(e) =&gt; failure(e),</span>
+<span id="L121" class="line"><a href="#L121">121</a>     }</span>
+<span id="L122" class="line"><a href="#L122">122</a> }</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a> async fn duration(State(hub): State&lt;Hub&gt;, Path(id): Path&lt;String&gt;) -&gt; Response {</span>
+<span id="L125" class="line"><a href="#L125">125</a>     match hub.duration_stats(&amp;id.into()) {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         Ok(stats) =&gt; Json(stats).into_response(),</span>
+<span id="L127" class="line"><a href="#L127">127</a>         Err(e) =&gt; failure(e),</span>
+<span id="L128" class="line"><a href="#L128">128</a>     }</span>
+<span id="L129" class="line"><a href="#L129">129</a> }</span></pre></body></html>

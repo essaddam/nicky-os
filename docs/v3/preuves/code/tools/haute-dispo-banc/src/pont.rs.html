@@ -1,0 +1,1068 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/pont.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="pont.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/pont.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>5a5b2edeea99fa415584648f2f842fd1b11be2725a1da48475011aa4c0a45112</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Le pont MQTT entre l&#x27;actif et le secours, joué sur deux vrais courtiers `rumqttd` 0.20 (le</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! courtier de la V7), dans un seul processus, avec un relais TCP qui imite le lien.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! Côté actif : le hub publie `val/`, `vu/` et `wf/` (l&#x27;état des exécutions), tous dans le même rang</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! `s`. Il garde en mémoire une **file** de ses dernières sorties (v2 : bornée, aucun disque). Il</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! répond à deux demandes :</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! - `moli/v1/repl/demande {de}` : un tronçon de la file, une fenêtre de 32 tronçons de 64 sorties à</span>
+<span id="L8" class="line"><a href="#L8">8</a> //!   la fois, en binaire ; si `de` est sorti de la file, la réponse le dit (« hors file ») ;</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! - `moli/v1/etat/demande` : l&#x27;**état complet** au rang `s0` (valeurs, santé, exécutions), construit</span>
+<span id="L10" class="line"><a href="#L10">10</a> //!   en mémoire, envoyé par morceaux de 4 Kio.</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! Côté secours : le **pont à reprise** (un client `rumqttc`) s&#x27;abonne aux sorties de l&#x27;actif à</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! travers le relais, les remet dans l&#x27;ordre de `s`, et les publie sur le courtier du secours. Un</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! trou se comble par la file de l&#x27;actif ; au-delà, par l&#x27;état complet. Les abonnés locaux du secours</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! (ici la réplique) font de même auprès de la mémoire du secours.</span>
+<span id="L16" class="line"><a href="#L16">16</a> //!</span>
+<span id="L17" class="line"><a href="#L17">17</a> //! Pour comparer : le pont de `rumqttd` lui-même (un filtre, session propre codée en dur, aucun</span>
+<span id="L18" class="line"><a href="#L18">18</a> //! tampon), et la v1 (une file sans limite, comme un journal sur disque).</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use std::collections::BTreeMap;</span>
+<span id="L21" class="line"><a href="#L21">21</a> use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use std::sync::{Arc, Mutex};</span>
+<span id="L23" class="line"><a href="#L23">23</a> use std::time::{Duration, Instant};</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};</span>
+<span id="L26" class="line"><a href="#L26">26</a> use rumqttd::local::{LinkRx, LinkTx};</span>
+<span id="L27" class="line"><a href="#L27">27</a> use rumqttd::{Broker, Config, Notification};</span>
+<span id="L28" class="line"><a href="#L28">28</a> use serde_json::json;</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> use crate::copie::{rapports, temps_actif};</span>
+<span id="L31" class="line"><a href="#L31">31</a> use crate::flux::{Actif, OCTETS_BINAIRE, Replique, Sortie, empreinte_moteur, etat_complet};</span>
+<span id="L32" class="line"><a href="#L32">32</a> use crate::maison::generer;</span>
+<span id="L33" class="line"><a href="#L33">33</a> use crate::outils::{Temps, resultat};</span>
+<span id="L34" class="line"><a href="#L34">34</a> use crate::relais::{Lien, relayer};</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> /// Sorties par tronçon, tronçons par fenêtre : 64 × 46 o ≈ 2,9 Kio (sous les 4 Kio de la V7) ;</span>
+<span id="L37" class="line"><a href="#L37">37</a> /// une fenêtre ≈ 94 Kio, sous le journal du filtre des tronçons (1 Mio × 4) : jamais de saut.</span>
+<span id="L38" class="line"><a href="#L38">38</a> pub const PAR_TRONCON: usize = 64;</span>
+<span id="L39" class="line"><a href="#L39">39</a> pub const TRONCONS_PAR_FENETRE: u64 = 32;</span>
+<span id="L40" class="line"><a href="#L40">40</a> const EN_TETE: usize = 16;</span>
+<span id="L41" class="line"><a href="#L41">41</a> /// Données par morceau d&#x27;état complet : 4 Kio moins l&#x27;en-tête.</span>
+<span id="L42" class="line"><a href="#L42">42</a> const PAR_MORCEAU: usize = 4_096 - EN_TETE;</span>
+<span id="L43" class="line"><a href="#L43">43</a> /// La fin de fenêtre qui dit « ce rang est sorti de la file : demande l&#x27;état complet ».</span>
+<span id="L44" class="line"><a href="#L44">44</a> const HORS_FILE: u64 = u64::MAX;</span>
+<span id="L45" class="line"><a href="#L45">45</a> /// Un rang qui manque n&#x27;est demandé qu&#x27;après ce délai : l&#x27;autre filtre le livre peut-être.</span>
+<span id="L46" class="line"><a href="#L46">46</a> const GRACE: Duration = Duration::from_millis(200);</span>
+<span id="L47" class="line"><a href="#L47">47</a> /// Le hub publie 2 s après le démarrage des ponts.</span>
+<span id="L48" class="line"><a href="#L48">48</a> const DEPART: Duration = Duration::from_secs(2);</span>
+<span id="L49" class="line"><a href="#L49">49</a> /// Une demande sans avance pendant ce délai est refaite (un tronçon ou un morceau perdu).</span>
+<span id="L50" class="line"><a href="#L50">50</a> const RELANCE: Duration = Duration::from_secs(2);</span>
+<span id="L51" class="line"><a href="#L51">51</a> /// La file en mémoire de l&#x27;actif, proposée en v2 : 10 000 sorties (≈ 0,45 Mio en binaire, une heure</span>
+<span id="L52" class="line"><a href="#L52">52</a> /// et demie de la maison à sa cadence moyenne).</span>
+<span id="L53" class="line"><a href="#L53">53</a> pub const FILE_V2: u64 = 10_000;</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> #[derive(Clone, Copy, PartialEq, Eq)]</span>
+<span id="L56" class="line"><a href="#L56">56</a> pub enum Pont {</span>
+<span id="L57" class="line"><a href="#L57">57</a>     /// Le pont à reprise proposé.</span>
+<span id="L58" class="line"><a href="#L58">58</a>     Reprise,</span>
+<span id="L59" class="line"><a href="#L59">59</a>     /// Le pont de rumqttd 0.20, tel quel.</span>
+<span id="L60" class="line"><a href="#L60">60</a>     Rumqttd,</span>
+<span id="L61" class="line"><a href="#L61">61</a> }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> #[derive(Clone)]</span>
+<span id="L64" class="line"><a href="#L64">64</a> pub struct Options {</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub nom: &amp;&#x27;static str,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     /// Messages par seconde publiés par le hub ; 0 : tout est déjà publié (le secours revient).</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub debit_msgs: f64,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     pub messages: usize,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// Coupures du lien : (début, fin) en secondes depuis le départ.</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub coupures: Vec&lt;(f64, f64)&gt;,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     pub delai_ms: u32,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     pub gigue_ms: u32,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     /// Octets par seconde du lien ; 0 : sans limite.</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub debit_lien: u64,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub pont: Pont,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     pub port: u16,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     /// La file en mémoire de l&#x27;actif, en sorties ; `u64::MAX` : sans limite (la v1, un journal).</span>
+<span id="L78" class="line"><a href="#L78">78</a>     pub file: u64,</span>
+<span id="L79" class="line"><a href="#L79">79</a> }</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a> #[derive(Default)]</span>
+<span id="L82" class="line"><a href="#L82">82</a> pub struct Mesure {</span>
+<span id="L83" class="line"><a href="#L83">83</a>     pub messages: u64,</span>
+<span id="L84" class="line"><a href="#L84">84</a>     pub recus: u64,</span>
+<span id="L85" class="line"><a href="#L85">85</a>     pub perdus: u64,</span>
+<span id="L86" class="line"><a href="#L86">86</a>     pub identique: bool,</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub lat_vif: Vec&lt;f64&gt;,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     pub via_file: u64,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub demandes_pont: u64,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     pub demandes_locales: u64,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     pub connexions: u64,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     pub rattrapages_ms: Vec&lt;f64&gt;,</span>
+<span id="L93" class="line"><a href="#L93">93</a>     pub duree_s: f64,</span>
+<span id="L94" class="line"><a href="#L94">94</a>     pub octets_retour: u64,</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub ecritures_retour: u64,</span>
+<span id="L96" class="line"><a href="#L96">96</a>     pub octets_aller: u64,</span>
+<span id="L97" class="line"><a href="#L97">97</a>     pub tampon_max: u64,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     pub pauses: u64,</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub executions: u64,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     pub etats_pont: u64,</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub etats_locaux: u64,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     pub octets_etat: u64,</span>
+<span id="L103" class="line"><a href="#L103">103</a>     /// La mémoire que tient le pont du secours est celle de l&#x27;actif (pont à reprise seulement).</span>
+<span id="L104" class="line"><a href="#L104">104</a>     pub memoire_secours_identique: bool,</span>
+<span id="L105" class="line"><a href="#L105">105</a> }</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> /// Ce que le rattrapeur demande.</span>
+<span id="L108" class="line"><a href="#L108">108</a> #[derive(Debug, PartialEq, Eq)]</span>
+<span id="L109" class="line"><a href="#L109">109</a> enum Demande {</span>
+<span id="L110" class="line"><a href="#L110">110</a>     /// Un tronçon de la file, à partir de ce rang.</span>
+<span id="L111" class="line"><a href="#L111">111</a>     Troncon(u64),</span>
+<span id="L112" class="line"><a href="#L112">112</a>     /// L&#x27;état complet.</span>
+<span id="L113" class="line"><a href="#L113">113</a>     Etat,</span>
+<span id="L114" class="line"><a href="#L114">114</a> }</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a> /// Un état complet en cours de réception.</span>
+<span id="L117" class="line"><a href="#L117">117</a> struct EtatRecu {</span>
+<span id="L118" class="line"><a href="#L118">118</a>     s0: u64,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     morceaux: Vec&lt;Option&lt;Vec&lt;u8&gt;&gt;&gt;,</span>
+<span id="L120" class="line"><a href="#L120">120</a>     recus: usize,</span>
+<span id="L121" class="line"><a href="#L121">121</a> }</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a> /// Remettre dans l&#x27;ordre de `s`, et dire quand demander un tronçon ou l&#x27;état complet.</span>
+<span id="L124" class="line"><a href="#L124">124</a> #[derive(Default)]</span>
+<span id="L125" class="line"><a href="#L125">125</a> struct Rattrapeur {</span>
+<span id="L126" class="line"><a href="#L126">126</a>     dernier: u64,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     tampon: BTreeMap&lt;u64, Sortie&gt;,</span>
+<span id="L128" class="line"><a href="#L128">128</a>     /// Une demande de tronçon en cours, et l&#x27;instant de sa dernière avance.</span>
+<span id="L129" class="line"><a href="#L129">129</a>     fenetre: Option&lt;Instant&gt;,</span>
+<span id="L130" class="line"><a href="#L130">130</a>     /// Une demande d&#x27;état complet en cours, depuis quand.</span>
+<span id="L131" class="line"><a href="#L131">131</a>     etat_demande: Option&lt;Instant&gt;,</span>
+<span id="L132" class="line"><a href="#L132">132</a>     etat: Option&lt;EtatRecu&gt;,</span>
+<span id="L133" class="line"><a href="#L133">133</a>     /// Un trou vu et pas encore demandé : depuis quand.</span>
+<span id="L134" class="line"><a href="#L134">134</a>     trou: Option&lt;Instant&gt;,</span>
+<span id="L135" class="line"><a href="#L135">135</a>     /// Le bout annoncé par le battement de la mémoire en amont.</span>
+<span id="L136" class="line"><a href="#L136">136</a>     bout_vu: u64,</span>
+<span id="L137" class="line"><a href="#L137">137</a>     demandes: u64,</span>
+<span id="L138" class="line"><a href="#L138">138</a>     tampon_max: usize,</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> impl Rattrapeur {</span>
+<span id="L142" class="line"><a href="#L142">142</a>     /// Une sortie reçue (en direct ou d&#x27;un tronçon) ; celles qui deviennent prêtes, dans l&#x27;ordre.</span>
+<span id="L143" class="line"><a href="#L143">143</a>     fn recevoir(&amp;mut self, so: Sortie, prets: &amp;mut Vec&lt;Sortie&gt;) {</span>
+<span id="L144" class="line"><a href="#L144">144</a>         if so.s &lt;= self.dernier || self.tampon.contains_key(&amp;so.s) {</span>
+<span id="L145" class="line"><a href="#L145">145</a>             return;</span>
+<span id="L146" class="line"><a href="#L146">146</a>         }</span>
+<span id="L147" class="line"><a href="#L147">147</a>         if so.s != self.dernier + 1 {</span>
+<span id="L148" class="line"><a href="#L148">148</a>             if self.tampon.len() &lt; 50_000 {</span>
+<span id="L149" class="line"><a href="#L149">149</a>                 self.tampon.insert(so.s, so);</span>
+<span id="L150" class="line"><a href="#L150">150</a>                 self.tampon_max = self.tampon_max.max(self.tampon.len());</span>
+<span id="L151" class="line"><a href="#L151">151</a>             }</span>
+<span id="L152" class="line"><a href="#L152">152</a>             self.trou.get_or_insert_with(Instant::now);</span>
+<span id="L153" class="line"><a href="#L153">153</a>             return;</span>
+<span id="L154" class="line"><a href="#L154">154</a>         }</span>
+<span id="L155" class="line"><a href="#L155">155</a>         prets.push(so);</span>
+<span id="L156" class="line"><a href="#L156">156</a>         self.dernier = so.s;</span>
+<span id="L157" class="line"><a href="#L157">157</a>         self.vider(prets);</span>
+<span id="L158" class="line"><a href="#L158">158</a>         if self.fenetre.is_some() {</span>
+<span id="L159" class="line"><a href="#L159">159</a>             self.fenetre = Some(Instant::now());</span>
+<span id="L160" class="line"><a href="#L160">160</a>         }</span>
+<span id="L161" class="line"><a href="#L161">161</a>     }</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a>     fn vider(&amp;mut self, prets: &amp;mut Vec&lt;Sortie&gt;) {</span>
+<span id="L164" class="line"><a href="#L164">164</a>         while let Some(x) = self.tampon.remove(&amp;(self.dernier + 1)) {</span>
+<span id="L165" class="line"><a href="#L165">165</a>             prets.push(x);</span>
+<span id="L166" class="line"><a href="#L166">166</a>             self.dernier = x.s;</span>
+<span id="L167" class="line"><a href="#L167">167</a>         }</span>
+<span id="L168" class="line"><a href="#L168">168</a>         self.trou = if self.tampon.is_empty() &amp;&amp; self.bout_vu &lt;= self.dernier { None } else { Some(Instant::now()) };</span>
+<span id="L169" class="line"><a href="#L169">169</a>     }</span>
+<span id="L170" class="line"><a href="#L170">170</a> </span>
+<span id="L171" class="line"><a href="#L171">171</a>     /// Le battement de la mémoire en amont : son bout. Plus loin que nous, c&#x27;est un trou, même quand</span>
+<span id="L172" class="line"><a href="#L172">172</a>     /// plus rien ne passe (la dernière sortie perdue).</span>
+<span id="L173" class="line"><a href="#L173">173</a>     fn bout(&amp;mut self, s: u64) {</span>
+<span id="L174" class="line"><a href="#L174">174</a>         self.bout_vu = self.bout_vu.max(s);</span>
+<span id="L175" class="line"><a href="#L175">175</a>         if s &gt; self.dernier {</span>
+<span id="L176" class="line"><a href="#L176">176</a>             self.trou.get_or_insert_with(Instant::now);</span>
+<span id="L177" class="line"><a href="#L177">177</a>         }</span>
+<span id="L178" class="line"><a href="#L178">178</a>     }</span>
+<span id="L179" class="line"><a href="#L179">179</a> </span>
+<span id="L180" class="line"><a href="#L180">180</a>     fn demander(&amp;mut self) -&gt; Demande {</span>
+<span id="L181" class="line"><a href="#L181">181</a>         self.fenetre = Some(Instant::now());</span>
+<span id="L182" class="line"><a href="#L182">182</a>         self.trou = None;</span>
+<span id="L183" class="line"><a href="#L183">183</a>         self.demandes += 1;</span>
+<span id="L184" class="line"><a href="#L184">184</a>         Demande::Troncon(self.dernier + 1)</span>
+<span id="L185" class="line"><a href="#L185">185</a>     }</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a>     fn demander_etat(&amp;mut self) -&gt; Demande {</span>
+<span id="L188" class="line"><a href="#L188">188</a>         self.fenetre = None;</span>
+<span id="L189" class="line"><a href="#L189">189</a>         self.trou = None;</span>
+<span id="L190" class="line"><a href="#L190">190</a>         self.etat = None;</span>
+<span id="L191" class="line"><a href="#L191">191</a>         self.etat_demande = Some(Instant::now());</span>
+<span id="L192" class="line"><a href="#L192">192</a>         self.demandes += 1;</span>
+<span id="L193" class="line"><a href="#L193">193</a>         Demande::Etat</span>
+<span id="L194" class="line"><a href="#L194">194</a>     }</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a>     /// Le dernier tronçon d&#x27;une fenêtre est arrivé : la suivante, si l&#x27;on est encore en retard ;</span>
+<span id="L197" class="line"><a href="#L197">197</a>     /// l&#x27;état complet, si le rang demandé est sorti de la file.</span>
+<span id="L198" class="line"><a href="#L198">198</a>     fn fin_fenetre(&amp;mut self, fin_journal: u64, fin_fenetre: u64) -&gt; Option&lt;Demande&gt; {</span>
+<span id="L199" class="line"><a href="#L199">199</a>         if fin_fenetre == HORS_FILE {</span>
+<span id="L200" class="line"><a href="#L200">200</a>             return (self.etat_demande.is_none()).then(|| self.demander_etat());</span>
+<span id="L201" class="line"><a href="#L201">201</a>         }</span>
+<span id="L202" class="line"><a href="#L202">202</a>         if self.dernier &lt; fin_fenetre {</span>
+<span id="L203" class="line"><a href="#L203">203</a>             return None;</span>
+<span id="L204" class="line"><a href="#L204">204</a>         }</span>
+<span id="L205" class="line"><a href="#L205">205</a>         let retard = fin_journal.max(self.bout_vu).max(self.tampon.keys().next_back().copied().unwrap_or(0));</span>
+<span id="L206" class="line"><a href="#L206">206</a>         if fin_fenetre &lt; self.dernier + 1 &amp;&amp; fin_journal &lt;= self.dernier &amp;&amp; self.dernier &lt; retard {</span>
+<span id="L207" class="line"><a href="#L207">207</a>             // La file n&#x27;a pas ce qu&#x27;il manque (pas de file, ou pas encore) : relance plus tard.</span>
+<span id="L208" class="line"><a href="#L208">208</a>             return None;</span>
+<span id="L209" class="line"><a href="#L209">209</a>         }</span>
+<span id="L210" class="line"><a href="#L210">210</a>         if self.dernier &lt; retard {</span>
+<span id="L211" class="line"><a href="#L211">211</a>             Some(self.demander())</span>
+<span id="L212" class="line"><a href="#L212">212</a>         } else {</span>
+<span id="L213" class="line"><a href="#L213">213</a>             self.fenetre = None;</span>
+<span id="L214" class="line"><a href="#L214">214</a>             None</span>
+<span id="L215" class="line"><a href="#L215">215</a>         }</span>
+<span id="L216" class="line"><a href="#L216">216</a>     }</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a>     /// Un morceau d&#x27;état complet ; rend l&#x27;état entier quand le dernier morceau arrive.</span>
+<span id="L219" class="line"><a href="#L219">219</a>     fn morceau(&amp;mut self, s0: u64, k: usize, n: usize, donnees: &amp;[u8]) -&gt; Option&lt;(u64, Vec&lt;u8&gt;)&gt; {</span>
+<span id="L220" class="line"><a href="#L220">220</a>         if k &gt;= n || self.etat_demande.is_none() {</span>
+<span id="L221" class="line"><a href="#L221">221</a>             return None;</span>
+<span id="L222" class="line"><a href="#L222">222</a>         }</span>
+<span id="L223" class="line"><a href="#L223">223</a>         let e = self.etat.get_or_insert_with(|| EtatRecu { s0, morceaux: vec![None; n], recus: 0 });</span>
+<span id="L224" class="line"><a href="#L224">224</a>         if e.s0 != s0 || e.morceaux.len() != n {</span>
+<span id="L225" class="line"><a href="#L225">225</a>             *e = EtatRecu { s0, morceaux: vec![None; n], recus: 0 };</span>
+<span id="L226" class="line"><a href="#L226">226</a>         }</span>
+<span id="L227" class="line"><a href="#L227">227</a>         if e.morceaux[k].is_none() {</span>
+<span id="L228" class="line"><a href="#L228">228</a>             e.morceaux[k] = Some(donnees.to_vec());</span>
+<span id="L229" class="line"><a href="#L229">229</a>             e.recus += 1;</span>
+<span id="L230" class="line"><a href="#L230">230</a>         }</span>
+<span id="L231" class="line"><a href="#L231">231</a>         if e.recus &lt; n {</span>
+<span id="L232" class="line"><a href="#L232">232</a>             return None;</span>
+<span id="L233" class="line"><a href="#L233">233</a>         }</span>
+<span id="L234" class="line"><a href="#L234">234</a>         let e = self.etat.take().unwrap();</span>
+<span id="L235" class="line"><a href="#L235">235</a>         Some((e.s0, e.morceaux.into_iter().flatten().flatten().collect()))</span>
+<span id="L236" class="line"><a href="#L236">236</a>     }</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a>     /// L&#x27;état complet au rang `s0` est appliqué : ce qui était gardé au-delà devient prêt.</span>
+<span id="L239" class="line"><a href="#L239">239</a>     fn apres_etat(&amp;mut self, s0: u64, prets: &amp;mut Vec&lt;Sortie&gt;) {</span>
+<span id="L240" class="line"><a href="#L240">240</a>         self.etat_demande = None;</span>
+<span id="L241" class="line"><a href="#L241">241</a>         self.fenetre = None;</span>
+<span id="L242" class="line"><a href="#L242">242</a>         if s0 &gt; self.dernier {</span>
+<span id="L243" class="line"><a href="#L243">243</a>             self.dernier = s0;</span>
+<span id="L244" class="line"><a href="#L244">244</a>         }</span>
+<span id="L245" class="line"><a href="#L245">245</a>         self.tampon.retain(|&amp;s, _| s &gt; s0);</span>
+<span id="L246" class="line"><a href="#L246">246</a>         self.vider(prets);</span>
+<span id="L247" class="line"><a href="#L247">247</a>     }</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a>     /// Tous les 100 ms : un trou qui dure plus que la grâce, une demande sans avance.</span>
+<span id="L250" class="line"><a href="#L250">250</a>     fn tic(&amp;mut self) -&gt; Option&lt;Demande&gt; {</span>
+<span id="L251" class="line"><a href="#L251">251</a>         if let Some(t) = self.etat_demande {</span>
+<span id="L252" class="line"><a href="#L252">252</a>             return (t.elapsed() &gt; RELANCE).then(|| self.demander_etat());</span>
+<span id="L253" class="line"><a href="#L253">253</a>         }</span>
+<span id="L254" class="line"><a href="#L254">254</a>         match (self.fenetre, self.trou) {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             (Some(t), _) if t.elapsed() &gt; RELANCE =&gt; Some(self.demander()),</span>
+<span id="L256" class="line"><a href="#L256">256</a>             (None, Some(t)) if t.elapsed() &gt; GRACE =&gt; Some(self.demander()),</span>
+<span id="L257" class="line"><a href="#L257">257</a>             _ =&gt; None,</span>
+<span id="L258" class="line"><a href="#L258">258</a>         }</span>
+<span id="L259" class="line"><a href="#L259">259</a>     }</span>
+<span id="L260" class="line"><a href="#L260">260</a> }</span>
+<span id="L261" class="line"><a href="#L261">261</a> </span>
+<span id="L262" class="line"><a href="#L262">262</a> /// Ce que les tâches partagent.</span>
+<span id="L263" class="line"><a href="#L263">263</a> struct Partage {</span>
+<span id="L264" class="line"><a href="#L264">264</a>     t0: Instant,</span>
+<span id="L265" class="line"><a href="#L265">265</a>     n: u64,</span>
+<span id="L266" class="line"><a href="#L266">266</a>     envoi_ns: Vec&lt;AtomicU64&gt;,</span>
+<span id="L267" class="line"><a href="#L267">267</a>     via: Vec&lt;AtomicU8&gt;,</span>
+<span id="L268" class="line"><a href="#L268">268</a>     /// La dernière sortie publiée par l&#x27;actif.</span>
+<span id="L269" class="line"><a href="#L269">269</a>     publie: AtomicU64,</span>
+<span id="L270" class="line"><a href="#L270">270</a>     /// La dernière sortie remise par le pont au courtier du secours.</span>
+<span id="L271" class="line"><a href="#L271">271</a>     copie: AtomicU64,</span>
+<span id="L272" class="line"><a href="#L272">272</a>     /// Le premier rang que la mémoire du secours a reçu un par un (après un état complet).</span>
+<span id="L273" class="line"><a href="#L273">273</a>     copie_debut: AtomicU64,</span>
+<span id="L274" class="line"><a href="#L274">274</a>     applique: AtomicU64,</span>
+<span id="L275" class="line"><a href="#L275">275</a>     /// Les sorties distinctes que la réplique a reçues (appliquées ou en attente d&#x27;un trou).</span>
+<span id="L276" class="line"><a href="#L276">276</a>     recus: AtomicU64,</span>
+<span id="L277" class="line"><a href="#L277">277</a>     /// Les pauses du routeur pour la réplique (sa file a débordé).</span>
+<span id="L278" class="line"><a href="#L278">278</a>     pauses: AtomicU64,</span>
+<span id="L279" class="line"><a href="#L279">279</a>     fini: AtomicBool,</span>
+<span id="L280" class="line"><a href="#L280">280</a>     via_file: AtomicU64,</span>
+<span id="L281" class="line"><a href="#L281">281</a>     demandes_pont: AtomicU64,</span>
+<span id="L282" class="line"><a href="#L282">282</a>     demandes_locales: AtomicU64,</span>
+<span id="L283" class="line"><a href="#L283">283</a>     connexions: AtomicU64,</span>
+<span id="L284" class="line"><a href="#L284">284</a>     tampon_max: AtomicU64,</span>
+<span id="L285" class="line"><a href="#L285">285</a>     etats_pont: AtomicU64,</span>
+<span id="L286" class="line"><a href="#L286">286</a>     etats_locaux: AtomicU64,</span>
+<span id="L287" class="line"><a href="#L287">287</a>     octets_etat: AtomicU64,</span>
+<span id="L288" class="line"><a href="#L288">288</a>     cible: AtomicU64,</span>
+<span id="L289" class="line"><a href="#L289">289</a>     retour_ns: AtomicU64,</span>
+<span id="L290" class="line"><a href="#L290">290</a>     rattrapages_ms: Mutex&lt;Vec&lt;f64&gt;&gt;,</span>
+<span id="L291" class="line"><a href="#L291">291</a>     lat_vif_us: Mutex&lt;Vec&lt;f64&gt;&gt;,</span>
+<span id="L292" class="line"><a href="#L292">292</a> }</span>
+<span id="L293" class="line"><a href="#L293">293</a> </span>
+<span id="L294" class="line"><a href="#L294">294</a> impl Partage {</span>
+<span id="L295" class="line"><a href="#L295">295</a>     fn ns(&amp;self) -&gt; u64 {</span>
+<span id="L296" class="line"><a href="#L296">296</a>         self.t0.elapsed().as_nanos() as u64</span>
+<span id="L297" class="line"><a href="#L297">297</a>     }</span>
+<span id="L298" class="line"><a href="#L298">298</a> }</span>
+<span id="L299" class="line"><a href="#L299">299</a> </span>
+<span id="L300" class="line"><a href="#L300">300</a> /// L&#x27;heure de cette machine pour appliquer une sortie (les échéances monotones sont locales).</span>
+<span id="L301" class="line"><a href="#L301">301</a> fn temps(p: &amp;Partage) -&gt; Temps {</span>
+<span id="L302" class="line"><a href="#L302">302</a>     let ns = p.ns();</span>
+<span id="L303" class="line"><a href="#L303">303</a>     Temps { mono: 1_000 + (ns / 1_000_000_000) as u32, mur_ms: crate::copie::DEBUT_MS + ns / 1_000_000 }</span>
+<span id="L304" class="line"><a href="#L304">304</a> }</span>
+<span id="L305" class="line"><a href="#L305">305</a> </span>
+<span id="L306" class="line"><a href="#L306">306</a> fn config(port: u16, pont: Option&lt;u16&gt;) -&gt; Config {</span>
+<span id="L307" class="line"><a href="#L307">307</a>     let connexions = json!({&quot;connection_timeout_ms&quot;: 5000, &quot;max_payload_size&quot;: 4_194_304, &quot;max_inflight_count&quot;: 100, &quot;dynamic_filters&quot;: true});</span>
+<span id="L308" class="line"><a href="#L308">308</a>     let mut c = json!({</span>
+<span id="L309" class="line"><a href="#L309">309</a>         &quot;id&quot;: 0,</span>
+<span id="L310" class="line"><a href="#L310">310</a>         // Le réglage de la V7 (§ 6.4) : 64 Kio × 4 par filtre ; les tronçons et l&#x27;état, 1 Mio × 4.</span>
+<span id="L311" class="line"><a href="#L311">311</a>         &quot;router&quot;: {&quot;id&quot;: 0, &quot;max_connections&quot;: 64, &quot;max_outgoing_packet_count&quot;: 200,</span>
+<span id="L312" class="line"><a href="#L312">312</a>                    &quot;max_segment_size&quot;: 65_536, &quot;max_segment_count&quot;: 4,</span>
+<span id="L313" class="line"><a href="#L313">313</a>                    &quot;custom_segment&quot;: {&quot;moli/v1/repl/troncon/#&quot;: {&quot;max_segment_size&quot;: 1_048_576, &quot;max_segment_count&quot;: 4},</span>
+<span id="L314" class="line"><a href="#L314">314</a>                                       &quot;moli/v1/etat/reponse&quot;: {&quot;max_segment_size&quot;: 1_048_576, &quot;max_segment_count&quot;: 4}}},</span>
+<span id="L315" class="line"><a href="#L315">315</a>         &quot;v4&quot;: {&quot;1&quot;: {&quot;name&quot;: &quot;v4-1&quot;, &quot;listen&quot;: format!(&quot;127.0.0.1:{port}&quot;), &quot;next_connection_delay_ms&quot;: 1, &quot;connections&quot;: connexions}}</span>
+<span id="L316" class="line"><a href="#L316">316</a>     });</span>
+<span id="L317" class="line"><a href="#L317">317</a>     if let Some(relais) = pont {</span>
+<span id="L318" class="line"><a href="#L318">318</a>         // Un seul filtre possible : le pont de rumqttd ne sait pas en prendre plusieurs.</span>
+<span id="L319" class="line"><a href="#L319">319</a>         c[&quot;bridge&quot;] = json!({&quot;name&quot;: &quot;pont-rumqttd&quot;, &quot;addr&quot;: format!(&quot;127.0.0.1:{relais}&quot;), &quot;qos&quot;: 0,</span>
+<span id="L320" class="line"><a href="#L320">320</a>                              &quot;sub_path&quot;: &quot;moli/v1/#&quot;, &quot;reconnection_delay&quot;: 1, &quot;ping_delay&quot;: 5, &quot;connections&quot;: connexions});</span>
+<span id="L321" class="line"><a href="#L321">321</a>     }</span>
+<span id="L322" class="line"><a href="#L322">322</a>     serde_json::from_value(c).expect(&quot;configuration rumqttd&quot;)</span>
+<span id="L323" class="line"><a href="#L323">323</a> }</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a> fn courtier(config: Config, liens: &amp;[&amp;str]) -&gt; Vec&lt;(LinkTx, LinkRx)&gt; {</span>
+<span id="L326" class="line"><a href="#L326">326</a>     let mut b = Broker::new(config);</span>
+<span id="L327" class="line"><a href="#L327">327</a>     let l = liens.iter().map(|n| b.link(n).expect(&quot;lien local&quot;)).collect();</span>
+<span id="L328" class="line"><a href="#L328">328</a>     std::thread::Builder::new().name(&quot;courtier&quot;.into()).spawn(move || b.start()).expect(&quot;fil du courtier&quot;);</span>
+<span id="L329" class="line"><a href="#L329">329</a>     l</span>
+<span id="L330" class="line"><a href="#L330">330</a> }</span>
+<span id="L331" class="line"><a href="#L331">331</a> </span>
+<span id="L332" class="line"><a href="#L332">332</a> fn troncon(sorties: &amp;[Sortie], fin_journal: u64, fin_fenetre: u64, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L333" class="line"><a href="#L333">333</a>     b.clear();</span>
+<span id="L334" class="line"><a href="#L334">334</a>     b.extend_from_slice(&amp;fin_journal.to_le_bytes());</span>
+<span id="L335" class="line"><a href="#L335">335</a>     b.extend_from_slice(&amp;fin_fenetre.to_le_bytes());</span>
+<span id="L336" class="line"><a href="#L336">336</a>     for so in sorties {</span>
+<span id="L337" class="line"><a href="#L337">337</a>         so.ranger(b);</span>
+<span id="L338" class="line"><a href="#L338">338</a>     }</span>
+<span id="L339" class="line"><a href="#L339">339</a> }</span>
+<span id="L340" class="line"><a href="#L340">340</a> </span>
+<span id="L341" class="line"><a href="#L341">341</a> /// Lit un tronçon : (bout de la file, fin de la fenêtre, sorties).</span>
+<span id="L342" class="line"><a href="#L342">342</a> fn lire_troncon(charge: &amp;[u8]) -&gt; (u64, u64, impl Iterator&lt;Item = Sortie&gt; + &#x27;_) {</span>
+<span id="L343" class="line"><a href="#L343">343</a>     let fin_journal = u64::from_le_bytes(charge[0..8].try_into().unwrap());</span>
+<span id="L344" class="line"><a href="#L344">344</a>     let fin_fenetre = u64::from_le_bytes(charge[8..16].try_into().unwrap());</span>
+<span id="L345" class="line"><a href="#L345">345</a>     (fin_journal, fin_fenetre, charge[EN_TETE..].chunks_exact(OCTETS_BINAIRE).map(Sortie::relire))</span>
+<span id="L346" class="line"><a href="#L346">346</a> }</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a> /// Lit un morceau d&#x27;état complet : (s0, rang du morceau, nombre de morceaux, données).</span>
+<span id="L349" class="line"><a href="#L349">349</a> fn lire_morceau(charge: &amp;[u8]) -&gt; Option&lt;(u64, usize, usize, &amp;[u8])&gt; {</span>
+<span id="L350" class="line"><a href="#L350">350</a>     let s0 = u64::from_le_bytes(charge.get(0..8)?.try_into().ok()?);</span>
+<span id="L351" class="line"><a href="#L351">351</a>     let k = u32::from_le_bytes(charge.get(8..12)?.try_into().ok()?) as usize;</span>
+<span id="L352" class="line"><a href="#L352">352</a>     let n = u32::from_le_bytes(charge.get(12..16)?.try_into().ok()?) as usize;</span>
+<span id="L353" class="line"><a href="#L353">353</a>     Some((s0, k, n, &amp;charge[EN_TETE..]))</span>
+<span id="L354" class="line"><a href="#L354">354</a> }</span>
+<span id="L355" class="line"><a href="#L355">355</a> </span>
+<span id="L356" class="line"><a href="#L356">356</a> /// D&#x27;où une mémoire tire son état complet.</span>
+<span id="L357" class="line"><a href="#L357">357</a> enum Source {</span>
+<span id="L358" class="line"><a href="#L358">358</a>     /// L&#x27;actif : sa mémoire est la vérité ; le banc la refait depuis ses sorties jusqu&#x27;au bout publié.</span>
+<span id="L359" class="line"><a href="#L359">359</a>     Actif(Box&lt;Replique&gt;),</span>
+<span id="L360" class="line"><a href="#L360">360</a>     /// Le secours : la mémoire que tient le pont (les sorties remises, l&#x27;état complet reçu).</span>
+<span id="L361" class="line"><a href="#L361">361</a>     Pont(Arc&lt;Mutex&lt;Replique&gt;&gt;),</span>
+<span id="L362" class="line"><a href="#L362">362</a> }</span>
+<span id="L363" class="line"><a href="#L363">363</a> </span>
+<span id="L364" class="line"><a href="#L364">364</a> /// La mémoire d&#x27;une machine, vue des autres : sa file des dernières sorties, et son état complet.</span>
+<span id="L365" class="line"><a href="#L365">365</a> /// `bout` dit jusqu&#x27;où elle va ; `debut` d&#x27;où sa file commence (après un état complet reçu).</span>
+<span id="L366" class="line"><a href="#L366">366</a> #[allow(clippy::too_many_arguments)]</span>
+<span id="L367" class="line"><a href="#L367">367</a> async fn memoire(</span>
+<span id="L368" class="line"><a href="#L368">368</a>     mut tx: LinkTx,</span>
+<span id="L369" class="line"><a href="#L369">369</a>     mut rx: LinkRx,</span>
+<span id="L370" class="line"><a href="#L370">370</a>     sorties: Arc&lt;Vec&lt;Sortie&gt;&gt;,</span>
+<span id="L371" class="line"><a href="#L371">371</a>     mut source: Source,</span>
+<span id="L372" class="line"><a href="#L372">372</a>     bout: impl Fn() -&gt; u64,</span>
+<span id="L373" class="line"><a href="#L373">373</a>     debut: impl Fn() -&gt; u64,</span>
+<span id="L374" class="line"><a href="#L374">374</a>     file: u64,</span>
+<span id="L375" class="line"><a href="#L375">375</a>     p: Arc&lt;Partage&gt;,</span>
+<span id="L376" class="line"><a href="#L376">376</a> ) {</span>
+<span id="L377" class="line"><a href="#L377">377</a>     tx.subscribe(&quot;moli/v1/repl/demande&quot;).expect(&quot;abonnement&quot;);</span>
+<span id="L378" class="line"><a href="#L378">378</a>     tx.subscribe(&quot;moli/v1/etat/demande&quot;).expect(&quot;abonnement&quot;);</span>
+<span id="L379" class="line"><a href="#L379">379</a>     let mut charge = Vec::with_capacity(EN_TETE + PAR_TRONCON * OCTETS_BINAIRE);</span>
+<span id="L380" class="line"><a href="#L380">380</a>     let t = Temps { mono: 1_000, mur_ms: crate::copie::DEBUT_MS };</span>
+<span id="L381" class="line"><a href="#L381">381</a>     loop {</span>
+<span id="L382" class="line"><a href="#L382">382</a>         // `next` rend parfois `None` sur un réveil vide : ce n&#x27;est pas la fin du lien.</span>
+<span id="L383" class="line"><a href="#L383">383</a>         let n = match rx.next().await {</span>
+<span id="L384" class="line"><a href="#L384">384</a>             Ok(Some(n)) =&gt; n,</span>
+<span id="L385" class="line"><a href="#L385">385</a>             Ok(None) =&gt; continue,</span>
+<span id="L386" class="line"><a href="#L386">386</a>             Err(_) =&gt; break,</span>
+<span id="L387" class="line"><a href="#L387">387</a>         };</span>
+<span id="L388" class="line"><a href="#L388">388</a>         let f = match n {</span>
+<span id="L389" class="line"><a href="#L389">389</a>             Notification::Forward(f) =&gt; f,</span>
+<span id="L390" class="line"><a href="#L390">390</a>             // Le routeur met en pause un lien dont la file déborde ; il ne le reprend que sur ce signal.</span>
+<span id="L391" class="line"><a href="#L391">391</a>             Notification::Unschedule =&gt; {</span>
+<span id="L392" class="line"><a href="#L392">392</a>                 let _ = rx.wake().await;</span>
+<span id="L393" class="line"><a href="#L393">393</a>                 continue;</span>
+<span id="L394" class="line"><a href="#L394">394</a>             }</span>
+<span id="L395" class="line"><a href="#L395">395</a>             _ =&gt; continue,</span>
+<span id="L396" class="line"><a href="#L396">396</a>         };</span>
+<span id="L397" class="line"><a href="#L397">397</a>         let fin = bout();</span>
+<span id="L398" class="line"><a href="#L398">398</a>         if f.publish.topic.ends_with(b&quot;etat/demande&quot;) {</span>
+<span id="L399" class="line"><a href="#L399">399</a>             // L&#x27;état complet, construit en mémoire, envoyé par morceaux de 4 Kio.</span>
+<span id="L400" class="line"><a href="#L400">400</a>             let (s0, b) = match &amp;mut source {</span>
+<span id="L401" class="line"><a href="#L401">401</a>                 Source::Actif(miroir) =&gt; {</span>
+<span id="L402" class="line"><a href="#L402">402</a>                     while miroir.dernier &lt; fin {</span>
+<span id="L403" class="line"><a href="#L403">403</a>                         let so = sorties[miroir.dernier as usize];</span>
+<span id="L404" class="line"><a href="#L404">404</a>                         miroir.recevoir(so, t);</span>
+<span id="L405" class="line"><a href="#L405">405</a>                     }</span>
+<span id="L406" class="line"><a href="#L406">406</a>                     let b = etat_complet(&amp;miroir.etat, &amp;miroir.moteur, miroir.dernier);</span>
+<span id="L407" class="line"><a href="#L407">407</a>                     p.octets_etat.fetch_add(b.len() as u64, Relaxed);</span>
+<span id="L408" class="line"><a href="#L408">408</a>                     (miroir.dernier, b)</span>
+<span id="L409" class="line"><a href="#L409">409</a>                 }</span>
+<span id="L410" class="line"><a href="#L410">410</a>                 Source::Pont(r) =&gt; {</span>
+<span id="L411" class="line"><a href="#L411">411</a>                     let r = r.lock().unwrap();</span>
+<span id="L412" class="line"><a href="#L412">412</a>                     (r.dernier, etat_complet(&amp;r.etat, &amp;r.moteur, r.dernier))</span>
+<span id="L413" class="line"><a href="#L413">413</a>                 }</span>
+<span id="L414" class="line"><a href="#L414">414</a>             };</span>
+<span id="L415" class="line"><a href="#L415">415</a>             let n = b.len().div_ceil(PAR_MORCEAU);</span>
+<span id="L416" class="line"><a href="#L416">416</a>             for (k, morceau) in b.chunks(PAR_MORCEAU).enumerate() {</span>
+<span id="L417" class="line"><a href="#L417">417</a>                 charge.clear();</span>
+<span id="L418" class="line"><a href="#L418">418</a>                 charge.extend_from_slice(&amp;s0.to_le_bytes());</span>
+<span id="L419" class="line"><a href="#L419">419</a>                 charge.extend_from_slice(&amp;(k as u32).to_le_bytes());</span>
+<span id="L420" class="line"><a href="#L420">420</a>                 charge.extend_from_slice(&amp;(n as u32).to_le_bytes());</span>
+<span id="L421" class="line"><a href="#L421">421</a>                 charge.extend_from_slice(morceau);</span>
+<span id="L422" class="line"><a href="#L422">422</a>                 let _ = tx.publish(&quot;moli/v1/etat/reponse&quot;, charge.clone());</span>
+<span id="L423" class="line"><a href="#L423">423</a>             }</span>
+<span id="L424" class="line"><a href="#L424">424</a>             continue;</span>
+<span id="L425" class="line"><a href="#L425">425</a>         }</span>
+<span id="L426" class="line"><a href="#L426">426</a>         let Ok(d) = serde_json::from_slice::&lt;serde_json::Value&gt;(&amp;f.publish.payload) else { continue };</span>
+<span id="L427" class="line"><a href="#L427">427</a>         let de = d[&quot;de&quot;].as_u64().unwrap_or(1).max(1);</span>
+<span id="L428" class="line"><a href="#L428">428</a>         let premier = debut().max(if file == u64::MAX { 1 } else { fin.saturating_sub(file - 1).max(1) });</span>
+<span id="L429" class="line"><a href="#L429">429</a>         if de &lt; premier {</span>
+<span id="L430" class="line"><a href="#L430">430</a>             // Le rang demandé est sorti de la file : il faut l&#x27;état complet.</span>
+<span id="L431" class="line"><a href="#L431">431</a>             troncon(&amp;[], fin, HORS_FILE, &amp;mut charge);</span>
+<span id="L432" class="line"><a href="#L432">432</a>             let _ = tx.publish(&quot;moli/v1/repl/troncon/reponse&quot;, charge.clone());</span>
+<span id="L433" class="line"><a href="#L433">433</a>             continue;</span>
+<span id="L434" class="line"><a href="#L434">434</a>         }</span>
+<span id="L435" class="line"><a href="#L435">435</a>         if de &gt; fin {</span>
+<span id="L436" class="line"><a href="#L436">436</a>             // Rien à donner : un tronçon vide le dit.</span>
+<span id="L437" class="line"><a href="#L437">437</a>             troncon(&amp;[], fin, de - 1, &amp;mut charge);</span>
+<span id="L438" class="line"><a href="#L438">438</a>             let _ = tx.publish(&quot;moli/v1/repl/troncon/reponse&quot;, charge.clone());</span>
+<span id="L439" class="line"><a href="#L439">439</a>             continue;</span>
+<span id="L440" class="line"><a href="#L440">440</a>         }</span>
+<span id="L441" class="line"><a href="#L441">441</a>         let fin_fenetre = fin.min(de - 1 + TRONCONS_PAR_FENETRE * PAR_TRONCON as u64);</span>
+<span id="L442" class="line"><a href="#L442">442</a>         for debut in (de..=fin_fenetre).step_by(PAR_TRONCON) {</span>
+<span id="L443" class="line"><a href="#L443">443</a>             let jusqu_a = (debut + PAR_TRONCON as u64 - 1).min(fin_fenetre);</span>
+<span id="L444" class="line"><a href="#L444">444</a>             troncon(&amp;sorties[(debut - 1) as usize..jusqu_a as usize], fin, fin_fenetre, &amp;mut charge);</span>
+<span id="L445" class="line"><a href="#L445">445</a>             let _ = tx.publish(&quot;moli/v1/repl/troncon/reponse&quot;, charge.clone());</span>
+<span id="L446" class="line"><a href="#L446">446</a>         }</span>
+<span id="L447" class="line"><a href="#L447">447</a>     }</span>
+<span id="L448" class="line"><a href="#L448">448</a> }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a> /// Le battement d&#x27;une mémoire : son bout, toutes les 500 ms (`moli/v1/repl/bout`). Une copie qui le</span>
+<span id="L451" class="line"><a href="#L451">451</a> /// voit plus loin qu&#x27;elle sait qu&#x27;il lui manque la fin, même quand plus rien ne passe.</span>
+<span id="L452" class="line"><a href="#L452">452</a> async fn battement(mut tx: LinkTx, _rx: LinkRx, bout: impl Fn() -&gt; u64, p: Arc&lt;Partage&gt;) {</span>
+<span id="L453" class="line"><a href="#L453">453</a>     let mut tic = tokio::time::interval(Duration::from_millis(500));</span>
+<span id="L454" class="line"><a href="#L454">454</a>     while !p.fini.load(Relaxed) {</span>
+<span id="L455" class="line"><a href="#L455">455</a>         tic.tick().await;</span>
+<span id="L456" class="line"><a href="#L456">456</a>         let s = bout();</span>
+<span id="L457" class="line"><a href="#L457">457</a>         if s &gt; 0 {</span>
+<span id="L458" class="line"><a href="#L458">458</a>             let _ = tx.publish(&quot;moli/v1/repl/bout&quot;, format!(&quot;{{\&quot;s\&quot;:{s}}}&quot;));</span>
+<span id="L459" class="line"><a href="#L459">459</a>         }</span>
+<span id="L460" class="line"><a href="#L460">460</a>     }</span>
+<span id="L461" class="line"><a href="#L461">461</a> }</span>
+<span id="L462" class="line"><a href="#L462">462</a> </span>
+<span id="L463" class="line"><a href="#L463">463</a> fn lire_bout(charge: &amp;[u8]) -&gt; Option&lt;u64&gt; {</span>
+<span id="L464" class="line"><a href="#L464">464</a>     serde_json::from_slice::&lt;serde_json::Value&gt;(charge).ok()?[&quot;s&quot;].as_u64()</span>
+<span id="L465" class="line"><a href="#L465">465</a> }</span>
+<span id="L466" class="line"><a href="#L466">466</a> </span>
+<span id="L467" class="line"><a href="#L467">467</a> /// Ce que la boucle du client MQTT remonte au pont.</span>
+<span id="L468" class="line"><a href="#L468">468</a> enum Remontee {</span>
+<span id="L469" class="line"><a href="#L469">469</a>     Connecte,</span>
+<span id="L470" class="line"><a href="#L470">470</a>     Message(rumqttc::Publish),</span>
+<span id="L471" class="line"><a href="#L471">471</a>     Tombe(String),</span>
+<span id="L472" class="line"><a href="#L472">472</a> }</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> /// La boucle du client MQTT, dans sa propre tâche : on ne l&#x27;interrompt jamais. L&#x27;abandonner au milieu</span>
+<span id="L475" class="line"><a href="#L475">475</a> /// d&#x27;une reconnexion lente laisse une connexion à moitié ouverte chez le courtier de l&#x27;actif ; à force,</span>
+<span id="L476" class="line"><a href="#L476">476</a> /// il atteint `max_connections` et refuse tout le monde (vu sur le lien distant du banc).</span>
+<span id="L477" class="line"><a href="#L477">477</a> async fn boucle_client(mut ev: rumqttc::EventLoop, tx: tokio::sync::mpsc::UnboundedSender&lt;Remontee&gt;) {</span>
+<span id="L478" class="line"><a href="#L478">478</a>     loop {</span>
+<span id="L479" class="line"><a href="#L479">479</a>         let r = match ev.poll().await {</span>
+<span id="L480" class="line"><a href="#L480">480</a>             Ok(Event::Incoming(Packet::ConnAck(_))) =&gt; Remontee::Connecte,</span>
+<span id="L481" class="line"><a href="#L481">481</a>             Ok(Event::Incoming(Packet::Publish(m))) =&gt; Remontee::Message(m),</span>
+<span id="L482" class="line"><a href="#L482">482</a>             Ok(_) =&gt; continue,</span>
+<span id="L483" class="line"><a href="#L483">483</a>             Err(e) =&gt; {</span>
+<span id="L484" class="line"><a href="#L484">484</a>                 let _ = tx.send(Remontee::Tombe(e.to_string()));</span>
+<span id="L485" class="line"><a href="#L485">485</a>                 // Le lien est tombé : session propre, rien n&#x27;attend au courtier ; on retente.</span>
+<span id="L486" class="line"><a href="#L486">486</a>                 tokio::time::sleep(Duration::from_millis(200)).await;</span>
+<span id="L487" class="line"><a href="#L487">487</a>                 continue;</span>
+<span id="L488" class="line"><a href="#L488">488</a>             }</span>
+<span id="L489" class="line"><a href="#L489">489</a>         };</span>
+<span id="L490" class="line"><a href="#L490">490</a>         if tx.send(r).is_err() {</span>
+<span id="L491" class="line"><a href="#L491">491</a>             return;</span>
+<span id="L492" class="line"><a href="#L492">492</a>         }</span>
+<span id="L493" class="line"><a href="#L493">493</a>     }</span>
+<span id="L494" class="line"><a href="#L494">494</a> }</span>
+<span id="L495" class="line"><a href="#L495">495</a> </span>
+<span id="L496" class="line"><a href="#L496">496</a> /// Le pont à reprise, côté secours. Il tient la mémoire du secours (`memoire_b`) : il y applique les</span>
+<span id="L497" class="line"><a href="#L497">497</a> /// sorties qu&#x27;il remet, et l&#x27;état complet qu&#x27;il reçoit.</span>
+<span id="L498" class="line"><a href="#L498">498</a> async fn pont_a_reprise(port_relais: u16, mut tx_b: LinkTx, noms: Arc&lt;Vec&lt;String&gt;&gt;, memoire_b: Arc&lt;Mutex&lt;Replique&gt;&gt;, p: Arc&lt;Partage&gt;) {</span>
+<span id="L499" class="line"><a href="#L499">499</a>     let mut o = MqttOptions::new(&quot;pont-secours&quot;, &quot;127.0.0.1&quot;, port_relais);</span>
+<span id="L500" class="line"><a href="#L500">500</a>     o.set_keep_alive(Duration::from_secs(5));</span>
+<span id="L501" class="line"><a href="#L501">501</a>     o.set_clean_session(true);</span>
+<span id="L502" class="line"><a href="#L502">502</a>     o.set_max_packet_size(4 &lt;&lt; 20, 4 &lt;&lt; 20);</span>
+<span id="L503" class="line"><a href="#L503">503</a>     let (client, ev) = AsyncClient::new(o, 4096);</span>
+<span id="L504" class="line"><a href="#L504">504</a>     let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel();</span>
+<span id="L505" class="line"><a href="#L505">505</a>     let boucle = tokio::spawn(boucle_client(ev, tx_ev));</span>
+<span id="L506" class="line"><a href="#L506">506</a>     let diag = std::env::var_os(&quot;HD_DIAG&quot;).is_some();</span>
+<span id="L507" class="line"><a href="#L507">507</a>     let mut r = Rattrapeur::default();</span>
+<span id="L508" class="line"><a href="#L508">508</a>     let mut prets = Vec::new();</span>
+<span id="L509" class="line"><a href="#L509">509</a>     let mut charge = Vec::with_capacity(128);</span>
+<span id="L510" class="line"><a href="#L510">510</a>     let mut tic = tokio::time::interval(Duration::from_millis(100));</span>
+<span id="L511" class="line"><a href="#L511">511</a>     let mut accuse = Instant::now();</span>
+<span id="L512" class="line"><a href="#L512">512</a>     loop {</span>
+<span id="L513" class="line"><a href="#L513">513</a>         let mut demande = None;</span>
+<span id="L514" class="line"><a href="#L514">514</a>         tokio::select! {</span>
+<span id="L515" class="line"><a href="#L515">515</a>             e = rx_ev.recv() =&gt; match e {</span>
+<span id="L516" class="line"><a href="#L516">516</a>                 Some(Remontee::Connecte) =&gt; {</span>
+<span id="L517" class="line"><a href="#L517">517</a>                     p.connexions.fetch_add(1, Relaxed);</span>
+<span id="L518" class="line"><a href="#L518">518</a>                     if diag {</span>
+<span id="L519" class="line"><a href="#L519">519</a>                         eprintln!(&quot;pont : connecté à {:.1} s (dernier {})&quot;, p.t0.elapsed().as_secs_f64(), r.dernier);</span>
+<span id="L520" class="line"><a href="#L520">520</a>                     }</span>
+<span id="L521" class="line"><a href="#L521">521</a>                     for f in [&quot;moli/v1/val/#&quot;, &quot;moli/v1/vu/#&quot;, &quot;moli/v1/wf/#&quot;, &quot;moli/v1/repl/troncon/#&quot;, &quot;moli/v1/repl/bout&quot;, &quot;moli/v1/etat/reponse&quot;] {</span>
+<span id="L522" class="line"><a href="#L522">522</a>                         let _ = client.try_subscribe(f, QoS::AtMostOnce);</span>
+<span id="L523" class="line"><a href="#L523">523</a>                     }</span>
+<span id="L524" class="line"><a href="#L524">524</a>                     // Ce qui a été publié pendant l&#x27;absence est perdu pour le courtier : on le demande.</span>
+<span id="L525" class="line"><a href="#L525">525</a>                     demande = Some(r.demander());</span>
+<span id="L526" class="line"><a href="#L526">526</a>                 }</span>
+<span id="L527" class="line"><a href="#L527">527</a>                 Some(Remontee::Message(m)) =&gt; {</span>
+<span id="L528" class="line"><a href="#L528">528</a>                     if m.topic.starts_with(&quot;moli/v1/repl/troncon/&quot;) {</span>
+<span id="L529" class="line"><a href="#L529">529</a>                         let (fin_journal, fin_fenetre, sorties) = lire_troncon(&amp;m.payload);</span>
+<span id="L530" class="line"><a href="#L530">530</a>                         for so in sorties {</span>
+<span id="L531" class="line"><a href="#L531">531</a>                             if so.s &gt; r.dernier &amp;&amp; !r.tampon.contains_key(&amp;so.s) {</span>
+<span id="L532" class="line"><a href="#L532">532</a>                                 p.via[(so.s - 1) as usize].store(1, Relaxed);</span>
+<span id="L533" class="line"><a href="#L533">533</a>                                 p.via_file.fetch_add(1, Relaxed);</span>
+<span id="L534" class="line"><a href="#L534">534</a>                             }</span>
+<span id="L535" class="line"><a href="#L535">535</a>                             r.recevoir(so, &amp;mut prets);</span>
+<span id="L536" class="line"><a href="#L536">536</a>                         }</span>
+<span id="L537" class="line"><a href="#L537">537</a>                         demande = r.fin_fenetre(fin_journal, fin_fenetre);</span>
+<span id="L538" class="line"><a href="#L538">538</a>                     } else if m.topic == &quot;moli/v1/repl/bout&quot; {</span>
+<span id="L539" class="line"><a href="#L539">539</a>                         if let Some(s) = lire_bout(&amp;m.payload) {</span>
+<span id="L540" class="line"><a href="#L540">540</a>                             r.bout(s);</span>
+<span id="L541" class="line"><a href="#L541">541</a>                         }</span>
+<span id="L542" class="line"><a href="#L542">542</a>                     } else if m.topic == &quot;moli/v1/etat/reponse&quot; {</span>
+<span id="L543" class="line"><a href="#L543">543</a>                         if let Some((s0, k, n, donnees)) = lire_morceau(&amp;m.payload) {</span>
+<span id="L544" class="line"><a href="#L544">544</a>                             if let Some((s0, etat)) = r.morceau(s0, k, n, donnees) {</span>
+<span id="L545" class="line"><a href="#L545">545</a>                                 // La mémoire du secours prend l&#x27;état complet : elle est au rang s0 ; sa</span>
+<span id="L546" class="line"><a href="#L546">546</a>                                 // file ne commence qu&#x27;après.</span>
+<span id="L547" class="line"><a href="#L547">547</a>                                 let pris = s0 &gt; r.dernier &amp;&amp; memoire_b.lock().unwrap().prendre_etat(&amp;etat, temps(&amp;p)).is_some();</span>
+<span id="L548" class="line"><a href="#L548">548</a>                                 if pris {</span>
+<span id="L549" class="line"><a href="#L549">549</a>                                     p.etats_pont.fetch_add(1, Relaxed);</span>
+<span id="L550" class="line"><a href="#L550">550</a>                                     p.copie_debut.store(s0 + 1, Relaxed);</span>
+<span id="L551" class="line"><a href="#L551">551</a>                                     p.copie.fetch_max(s0, Relaxed);</span>
+<span id="L552" class="line"><a href="#L552">552</a>                                     r.apres_etat(s0, &amp;mut prets);</span>
+<span id="L553" class="line"><a href="#L553">553</a>                                     if diag {</span>
+<span id="L554" class="line"><a href="#L554">554</a>                                         eprintln!(&quot;pont : état complet au rang {s0} à {:.1} s&quot;, p.t0.elapsed().as_secs_f64());</span>
+<span id="L555" class="line"><a href="#L555">555</a>                                     }</span>
+<span id="L556" class="line"><a href="#L556">556</a>                                 } else {</span>
+<span id="L557" class="line"><a href="#L557">557</a>                                     r.etat_demande = None;</span>
+<span id="L558" class="line"><a href="#L558">558</a>                                 }</span>
+<span id="L559" class="line"><a href="#L559">559</a>                             }</span>
+<span id="L560" class="line"><a href="#L560">560</a>                         }</span>
+<span id="L561" class="line"><a href="#L561">561</a>                     } else if let Some(so) = Sortie::lire(&amp;m.payload) {</span>
+<span id="L562" class="line"><a href="#L562">562</a>                         r.recevoir(so, &amp;mut prets);</span>
+<span id="L563" class="line"><a href="#L563">563</a>                     }</span>
+<span id="L564" class="line"><a href="#L564">564</a>                 }</span>
+<span id="L565" class="line"><a href="#L565">565</a>                 Some(Remontee::Tombe(e)) =&gt; {</span>
+<span id="L566" class="line"><a href="#L566">566</a>                     if diag {</span>
+<span id="L567" class="line"><a href="#L567">567</a>                         eprintln!(&quot;pont : tombé à {:.1} s : {e}&quot;, p.t0.elapsed().as_secs_f64());</span>
+<span id="L568" class="line"><a href="#L568">568</a>                     }</span>
+<span id="L569" class="line"><a href="#L569">569</a>                     r.fenetre = None;</span>
+<span id="L570" class="line"><a href="#L570">570</a>                     r.etat_demande = None;</span>
+<span id="L571" class="line"><a href="#L571">571</a>                 }</span>
+<span id="L572" class="line"><a href="#L572">572</a>                 None =&gt; return,</span>
+<span id="L573" class="line"><a href="#L573">573</a>             },</span>
+<span id="L574" class="line"><a href="#L574">574</a>             _ = tic.tick() =&gt; {</span>
+<span id="L575" class="line"><a href="#L575">575</a>                 if p.fini.load(Relaxed) {</span>
+<span id="L576" class="line"><a href="#L576">576</a>                     boucle.abort();</span>
+<span id="L577" class="line"><a href="#L577">577</a>                     return;</span>
+<span id="L578" class="line"><a href="#L578">578</a>                 }</span>
+<span id="L579" class="line"><a href="#L579">579</a>                 demande = r.tic();</span>
+<span id="L580" class="line"><a href="#L580">580</a>                 if accuse.elapsed() &gt; Duration::from_millis(500) {</span>
+<span id="L581" class="line"><a href="#L581">581</a>                     accuse = Instant::now();</span>
+<span id="L582" class="line"><a href="#L582">582</a>                     let _ = client.try_publish(&quot;moli/v1/repl/accuse/secours&quot;, QoS::AtMostOnce, false, format!(&quot;{{\&quot;s\&quot;:{}}}&quot;, r.dernier));</span>
+<span id="L583" class="line"><a href="#L583">583</a>                 }</span>
+<span id="L584" class="line"><a href="#L584">584</a>             }</span>
+<span id="L585" class="line"><a href="#L585">585</a>         }</span>
+<span id="L586" class="line"><a href="#L586">586</a>         // Remettre au courtier du secours, dans l&#x27;ordre ; la mémoire du secours avance avec.</span>
+<span id="L587" class="line"><a href="#L587">587</a>         if !prets.is_empty() {</span>
+<span id="L588" class="line"><a href="#L588">588</a>             let t = temps(&amp;p);</span>
+<span id="L589" class="line"><a href="#L589">589</a>             let mut mb = memoire_b.lock().unwrap();</span>
+<span id="L590" class="line"><a href="#L590">590</a>             for so in &amp;prets {</span>
+<span id="L591" class="line"><a href="#L591">591</a>                 mb.recevoir(*so, t);</span>
+<span id="L592" class="line"><a href="#L592">592</a>             }</span>
+<span id="L593" class="line"><a href="#L593">593</a>         }</span>
+<span id="L594" class="line"><a href="#L594">594</a>         for so in prets.drain(..) {</span>
+<span id="L595" class="line"><a href="#L595">595</a>             p.copie.store(so.s, Relaxed);</span>
+<span id="L596" class="line"><a href="#L596">596</a>             so.charge(&amp;mut charge);</span>
+<span id="L597" class="line"><a href="#L597">597</a>             let _ = tx_b.publish(so.sujet(&amp;noms[so.i as usize % noms.len()]), charge.clone());</span>
+<span id="L598" class="line"><a href="#L598">598</a>         }</span>
+<span id="L599" class="line"><a href="#L599">599</a>         p.tampon_max.fetch_max(r.tampon_max as u64, Relaxed);</span>
+<span id="L600" class="line"><a href="#L600">600</a>         match demande {</span>
+<span id="L601" class="line"><a href="#L601">601</a>             Some(Demande::Troncon(de)) =&gt; {</span>
+<span id="L602" class="line"><a href="#L602">602</a>                 p.demandes_pont.fetch_add(1, Relaxed);</span>
+<span id="L603" class="line"><a href="#L603">603</a>                 let _ = client.try_publish(&quot;moli/v1/repl/demande&quot;, QoS::AtMostOnce, false, format!(&quot;{{\&quot;de\&quot;:{de}}}&quot;));</span>
+<span id="L604" class="line"><a href="#L604">604</a>             }</span>
+<span id="L605" class="line"><a href="#L605">605</a>             Some(Demande::Etat) =&gt; {</span>
+<span id="L606" class="line"><a href="#L606">606</a>                 p.demandes_pont.fetch_add(1, Relaxed);</span>
+<span id="L607" class="line"><a href="#L607">607</a>                 let _ = client.try_publish(&quot;moli/v1/etat/demande&quot;, QoS::AtMostOnce, false, &quot;{}&quot;);</span>
+<span id="L608" class="line"><a href="#L608">608</a>             }</span>
+<span id="L609" class="line"><a href="#L609">609</a>             None =&gt; {}</span>
+<span id="L610" class="line"><a href="#L610">610</a>         }</span>
+<span id="L611" class="line"><a href="#L611">611</a>     }</span>
+<span id="L612" class="line"><a href="#L612">612</a> }</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> /// La réplique, abonnée au courtier du secours comme n&#x27;importe quel abonné local ; ses trous, elle</span>
+<span id="L615" class="line"><a href="#L615">615</a> /// les comble par la mémoire du secours (sa file, puis son état complet).</span>
+<span id="L616" class="line"><a href="#L616">616</a> async fn replique(mut tx: LinkTx, mut rx: LinkRx, mut rep: Replique, p: Arc&lt;Partage&gt;) -&gt; Replique {</span>
+<span id="L617" class="line"><a href="#L617">617</a>     for f in [&quot;moli/v1/val/#&quot;, &quot;moli/v1/vu/#&quot;, &quot;moli/v1/wf/#&quot;, &quot;moli/v1/repl/troncon/#&quot;, &quot;moli/v1/repl/bout&quot;, &quot;moli/v1/etat/reponse&quot;] {</span>
+<span id="L618" class="line"><a href="#L618">618</a>         tx.subscribe(f).expect(&quot;abonnement&quot;);</span>
+<span id="L619" class="line"><a href="#L619">619</a>     }</span>
+<span id="L620" class="line"><a href="#L620">620</a>     let mut r = Rattrapeur::default();</span>
+<span id="L621" class="line"><a href="#L621">621</a>     let mut prets = Vec::new();</span>
+<span id="L622" class="line"><a href="#L622">622</a>     let mut lat = Vec::new();</span>
+<span id="L623" class="line"><a href="#L623">623</a>     let mut tic = tokio::time::interval(Duration::from_millis(100));</span>
+<span id="L624" class="line"><a href="#L624">624</a>     loop {</span>
+<span id="L625" class="line"><a href="#L625">625</a>         let mut demande = None;</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let t = temps(&amp;p);</span>
+<span id="L627" class="line"><a href="#L627">627</a>         tokio::select! {</span>
+<span id="L628" class="line"><a href="#L628">628</a>             n = rx.next() =&gt; {</span>
+<span id="L629" class="line"><a href="#L629">629</a>                 let n = match n {</span>
+<span id="L630" class="line"><a href="#L630">630</a>                     Ok(Some(n)) =&gt; n,</span>
+<span id="L631" class="line"><a href="#L631">631</a>                     Ok(None) =&gt; continue,</span>
+<span id="L632" class="line"><a href="#L632">632</a>                     Err(_) =&gt; break,</span>
+<span id="L633" class="line"><a href="#L633">633</a>                 };</span>
+<span id="L634" class="line"><a href="#L634">634</a>                 let f = match n {</span>
+<span id="L635" class="line"><a href="#L635">635</a>                     Notification::Forward(f) =&gt; f,</span>
+<span id="L636" class="line"><a href="#L636">636</a>                     Notification::Unschedule =&gt; {</span>
+<span id="L637" class="line"><a href="#L637">637</a>                         p.pauses.fetch_add(1, Relaxed);</span>
+<span id="L638" class="line"><a href="#L638">638</a>                         let _ = rx.wake().await;</span>
+<span id="L639" class="line"><a href="#L639">639</a>                         continue;</span>
+<span id="L640" class="line"><a href="#L640">640</a>                     }</span>
+<span id="L641" class="line"><a href="#L641">641</a>                     _ =&gt; continue,</span>
+<span id="L642" class="line"><a href="#L642">642</a>                 };</span>
+<span id="L643" class="line"><a href="#L643">643</a>                 if f.publish.topic.starts_with(b&quot;moli/v1/repl/troncon/&quot;) {</span>
+<span id="L644" class="line"><a href="#L644">644</a>                     let (fin_journal, fin_fenetre, sorties) = lire_troncon(&amp;f.publish.payload);</span>
+<span id="L645" class="line"><a href="#L645">645</a>                     for so in sorties {</span>
+<span id="L646" class="line"><a href="#L646">646</a>                         if so.s &gt; r.dernier &amp;&amp; !r.tampon.contains_key(&amp;so.s) {</span>
+<span id="L647" class="line"><a href="#L647">647</a>                             p.via[(so.s - 1) as usize].store(1, Relaxed);</span>
+<span id="L648" class="line"><a href="#L648">648</a>                         }</span>
+<span id="L649" class="line"><a href="#L649">649</a>                         r.recevoir(so, &amp;mut prets);</span>
+<span id="L650" class="line"><a href="#L650">650</a>                     }</span>
+<span id="L651" class="line"><a href="#L651">651</a>                     demande = r.fin_fenetre(fin_journal, fin_fenetre);</span>
+<span id="L652" class="line"><a href="#L652">652</a>                 } else if &amp;f.publish.topic[..] == b&quot;moli/v1/repl/bout&quot; {</span>
+<span id="L653" class="line"><a href="#L653">653</a>                     if let Some(s) = lire_bout(&amp;f.publish.payload) {</span>
+<span id="L654" class="line"><a href="#L654">654</a>                         r.bout(s);</span>
+<span id="L655" class="line"><a href="#L655">655</a>                     }</span>
+<span id="L656" class="line"><a href="#L656">656</a>                 } else if &amp;f.publish.topic[..] == b&quot;moli/v1/etat/reponse&quot; {</span>
+<span id="L657" class="line"><a href="#L657">657</a>                     if let Some((s0, k, n, donnees)) = lire_morceau(&amp;f.publish.payload) {</span>
+<span id="L658" class="line"><a href="#L658">658</a>                         if let Some((s0, etat)) = r.morceau(s0, k, n, donnees) {</span>
+<span id="L659" class="line"><a href="#L659">659</a>                             // Un état plus ancien que ce que l&#x27;on tient déjà ne sert à rien.</span>
+<span id="L660" class="line"><a href="#L660">660</a>                             if s0 &gt; r.dernier &amp;&amp; rep.prendre_etat(&amp;etat, t).is_some() {</span>
+<span id="L661" class="line"><a href="#L661">661</a>                                 p.etats_locaux.fetch_add(1, Relaxed);</span>
+<span id="L662" class="line"><a href="#L662">662</a>                                 r.apres_etat(s0, &amp;mut prets);</span>
+<span id="L663" class="line"><a href="#L663">663</a>                             } else {</span>
+<span id="L664" class="line"><a href="#L664">664</a>                                 r.etat_demande = None;</span>
+<span id="L665" class="line"><a href="#L665">665</a>                             }</span>
+<span id="L666" class="line"><a href="#L666">666</a>                         }</span>
+<span id="L667" class="line"><a href="#L667">667</a>                     }</span>
+<span id="L668" class="line"><a href="#L668">668</a>                 } else if let Some(so) = Sortie::lire(&amp;f.publish.payload) {</span>
+<span id="L669" class="line"><a href="#L669">669</a>                     r.recevoir(so, &amp;mut prets);</span>
+<span id="L670" class="line"><a href="#L670">670</a>                 }</span>
+<span id="L671" class="line"><a href="#L671">671</a>             }</span>
+<span id="L672" class="line"><a href="#L672">672</a>             _ = tic.tick() =&gt; demande = r.tic(),</span>
+<span id="L673" class="line"><a href="#L673">673</a>         }</span>
+<span id="L674" class="line"><a href="#L674">674</a>         let maintenant = p.ns();</span>
+<span id="L675" class="line"><a href="#L675">675</a>         for so in prets.drain(..) {</span>
+<span id="L676" class="line"><a href="#L676">676</a>             let t = Temps { mono: 1_000 + (maintenant / 1_000_000_000) as u32, mur_ms: so.r_ms };</span>
+<span id="L677" class="line"><a href="#L677">677</a>             rep.recevoir(so, t);</span>
+<span id="L678" class="line"><a href="#L678">678</a>             if p.via[(so.s - 1) as usize].load(Relaxed) == 0 {</span>
+<span id="L679" class="line"><a href="#L679">679</a>                 let e = p.envoi_ns[(so.s - 1) as usize].load(Relaxed);</span>
+<span id="L680" class="line"><a href="#L680">680</a>                 if e != 0 {</span>
+<span id="L681" class="line"><a href="#L681">681</a>                     lat.push(maintenant.saturating_sub(e) as f64 / 1_000.0);</span>
+<span id="L682" class="line"><a href="#L682">682</a>                 }</span>
+<span id="L683" class="line"><a href="#L683">683</a>             }</span>
+<span id="L684" class="line"><a href="#L684">684</a>         }</span>
+<span id="L685" class="line"><a href="#L685">685</a>         p.applique.store(rep.dernier, Relaxed);</span>
+<span id="L686" class="line"><a href="#L686">686</a>         p.recus.store(r.dernier + r.tampon.len() as u64, Relaxed);</span>
+<span id="L687" class="line"><a href="#L687">687</a>         let cible = p.cible.load(Relaxed);</span>
+<span id="L688" class="line"><a href="#L688">688</a>         if cible != 0 &amp;&amp; rep.dernier &gt;= cible {</span>
+<span id="L689" class="line"><a href="#L689">689</a>             p.cible.store(0, Relaxed);</span>
+<span id="L690" class="line"><a href="#L690">690</a>             let ms = maintenant.saturating_sub(p.retour_ns.load(Relaxed)) as f64 / 1e6;</span>
+<span id="L691" class="line"><a href="#L691">691</a>             p.rattrapages_ms.lock().unwrap().push(ms);</span>
+<span id="L692" class="line"><a href="#L692">692</a>         }</span>
+<span id="L693" class="line"><a href="#L693">693</a>         match demande {</span>
+<span id="L694" class="line"><a href="#L694">694</a>             Some(Demande::Troncon(de)) =&gt; {</span>
+<span id="L695" class="line"><a href="#L695">695</a>                 p.demandes_locales.fetch_add(1, Relaxed);</span>
+<span id="L696" class="line"><a href="#L696">696</a>                 let _ = tx.publish(&quot;moli/v1/repl/demande&quot;, format!(&quot;{{\&quot;de\&quot;:{de}}}&quot;));</span>
+<span id="L697" class="line"><a href="#L697">697</a>             }</span>
+<span id="L698" class="line"><a href="#L698">698</a>             Some(Demande::Etat) =&gt; {</span>
+<span id="L699" class="line"><a href="#L699">699</a>                 p.demandes_locales.fetch_add(1, Relaxed);</span>
+<span id="L700" class="line"><a href="#L700">700</a>                 let _ = tx.publish(&quot;moli/v1/etat/demande&quot;, &quot;{}&quot;);</span>
+<span id="L701" class="line"><a href="#L701">701</a>             }</span>
+<span id="L702" class="line"><a href="#L702">702</a>             None =&gt; {}</span>
+<span id="L703" class="line"><a href="#L703">703</a>         }</span>
+<span id="L704" class="line"><a href="#L704">704</a>         if rep.dernier &gt;= p.n || p.fini.load(Relaxed) {</span>
+<span id="L705" class="line"><a href="#L705">705</a>             break;</span>
+<span id="L706" class="line"><a href="#L706">706</a>         }</span>
+<span id="L707" class="line"><a href="#L707">707</a>     }</span>
+<span id="L708" class="line"><a href="#L708">708</a>     *p.lat_vif_us.lock().unwrap() = lat;</span>
+<span id="L709" class="line"><a href="#L709">709</a>     rep</span>
+<span id="L710" class="line"><a href="#L710">710</a> }</span>
+<span id="L711" class="line"><a href="#L711">711</a> </span>
+<span id="L712" class="line"><a href="#L712">712</a> /// Les sorties de la maison : les rapports des modules, et une exécution qui démarre sur un point</span>
+<span id="L713" class="line"><a href="#L713">713</a> /// lu par une règle sur sept (elles partagent le rang `s`).</span>
+<span id="L714" class="line"><a href="#L714">714</a> fn sorties_de(actif: &amp;mut Actif, m: &amp;crate::maison::Maison, messages: usize) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L715" class="line"><a href="#L715">715</a>     let heures = messages.div_ceil(6_000).max(1) as u64;</span>
+<span id="L716" class="line"><a href="#L716">716</a>     let rs = rapports(m, heures * 3_600, 7);</span>
+<span id="L717" class="line"><a href="#L717">717</a>     let mut sorties = Vec::with_capacity(messages);</span>
+<span id="L718" class="line"><a href="#L718">718</a>     for r in &amp;rs {</span>
+<span id="L719" class="line"><a href="#L719">719</a>         if sorties.len() &gt;= messages {</span>
+<span id="L720" class="line"><a href="#L720">720</a>             break;</span>
+<span id="L721" class="line"><a href="#L721">721</a>         }</span>
+<span id="L722" class="line"><a href="#L722">722</a>         let t = temps_actif(r.t_ms);</span>
+<span id="L723" class="line"><a href="#L723">723</a>         let so = actif.rapport(r.n, r.valeur, t);</span>
+<span id="L724" class="line"><a href="#L724">724</a>         sorties.push(so);</span>
+<span id="L725" class="line"><a href="#L725">725</a>         if !so.vu &amp;&amp; so.i % 7 == 0 &amp;&amp; sorties.len() &lt; messages {</span>
+<span id="L726" class="line"><a href="#L726">726</a>             sorties.push(actif.execution(so.i % crate::flux::CASES as u32, so.i, so.c_ms, t));</span>
+<span id="L727" class="line"><a href="#L727">727</a>         }</span>
+<span id="L728" class="line"><a href="#L728">728</a>     }</span>
+<span id="L729" class="line"><a href="#L729">729</a>     assert_eq!(sorties.len(), messages, &quot;pas assez de rapports&quot;);</span>
+<span id="L730" class="line"><a href="#L730">730</a>     sorties</span>
+<span id="L731" class="line"><a href="#L731">731</a> }</span>
+<span id="L732" class="line"><a href="#L732">732</a> </span>
+<span id="L733" class="line"><a href="#L733">733</a> pub fn jouer(o: &amp;Options) -&gt; Mesure {</span>
+<span id="L734" class="line"><a href="#L734">734</a>     let m = generer(1);</span>
+<span id="L735" class="line"><a href="#L735">735</a>     let mut actif = Actif::new(&amp;m);</span>
+<span id="L736" class="line"><a href="#L736">736</a>     let sorties: Arc&lt;Vec&lt;Sortie&gt;&gt; = Arc::new(sorties_de(&amp;mut actif, &amp;m, o.messages));</span>
+<span id="L737" class="line"><a href="#L737">737</a>     let executions = sorties.iter().filter(|s| s.wf).count() as u64;</span>
+<span id="L738" class="line"><a href="#L738">738</a>     let noms: Arc&lt;Vec&lt;String&gt;&gt; = Arc::new(m.points.iter().map(|p| p.nom.clone()).collect());</span>
+<span id="L739" class="line"><a href="#L739">739</a>     let n = sorties.len() as u64;</span>
+<span id="L740" class="line"><a href="#L740">740</a>     let p = Arc::new(Partage {</span>
+<span id="L741" class="line"><a href="#L741">741</a>         t0: Instant::now(),</span>
+<span id="L742" class="line"><a href="#L742">742</a>         n,</span>
+<span id="L743" class="line"><a href="#L743">743</a>         envoi_ns: (0..n).map(|_| AtomicU64::new(0)).collect(),</span>
+<span id="L744" class="line"><a href="#L744">744</a>         via: (0..n).map(|_| AtomicU8::new(0)).collect(),</span>
+<span id="L745" class="line"><a href="#L745">745</a>         publie: AtomicU64::new(0),</span>
+<span id="L746" class="line"><a href="#L746">746</a>         copie: AtomicU64::new(0),</span>
+<span id="L747" class="line"><a href="#L747">747</a>         copie_debut: AtomicU64::new(1),</span>
+<span id="L748" class="line"><a href="#L748">748</a>         applique: AtomicU64::new(0),</span>
+<span id="L749" class="line"><a href="#L749">749</a>         recus: AtomicU64::new(0),</span>
+<span id="L750" class="line"><a href="#L750">750</a>         pauses: AtomicU64::new(0),</span>
+<span id="L751" class="line"><a href="#L751">751</a>         fini: AtomicBool::new(false),</span>
+<span id="L752" class="line"><a href="#L752">752</a>         via_file: AtomicU64::new(0),</span>
+<span id="L753" class="line"><a href="#L753">753</a>         demandes_pont: AtomicU64::new(0),</span>
+<span id="L754" class="line"><a href="#L754">754</a>         demandes_locales: AtomicU64::new(0),</span>
+<span id="L755" class="line"><a href="#L755">755</a>         connexions: AtomicU64::new(0),</span>
+<span id="L756" class="line"><a href="#L756">756</a>         tampon_max: AtomicU64::new(0),</span>
+<span id="L757" class="line"><a href="#L757">757</a>         etats_pont: AtomicU64::new(0),</span>
+<span id="L758" class="line"><a href="#L758">758</a>         etats_locaux: AtomicU64::new(0),</span>
+<span id="L759" class="line"><a href="#L759">759</a>         octets_etat: AtomicU64::new(0),</span>
+<span id="L760" class="line"><a href="#L760">760</a>         cible: AtomicU64::new(0),</span>
+<span id="L761" class="line"><a href="#L761">761</a>         retour_ns: AtomicU64::new(0),</span>
+<span id="L762" class="line"><a href="#L762">762</a>         rattrapages_ms: Mutex::new(Vec::new()),</span>
+<span id="L763" class="line"><a href="#L763">763</a>         lat_vif_us: Mutex::new(Vec::new()),</span>
+<span id="L764" class="line"><a href="#L764">764</a>     });</span>
+<span id="L765" class="line"><a href="#L765">765</a>     let (pa, pb, pr) = (o.port, o.port + 1, o.port + 2);</span>
+<span id="L766" class="line"><a href="#L766">766</a>     let mut la = courtier(config(pa, None), &amp;[&quot;hub&quot;, &quot;memoire&quot;, &quot;battement&quot;]).into_iter();</span>
+<span id="L767" class="line"><a href="#L767">767</a>     let (mut hub_tx, _hub_rx) = la.next().unwrap();</span>
+<span id="L768" class="line"><a href="#L768">768</a>     let (ma_tx, ma_rx) = la.next().unwrap();</span>
+<span id="L769" class="line"><a href="#L769">769</a>     let (ba_tx, ba_rx) = la.next().unwrap();</span>
+<span id="L770" class="line"><a href="#L770">770</a>     let mut lb = courtier(config(pb, (o.pont == Pont::Rumqttd).then_some(pr)), &amp;[&quot;pont&quot;, &quot;replique&quot;, &quot;memoire&quot;, &quot;battement&quot;]).into_iter();</span>
+<span id="L771" class="line"><a href="#L771">771</a>     let (pont_tx, _pont_rx) = lb.next().unwrap();</span>
+<span id="L772" class="line"><a href="#L772">772</a>     let (rtx, rrx) = lb.next().unwrap();</span>
+<span id="L773" class="line"><a href="#L773">773</a>     let (mb_tx, mb_rx) = lb.next().unwrap();</span>
+<span id="L774" class="line"><a href="#L774">774</a>     let (bb_tx, bb_rx) = lb.next().unwrap();</span>
+<span id="L775" class="line"><a href="#L775">775</a>     let lien = Arc::new(Lien::default());</span>
+<span id="L776" class="line"><a href="#L776">776</a>     lien.regler(o.delai_ms, o.gigue_ms, o.debit_lien);</span>
+<span id="L777" class="line"><a href="#L777">777</a>     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();</span>
+<span id="L778" class="line"><a href="#L778">778</a>     let (rep0, miroir_a) = (Replique::new(&amp;m), Box::new(Replique::new(&amp;m)));</span>
+<span id="L779" class="line"><a href="#L779">779</a>     let memoire_b = Arc::new(Mutex::new(Replique::new(&amp;m)));</span>
+<span id="L780" class="line"><a href="#L780">780</a>     let actif_empreinte = empreinte_moteur(&amp;actif.etat, &amp;actif.moteur);</span>
+<span id="L781" class="line"><a href="#L781">781</a>     let o2 = o.clone();</span>
+<span id="L782" class="line"><a href="#L782">782</a>     let (rep, duree) = {</span>
+<span id="L783" class="line"><a href="#L783">783</a>         let (p, lien, memoire_b) = (p.clone(), lien.clone(), memoire_b.clone());</span>
+<span id="L784" class="line"><a href="#L784">784</a>         rt.block_on(async move {</span>
+<span id="L785" class="line"><a href="#L785">785</a>             std::thread::sleep(Duration::from_millis(300)); // les écouteurs des courtiers s&#x27;ouvrent</span>
+<span id="L786" class="line"><a href="#L786">786</a>             let ecoute = tokio::net::TcpListener::bind((&quot;127.0.0.1&quot;, pr)).await.expect(&quot;relais&quot;);</span>
+<span id="L787" class="line"><a href="#L787">787</a>             tokio::spawn(relayer(ecoute, ([127, 0, 0, 1], pa).into(), lien.clone()));</span>
+<span id="L788" class="line"><a href="#L788">788</a>             let (pj, pk, pb_) = (p.clone(), p.clone(), p.clone());</span>
+<span id="L789" class="line"><a href="#L789">789</a>             tokio::spawn(memoire(ma_tx, ma_rx, sorties.clone(), Source::Actif(miroir_a), move || pj.publie.load(Relaxed), || 1, o2.file, pk));</span>
+<span id="L790" class="line"><a href="#L790">790</a>             tokio::spawn(battement(ba_tx, ba_rx, move || pb_.publie.load(Relaxed), p.clone()));</span>
+<span id="L791" class="line"><a href="#L791">791</a>             if o2.pont == Pont::Reprise {</span>
+<span id="L792" class="line"><a href="#L792">792</a>                 // La mémoire du secours ne se tient qu&#x27;avec le pont à reprise : celui de rumqttd n&#x27;en tient pas.</span>
+<span id="L793" class="line"><a href="#L793">793</a>                 let (pj, pd, pk, pb_) = (p.clone(), p.clone(), p.clone(), p.clone());</span>
+<span id="L794" class="line"><a href="#L794">794</a>                 let source = Source::Pont(memoire_b.clone());</span>
+<span id="L795" class="line"><a href="#L795">795</a>                 tokio::spawn(memoire(mb_tx, mb_rx, sorties.clone(), source, move || pj.copie.load(Relaxed), move || pd.copie_debut.load(Relaxed), o2.file, pk));</span>
+<span id="L796" class="line"><a href="#L796">796</a>                 tokio::spawn(battement(bb_tx, bb_rx, move || pb_.copie.load(Relaxed), p.clone()));</span>
+<span id="L797" class="line"><a href="#L797">797</a>             }</span>
+<span id="L798" class="line"><a href="#L798">798</a>             let fin_replique = tokio::spawn(replique(rtx, rrx, rep0, p.clone()));</span>
+<span id="L799" class="line"><a href="#L799">799</a>             if o2.debit_msgs == 0.0 {</span>
+<span id="L800" class="line"><a href="#L800">800</a>                 // Le secours revient après une absence : l&#x27;actif a tout publié pendant ce temps.</span>
+<span id="L801" class="line"><a href="#L801">801</a>                 p.publie.store(n, Relaxed);</span>
+<span id="L802" class="line"><a href="#L802">802</a>                 p.cible.store(n, Relaxed);</span>
+<span id="L803" class="line"><a href="#L803">803</a>                 p.retour_ns.store(p.ns(), Relaxed);</span>
+<span id="L804" class="line"><a href="#L804">804</a>             }</span>
+<span id="L805" class="line"><a href="#L805">805</a>             if o2.pont == Pont::Reprise {</span>
+<span id="L806" class="line"><a href="#L806">806</a>                 tokio::spawn(pont_a_reprise(pr, pont_tx, noms.clone(), memoire_b.clone(), p.clone()));</span>
+<span id="L807" class="line"><a href="#L807">807</a>             }</span>
+<span id="L808" class="line"><a href="#L808">808</a>             // Les ponts se connectent pendant 2 s avant que le hub publie : les pertes mesurées sont</span>
+<span id="L809" class="line"><a href="#L809">809</a>             // celles des coupures. Les coupures du lien, à leur heure (depuis le départ du hub).</span>
+<span id="L810" class="line"><a href="#L810">810</a>             let depart = p.t0 + DEPART;</span>
+<span id="L811" class="line"><a href="#L811">811</a>             let (l2, p2, coupures) = (lien.clone(), p.clone(), o2.coupures.clone());</span>
+<span id="L812" class="line"><a href="#L812">812</a>             tokio::spawn(async move {</span>
+<span id="L813" class="line"><a href="#L813">813</a>                 for (a, b) in coupures {</span>
+<span id="L814" class="line"><a href="#L814">814</a>                     tokio::time::sleep_until((depart + Duration::from_secs_f64(a)).into()).await;</span>
+<span id="L815" class="line"><a href="#L815">815</a>                     l2.couper();</span>
+<span id="L816" class="line"><a href="#L816">816</a>                     tokio::time::sleep_until((depart + Duration::from_secs_f64(b)).into()).await;</span>
+<span id="L817" class="line"><a href="#L817">817</a>                     l2.retablir();</span>
+<span id="L818" class="line"><a href="#L818">818</a>                     p2.retour_ns.store(p2.ns(), Relaxed);</span>
+<span id="L819" class="line"><a href="#L819">819</a>                     p2.cible.store(p2.publie.load(Relaxed).max(1), Relaxed);</span>
+<span id="L820" class="line"><a href="#L820">820</a>                 }</span>
+<span id="L821" class="line"><a href="#L821">821</a>             });</span>
+<span id="L822" class="line"><a href="#L822">822</a>             // Le hub publie, au rythme demandé.</span>
+<span id="L823" class="line"><a href="#L823">823</a>             if o2.debit_msgs &gt; 0.0 {</span>
+<span id="L824" class="line"><a href="#L824">824</a>                 let periode = Duration::from_secs_f64(1.0 / o2.debit_msgs);</span>
+<span id="L825" class="line"><a href="#L825">825</a>                 let mut charge = Vec::new();</span>
+<span id="L826" class="line"><a href="#L826">826</a>                 for (k, so) in sorties.iter().enumerate() {</span>
+<span id="L827" class="line"><a href="#L827">827</a>                     tokio::time::sleep_until((depart + periode * k as u32).into()).await;</span>
+<span id="L828" class="line"><a href="#L828">828</a>                     so.charge(&amp;mut charge);</span>
+<span id="L829" class="line"><a href="#L829">829</a>                     p.envoi_ns[k].store(p.ns(), Relaxed);</span>
+<span id="L830" class="line"><a href="#L830">830</a>                     p.publie.store(so.s, Relaxed);</span>
+<span id="L831" class="line"><a href="#L831">831</a>                     let _ = hub_tx.publish(so.sujet(&amp;noms[so.i as usize % noms.len()]), charge.clone());</span>
+<span id="L832" class="line"><a href="#L832">832</a>                 }</span>
+<span id="L833" class="line"><a href="#L833">833</a>             }</span>
+<span id="L834" class="line"><a href="#L834">834</a>             let attente = Duration::from_secs(if o2.debit_msgs == 0.0 { 300 } else { 30 });</span>
+<span id="L835" class="line"><a href="#L835">835</a>             let rep = tokio::time::timeout(attente, fin_replique).await;</span>
+<span id="L836" class="line"><a href="#L836">836</a>             p.fini.store(true, Relaxed);</span>
+<span id="L837" class="line"><a href="#L837">837</a>             (rep.ok().and_then(Result::ok), p.t0.elapsed().as_secs_f64())</span>
+<span id="L838" class="line"><a href="#L838">838</a>         })</span>
+<span id="L839" class="line"><a href="#L839">839</a>     };</span>
+<span id="L840" class="line"><a href="#L840">840</a>     if std::env::var_os(&quot;HD_DIAG&quot;).is_some() {</span>
+<span id="L841" class="line"><a href="#L841">841</a>         eprintln!(</span>
+<span id="L842" class="line"><a href="#L842">842</a>             &quot;[{}] publié {} · copie {} · réplique {} · états {}/{} · durée {:.1} s&quot;,</span>
+<span id="L843" class="line"><a href="#L843">843</a>             o.nom,</span>
+<span id="L844" class="line"><a href="#L844">844</a>             p.publie.load(Relaxed),</span>
+<span id="L845" class="line"><a href="#L845">845</a>             p.copie.load(Relaxed),</span>
+<span id="L846" class="line"><a href="#L846">846</a>             p.applique.load(Relaxed),</span>
+<span id="L847" class="line"><a href="#L847">847</a>             p.etats_pont.load(Relaxed),</span>
+<span id="L848" class="line"><a href="#L848">848</a>             p.etats_locaux.load(Relaxed),</span>
+<span id="L849" class="line"><a href="#L849">849</a>             duree</span>
+<span id="L850" class="line"><a href="#L850">850</a>         );</span>
+<span id="L851" class="line"><a href="#L851">851</a>     }</span>
+<span id="L852" class="line"><a href="#L852">852</a>     rt.shutdown_timeout(Duration::from_millis(500));</span>
+<span id="L853" class="line"><a href="#L853">853</a>     let mut lat = std::mem::take(&amp;mut *p.lat_vif_us.lock().unwrap());</span>
+<span id="L854" class="line"><a href="#L854">854</a>     lat.sort_by(f64::total_cmp);</span>
+<span id="L855" class="line"><a href="#L855">855</a>     let recus = rep.as_ref().map_or(p.applique.load(Relaxed), |r| r.dernier);</span>
+<span id="L856" class="line"><a href="#L856">856</a>     Mesure {</span>
+<span id="L857" class="line"><a href="#L857">857</a>         messages: n,</span>
+<span id="L858" class="line"><a href="#L858">858</a>         recus,</span>
+<span id="L859" class="line"><a href="#L859">859</a>         perdus: n - p.recus.load(Relaxed).min(n),</span>
+<span id="L860" class="line"><a href="#L860">860</a>         identique: rep.as_ref().is_some_and(|r| r.dernier == n &amp;&amp; empreinte_moteur(&amp;r.etat, &amp;r.moteur) == actif_empreinte),</span>
+<span id="L861" class="line"><a href="#L861">861</a>         lat_vif: lat,</span>
+<span id="L862" class="line"><a href="#L862">862</a>         via_file: p.via_file.load(Relaxed),</span>
+<span id="L863" class="line"><a href="#L863">863</a>         demandes_pont: p.demandes_pont.load(Relaxed),</span>
+<span id="L864" class="line"><a href="#L864">864</a>         demandes_locales: p.demandes_locales.load(Relaxed),</span>
+<span id="L865" class="line"><a href="#L865">865</a>         connexions: p.connexions.load(Relaxed),</span>
+<span id="L866" class="line"><a href="#L866">866</a>         rattrapages_ms: p.rattrapages_ms.lock().unwrap().clone(),</span>
+<span id="L867" class="line"><a href="#L867">867</a>         duree_s: duree,</span>
+<span id="L868" class="line"><a href="#L868">868</a>         octets_retour: lien.octets_retour.load(Relaxed),</span>
+<span id="L869" class="line"><a href="#L869">869</a>         ecritures_retour: lien.ecritures_retour.load(Relaxed),</span>
+<span id="L870" class="line"><a href="#L870">870</a>         octets_aller: lien.octets_aller.load(Relaxed),</span>
+<span id="L871" class="line"><a href="#L871">871</a>         tampon_max: p.tampon_max.load(Relaxed),</span>
+<span id="L872" class="line"><a href="#L872">872</a>         pauses: p.pauses.load(Relaxed),</span>
+<span id="L873" class="line"><a href="#L873">873</a>         executions,</span>
+<span id="L874" class="line"><a href="#L874">874</a>         etats_pont: p.etats_pont.load(Relaxed),</span>
+<span id="L875" class="line"><a href="#L875">875</a>         etats_locaux: p.etats_locaux.load(Relaxed),</span>
+<span id="L876" class="line"><a href="#L876">876</a>         octets_etat: p.octets_etat.load(Relaxed),</span>
+<span id="L877" class="line"><a href="#L877">877</a>         memoire_secours_identique: {</span>
+<span id="L878" class="line"><a href="#L878">878</a>             let mb = memoire_b.lock().unwrap();</span>
+<span id="L879" class="line"><a href="#L879">879</a>             mb.dernier == n &amp;&amp; empreinte_moteur(&amp;mb.etat, &amp;mb.moteur) == actif_empreinte</span>
+<span id="L880" class="line"><a href="#L880">880</a>         },</span>
+<span id="L881" class="line"><a href="#L881">881</a>     }</span>
+<span id="L882" class="line"><a href="#L882">882</a> }</span>
+<span id="L883" class="line"><a href="#L883">883</a> </span>
+<span id="L884" class="line"><a href="#L884">884</a> fn centile(v: &amp;[f64], q: f64) -&gt; f64 {</span>
+<span id="L885" class="line"><a href="#L885">885</a>     if v.is_empty() {</span>
+<span id="L886" class="line"><a href="#L886">886</a>         return 0.0;</span>
+<span id="L887" class="line"><a href="#L887">887</a>     }</span>
+<span id="L888" class="line"><a href="#L888">888</a>     v[((v.len() as f64 - 1.0) * q).round() as usize]</span>
+<span id="L889" class="line"><a href="#L889">889</a> }</span>
+<span id="L890" class="line"><a href="#L890">890</a> </span>
+<span id="L891" class="line"><a href="#L891">891</a> fn publier(sec: &amp;str, echelle: u32, cas: &amp;str, m: &amp;Mesure) {</span>
+<span id="L892" class="line"><a href="#L892">892</a>     let r = |cle: &amp;str, v: f64, u: &amp;str| resultat(sec, echelle, &amp;format!(&quot;{cas}_{cle}&quot;), v, u);</span>
+<span id="L893" class="line"><a href="#L893">893</a>     r(&quot;messages&quot;, m.messages as f64, &quot;messages&quot;);</span>
+<span id="L894" class="line"><a href="#L894">894</a>     r(&quot;executions&quot;, m.executions as f64, &quot;messages&quot;);</span>
+<span id="L895" class="line"><a href="#L895">895</a>     r(&quot;appliques&quot;, m.recus as f64, &quot;messages&quot;);</span>
+<span id="L896" class="line"><a href="#L896">896</a>     r(&quot;perdus&quot;, m.perdus as f64, &quot;messages&quot;);</span>
+<span id="L897" class="line"><a href="#L897">897</a>     r(&quot;identique&quot;, f64::from(u8::from(m.identique)), &quot;booléen&quot;);</span>
+<span id="L898" class="line"><a href="#L898">898</a>     r(&quot;memoire_secours_identique&quot;, f64::from(u8::from(m.memoire_secours_identique)), &quot;booléen&quot;);</span>
+<span id="L899" class="line"><a href="#L899">899</a>     r(&quot;lat_p50&quot;, centile(&amp;m.lat_vif, 0.5) / 1_000.0, &quot;ms&quot;);</span>
+<span id="L900" class="line"><a href="#L900">900</a>     r(&quot;lat_p99&quot;, centile(&amp;m.lat_vif, 0.99) / 1_000.0, &quot;ms&quot;);</span>
+<span id="L901" class="line"><a href="#L901">901</a>     r(&quot;lat_max&quot;, centile(&amp;m.lat_vif, 1.0) / 1_000.0, &quot;ms&quot;);</span>
+<span id="L902" class="line"><a href="#L902">902</a>     r(&quot;via_file&quot;, m.via_file as f64, &quot;messages&quot;);</span>
+<span id="L903" class="line"><a href="#L903">903</a>     r(&quot;etats_pont&quot;, m.etats_pont as f64, &quot;états&quot;);</span>
+<span id="L904" class="line"><a href="#L904">904</a>     r(&quot;etats_locaux&quot;, m.etats_locaux as f64, &quot;états&quot;);</span>
+<span id="L905" class="line"><a href="#L905">905</a>     r(&quot;octets_etat&quot;, m.octets_etat as f64, &quot;o&quot;);</span>
+<span id="L906" class="line"><a href="#L906">906</a>     r(&quot;demandes_pont&quot;, m.demandes_pont as f64, &quot;demandes&quot;);</span>
+<span id="L907" class="line"><a href="#L907">907</a>     r(&quot;demandes_locales&quot;, m.demandes_locales as f64, &quot;demandes&quot;);</span>
+<span id="L908" class="line"><a href="#L908">908</a>     r(&quot;connexions&quot;, m.connexions as f64, &quot;connexions&quot;);</span>
+<span id="L909" class="line"><a href="#L909">909</a>     for (k, x) in m.rattrapages_ms.iter().enumerate() {</span>
+<span id="L910" class="line"><a href="#L910">910</a>         r(&amp;format!(&quot;rattrapage_{}&quot;, k + 1), *x, &quot;ms&quot;);</span>
+<span id="L911" class="line"><a href="#L911">911</a>     }</span>
+<span id="L912" class="line"><a href="#L912">912</a>     r(&quot;rattrapage_max&quot;, m.rattrapages_ms.iter().copied().fold(0.0, f64::max), &quot;ms&quot;);</span>
+<span id="L913" class="line"><a href="#L913">913</a>     r(&quot;duree&quot;, m.duree_s, &quot;s&quot;);</span>
+<span id="L914" class="line"><a href="#L914">914</a>     r(&quot;octets_retour&quot;, m.octets_retour as f64, &quot;o&quot;);</span>
+<span id="L915" class="line"><a href="#L915">915</a>     r(&quot;octets_aller&quot;, m.octets_aller as f64, &quot;o&quot;);</span>
+<span id="L916" class="line"><a href="#L916">916</a>     r(&quot;octets_par_message&quot;, m.octets_retour as f64 / m.messages as f64, &quot;o&quot;);</span>
+<span id="L917" class="line"><a href="#L917">917</a>     r(&quot;ecritures_retour&quot;, m.ecritures_retour as f64, &quot;écritures&quot;);</span>
+<span id="L918" class="line"><a href="#L918">918</a>     r(&quot;tampon_max&quot;, m.tampon_max as f64, &quot;messages&quot;);</span>
+<span id="L919" class="line"><a href="#L919">919</a>     r(&quot;pauses_routeur&quot;, m.pauses as f64, &quot;pauses&quot;);</span>
+<span id="L920" class="line"><a href="#L920">920</a> }</span>
+<span id="L921" class="line"><a href="#L921">921</a> </span>
+<span id="L922" class="line"><a href="#L922">922</a> fn cas(nom: &amp;str) -&gt; bool {</span>
+<span id="L923" class="line"><a href="#L923">923</a>     std::env::var(&quot;HD_CAS&quot;).map_or(true, |c| c == nom)</span>
+<span id="L924" class="line"><a href="#L924">924</a> }</span>
+<span id="L925" class="line"><a href="#L925">925</a> </span>
+<span id="L926" class="line"><a href="#L926">926</a> /// Le réseau local : régime, coupures courtes (dans la file), coupure longue (au-delà : l&#x27;état</span>
+<span id="L927" class="line"><a href="#L927">927</a> /// complet), et le pont de rumqttd sous les coupures courtes.</span>
+<span id="L928" class="line"><a href="#L928">928</a> pub fn banc_local(echelle: u32) {</span>
+<span id="L929" class="line"><a href="#L929">929</a>     let sec = &quot;pont&quot;;</span>
+<span id="L930" class="line"><a href="#L930">930</a>     let base = Options { nom: &quot;&quot;, debit_msgs: 200.0, messages: 6_000, coupures: vec![], delai_ms: 0, gigue_ms: 0, debit_lien: 0, pont: Pont::Reprise, port: 18_830, file: FILE_V2 };</span>
+<span id="L931" class="line"><a href="#L931">931</a>     // 1. Régime : 200 messages/s (la pointe des deux maisons est de 239/s, V7 § 6.2), 30 s.</span>
+<span id="L932" class="line"><a href="#L932">932</a>     if cas(&quot;regime&quot;) {</span>
+<span id="L933" class="line"><a href="#L933">933</a>         let m = jouer(&amp;Options { nom: &quot;regime&quot;, ..base.clone() });</span>
+<span id="L934" class="line"><a href="#L934">934</a>         publier(sec, echelle, &quot;regime&quot;, &amp;m);</span>
+<span id="L935" class="line"><a href="#L935">935</a>     }</span>
+<span id="L936" class="line"><a href="#L936">936</a>     // 2. Deux coupures (5 s et 10 s) pendant 40 s à 200 messages/s : dans la file.</span>
+<span id="L937" class="line"><a href="#L937">937</a>     let coupures = vec![(10.0, 15.0), (25.0, 35.0)];</span>
+<span id="L938" class="line"><a href="#L938">938</a>     if cas(&quot;coupures&quot;) {</span>
+<span id="L939" class="line"><a href="#L939">939</a>         let m = jouer(&amp;Options { nom: &quot;coupures&quot;, messages: 8_000, coupures: coupures.clone(), port: 18_840, ..base.clone() });</span>
+<span id="L940" class="line"><a href="#L940">940</a>         publier(sec, echelle, &quot;coupures&quot;, &amp;m);</span>
+<span id="L941" class="line"><a href="#L941">941</a>     }</span>
+<span id="L942" class="line"><a href="#L942">942</a>     // 3. Une coupure de 60 s à 200 messages/s : 12 000 sorties, plus que la file. L&#x27;état complet.</span>
+<span id="L943" class="line"><a href="#L943">943</a>     if cas(&quot;longue&quot;) {</span>
+<span id="L944" class="line"><a href="#L944">944</a>         let m = jouer(&amp;Options { nom: &quot;longue&quot;, messages: 16_000, coupures: vec![(10.0, 70.0)], port: 18_920, ..base.clone() });</span>
+<span id="L945" class="line"><a href="#L945">945</a>         publier(sec, echelle, &quot;longue&quot;, &amp;m);</span>
+<span id="L946" class="line"><a href="#L946">946</a>     }</span>
+<span id="L947" class="line"><a href="#L947">947</a>     // 4. Le pont de rumqttd, sous les coupures courtes.</span>
+<span id="L948" class="line"><a href="#L948">948</a>     if cas(&quot;rumqttd&quot;) {</span>
+<span id="L949" class="line"><a href="#L949">949</a>         let m = jouer(&amp;Options { nom: &quot;rumqttd&quot;, messages: 8_000, coupures, pont: Pont::Rumqttd, port: 18_850, ..base });</span>
+<span id="L950" class="line"><a href="#L950">950</a>         publier(sec, echelle, &quot;rumqttd&quot;, &amp;m);</span>
+<span id="L951" class="line"><a href="#L951">951</a>     }</span>
+<span id="L952" class="line"><a href="#L952">952</a> }</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a> /// Le secours distant : un lien de 40 ms ± 20 ms à 1 Mbit/s, qui tombe 3 s toutes les 15 s ; puis</span>
+<span id="L955" class="line"><a href="#L955">955</a> /// la cadence moyenne de la maison sur le même lien.</span>
+<span id="L956" class="line"><a href="#L956">956</a> pub fn banc_distant(echelle: u32) {</span>
+<span id="L957" class="line"><a href="#L957">957</a>     let sec = &quot;distant&quot;;</span>
+<span id="L958" class="line"><a href="#L958">958</a>     let coupures: Vec&lt;(f64, f64)&gt; = (1..=4).map(|k| (f64::from(k) * 15.0, f64::from(k) * 15.0 + 3.0)).collect();</span>
+<span id="L959" class="line"><a href="#L959">959</a>     let lien = Options { nom: &quot;&quot;, debit_msgs: 20.0, messages: 1_500, coupures, delai_ms: 40, gigue_ms: 20, debit_lien: 125_000, pont: Pont::Reprise, port: 18_860, file: FILE_V2 };</span>
+<span id="L960" class="line"><a href="#L960">960</a>     if cas(&quot;flappant&quot;) {</span>
+<span id="L961" class="line"><a href="#L961">961</a>         let m = jouer(&amp;Options { nom: &quot;flappant&quot;, ..lien.clone() });</span>
+<span id="L962" class="line"><a href="#L962">962</a>         publier(sec, echelle, &quot;flappant&quot;, &amp;m);</span>
+<span id="L963" class="line"><a href="#L963">963</a>     }</span>
+<span id="L964" class="line"><a href="#L964">964</a>     if cas(&quot;cadence&quot;) {</span>
+<span id="L965" class="line"><a href="#L965">965</a>         let m = jouer(&amp;Options { nom: &quot;cadence&quot;, debit_msgs: 2.0, messages: 120, coupures: vec![], port: 18_870, ..lien });</span>
+<span id="L966" class="line"><a href="#L966">966</a>         publier(sec, echelle, &quot;cadence_maison&quot;, &amp;m);</span>
+<span id="L967" class="line"><a href="#L967">967</a>     }</span>
+<span id="L968" class="line"><a href="#L968">968</a> }</span>
+<span id="L969" class="line"><a href="#L969">969</a> </span>
+<span id="L970" class="line"><a href="#L970">970</a> /// Le secours revient après une absence. `file` sans limite (la v1 : rejouer un journal) ou bornée</span>
+<span id="L971" class="line"><a href="#L971">971</a> /// (la v2 : l&#x27;état complet), sur le réseau local, à 10 Mbit/s, à 1 Mbit/s.</span>
+<span id="L972" class="line"><a href="#L972">972</a> fn retour(sec: &amp;str, echelle: u32, file: u64, base_port: u16) {</span>
+<span id="L973" class="line"><a href="#L973">973</a>     for (k, (nom, messages, debit)) in [</span>
+<span id="L974" class="line"><a href="#L974">974</a>         (&quot;heure_local&quot;, 6_882, 0),</span>
+<span id="L975" class="line"><a href="#L975">975</a>         (&quot;jour_local&quot;, 165_000, 0),</span>
+<span id="L976" class="line"><a href="#L976">976</a>         (&quot;jour_10mbit&quot;, 165_000, 1_250_000),</span>
+<span id="L977" class="line"><a href="#L977">977</a>         (&quot;jour_1mbit&quot;, 165_000, 125_000),</span>
+<span id="L978" class="line"><a href="#L978">978</a>     ]</span>
+<span id="L979" class="line"><a href="#L979">979</a>     .into_iter()</span>
+<span id="L980" class="line"><a href="#L980">980</a>     .enumerate()</span>
+<span id="L981" class="line"><a href="#L981">981</a>     {</span>
+<span id="L982" class="line"><a href="#L982">982</a>         if !cas(nom) {</span>
+<span id="L983" class="line"><a href="#L983">983</a>             continue;</span>
+<span id="L984" class="line"><a href="#L984">984</a>         }</span>
+<span id="L985" class="line"><a href="#L985">985</a>         let delai = if debit == 0 { 0 } else { 40 };</span>
+<span id="L986" class="line"><a href="#L986">986</a>         let m = jouer(&amp;Options { nom, debit_msgs: 0.0, messages, coupures: vec![], delai_ms: delai, gigue_ms: 0, debit_lien: debit, pont: Pont::Reprise, port: base_port + 10 * k as u16, file });</span>
+<span id="L987" class="line"><a href="#L987">987</a>         publier(sec, echelle, nom, &amp;m);</span>
+<span id="L988" class="line"><a href="#L988">988</a>     }</span>
+<span id="L989" class="line"><a href="#L989">989</a> }</span>
+<span id="L990" class="line"><a href="#L990">990</a> </span>
+<span id="L991" class="line"><a href="#L991">991</a> /// La v1 : le secours rejoue tout ce qu&#x27;il a manqué (une file sans limite, comme un journal).</span>
+<span id="L992" class="line"><a href="#L992">992</a> pub fn banc_rattrapage(echelle: u32) {</span>
+<span id="L993" class="line"><a href="#L993">993</a>     retour(&quot;rattrapage&quot;, echelle, u64::MAX, 18_880);</span>
+<span id="L994" class="line"><a href="#L994">994</a> }</span>
+<span id="L995" class="line"><a href="#L995">995</a> </span>
+<span id="L996" class="line"><a href="#L996">996</a> /// La v2 : la file en mémoire est bornée ; au-delà, l&#x27;état complet.</span>
+<span id="L997" class="line"><a href="#L997">997</a> pub fn banc_resync(echelle: u32) {</span>
+<span id="L998" class="line"><a href="#L998">998</a>     retour(&quot;resync&quot;, echelle, FILE_V2, 18_940);</span>
+<span id="L999" class="line"><a href="#L999">999</a> }</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> </span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> #[cfg(test)]</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> mod tests {</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>     use super::*;</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a> </span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>     fn so(s: u64) -&gt; Sortie {</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>         Sortie { s, ..Sortie::default() }</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a>     }</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> </span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>     #[test]</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a>     fn le_rattrapeur_remet_dans_l_ordre_et_attend_la_grace() {</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>         let mut r = Rattrapeur::default();</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a>         let mut prets = Vec::new();</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>         r.recevoir(so(1), &amp;mut prets);</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>         r.recevoir(so(3), &amp;mut prets); // val/ et wf/ ne sont pas dans le même journal du courtier</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>         assert_eq!(r.tic(), None, &quot;dans la grâce, aucun trou n&#x27;est demandé&quot;);</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>         r.recevoir(so(2), &amp;mut prets);</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>         assert_eq!(prets.iter().map(|x| x.s).collect::&lt;Vec&lt;_&gt;&gt;(), vec![1, 2, 3]);</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>         assert!(r.trou.is_none());</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>         r.recevoir(so(5), &amp;mut prets);</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>         std::thread::sleep(GRACE + Duration::from_millis(20));</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a>         assert_eq!(r.tic(), Some(Demande::Troncon(4)), &quot;après la grâce, le trou est demandé&quot;);</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>         assert_eq!(r.tic(), None, &quot;une seule fois&quot;);</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>         // Le tronçon arrive : la fenêtre est finie, plus rien à demander.</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>         r.recevoir(so(4), &amp;mut prets);</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>         assert_eq!(r.fin_fenetre(5, 4), None);</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>         assert_eq!(r.dernier, 5);</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>         assert!(r.fenetre.is_none());</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>     }</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> </span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>     #[test]</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>     fn une_fenetre_finie_en_retard_demande_la_suivante() {</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>         let mut r = Rattrapeur::default();</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>         let mut prets = Vec::new();</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>         assert_eq!(r.demander(), Demande::Troncon(1));</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>         for s in 1..=2048 {</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>             r.recevoir(so(s), &amp;mut prets);</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>         }</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>         assert_eq!(r.fin_fenetre(10_000, 2048), Some(Demande::Troncon(2049)));</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>         // Une file qui n&#x27;a rien (le pont de rumqttd n&#x27;en tient pas) : on ne boucle pas.</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>         let mut v = Rattrapeur::default();</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>         v.recevoir(so(7), &amp;mut prets);</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>         v.demander();</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>         assert_eq!(v.fin_fenetre(0, 0), None);</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>     }</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a> </span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>     #[test]</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>     fn hors_file_l_etat_complet_puis_la_suite() {</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>         let mut r = Rattrapeur::default();</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>         let mut prets = Vec::new();</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>         r.recevoir(so(1), &amp;mut prets);</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>         for s in 900..=905 {</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>             r.recevoir(so(s), &amp;mut prets);</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         }</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>         r.demander();</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>         // La file de l&#x27;actif ne remonte plus jusqu&#x27;à 2 : l&#x27;état complet, une seule fois.</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>         assert_eq!(r.fin_fenetre(905, HORS_FILE), Some(Demande::Etat));</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a>         assert_eq!(r.fin_fenetre(905, HORS_FILE), None);</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a>         // Il arrive en trois morceaux, dans le désordre ; il vaut le rang 902.</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a>         assert_eq!(r.morceau(902, 2, 3, b&quot;c&quot;), None);</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a>         assert_eq!(r.morceau(902, 0, 3, b&quot;a&quot;), None);</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>         assert_eq!(r.morceau(902, 1, 3, b&quot;b&quot;), Some((902, b&quot;abc&quot;.to_vec())));</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>         prets.clear();</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a>         r.apres_etat(902, &amp;mut prets);</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>         assert_eq!(prets.iter().map(|x| x.s).collect::&lt;Vec&lt;_&gt;&gt;(), vec![903, 904, 905]);</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a>         assert_eq!(r.dernier, 905);</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>         assert!(r.etat_demande.is_none());</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>     }</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a> }</span></pre></body></html>

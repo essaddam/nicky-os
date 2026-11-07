@@ -1,0 +1,418 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : mobile/App.tsx</title><link rel="stylesheet" href="../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../tests/README.html">Tests et preuves</a> · <a href="App.tsx">Code brut</a></p><h1>mobile/App.tsx</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>59671e0364f191e84b0e0ba063ec1e914768b672b2ec88b4b070e98882a288b2</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from &quot;react&quot;;</span>
+<span id="L2" class="line"><a href="#L2">2</a> import {</span>
+<span id="L3" class="line"><a href="#L3">3</a>   ActivityIndicator,</span>
+<span id="L4" class="line"><a href="#L4">4</a>   Alert,</span>
+<span id="L5" class="line"><a href="#L5">5</a>   AppState,</span>
+<span id="L6" class="line"><a href="#L6">6</a>   BackHandler,</span>
+<span id="L7" class="line"><a href="#L7">7</a>   Linking,</span>
+<span id="L8" class="line"><a href="#L8">8</a>   Platform,</span>
+<span id="L9" class="line"><a href="#L9">9</a>   Pressable,</span>
+<span id="L10" class="line"><a href="#L10">10</a>   StyleSheet,</span>
+<span id="L11" class="line"><a href="#L11">11</a>   Text,</span>
+<span id="L12" class="line"><a href="#L12">12</a>   View,</span>
+<span id="L13" class="line"><a href="#L13">13</a> } from &quot;react-native&quot;;</span>
+<span id="L14" class="line"><a href="#L14">14</a> import { SafeAreaProvider, SafeAreaView } from &quot;react-native-safe-area-context&quot;;</span>
+<span id="L15" class="line"><a href="#L15">15</a> import { StatusBar } from &quot;expo-status-bar&quot;;</span>
+<span id="L16" class="line"><a href="#L16">16</a> import { WebView, type WebViewMessageEvent } from &quot;react-native-webview&quot;;</span>
+<span id="L17" class="line"><a href="#L17">17</a> import * as Battery from &quot;expo-battery&quot;;</span>
+<span id="L18" class="line"><a href="#L18">18</a> import * as Notifications from &quot;expo-notifications&quot;;</span>
+<span id="L19" class="line"><a href="#L19">19</a> import Constants from &quot;expo-constants&quot;;</span>
+<span id="L20" class="line"><a href="#L20">20</a> import { pairing, pairingRequest, pairingScript, report, resume, savePairing, startBackground, unpair } from &quot;./src/moli&quot;;</span>
+<span id="L21" class="line"><a href="#L21">21</a> import { allowedSuffixes, currentHouse, forgetHouse, PRESET, saveHouse } from &quot;./src/house&quot;;</span>
+<span id="L22" class="line"><a href="#L22">22</a> import { t } from &quot;./src/texts&quot;;</span>
+<span id="L23" class="line"><a href="#L23">23</a> import { Welcome } from &quot;./src/Welcome&quot;;</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> // The shell: Moli&#x27;s own dashboard, at the house&#x27;s address, chosen on the</span>
+<span id="L26" class="line"><a href="#L26">26</a> // first screen (src/house.ts) unless this build is made for one house.</span>
+<span id="L27" class="line"><a href="#L27">27</a> // Behind Cloudflare Access, the sign-in page is Cloudflare&#x27;s: it stays in the</span>
+<span id="L28" class="line"><a href="#L28">28</a> // app too. Domains, never exact hosts (a redirect must not throw the user</span>
+<span id="L29" class="line"><a href="#L29">29</a> // out), but whole labels only: &quot;example.org&quot; lets in example.org and its</span>
+<span id="L30" class="line"><a href="#L30">30</a> // subdomains, never evilexample.org.</span>
+<span id="L31" class="line"><a href="#L31">31</a> const inDomain = (host: string, domain: string) =&gt; {</span>
+<span id="L32" class="line"><a href="#L32">32</a>   const d = domain.replace(/^\./, &quot;&quot;);</span>
+<span id="L33" class="line"><a href="#L33">33</a>   return host === d || host.endsWith(&quot;.&quot; + d);</span>
+<span id="L34" class="line"><a href="#L34">34</a> };</span>
+<span id="L35" class="line"><a href="#L35">35</a> const BG = &quot;#161512&quot;;</span>
+<span id="L36" class="line"><a href="#L36">36</a> // Tells the shell the page&#x27;s background colour, now and when it changes</span>
+<span id="L37" class="line"><a href="#L37">37</a> // (the dashboard follows daylight).</span>
+<span id="L38" class="line"><a href="#L38">38</a> const THEME_WATCH = `</span>
+<span id="L39" class="line"><a href="#L39">39</a>   (function () {</span>
+<span id="L40" class="line"><a href="#L40">40</a>     var last = &#x27;&#x27;;</span>
+<span id="L41" class="line"><a href="#L41">41</a>     function send() {</span>
+<span id="L42" class="line"><a href="#L42">42</a>       var bg = getComputedStyle(document.body).backgroundColor;</span>
+<span id="L43" class="line"><a href="#L43">43</a>       if (bg &amp;&amp; bg !== last &amp;&amp; bg !== &#x27;rgba(0, 0, 0, 0)&#x27;) {</span>
+<span id="L44" class="line"><a href="#L44">44</a>         last = bg;</span>
+<span id="L45" class="line"><a href="#L45">45</a>         window.ReactNativeWebView.postMessage(JSON.stringify({ type: &#x27;theme&#x27;, bg: bg }));</span>
+<span id="L46" class="line"><a href="#L46">46</a>       }</span>
+<span id="L47" class="line"><a href="#L47">47</a>     }</span>
+<span id="L48" class="line"><a href="#L48">48</a>     send();</span>
+<span id="L49" class="line"><a href="#L49">49</a>     new MutationObserver(send).observe(document.documentElement, { attributes: true, subtree: false });</span>
+<span id="L50" class="line"><a href="#L50">50</a>     setInterval(send, 5000);</span>
+<span id="L51" class="line"><a href="#L51">51</a>   })();</span>
+<span id="L52" class="line"><a href="#L52">52</a>   true;`;</span>
+<span id="L53" class="line"><a href="#L53">53</a> const GOLD = &quot;#E8B931&quot;;</span>
+<span id="L54" class="line"><a href="#L54">54</a> const EVERY = 10 * 60 * 1000;</span>
+<span id="L55" class="line"><a href="#L55">55</a> // Back from the background, the page has this long to answer, or it is reloaded.</span>
+<span id="L56" class="line"><a href="#L56">56</a> const PAGE_ALIVE = 3000;</span>
+<span id="L57" class="line"><a href="#L57">57</a> const PING = `window.ReactNativeWebView.postMessage(JSON.stringify({ type: &#x27;alive&#x27; })); true;`;</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> // A notification that arrives while the app is open shows anyway.</span>
+<span id="L60" class="line"><a href="#L60">60</a> Notifications.setNotificationHandler({</span>
+<span id="L61" class="line"><a href="#L61">61</a>   handleNotification: async () =&gt; ({</span>
+<span id="L62" class="line"><a href="#L62">62</a>     shouldShowBanner: true,</span>
+<span id="L63" class="line"><a href="#L63">63</a>     shouldShowList: true,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     shouldPlaySound: true,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     shouldSetBadge: false,</span>
+<span id="L66" class="line"><a href="#L66">66</a>   }),</span>
+<span id="L67" class="line"><a href="#L67">67</a> });</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> async function pushToken(): Promise&lt;string | null&gt; {</span>
+<span id="L70" class="line"><a href="#L70">70</a>   try {</span>
+<span id="L71" class="line"><a href="#L71">71</a>     const { status } = await Notifications.requestPermissionsAsync();</span>
+<span id="L72" class="line"><a href="#L72">72</a>     if (status !== &quot;granted&quot;) return null;</span>
+<span id="L73" class="line"><a href="#L73">73</a>     const projectId = Constants.expoConfig?.extra?.eas?.projectId as string | undefined;</span>
+<span id="L74" class="line"><a href="#L74">74</a>     const token = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined);</span>
+<span id="L75" class="line"><a href="#L75">75</a>     return token.data;</span>
+<span id="L76" class="line"><a href="#L76">76</a>   } catch {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     return null;</span>
+<span id="L78" class="line"><a href="#L78">78</a>   }</span>
+<span id="L79" class="line"><a href="#L79">79</a> }</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a> // Which house, then its dashboard. `undefined`: still reading the keychain.</span>
+<span id="L82" class="line"><a href="#L82">82</a> export default function App() {</span>
+<span id="L83" class="line"><a href="#L83">83</a>   const [base, setBase] = useState&lt;string | null | undefined&gt;(undefined);</span>
+<span id="L84" class="line"><a href="#L84">84</a>   const [last, setLast] = useState&lt;string | null&gt;(null);</span>
+<span id="L85" class="line"><a href="#L85">85</a> </span>
+<span id="L86" class="line"><a href="#L86">86</a>   useEffect(() =&gt; {</span>
+<span id="L87" class="line"><a href="#L87">87</a>     currentHouse().then(setBase, () =&gt; setBase(PRESET));</span>
+<span id="L88" class="line"><a href="#L88">88</a>   }, []);</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a>   const choose = useCallback(async (next: string) =&gt; {</span>
+<span id="L91" class="line"><a href="#L91">91</a>     // A pairing made with another house is that house&#x27;s: let it go. One from</span>
+<span id="L92" class="line"><a href="#L92">92</a>     // before the app could change house (no `base`) follows the first house</span>
+<span id="L93" class="line"><a href="#L93">93</a>     // chosen; if it is not its house, Moli refuses the token (401) and the</span>
+<span id="L94" class="line"><a href="#L94">94</a>     // phone pairs again.</span>
+<span id="L95" class="line"><a href="#L95">95</a>     const p = await pairing();</span>
+<span id="L96" class="line"><a href="#L96">96</a>     if (p?.base &amp;&amp; p.base !== next) await unpair();</span>
+<span id="L97" class="line"><a href="#L97">97</a>     await saveHouse(next);</span>
+<span id="L98" class="line"><a href="#L98">98</a>     setBase(next);</span>
+<span id="L99" class="line"><a href="#L99">99</a>   }, []);</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a>   const leave = useCallback(async () =&gt; {</span>
+<span id="L102" class="line"><a href="#L102">102</a>     setLast(base ?? null);</span>
+<span id="L103" class="line"><a href="#L103">103</a>     await unpair();</span>
+<span id="L104" class="line"><a href="#L104">104</a>     await forgetHouse();</span>
+<span id="L105" class="line"><a href="#L105">105</a>     // Even a build made for one house lets its owner type another.</span>
+<span id="L106" class="line"><a href="#L106">106</a>     setBase(null);</span>
+<span id="L107" class="line"><a href="#L107">107</a>   }, [base]);</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a>   return (</span>
+<span id="L110" class="line"><a href="#L110">110</a>     &lt;SafeAreaProvider&gt;</span>
+<span id="L111" class="line"><a href="#L111">111</a>       {base === undefined ? (</span>
+<span id="L112" class="line"><a href="#L112">112</a>         &lt;View style={styles.center} /&gt;</span>
+<span id="L113" class="line"><a href="#L113">113</a>       ) : base === null ? (</span>
+<span id="L114" class="line"><a href="#L114">114</a>         &lt;Welcome initial={last} onDone={choose} /&gt;</span>
+<span id="L115" class="line"><a href="#L115">115</a>       ) : (</span>
+<span id="L116" class="line"><a href="#L116">116</a>         &lt;Guard key={base} onLeave={leave}&gt;</span>
+<span id="L117" class="line"><a href="#L117">117</a>           &lt;House base={base} onLeave={leave} /&gt;</span>
+<span id="L118" class="line"><a href="#L118">118</a>         &lt;/Guard&gt;</span>
+<span id="L119" class="line"><a href="#L119">119</a>       )}</span>
+<span id="L120" class="line"><a href="#L120">120</a>     &lt;/SafeAreaProvider&gt;</span>
+<span id="L121" class="line"><a href="#L121">121</a>   );</span>
+<span id="L122" class="line"><a href="#L122">122</a> }</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a> /** A screen that breaks never closes the app: it offers to retry or to</span>
+<span id="L125" class="line"><a href="#L125">125</a>  * choose another house (a bad address must not lock anyone out). */</span>
+<span id="L126" class="line"><a href="#L126">126</a> class Guard extends Component&lt;{ children: ReactNode; onLeave: () =&gt; void }, { broken: boolean }&gt; {</span>
+<span id="L127" class="line"><a href="#L127">127</a>   state = { broken: false };</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a>   static getDerivedStateFromError() {</span>
+<span id="L130" class="line"><a href="#L130">130</a>     return { broken: true };</span>
+<span id="L131" class="line"><a href="#L131">131</a>   }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>   render() {</span>
+<span id="L134" class="line"><a href="#L134">134</a>     if (!this.state.broken) return this.props.children;</span>
+<span id="L135" class="line"><a href="#L135">135</a>     return (</span>
+<span id="L136" class="line"><a href="#L136">136</a>       &lt;SafeAreaView style={[styles.root, styles.center]}&gt;</span>
+<span id="L137" class="line"><a href="#L137">137</a>         &lt;Text style={styles.title}&gt;{t.brokenTitle}&lt;/Text&gt;</span>
+<span id="L138" class="line"><a href="#L138">138</a>         &lt;Text style={styles.sub}&gt;{t.brokenSub}&lt;/Text&gt;</span>
+<span id="L139" class="line"><a href="#L139">139</a>         &lt;Pressable style={styles.button} onPress={() =&gt; this.setState({ broken: false })}&gt;</span>
+<span id="L140" class="line"><a href="#L140">140</a>           &lt;Text style={styles.buttonText}&gt;{t.retry}&lt;/Text&gt;</span>
+<span id="L141" class="line"><a href="#L141">141</a>         &lt;/Pressable&gt;</span>
+<span id="L142" class="line"><a href="#L142">142</a>         &lt;Pressable style={styles.other} onPress={this.props.onLeave}&gt;</span>
+<span id="L143" class="line"><a href="#L143">143</a>           &lt;Text style={styles.otherText}&gt;{t.changeHouse}&lt;/Text&gt;</span>
+<span id="L144" class="line"><a href="#L144">144</a>         &lt;/Pressable&gt;</span>
+<span id="L145" class="line"><a href="#L145">145</a>       &lt;/SafeAreaView&gt;</span>
+<span id="L146" class="line"><a href="#L146">146</a>     );</span>
+<span id="L147" class="line"><a href="#L147">147</a>   }</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> function House({ base, onLeave }: { base: string; onLeave: () =&gt; void }) {</span>
+<span id="L151" class="line"><a href="#L151">151</a>   const webRef = useRef&lt;WebView&gt;(null);</span>
+<span id="L152" class="line"><a href="#L152">152</a>   const [failed, setFailed] = useState(false);</span>
+<span id="L153" class="line"><a href="#L153">153</a>   const [askLocation, setAskLocation] = useState(false);</span>
+<span id="L154" class="line"><a href="#L154">154</a>   // The top of the screen takes the dashboard&#x27;s own colour (day or night).</span>
+<span id="L155" class="line"><a href="#L155">155</a>   const [top, setTop] = useState&lt;{ bg: string; dark: boolean }&gt;({ bg: BG, dark: true });</span>
+<span id="L156" class="line"><a href="#L156">156</a>   const canGoBack = useRef(false);</span>
+<span id="L157" class="line"><a href="#L157">157</a>   const pairingAsked = useRef(false);</span>
+<span id="L158" class="line"><a href="#L158">158</a>   const alive = useRef(true);</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a>   // A sleeping app may lose its page: iOS kills the web view&#x27;s process when</span>
+<span id="L161" class="line"><a href="#L161">161</a>   // memory runs short (onContentProcessDidTerminate reloads it), and the view</span>
+<span id="L162" class="line"><a href="#L162">162</a>   // then stays empty, a black screen. Back from the background, the page</span>
+<span id="L163" class="line"><a href="#L163">163</a>   // must answer a ping, or it is reloaded.</span>
+<span id="L164" class="line"><a href="#L164">164</a>   useEffect(() =&gt; {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     let away = false;</span>
+<span id="L166" class="line"><a href="#L166">166</a>     let check: ReturnType&lt;typeof setTimeout&gt; | undefined;</span>
+<span id="L167" class="line"><a href="#L167">167</a>     const sub = AppState.addEventListener(&quot;change&quot;, (s) =&gt; {</span>
+<span id="L168" class="line"><a href="#L168">168</a>       if (s === &quot;background&quot;) away = true;</span>
+<span id="L169" class="line"><a href="#L169">169</a>       if (s !== &quot;active&quot; || !away) return;</span>
+<span id="L170" class="line"><a href="#L170">170</a>       away = false;</span>
+<span id="L171" class="line"><a href="#L171">171</a>       alive.current = false;</span>
+<span id="L172" class="line"><a href="#L172">172</a>       webRef.current?.injectJavaScript(PING);</span>
+<span id="L173" class="line"><a href="#L173">173</a>       clearTimeout(check);</span>
+<span id="L174" class="line"><a href="#L174">174</a>       check = setTimeout(() =&gt; {</span>
+<span id="L175" class="line"><a href="#L175">175</a>         if (!alive.current) webRef.current?.reload();</span>
+<span id="L176" class="line"><a href="#L176">176</a>       }, PAGE_ALIVE);</span>
+<span id="L177" class="line"><a href="#L177">177</a>     });</span>
+<span id="L178" class="line"><a href="#L178">178</a>     return () =&gt; {</span>
+<span id="L179" class="line"><a href="#L179">179</a>       clearTimeout(check);</span>
+<span id="L180" class="line"><a href="#L180">180</a>       sub.remove();</span>
+<span id="L181" class="line"><a href="#L181">181</a>     };</span>
+<span id="L182" class="line"><a href="#L182">182</a>   }, []);</span>
+<span id="L183" class="line"><a href="#L183">183</a> </span>
+<span id="L184" class="line"><a href="#L184">184</a>   // Android back button → the dashboard&#x27;s history.</span>
+<span id="L185" class="line"><a href="#L185">185</a>   useEffect(() =&gt; {</span>
+<span id="L186" class="line"><a href="#L186">186</a>     if (Platform.OS !== &quot;android&quot;) return;</span>
+<span id="L187" class="line"><a href="#L187">187</a>     const sub = BackHandler.addEventListener(&quot;hardwareBackPress&quot;, () =&gt; {</span>
+<span id="L188" class="line"><a href="#L188">188</a>       if (canGoBack.current) {</span>
+<span id="L189" class="line"><a href="#L189">189</a>         webRef.current?.goBack();</span>
+<span id="L190" class="line"><a href="#L190">190</a>         return true;</span>
+<span id="L191" class="line"><a href="#L191">191</a>       }</span>
+<span id="L192" class="line"><a href="#L192">192</a>       return false;</span>
+<span id="L193" class="line"><a href="#L193">193</a>     });</span>
+<span id="L194" class="line"><a href="#L194">194</a>     return () =&gt; sub.remove();</span>
+<span id="L195" class="line"><a href="#L195">195</a>   }, []);</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a>   // Reports while the app is open: on opening, every 10 minutes, and when</span>
+<span id="L198" class="line"><a href="#L198">198</a>   // the battery starts or stops charging.</span>
+<span id="L199" class="line"><a href="#L199">199</a>   useEffect(() =&gt; {</span>
+<span id="L200" class="line"><a href="#L200">200</a>     // Each opening: the permission as it is now (maybe « once », or changed</span>
+<span id="L201" class="line"><a href="#L201">201</a>     // in Settings), background watching restarted, a fresh report.</span>
+<span id="L202" class="line"><a href="#L202">202</a>     const opened = async () =&gt; {</span>
+<span id="L203" class="line"><a href="#L203">203</a>       if (await pairing()) {</span>
+<span id="L204" class="line"><a href="#L204">204</a>         const state = await resume().catch(() =&gt; &quot;denied&quot; as const);</span>
+<span id="L205" class="line"><a href="#L205">205</a>         if (state === &quot;ask&quot;) setAskLocation(true);</span>
+<span id="L206" class="line"><a href="#L206">206</a>       }</span>
+<span id="L207" class="line"><a href="#L207">207</a>       await report(&quot;ouverture&quot;, null, true);</span>
+<span id="L208" class="line"><a href="#L208">208</a>     };</span>
+<span id="L209" class="line"><a href="#L209">209</a>     opened();</span>
+<span id="L210" class="line"><a href="#L210">210</a>     const timer = setInterval(() =&gt; report(&quot;ouverte&quot;), EVERY);</span>
+<span id="L211" class="line"><a href="#L211">211</a>     const app = AppState.addEventListener(&quot;change&quot;, (s) =&gt; {</span>
+<span id="L212" class="line"><a href="#L212">212</a>       if (s === &quot;active&quot;) opened();</span>
+<span id="L213" class="line"><a href="#L213">213</a>     });</span>
+<span id="L214" class="line"><a href="#L214">214</a>     const charge = Battery.addBatteryStateListener(() =&gt; report(&quot;charge&quot;));</span>
+<span id="L215" class="line"><a href="#L215">215</a>     let lastLevel = 0;</span>
+<span id="L216" class="line"><a href="#L216">216</a>     const level = Battery.addBatteryLevelListener(({ batteryLevel }) =&gt; {</span>
+<span id="L217" class="line"><a href="#L217">217</a>       // Every 5 % only: a report per percent would be noise.</span>
+<span id="L218" class="line"><a href="#L218">218</a>       const pct = Math.round(batteryLevel * 100);</span>
+<span id="L219" class="line"><a href="#L219">219</a>       if (Math.abs(pct - lastLevel) &gt;= 5) {</span>
+<span id="L220" class="line"><a href="#L220">220</a>         lastLevel = pct;</span>
+<span id="L221" class="line"><a href="#L221">221</a>         report(&quot;batterie&quot;);</span>
+<span id="L222" class="line"><a href="#L222">222</a>       }</span>
+<span id="L223" class="line"><a href="#L223">223</a>     });</span>
+<span id="L224" class="line"><a href="#L224">224</a>     return () =&gt; {</span>
+<span id="L225" class="line"><a href="#L225">225</a>       clearInterval(timer);</span>
+<span id="L226" class="line"><a href="#L226">226</a>       app.remove();</span>
+<span id="L227" class="line"><a href="#L227">227</a>       charge.remove();</span>
+<span id="L228" class="line"><a href="#L228">228</a>       level.remove();</span>
+<span id="L229" class="line"><a href="#L229">229</a>     };</span>
+<span id="L230" class="line"><a href="#L230">230</a>   }, []);</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a>   const allowed = useMemo(() =&gt; allowedSuffixes(base), [base]);</span>
+<span id="L233" class="line"><a href="#L233">233</a> </span>
+<span id="L234" class="line"><a href="#L234">234</a>   const askLeave = useCallback(() =&gt; {</span>
+<span id="L235" class="line"><a href="#L235">235</a>     Alert.alert(t.leaveTitle, t.leaveText, [</span>
+<span id="L236" class="line"><a href="#L236">236</a>       { text: t.cancel, style: &quot;cancel&quot; },</span>
+<span id="L237" class="line"><a href="#L237">237</a>       { text: t.leave, style: &quot;destructive&quot;, onPress: onLeave },</span>
+<span id="L238" class="line"><a href="#L238">238</a>     ]);</span>
+<span id="L239" class="line"><a href="#L239">239</a>   }, [onLeave]);</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a>   // Everything outside the house&#x27;s hosts (and its sign-in page) opens in the browser.</span>
+<span id="L242" class="line"><a href="#L242">242</a>   const onShouldStart = useCallback((req: { url: string }) =&gt; {</span>
+<span id="L243" class="line"><a href="#L243">243</a>     try {</span>
+<span id="L244" class="line"><a href="#L244">244</a>       const url = new URL(req.url);</span>
+<span id="L245" class="line"><a href="#L245">245</a>       if (url.protocol === &quot;about:&quot; || url.protocol === &quot;blob:&quot; || url.protocol === &quot;data:&quot;) return true;</span>
+<span id="L246" class="line"><a href="#L246">246</a>       const internal = allowed.some((d) =&gt; inDomain(url.hostname, d));</span>
+<span id="L247" class="line"><a href="#L247">247</a>       if ((url.protocol === &quot;https:&quot; || url.protocol === &quot;http:&quot;) &amp;&amp; internal) return true;</span>
+<span id="L248" class="line"><a href="#L248">248</a>     } catch {</span>
+<span id="L249" class="line"><a href="#L249">249</a>       return false;</span>
+<span id="L250" class="line"><a href="#L250">250</a>     }</span>
+<span id="L251" class="line"><a href="#L251">251</a>     Linking.openURL(req.url).catch(() =&gt; {});</span>
+<span id="L252" class="line"><a href="#L252">252</a>     return false;</span>
+<span id="L253" class="line"><a href="#L253">253</a>   }, [allowed]);</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a>   // Once the dashboard itself shows (signed in), pair this phone if needed.</span>
+<span id="L256" class="line"><a href="#L256">256</a>   const onLoadEnd = useCallback(async (e: { nativeEvent: { url: string } }) =&gt; {</span>
+<span id="L257" class="line"><a href="#L257">257</a>     let url: URL;</span>
+<span id="L258" class="line"><a href="#L258">258</a>     try {</span>
+<span id="L259" class="line"><a href="#L259">259</a>       url = new URL(e.nativeEvent.url);</span>
+<span id="L260" class="line"><a href="#L260">260</a>     } catch {</span>
+<span id="L261" class="line"><a href="#L261">261</a>       return;</span>
+<span id="L262" class="line"><a href="#L262">262</a>     }</span>
+<span id="L263" class="line"><a href="#L263">263</a>     if (url.hostname !== new URL(base).hostname || url.pathname.startsWith(&quot;/cdn-cgi/&quot;)) return;</span>
+<span id="L264" class="line"><a href="#L264">264</a>     if (pairingAsked.current || (await pairing())) return;</span>
+<span id="L265" class="line"><a href="#L265">265</a>     pairingAsked.current = true;</span>
+<span id="L266" class="line"><a href="#L266">266</a>     const token = await pushToken();</span>
+<span id="L267" class="line"><a href="#L267">267</a>     webRef.current?.injectJavaScript(pairingScript(pairingRequest(token)));</span>
+<span id="L268" class="line"><a href="#L268">268</a>   }, [base]);</span>
+<span id="L269" class="line"><a href="#L269">269</a> </span>
+<span id="L270" class="line"><a href="#L270">270</a>   const onMessage = useCallback(async (e: WebViewMessageEvent) =&gt; {</span>
+<span id="L271" class="line"><a href="#L271">271</a>     let msg: { type?: string; status?: number; body?: { id?: string; token?: string; home?: unknown; error?: string } };</span>
+<span id="L272" class="line"><a href="#L272">272</a>     try {</span>
+<span id="L273" class="line"><a href="#L273">273</a>       msg = JSON.parse(e.nativeEvent.data);</span>
+<span id="L274" class="line"><a href="#L274">274</a>     } catch {</span>
+<span id="L275" class="line"><a href="#L275">275</a>       return;</span>
+<span id="L276" class="line"><a href="#L276">276</a>     }</span>
+<span id="L277" class="line"><a href="#L277">277</a>     if (msg.type === &quot;alive&quot;) {</span>
+<span id="L278" class="line"><a href="#L278">278</a>       alive.current = true;</span>
+<span id="L279" class="line"><a href="#L279">279</a>       return;</span>
+<span id="L280" class="line"><a href="#L280">280</a>     }</span>
+<span id="L281" class="line"><a href="#L281">281</a>     if (msg.type === &quot;theme&quot; &amp;&amp; typeof (msg as { bg?: unknown }).bg === &quot;string&quot;) {</span>
+<span id="L282" class="line"><a href="#L282">282</a>       const bg = (msg as { bg: string }).bg;</span>
+<span id="L283" class="line"><a href="#L283">283</a>       const rgb = bg.match(/\d+(\.\d+)?/g)?.slice(0, 3).map(Number) ?? [22, 21, 18];</span>
+<span id="L284" class="line"><a href="#L284">284</a>       const light = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] &gt; 140;</span>
+<span id="L285" class="line"><a href="#L285">285</a>       setTop({ bg, dark: !light });</span>
+<span id="L286" class="line"><a href="#L286">286</a>       return;</span>
+<span id="L287" class="line"><a href="#L287">287</a>     }</span>
+<span id="L288" class="line"><a href="#L288">288</a>     // The dashboard may offer to change house (window.MoliNative.changeHouse).</span>
+<span id="L289" class="line"><a href="#L289">289</a>     if (msg.type === &quot;change-house&quot;) {</span>
+<span id="L290" class="line"><a href="#L290">290</a>       askLeave();</span>
+<span id="L291" class="line"><a href="#L291">291</a>       return;</span>
+<span id="L292" class="line"><a href="#L292">292</a>     }</span>
+<span id="L293" class="line"><a href="#L293">293</a>     if (msg.type !== &quot;paired&quot;) return;</span>
+<span id="L294" class="line"><a href="#L294">294</a>     if (msg.status === 200 &amp;&amp; msg.body?.id &amp;&amp; msg.body.token) {</span>
+<span id="L295" class="line"><a href="#L295">295</a>       await savePairing({ id: msg.body.id, token: msg.body.token, home: (msg.body.home as never) ?? null, base });</span>
+<span id="L296" class="line"><a href="#L296">296</a>       await report(&quot;appairage&quot;);</span>
+<span id="L297" class="line"><a href="#L297">297</a>       setAskLocation(true);</span>
+<span id="L298" class="line"><a href="#L298">298</a>     } else {</span>
+<span id="L299" class="line"><a href="#L299">299</a>       // Not signed in yet, or refused: try again on the next page.</span>
+<span id="L300" class="line"><a href="#L300">300</a>       pairingAsked.current = false;</span>
+<span id="L301" class="line"><a href="#L301">301</a>     }</span>
+<span id="L302" class="line"><a href="#L302">302</a>   }, [base, askLeave]);</span>
+<span id="L303" class="line"><a href="#L303">303</a> </span>
+<span id="L304" class="line"><a href="#L304">304</a>   const startLocation = useCallback(async () =&gt; {</span>
+<span id="L305" class="line"><a href="#L305">305</a>     setAskLocation(false);</span>
+<span id="L306" class="line"><a href="#L306">306</a>     try {</span>
+<span id="L307" class="line"><a href="#L307">307</a>       await startBackground();</span>
+<span id="L308" class="line"><a href="#L308">308</a>     } finally {</span>
+<span id="L309" class="line"><a href="#L309">309</a>       await report(&quot;localisation&quot;);</span>
+<span id="L310" class="line"><a href="#L310">310</a>     }</span>
+<span id="L311" class="line"><a href="#L311">311</a>   }, []);</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a>   return (</span>
+<span id="L314" class="line"><a href="#L314">314</a>       &lt;SafeAreaView style={[styles.root, { backgroundColor: top.bg }]} edges={[&quot;top&quot;]}&gt;</span>
+<span id="L315" class="line"><a href="#L315">315</a>         &lt;StatusBar style={top.dark ? &quot;light&quot; : &quot;dark&quot;} /&gt;</span>
+<span id="L316" class="line"><a href="#L316">316</a>         {failed ? (</span>
+<span id="L317" class="line"><a href="#L317">317</a>           &lt;View style={styles.center}&gt;</span>
+<span id="L318" class="line"><a href="#L318">318</a>             &lt;Text style={styles.title}&gt;{t.unreachableTitle}&lt;/Text&gt;</span>
+<span id="L319" class="line"><a href="#L319">319</a>             &lt;Text style={styles.sub}&gt;{t.unreachableSub}&lt;/Text&gt;</span>
+<span id="L320" class="line"><a href="#L320">320</a>             &lt;Text style={styles.address}&gt;{base.replace(/^https?:\/\//, &quot;&quot;)}&lt;/Text&gt;</span>
+<span id="L321" class="line"><a href="#L321">321</a>             &lt;Pressable</span>
+<span id="L322" class="line"><a href="#L322">322</a>               style={styles.button}</span>
+<span id="L323" class="line"><a href="#L323">323</a>               onPress={() =&gt; {</span>
+<span id="L324" class="line"><a href="#L324">324</a>                 setFailed(false);</span>
+<span id="L325" class="line"><a href="#L325">325</a>                 webRef.current?.reload();</span>
+<span id="L326" class="line"><a href="#L326">326</a>               }}</span>
+<span id="L327" class="line"><a href="#L327">327</a>             &gt;</span>
+<span id="L328" class="line"><a href="#L328">328</a>               &lt;Text style={styles.buttonText}&gt;{t.retry}&lt;/Text&gt;</span>
+<span id="L329" class="line"><a href="#L329">329</a>             &lt;/Pressable&gt;</span>
+<span id="L330" class="line"><a href="#L330">330</a>             &lt;Pressable style={styles.other} onPress={askLeave}&gt;</span>
+<span id="L331" class="line"><a href="#L331">331</a>               &lt;Text style={styles.otherText}&gt;{t.changeHouse}&lt;/Text&gt;</span>
+<span id="L332" class="line"><a href="#L332">332</a>             &lt;/Pressable&gt;</span>
+<span id="L333" class="line"><a href="#L333">333</a>           &lt;/View&gt;</span>
+<span id="L334" class="line"><a href="#L334">334</a>         ) : (</span>
+<span id="L335" class="line"><a href="#L335">335</a>           &lt;WebView</span>
+<span id="L336" class="line"><a href="#L336">336</a>             ref={webRef}</span>
+<span id="L337" class="line"><a href="#L337">337</a>             source={{ uri: base }}</span>
+<span id="L338" class="line"><a href="#L338">338</a>             style={styles.web}</span>
+<span id="L339" class="line"><a href="#L339">339</a>             applicationNameForUserAgent=&quot;MoliNative&quot;</span>
+<span id="L340" class="line"><a href="#L340">340</a>             injectedJavaScriptBeforeContentLoaded={`window.MoliNative = { platform: ${JSON.stringify(Platform.OS)}, mic: true, changeHouse: function () { window.ReactNativeWebView.postMessage(JSON.stringify({ type: &#x27;change-house&#x27; })); } }; true;`}</span>
+<span id="L341" class="line"><a href="#L341">341</a>             injectedJavaScript={THEME_WATCH}</span>
+<span id="L342" class="line"><a href="#L342">342</a>             allowsBackForwardNavigationGestures</span>
+<span id="L343" class="line"><a href="#L343">343</a>             allowsInlineMediaPlayback</span>
+<span id="L344" class="line"><a href="#L344">344</a>             mediaPlaybackRequiresUserAction={false}</span>
+<span id="L345" class="line"><a href="#L345">345</a>             // The page&#x27;s microphone (talking to Moli): the app asks iOS once,</span>
+<span id="L346" class="line"><a href="#L346">346</a>             // the page is not asked again.</span>
+<span id="L347" class="line"><a href="#L347">347</a>             mediaCapturePermissionGrantType=&quot;grant&quot;</span>
+<span id="L348" class="line"><a href="#L348">348</a>             onNavigationStateChange={(s) =&gt; {</span>
+<span id="L349" class="line"><a href="#L349">349</a>               canGoBack.current = s.canGoBack;</span>
+<span id="L350" class="line"><a href="#L350">350</a>             }}</span>
+<span id="L351" class="line"><a href="#L351">351</a>             onShouldStartLoadWithRequest={onShouldStart}</span>
+<span id="L352" class="line"><a href="#L352">352</a>             onLoadEnd={onLoadEnd}</span>
+<span id="L353" class="line"><a href="#L353">353</a>             onMessage={onMessage}</span>
+<span id="L354" class="line"><a href="#L354">354</a>             onContentProcessDidTerminate={() =&gt; webRef.current?.reload()}</span>
+<span id="L355" class="line"><a href="#L355">355</a>             onError={() =&gt; setFailed(true)}</span>
+<span id="L356" class="line"><a href="#L356">356</a>             onHttpError={(e) =&gt; {</span>
+<span id="L357" class="line"><a href="#L357">357</a>               if (e.nativeEvent.statusCode &gt;= 500) setFailed(true);</span>
+<span id="L358" class="line"><a href="#L358">358</a>             }}</span>
+<span id="L359" class="line"><a href="#L359">359</a>             startInLoadingState</span>
+<span id="L360" class="line"><a href="#L360">360</a>             renderLoading={() =&gt; (</span>
+<span id="L361" class="line"><a href="#L361">361</a>               &lt;View style={[styles.center, StyleSheet.absoluteFill]}&gt;</span>
+<span id="L362" class="line"><a href="#L362">362</a>                 &lt;ActivityIndicator size=&quot;large&quot; color={GOLD} /&gt;</span>
+<span id="L363" class="line"><a href="#L363">363</a>               &lt;/View&gt;</span>
+<span id="L364" class="line"><a href="#L364">364</a>             )}</span>
+<span id="L365" class="line"><a href="#L365">365</a>             setBuiltInZoomControls={false}</span>
+<span id="L366" class="line"><a href="#L366">366</a>             textZoom={100}</span>
+<span id="L367" class="line"><a href="#L367">367</a>           /&gt;</span>
+<span id="L368" class="line"><a href="#L368">368</a>         )}</span>
+<span id="L369" class="line"><a href="#L369">369</a>         {askLocation &amp;&amp; (</span>
+<span id="L370" class="line"><a href="#L370">370</a>           &lt;View style={styles.sheet}&gt;</span>
+<span id="L371" class="line"><a href="#L371">371</a>             &lt;Text style={styles.sheetTitle}&gt;{t.locationTitle}&lt;/Text&gt;</span>
+<span id="L372" class="line"><a href="#L372">372</a>             &lt;Text style={styles.sheetText}&gt;{t.locationText}&lt;/Text&gt;</span>
+<span id="L373" class="line"><a href="#L373">373</a>             &lt;View style={styles.row}&gt;</span>
+<span id="L374" class="line"><a href="#L374">374</a>               &lt;Pressable style={styles.later} onPress={() =&gt; setAskLocation(false)}&gt;</span>
+<span id="L375" class="line"><a href="#L375">375</a>                 &lt;Text style={styles.laterText}&gt;{t.later}&lt;/Text&gt;</span>
+<span id="L376" class="line"><a href="#L376">376</a>               &lt;/Pressable&gt;</span>
+<span id="L377" class="line"><a href="#L377">377</a>               &lt;Pressable style={styles.go} onPress={startLocation}&gt;</span>
+<span id="L378" class="line"><a href="#L378">378</a>                 &lt;Text style={styles.goText}&gt;{t.continue}&lt;/Text&gt;</span>
+<span id="L379" class="line"><a href="#L379">379</a>               &lt;/Pressable&gt;</span>
+<span id="L380" class="line"><a href="#L380">380</a>             &lt;/View&gt;</span>
+<span id="L381" class="line"><a href="#L381">381</a>           &lt;/View&gt;</span>
+<span id="L382" class="line"><a href="#L382">382</a>         )}</span>
+<span id="L383" class="line"><a href="#L383">383</a>       &lt;/SafeAreaView&gt;</span>
+<span id="L384" class="line"><a href="#L384">384</a>   );</span>
+<span id="L385" class="line"><a href="#L385">385</a> }</span>
+<span id="L386" class="line"><a href="#L386">386</a> </span>
+<span id="L387" class="line"><a href="#L387">387</a> const styles = StyleSheet.create({</span>
+<span id="L388" class="line"><a href="#L388">388</a>   root: { flex: 1, backgroundColor: BG },</span>
+<span id="L389" class="line"><a href="#L389">389</a>   web: { flex: 1, backgroundColor: BG },</span>
+<span id="L390" class="line"><a href="#L390">390</a>   center: { flex: 1, alignItems: &quot;center&quot;, justifyContent: &quot;center&quot;, backgroundColor: BG, padding: 24 },</span>
+<span id="L391" class="line"><a href="#L391">391</a>   title: { color: &quot;#f3efe6&quot;, fontSize: 22, fontWeight: &quot;600&quot; },</span>
+<span id="L392" class="line"><a href="#L392">392</a>   sub: { color: &quot;#b9b2a4&quot;, fontSize: 14, marginTop: 8, textAlign: &quot;center&quot; },</span>
+<span id="L393" class="line"><a href="#L393">393</a>   button: { marginTop: 20, borderColor: GOLD, borderWidth: 1, borderRadius: 999, paddingHorizontal: 24, paddingVertical: 10 },</span>
+<span id="L394" class="line"><a href="#L394">394</a>   buttonText: { color: GOLD, fontSize: 15, fontWeight: &quot;500&quot; },</span>
+<span id="L395" class="line"><a href="#L395">395</a>   address: { color: &quot;#8a8376&quot;, fontSize: 13, marginTop: 14 },</span>
+<span id="L396" class="line"><a href="#L396">396</a>   other: { marginTop: 14, paddingVertical: 8, paddingHorizontal: 16 },</span>
+<span id="L397" class="line"><a href="#L397">397</a>   otherText: { color: &quot;#b9b2a4&quot;, fontSize: 14, fontWeight: &quot;600&quot; },</span>
+<span id="L398" class="line"><a href="#L398">398</a>   sheet: {</span>
+<span id="L399" class="line"><a href="#L399">399</a>     position: &quot;absolute&quot;,</span>
+<span id="L400" class="line"><a href="#L400">400</a>     left: 12,</span>
+<span id="L401" class="line"><a href="#L401">401</a>     right: 12,</span>
+<span id="L402" class="line"><a href="#L402">402</a>     bottom: 24,</span>
+<span id="L403" class="line"><a href="#L403">403</a>     padding: 20,</span>
+<span id="L404" class="line"><a href="#L404">404</a>     borderRadius: 22,</span>
+<span id="L405" class="line"><a href="#L405">405</a>     backgroundColor: &quot;#22201c&quot;,</span>
+<span id="L406" class="line"><a href="#L406">406</a>     shadowColor: &quot;#000&quot;,</span>
+<span id="L407" class="line"><a href="#L407">407</a>     shadowOpacity: 0.35,</span>
+<span id="L408" class="line"><a href="#L408">408</a>     shadowRadius: 18,</span>
+<span id="L409" class="line"><a href="#L409">409</a>     elevation: 12,</span>
+<span id="L410" class="line"><a href="#L410">410</a>   },</span>
+<span id="L411" class="line"><a href="#L411">411</a>   sheetTitle: { color: &quot;#f3efe6&quot;, fontSize: 18, fontWeight: &quot;700&quot; },</span>
+<span id="L412" class="line"><a href="#L412">412</a>   sheetText: { color: &quot;#cfc8ba&quot;, fontSize: 14.5, lineHeight: 20, marginTop: 8 },</span>
+<span id="L413" class="line"><a href="#L413">413</a>   row: { flexDirection: &quot;row&quot;, justifyContent: &quot;flex-end&quot;, marginTop: 16, gap: 10 },</span>
+<span id="L414" class="line"><a href="#L414">414</a>   later: { paddingHorizontal: 16, paddingVertical: 10 },</span>
+<span id="L415" class="line"><a href="#L415">415</a>   laterText: { color: &quot;#b9b2a4&quot;, fontSize: 15, fontWeight: &quot;600&quot; },</span>
+<span id="L416" class="line"><a href="#L416">416</a>   go: { backgroundColor: GOLD, borderRadius: 999, paddingHorizontal: 22, paddingVertical: 10 },</span>
+<span id="L417" class="line"><a href="#L417">417</a>   goText: { color: &quot;#161512&quot;, fontSize: 15, fontWeight: &quot;700&quot; },</span>
+<span id="L418" class="line"><a href="#L418">418</a> });</span></pre></body></html>

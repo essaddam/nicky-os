@@ -1,0 +1,570 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-history/src/policy.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="policy.rs">Code brut</a></p><h1>crates/moli-history/src/policy.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>3b244120253f33d4d74703b53e2a0ee3520a0211ec7028d2811d193435a69399</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! What the history keeps: which points it records, and for how long.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A point&#x27;s duration comes from its own rule (`[[storage.point]]`), else</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! its family (`[storage.policy.&lt;family&gt;]`), else the general setting</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! (`[server] history_days`). The family comes from what the point means and</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! its unit, never from its type alone. Without any `[storage]` section,</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! every point is recorded and kept `history_days` days, as before.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::collections::BTreeMap;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use moli_core::{Kind, PointSpec, Semantic, Unit};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use serde::{Deserialize, Serialize};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> /// What a point measures, for its retention.</span>
+<span id="L15" class="line"><a href="#L15">15</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]</span>
+<span id="L16" class="line"><a href="#L16">16</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub enum Family {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     /// Power, current, mains voltage.</span>
+<span id="L19" class="line"><a href="#L19">19</a>     Power,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     /// Temperature, humidity, pressure, light, air.</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Climate,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     /// Meters (kWh, Wh): their hours also live in the energy database.</span>
+<span id="L23" class="line"><a href="#L23">23</a>     Energy,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     /// On / off, contacts, presence, buttons, texts.</span>
+<span id="L25" class="line"><a href="#L25">25</a>     States,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     /// Signal, link quality, batteries.</span>
+<span id="L27" class="line"><a href="#L27">27</a>     Diagnostic,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     Other,</span>
+<span id="L29" class="line"><a href="#L29">29</a> }</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> impl Family {</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub const ALL: [Self; 6] = [</span>
+<span id="L33" class="line"><a href="#L33">33</a>         Self::Power,</span>
+<span id="L34" class="line"><a href="#L34">34</a>         Self::Climate,</span>
+<span id="L35" class="line"><a href="#L35">35</a>         Self::Energy,</span>
+<span id="L36" class="line"><a href="#L36">36</a>         Self::States,</span>
+<span id="L37" class="line"><a href="#L37">37</a>         Self::Diagnostic,</span>
+<span id="L38" class="line"><a href="#L38">38</a>         Self::Other,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     ];</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a>     #[must_use]</span>
+<span id="L42" class="line"><a href="#L42">42</a>     pub fn name(self) -&gt; &amp;&#x27;static str {</span>
+<span id="L43" class="line"><a href="#L43">43</a>         match self {</span>
+<span id="L44" class="line"><a href="#L44">44</a>             Self::Power =&gt; &quot;power&quot;,</span>
+<span id="L45" class="line"><a href="#L45">45</a>             Self::Climate =&gt; &quot;climate&quot;,</span>
+<span id="L46" class="line"><a href="#L46">46</a>             Self::Energy =&gt; &quot;energy&quot;,</span>
+<span id="L47" class="line"><a href="#L47">47</a>             Self::States =&gt; &quot;states&quot;,</span>
+<span id="L48" class="line"><a href="#L48">48</a>             Self::Diagnostic =&gt; &quot;diagnostic&quot;,</span>
+<span id="L49" class="line"><a href="#L49">49</a>             Self::Other =&gt; &quot;other&quot;,</span>
+<span id="L50" class="line"><a href="#L50">50</a>         }</span>
+<span id="L51" class="line"><a href="#L51">51</a>     }</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a>     fn parse(name: &amp;str) -&gt; Option&lt;Self&gt; {</span>
+<span id="L54" class="line"><a href="#L54">54</a>         Self::ALL.into_iter().find(|f| f.name() == name)</span>
+<span id="L55" class="line"><a href="#L55">55</a>     }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a>     #[must_use]</span>
+<span id="L58" class="line"><a href="#L58">58</a>     pub fn of(spec: &amp;PointSpec) -&gt; Self {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         family(spec.semantic, spec.unit.as_ref(), &amp;spec.kind, &amp;spec.key)</span>
+<span id="L60" class="line"><a href="#L60">60</a>     }</span>
+<span id="L61" class="line"><a href="#L61">61</a> }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> /// A point&#x27;s family: its meaning first, then its unit; the type only</span>
+<span id="L64" class="line"><a href="#L64">64</a> /// separates states from numbers when neither says anything. `key` only</span>
+<span id="L65" class="line"><a href="#L65">65</a> /// tells a battery&#x27;s voltage from a measurement in the same unit (a pool&#x27;s</span>
+<span id="L66" class="line"><a href="#L66">66</a> /// ORP is in millivolts too).</span>
+<span id="L67" class="line"><a href="#L67">67</a> #[must_use]</span>
+<span id="L68" class="line"><a href="#L68">68</a> pub fn family(semantic: Semantic, unit: Option&lt;&amp;Unit&gt;, kind: &amp;Kind, key: &amp;str) -&gt; Family {</span>
+<span id="L69" class="line"><a href="#L69">69</a>     use Semantic as S;</span>
+<span id="L70" class="line"><a href="#L70">70</a>     let millivolts = unit == Some(&amp;Unit::MilliVolt);</span>
+<span id="L71" class="line"><a href="#L71">71</a>     match semantic {</span>
+<span id="L72" class="line"><a href="#L72">72</a>         S::Voltage | S::Other if battery_voltage(key, millivolts) =&gt; Family::Diagnostic,</span>
+<span id="L73" class="line"><a href="#L73">73</a>         S::Voltage if millivolts =&gt; Family::Other,</span>
+<span id="L74" class="line"><a href="#L74">74</a>         S::Power | S::ApparentPower | S::Current | S::Voltage =&gt; Family::Power,</span>
+<span id="L75" class="line"><a href="#L75">75</a>         S::Energy =&gt; Family::Energy,</span>
+<span id="L76" class="line"><a href="#L76">76</a>         S::Temperature | S::Humidity | S::Pressure | S::Illuminance =&gt; Family::Climate,</span>
+<span id="L77" class="line"><a href="#L77">77</a>         S::Battery | S::BatteryLow | S::Diagnostic | S::SignalStrength =&gt; Family::Diagnostic,</span>
+<span id="L78" class="line"><a href="#L78">78</a>         S::OnOff</span>
+<span id="L79" class="line"><a href="#L79">79</a>         | S::Brightness</span>
+<span id="L80" class="line"><a href="#L80">80</a>         | S::ColorTemp</span>
+<span id="L81" class="line"><a href="#L81">81</a>         | S::Color</span>
+<span id="L82" class="line"><a href="#L82">82</a>         | S::Contact</span>
+<span id="L83" class="line"><a href="#L83">83</a>         | S::Occupancy</span>
+<span id="L84" class="line"><a href="#L84">84</a>         | S::WaterLeak</span>
+<span id="L85" class="line"><a href="#L85">85</a>         | S::Smoke</span>
+<span id="L86" class="line"><a href="#L86">86</a>         | S::Tamper</span>
+<span id="L87" class="line"><a href="#L87">87</a>         | S::Config</span>
+<span id="L88" class="line"><a href="#L88">88</a>         | S::Lock</span>
+<span id="L89" class="line"><a href="#L89">89</a>         | S::Control =&gt; Family::States,</span>
+<span id="L90" class="line"><a href="#L90">90</a>         S::Other =&gt; match unit {</span>
+<span id="L91" class="line"><a href="#L91">91</a>             Some(Unit::Watt | Unit::VoltAmpere | Unit::Ampere | Unit::Volt) =&gt; Family::Power,</span>
+<span id="L92" class="line"><a href="#L92">92</a>             Some(Unit::KiloWattHour | Unit::WattHour) =&gt; Family::Energy,</span>
+<span id="L93" class="line"><a href="#L93">93</a>             Some(Unit::Celsius | Unit::HectoPascal | Unit::Lux | Unit::Ppm) =&gt; Family::Climate,</span>
+<span id="L94" class="line"><a href="#L94">94</a>             Some(_) =&gt; Family::Other,</span>
+<span id="L95" class="line"><a href="#L95">95</a>             None =&gt; match kind {</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 Kind::Numeric { .. }</span>
+<span id="L97" class="line"><a href="#L97">97</a>                 | Kind::Computed</span>
+<span id="L98" class="line"><a href="#L98">98</a>                 | Kind::Schedule</span>
+<span id="L99" class="line"><a href="#L99">99</a>                 | Kind::Button</span>
+<span id="L100" class="line"><a href="#L100">100</a>                 | Kind::Counter { .. }</span>
+<span id="L101" class="line"><a href="#L101">101</a>                 | Kind::CounterCommand { .. }</span>
+<span id="L102" class="line"><a href="#L102">102</a>                 | Kind::Timer { .. }</span>
+<span id="L103" class="line"><a href="#L103">103</a>                 | Kind::TimerCommand { .. }</span>
+<span id="L104" class="line"><a href="#L104">104</a>                 | Kind::Temporal { .. } =&gt; Family::Other,</span>
+<span id="L105" class="line"><a href="#L105">105</a>                 Kind::Binary | Kind::Enum { .. } | Kind::EnumCode { .. } | Kind::Text =&gt; {</span>
+<span id="L106" class="line"><a href="#L106">106</a>                     Family::States</span>
+<span id="L107" class="line"><a href="#L107">107</a>                 }</span>
+<span id="L108" class="line"><a href="#L108">108</a>             },</span>
+<span id="L109" class="line"><a href="#L109">109</a>         },</span>
+<span id="L110" class="line"><a href="#L110">110</a>     }</span>
+<span id="L111" class="line"><a href="#L111">111</a> }</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a> /// A battery&#x27;s voltage: named so (`battery_voltage`, `vbat`…), or the</span>
+<span id="L114" class="line"><a href="#L114">114</a> /// plain `voltage` of a battery device, told in millivolts (Zigbee2MQTT).</span>
+<span id="L115" class="line"><a href="#L115">115</a> fn battery_voltage(key: &amp;str, millivolts: bool) -&gt; bool {</span>
+<span id="L116" class="line"><a href="#L116">116</a>     let name = key.rsplit(&#x27;.&#x27;).next().unwrap_or(key).to_ascii_lowercase();</span>
+<span id="L117" class="line"><a href="#L117">117</a>     name.contains(&quot;batt&quot;) || name.contains(&quot;vbat&quot;) || (millivolts &amp;&amp; name == &quot;voltage&quot;)</span>
+<span id="L118" class="line"><a href="#L118">118</a> }</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> /// `[storage]` in `moli.toml`.</span>
+<span id="L121" class="line"><a href="#L121">121</a> #[derive(Clone, Debug, Default, PartialEq, Deserialize)]</span>
+<span id="L122" class="line"><a href="#L122">122</a> #[serde(deny_unknown_fields)]</span>
+<span id="L123" class="line"><a href="#L123">123</a> pub struct StorageConfig {</span>
+<span id="L124" class="line"><a href="#L124">124</a>     #[serde(default)]</span>
+<span id="L125" class="line"><a href="#L125">125</a>     pub history: HistoryRules,</span>
+<span id="L126" class="line"><a href="#L126">126</a>     /// `[storage.policy.&lt;family&gt;]`</span>
+<span id="L127" class="line"><a href="#L127">127</a>     #[serde(default)]</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub policy: BTreeMap&lt;String, Keep&gt;,</span>
+<span id="L129" class="line"><a href="#L129">129</a>     /// `[[storage.point]]`, the first matching one wins.</span>
+<span id="L130" class="line"><a href="#L130">130</a>     #[serde(default, rename = &quot;point&quot;)]</span>
+<span id="L131" class="line"><a href="#L131">131</a>     pub points: Vec&lt;PointKeep&gt;,</span>
+<span id="L132" class="line"><a href="#L132">132</a> }</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> /// `[storage.history]`: which points are written at all.</span>
+<span id="L135" class="line"><a href="#L135">135</a> #[derive(Clone, Debug, Default, PartialEq, Deserialize)]</span>
+<span id="L136" class="line"><a href="#L136">136</a> #[serde(deny_unknown_fields)]</span>
+<span id="L137" class="line"><a href="#L137">137</a> pub struct HistoryRules {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     /// Points never written (patterns, `*` for anything).</span>
+<span id="L139" class="line"><a href="#L139">139</a>     #[serde(default)]</span>
+<span id="L140" class="line"><a href="#L140">140</a>     pub exclude: Vec&lt;String&gt;,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     /// Written even when `exclude` names them.</span>
+<span id="L142" class="line"><a href="#L142">142</a>     #[serde(default)]</span>
+<span id="L143" class="line"><a href="#L143">143</a>     pub include: Vec&lt;String&gt;,</span>
+<span id="L144" class="line"><a href="#L144">144</a> }</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a> #[derive(Clone, Debug, PartialEq, Deserialize)]</span>
+<span id="L147" class="line"><a href="#L147">147</a> #[serde(deny_unknown_fields)]</span>
+<span id="L148" class="line"><a href="#L148">148</a> pub struct Keep {</span>
+<span id="L149" class="line"><a href="#L149">149</a>     pub days: u32,</span>
+<span id="L150" class="line"><a href="#L150">150</a> }</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> #[derive(Clone, Debug, PartialEq, Deserialize)]</span>
+<span id="L153" class="line"><a href="#L153">153</a> #[serde(deny_unknown_fields)]</span>
+<span id="L154" class="line"><a href="#L154">154</a> pub struct PointKeep {</span>
+<span id="L155" class="line"><a href="#L155">155</a>     /// A point id (`z2m:salon/temperature`) or a pattern (`z2m:*/linkquality`).</span>
+<span id="L156" class="line"><a href="#L156">156</a>     #[serde(rename = &quot;match&quot;)]</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub pattern: String,</span>
+<span id="L158" class="line"><a href="#L158">158</a>     pub days: u32,</span>
+<span id="L159" class="line"><a href="#L159">159</a> }</span>
+<span id="L160" class="line"><a href="#L160">160</a> </span>
+<span id="L161" class="line"><a href="#L161">161</a> /// Longest duration a rule may ask for (a century).</span>
+<span id="L162" class="line"><a href="#L162">162</a> pub(crate) const MAX_DAYS: u32 = 36_500;</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a> impl StorageConfig {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     /// The filter and the durations, `general_days` being `[server]</span>
+<span id="L166" class="line"><a href="#L166">166</a>     /// history_days`. Errors are in the house&#x27;s language.</span>
+<span id="L167" class="line"><a href="#L167">167</a>     pub fn compile(&amp;self, general_days: u32) -&gt; Result&lt;(Filter, Retention), String&gt; {</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let days = |at: &amp;str, days: u32| {</span>
+<span id="L169" class="line"><a href="#L169">169</a>             if (1..=MAX_DAYS).contains(&amp;days) {</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 Ok(days)</span>
+<span id="L171" class="line"><a href="#L171">171</a>             } else {</span>
+<span id="L172" class="line"><a href="#L172">172</a>                 Err(moli_i18n::tr!(</span>
+<span id="L173" class="line"><a href="#L173">173</a>                     &quot;serveur.config.stockage_jours&quot;,</span>
+<span id="L174" class="line"><a href="#L174">174</a>                     ou = at,</span>
+<span id="L175" class="line"><a href="#L175">175</a>                     max = MAX_DAYS</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 ))</span>
+<span id="L177" class="line"><a href="#L177">177</a>             }</span>
+<span id="L178" class="line"><a href="#L178">178</a>         };</span>
+<span id="L179" class="line"><a href="#L179">179</a>         let pattern = |at: &amp;str, p: &amp;str| {</span>
+<span id="L180" class="line"><a href="#L180">180</a>             if p.trim().is_empty() {</span>
+<span id="L181" class="line"><a href="#L181">181</a>                 Err(moli_i18n::tr!(</span>
+<span id="L182" class="line"><a href="#L182">182</a>                     &quot;serveur.config.stockage_motif_vide&quot;,</span>
+<span id="L183" class="line"><a href="#L183">183</a>                     ou = at</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 ))</span>
+<span id="L185" class="line"><a href="#L185">185</a>             } else {</span>
+<span id="L186" class="line"><a href="#L186">186</a>                 Ok(p.trim().to_owned())</span>
+<span id="L187" class="line"><a href="#L187">187</a>             }</span>
+<span id="L188" class="line"><a href="#L188">188</a>         };</span>
+<span id="L189" class="line"><a href="#L189">189</a>         let mut families = BTreeMap::new();</span>
+<span id="L190" class="line"><a href="#L190">190</a>         for (name, keep) in &amp;self.policy {</span>
+<span id="L191" class="line"><a href="#L191">191</a>             let at = format!(&quot;[storage.policy.{name}]&quot;);</span>
+<span id="L192" class="line"><a href="#L192">192</a>             let family = Family::parse(name).ok_or_else(|| {</span>
+<span id="L193" class="line"><a href="#L193">193</a>                 let known: Vec&lt;_&gt; = Family::ALL.iter().map(|f| f.name()).collect();</span>
+<span id="L194" class="line"><a href="#L194">194</a>                 moli_i18n::tr!(</span>
+<span id="L195" class="line"><a href="#L195">195</a>                     &quot;serveur.config.stockage_famille_inconnue&quot;,</span>
+<span id="L196" class="line"><a href="#L196">196</a>                     ou = at,</span>
+<span id="L197" class="line"><a href="#L197">197</a>                     familles = known.join(&quot;, &quot;)</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 )</span>
+<span id="L199" class="line"><a href="#L199">199</a>             })?;</span>
+<span id="L200" class="line"><a href="#L200">200</a>             families.insert(family, days(&amp;at, keep.days)?);</span>
+<span id="L201" class="line"><a href="#L201">201</a>         }</span>
+<span id="L202" class="line"><a href="#L202">202</a>         let points = self</span>
+<span id="L203" class="line"><a href="#L203">203</a>             .points</span>
+<span id="L204" class="line"><a href="#L204">204</a>             .iter()</span>
+<span id="L205" class="line"><a href="#L205">205</a>             .map(|p| {</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 let at = format!(&quot;[[storage.point]] match = {:?}&quot;, p.pattern);</span>
+<span id="L207" class="line"><a href="#L207">207</a>                 Ok((pattern(&amp;at, &amp;p.pattern)?, days(&amp;at, p.days)?))</span>
+<span id="L208" class="line"><a href="#L208">208</a>             })</span>
+<span id="L209" class="line"><a href="#L209">209</a>             .collect::&lt;Result&lt;_, String&gt;&gt;()?;</span>
+<span id="L210" class="line"><a href="#L210">210</a>         let list = |name: &amp;str, list: &amp;[String]| {</span>
+<span id="L211" class="line"><a href="#L211">211</a>             let at = format!(&quot;[storage.history] {name}&quot;);</span>
+<span id="L212" class="line"><a href="#L212">212</a>             list.iter()</span>
+<span id="L213" class="line"><a href="#L213">213</a>                 .map(|p| pattern(&amp;at, p))</span>
+<span id="L214" class="line"><a href="#L214">214</a>                 .collect::&lt;Result&lt;Vec&lt;_&gt;, _&gt;&gt;()</span>
+<span id="L215" class="line"><a href="#L215">215</a>         };</span>
+<span id="L216" class="line"><a href="#L216">216</a>         let filter = Filter {</span>
+<span id="L217" class="line"><a href="#L217">217</a>             exclude: list(&quot;exclude&quot;, &amp;self.history.exclude)?,</span>
+<span id="L218" class="line"><a href="#L218">218</a>             include: list(&quot;include&quot;, &amp;self.history.include)?,</span>
+<span id="L219" class="line"><a href="#L219">219</a>         };</span>
+<span id="L220" class="line"><a href="#L220">220</a>         let retention = Retention {</span>
+<span id="L221" class="line"><a href="#L221">221</a>             days: general_days.max(1),</span>
+<span id="L222" class="line"><a href="#L222">222</a>             families,</span>
+<span id="L223" class="line"><a href="#L223">223</a>             points,</span>
+<span id="L224" class="line"><a href="#L224">224</a>         };</span>
+<span id="L225" class="line"><a href="#L225">225</a>         Ok((filter, retention))</span>
+<span id="L226" class="line"><a href="#L226">226</a>     }</span>
+<span id="L227" class="line"><a href="#L227">227</a> }</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a> /// Which points are written. Excluding stops new writes only: what is</span>
+<span id="L230" class="line"><a href="#L230">230</a> /// already recorded stays, and goes with its retention.</span>
+<span id="L231" class="line"><a href="#L231">231</a> #[derive(Clone, Debug, Default, PartialEq, Serialize)]</span>
+<span id="L232" class="line"><a href="#L232">232</a> pub struct Filter {</span>
+<span id="L233" class="line"><a href="#L233">233</a>     pub exclude: Vec&lt;String&gt;,</span>
+<span id="L234" class="line"><a href="#L234">234</a>     pub include: Vec&lt;String&gt;,</span>
+<span id="L235" class="line"><a href="#L235">235</a> }</span>
+<span id="L236" class="line"><a href="#L236">236</a> </span>
+<span id="L237" class="line"><a href="#L237">237</a> impl Filter {</span>
+<span id="L238" class="line"><a href="#L238">238</a>     #[must_use]</span>
+<span id="L239" class="line"><a href="#L239">239</a>     pub fn records(&amp;self, point: &amp;str) -&gt; bool {</span>
+<span id="L240" class="line"><a href="#L240">240</a>         !self.exclude.iter().any(|p| glob(p, point)) || self.include.iter().any(|p| glob(p, point))</span>
+<span id="L241" class="line"><a href="#L241">241</a>     }</span>
+<span id="L242" class="line"><a href="#L242">242</a> }</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a> /// How long each point is kept, in days.</span>
+<span id="L245" class="line"><a href="#L245">245</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L246" class="line"><a href="#L246">246</a> pub struct Retention {</span>
+<span id="L247" class="line"><a href="#L247">247</a>     /// The general setting.</span>
+<span id="L248" class="line"><a href="#L248">248</a>     pub days: u32,</span>
+<span id="L249" class="line"><a href="#L249">249</a>     #[serde(default)]</span>
+<span id="L250" class="line"><a href="#L250">250</a>     pub families: BTreeMap&lt;Family, u32&gt;,</span>
+<span id="L251" class="line"><a href="#L251">251</a>     /// (pattern, days), the first matching one wins.</span>
+<span id="L252" class="line"><a href="#L252">252</a>     #[serde(default)]</span>
+<span id="L253" class="line"><a href="#L253">253</a>     pub points: Vec&lt;(String, u32)&gt;,</span>
+<span id="L254" class="line"><a href="#L254">254</a> }</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> impl Retention {</span>
+<span id="L257" class="line"><a href="#L257">257</a>     /// Everything kept `days` days: Moli before any `[storage]` section.</span>
+<span id="L258" class="line"><a href="#L258">258</a>     #[must_use]</span>
+<span id="L259" class="line"><a href="#L259">259</a>     pub fn uniform(days: u32) -&gt; Self {</span>
+<span id="L260" class="line"><a href="#L260">260</a>         Self {</span>
+<span id="L261" class="line"><a href="#L261">261</a>             days: days.max(1),</span>
+<span id="L262" class="line"><a href="#L262">262</a>             families: BTreeMap::new(),</span>
+<span id="L263" class="line"><a href="#L263">263</a>             points: Vec::new(),</span>
+<span id="L264" class="line"><a href="#L264">264</a>         }</span>
+<span id="L265" class="line"><a href="#L265">265</a>     }</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>     /// The point&#x27;s rule, else its family&#x27;s, else the general setting.</span>
+<span id="L268" class="line"><a href="#L268">268</a>     #[must_use]</span>
+<span id="L269" class="line"><a href="#L269">269</a>     pub fn days(&amp;self, point: &amp;str, family: Family) -&gt; u32 {</span>
+<span id="L270" class="line"><a href="#L270">270</a>         self.points</span>
+<span id="L271" class="line"><a href="#L271">271</a>             .iter()</span>
+<span id="L272" class="line"><a href="#L272">272</a>             .find(|(p, _)| glob(p, point))</span>
+<span id="L273" class="line"><a href="#L273">273</a>             .map_or_else(</span>
+<span id="L274" class="line"><a href="#L274">274</a>                 || self.families.get(&amp;family).copied().unwrap_or(self.days),</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 |(_, d)| *d,</span>
+<span id="L276" class="line"><a href="#L276">276</a>             )</span>
+<span id="L277" class="line"><a href="#L277">277</a>     }</span>
+<span id="L278" class="line"><a href="#L278">278</a> }</span>
+<span id="L279" class="line"><a href="#L279">279</a> </span>
+<span id="L280" class="line"><a href="#L280">280</a> /// `*` matches any run of characters, everything else itself.</span>
+<span id="L281" class="line"><a href="#L281">281</a> #[must_use]</span>
+<span id="L282" class="line"><a href="#L282">282</a> pub fn glob(pattern: &amp;str, text: &amp;str) -&gt; bool {</span>
+<span id="L283" class="line"><a href="#L283">283</a>     let mut parts = pattern.split(&#x27;*&#x27;);</span>
+<span id="L284" class="line"><a href="#L284">284</a>     let first = parts.next().unwrap_or_default();</span>
+<span id="L285" class="line"><a href="#L285">285</a>     let Some(mut rest) = text.strip_prefix(first) else {</span>
+<span id="L286" class="line"><a href="#L286">286</a>         return false;</span>
+<span id="L287" class="line"><a href="#L287">287</a>     };</span>
+<span id="L288" class="line"><a href="#L288">288</a>     let parts: Vec&lt;&amp;str&gt; = parts.collect();</span>
+<span id="L289" class="line"><a href="#L289">289</a>     let Some((last, middle)) = parts.split_last() else {</span>
+<span id="L290" class="line"><a href="#L290">290</a>         return rest.is_empty();</span>
+<span id="L291" class="line"><a href="#L291">291</a>     };</span>
+<span id="L292" class="line"><a href="#L292">292</a>     for part in middle {</span>
+<span id="L293" class="line"><a href="#L293">293</a>         match rest.find(part) {</span>
+<span id="L294" class="line"><a href="#L294">294</a>             Some(at) =&gt; rest = &amp;rest[at + part.len()..],</span>
+<span id="L295" class="line"><a href="#L295">295</a>             None =&gt; return false,</span>
+<span id="L296" class="line"><a href="#L296">296</a>         }</span>
+<span id="L297" class="line"><a href="#L297">297</a>     }</span>
+<span id="L298" class="line"><a href="#L298">298</a>     rest.len() &gt;= last.len() &amp;&amp; rest.ends_with(last)</span>
+<span id="L299" class="line"><a href="#L299">299</a> }</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> #[cfg(test)]</span>
+<span id="L302" class="line"><a href="#L302">302</a> mod tests {</span>
+<span id="L303" class="line"><a href="#L303">303</a>     use super::*;</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>     const NUMBER: Kind = Kind::Numeric {</span>
+<span id="L306" class="line"><a href="#L306">306</a>         min: None,</span>
+<span id="L307" class="line"><a href="#L307">307</a>         max: None,</span>
+<span id="L308" class="line"><a href="#L308">308</a>         step: None,</span>
+<span id="L309" class="line"><a href="#L309">309</a>     };</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a>     #[test]</span>
+<span id="L312" class="line"><a href="#L312">312</a>     fn families_come_from_meaning_and_unit() {</span>
+<span id="L313" class="line"><a href="#L313">313</a>         let f = |s, u: Option&lt;Unit&gt;, k: &amp;Kind| family(s, u.as_ref(), k, &quot;value&quot;);</span>
+<span id="L314" class="line"><a href="#L314">314</a>         assert_eq!(f(Semantic::Power, Some(Unit::Watt), &amp;NUMBER), Family::Power);</span>
+<span id="L315" class="line"><a href="#L315">315</a>         assert_eq!(f(Semantic::Current, None, &amp;NUMBER), Family::Power);</span>
+<span id="L316" class="line"><a href="#L316">316</a>         assert_eq!(</span>
+<span id="L317" class="line"><a href="#L317">317</a>             f(Semantic::Voltage, Some(Unit::Volt), &amp;NUMBER),</span>
+<span id="L318" class="line"><a href="#L318">318</a>             Family::Power</span>
+<span id="L319" class="line"><a href="#L319">319</a>         );</span>
+<span id="L320" class="line"><a href="#L320">320</a>         // Millivolts alone say nothing: a battery&#x27;s voltage is named so…</span>
+<span id="L321" class="line"><a href="#L321">321</a>         let named = |s, key| family(s, Some(&amp;Unit::MilliVolt), &amp;NUMBER, key);</span>
+<span id="L322" class="line"><a href="#L322">322</a>         let z2m_battery = Semantic::infer(&quot;voltage&quot;, Some(&amp;Unit::MilliVolt));</span>
+<span id="L323" class="line"><a href="#L323">323</a>         assert_eq!(named(z2m_battery, &quot;voltage&quot;), Family::Diagnostic);</span>
+<span id="L324" class="line"><a href="#L324">324</a>         assert_eq!(</span>
+<span id="L325" class="line"><a href="#L325">325</a>             named(Semantic::Other, &quot;battery_voltage&quot;),</span>
+<span id="L326" class="line"><a href="#L326">326</a>             Family::Diagnostic</span>
+<span id="L327" class="line"><a href="#L327">327</a>         );</span>
+<span id="L328" class="line"><a href="#L328">328</a>         assert_eq!(</span>
+<span id="L329" class="line"><a href="#L329">329</a>             family(</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 Semantic::Voltage,</span>
+<span id="L331" class="line"><a href="#L331">331</a>                 Some(&amp;Unit::Volt),</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 &amp;NUMBER,</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 &quot;battery_voltage&quot;</span>
+<span id="L334" class="line"><a href="#L334">334</a>             ),</span>
+<span id="L335" class="line"><a href="#L335">335</a>             Family::Diagnostic</span>
+<span id="L336" class="line"><a href="#L336">336</a>         );</span>
+<span id="L337" class="line"><a href="#L337">337</a>         // …a pool&#x27;s ORP, in millivolts too, is a measurement.</span>
+<span id="L338" class="line"><a href="#L338">338</a>         let orp = Semantic::infer(&quot;orp&quot;, Some(&amp;Unit::MilliVolt));</span>
+<span id="L339" class="line"><a href="#L339">339</a>         assert_eq!(named(orp, &quot;orp&quot;), Family::Other);</span>
+<span id="L340" class="line"><a href="#L340">340</a>         assert_eq!(named(Semantic::Other, &quot;orp&quot;), Family::Other);</span>
+<span id="L341" class="line"><a href="#L341">341</a>         // The mains&#x27; voltage, in volts, is power.</span>
+<span id="L342" class="line"><a href="#L342">342</a>         assert_eq!(</span>
+<span id="L343" class="line"><a href="#L343">343</a>             family(Semantic::Voltage, Some(&amp;Unit::Volt), &amp;NUMBER, &quot;voltage&quot;),</span>
+<span id="L344" class="line"><a href="#L344">344</a>             Family::Power</span>
+<span id="L345" class="line"><a href="#L345">345</a>         );</span>
+<span id="L346" class="line"><a href="#L346">346</a>         assert_eq!(</span>
+<span id="L347" class="line"><a href="#L347">347</a>             f(Semantic::Energy, Some(Unit::KiloWattHour), &amp;NUMBER),</span>
+<span id="L348" class="line"><a href="#L348">348</a>             Family::Energy</span>
+<span id="L349" class="line"><a href="#L349">349</a>         );</span>
+<span id="L350" class="line"><a href="#L350">350</a>         assert_eq!(</span>
+<span id="L351" class="line"><a href="#L351">351</a>             f(Semantic::Temperature, Some(Unit::Celsius), &amp;NUMBER),</span>
+<span id="L352" class="line"><a href="#L352">352</a>             Family::Climate</span>
+<span id="L353" class="line"><a href="#L353">353</a>         );</span>
+<span id="L354" class="line"><a href="#L354">354</a>         assert_eq!(</span>
+<span id="L355" class="line"><a href="#L355">355</a>             f(Semantic::Humidity, Some(Unit::Percent), &amp;NUMBER),</span>
+<span id="L356" class="line"><a href="#L356">356</a>             Family::Climate</span>
+<span id="L357" class="line"><a href="#L357">357</a>         );</span>
+<span id="L358" class="line"><a href="#L358">358</a>         assert_eq!(</span>
+<span id="L359" class="line"><a href="#L359">359</a>             f(Semantic::SignalStrength, None, &amp;NUMBER),</span>
+<span id="L360" class="line"><a href="#L360">360</a>             Family::Diagnostic</span>
+<span id="L361" class="line"><a href="#L361">361</a>         );</span>
+<span id="L362" class="line"><a href="#L362">362</a>         assert_eq!(</span>
+<span id="L363" class="line"><a href="#L363">363</a>             f(Semantic::Battery, Some(Unit::Percent), &amp;NUMBER),</span>
+<span id="L364" class="line"><a href="#L364">364</a>             Family::Diagnostic</span>
+<span id="L365" class="line"><a href="#L365">365</a>         );</span>
+<span id="L366" class="line"><a href="#L366">366</a>         assert_eq!(f(Semantic::Contact, None, &amp;Kind::Binary), Family::States);</span>
+<span id="L367" class="line"><a href="#L367">367</a>         assert_eq!(f(Semantic::Occupancy, None, &amp;Kind::Binary), Family::States);</span>
+<span id="L368" class="line"><a href="#L368">368</a>         // A driver that says nothing of the meaning: the unit decides…</span>
+<span id="L369" class="line"><a href="#L369">369</a>         assert_eq!(</span>
+<span id="L370" class="line"><a href="#L370">370</a>             f(Semantic::Other, Some(Unit::WattHour), &amp;NUMBER),</span>
+<span id="L371" class="line"><a href="#L371">371</a>             Family::Energy</span>
+<span id="L372" class="line"><a href="#L372">372</a>         );</span>
+<span id="L373" class="line"><a href="#L373">373</a>         assert_eq!(</span>
+<span id="L374" class="line"><a href="#L374">374</a>             f(Semantic::Other, Some(Unit::Ppm), &amp;NUMBER),</span>
+<span id="L375" class="line"><a href="#L375">375</a>             Family::Climate</span>
+<span id="L376" class="line"><a href="#L376">376</a>         );</span>
+<span id="L377" class="line"><a href="#L377">377</a>         // …a percentage alone could be anything…</span>
+<span id="L378" class="line"><a href="#L378">378</a>         assert_eq!(</span>
+<span id="L379" class="line"><a href="#L379">379</a>             f(Semantic::Other, Some(Unit::Percent), &amp;NUMBER),</span>
+<span id="L380" class="line"><a href="#L380">380</a>             Family::Other</span>
+<span id="L381" class="line"><a href="#L381">381</a>         );</span>
+<span id="L382" class="line"><a href="#L382">382</a>         // …and without unit, a button or a text is an event, a number is not.</span>
+<span id="L383" class="line"><a href="#L383">383</a>         assert_eq!(f(Semantic::Other, None, &amp;Kind::Text), Family::States);</span>
+<span id="L384" class="line"><a href="#L384">384</a>         let action = Kind::Enum {</span>
+<span id="L385" class="line"><a href="#L385">385</a>             values: vec![&quot;single&quot;.into()],</span>
+<span id="L386" class="line"><a href="#L386">386</a>         };</span>
+<span id="L387" class="line"><a href="#L387">387</a>         assert_eq!(f(Semantic::Other, None, &amp;action), Family::States);</span>
+<span id="L388" class="line"><a href="#L388">388</a>         assert_eq!(f(Semantic::Other, None, &amp;NUMBER), Family::Other);</span>
+<span id="L389" class="line"><a href="#L389">389</a>         // The number type alone never makes a family: a numeric contact is a state.</span>
+<span id="L390" class="line"><a href="#L390">390</a>         assert_eq!(f(Semantic::Contact, None, &amp;NUMBER), Family::States);</span>
+<span id="L391" class="line"><a href="#L391">391</a>     }</span>
+<span id="L392" class="line"><a href="#L392">392</a> </span>
+<span id="L393" class="line"><a href="#L393">393</a>     #[test]</span>
+<span id="L394" class="line"><a href="#L394">394</a>     fn patterns() {</span>
+<span id="L395" class="line"><a href="#L395">395</a>         assert!(glob(&quot;z2m:salon/temperature&quot;, &quot;z2m:salon/temperature&quot;));</span>
+<span id="L396" class="line"><a href="#L396">396</a>         assert!(!glob(&quot;z2m:salon/temperature&quot;, &quot;z2m:salon/temperature_2&quot;));</span>
+<span id="L397" class="line"><a href="#L397">397</a>         assert!(glob(&quot;z2m:*/linkquality&quot;, &quot;z2m:salon/linkquality&quot;));</span>
+<span id="L398" class="line"><a href="#L398">398</a>         assert!(!glob(&quot;z2m:*/linkquality&quot;, &quot;hue:salon/linkquality&quot;));</span>
+<span id="L399" class="line"><a href="#L399">399</a>         assert!(glob(&quot;*&quot;, &quot;anything&quot;));</span>
+<span id="L400" class="line"><a href="#L400">400</a>         assert!(glob(&quot;*rssi&quot;, &quot;tapo:plug/rssi&quot;));</span>
+<span id="L401" class="line"><a href="#L401">401</a>         assert!(glob(&quot;tapo:*&quot;, &quot;tapo:plug/rssi&quot;));</span>
+<span id="L402" class="line"><a href="#L402">402</a>         assert!(glob(&quot;a*b*c&quot;, &quot;aXbYc&quot;));</span>
+<span id="L403" class="line"><a href="#L403">403</a>         assert!(!glob(&quot;a*b*c&quot;, &quot;aXcYb&quot;));</span>
+<span id="L404" class="line"><a href="#L404">404</a>         assert!(!glob(&quot;ab*ba&quot;, &quot;aba&quot;), &quot;the ends do not overlap&quot;);</span>
+<span id="L405" class="line"><a href="#L405">405</a>     }</span>
+<span id="L406" class="line"><a href="#L406">406</a> </span>
+<span id="L407" class="line"><a href="#L407">407</a>     fn config(text: &amp;str) -&gt; StorageConfig {</span>
+<span id="L408" class="line"><a href="#L408">408</a>         toml::from_str(text).unwrap()</span>
+<span id="L409" class="line"><a href="#L409">409</a>     }</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a>     #[test]</span>
+<span id="L412" class="line"><a href="#L412">412</a>     fn without_configuration_everything_is_recorded_and_kept_as_before() {</span>
+<span id="L413" class="line"><a href="#L413">413</a>         let (filter, retention) = StorageConfig::default().compile(30).unwrap();</span>
+<span id="L414" class="line"><a href="#L414">414</a>         assert_eq!(retention, Retention::uniform(30));</span>
+<span id="L415" class="line"><a href="#L415">415</a>         for family in Family::ALL {</span>
+<span id="L416" class="line"><a href="#L416">416</a>             assert!(filter.records(&quot;z2m:any/point&quot;));</span>
+<span id="L417" class="line"><a href="#L417">417</a>             assert_eq!(retention.days(&quot;z2m:any/point&quot;, family), 30);</span>
+<span id="L418" class="line"><a href="#L418">418</a>         }</span>
+<span id="L419" class="line"><a href="#L419">419</a>     }</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a>     #[test]</span>
+<span id="L422" class="line"><a href="#L422">422</a>     fn a_locks_state_and_opener_keep_the_states_duration_not_its_battery_duration() {</span>
+<span id="L423" class="line"><a href="#L423">423</a>         let (_, retention) = config(</span>
+<span id="L424" class="line"><a href="#L424">424</a>             r&quot;</span>
+<span id="L425" class="line"><a href="#L425">425</a>             [policy.states]</span>
+<span id="L426" class="line"><a href="#L426">426</a>             days = 31</span>
+<span id="L427" class="line"><a href="#L427">427</a>             [policy.diagnostic]</span>
+<span id="L428" class="line"><a href="#L428">428</a>             days = 3</span>
+<span id="L429" class="line"><a href="#L429">429</a>             &quot;,</span>
+<span id="L430" class="line"><a href="#L430">430</a>         )</span>
+<span id="L431" class="line"><a href="#L431">431</a>         .compile(7)</span>
+<span id="L432" class="line"><a href="#L432">432</a>         .unwrap();</span>
+<span id="L433" class="line"><a href="#L433">433</a>         for key in [&quot;locked&quot;, &quot;unlatch&quot;] {</span>
+<span id="L434" class="line"><a href="#L434">434</a>             let family = family(Semantic::Lock, None, &amp;Kind::Binary, key);</span>
+<span id="L435" class="line"><a href="#L435">435</a>             assert_eq!(retention.days(&amp;format!(&quot;lock:door/{key}&quot;), family), 31);</span>
+<span id="L436" class="line"><a href="#L436">436</a>         }</span>
+<span id="L437" class="line"><a href="#L437">437</a>         let battery = family(Semantic::Battery, Some(&amp;Unit::Percent), &amp;NUMBER, &quot;battery&quot;);</span>
+<span id="L438" class="line"><a href="#L438">438</a>         assert_eq!(retention.days(&quot;lock:door/battery&quot;, battery), 3);</span>
+<span id="L439" class="line"><a href="#L439">439</a>     }</span>
+<span id="L440" class="line"><a href="#L440">440</a> </span>
+<span id="L441" class="line"><a href="#L441">441</a>     #[test]</span>
+<span id="L442" class="line"><a href="#L442">442</a>     fn a_point_wins_over_its_family_which_wins_over_the_general_setting() {</span>
+<span id="L443" class="line"><a href="#L443">443</a>         let (filter, retention) = config(</span>
+<span id="L444" class="line"><a href="#L444">444</a>             r#&quot;</span>
+<span id="L445" class="line"><a href="#L445">445</a>             [history]</span>
+<span id="L446" class="line"><a href="#L446">446</a>             exclude = [&quot;z2m:*/linkquality&quot;, &quot;tapo:*&quot;]</span>
+<span id="L447" class="line"><a href="#L447">447</a>             include = [&quot;tapo:plug/power&quot;]</span>
+<span id="L448" class="line"><a href="#L448">448</a>             [policy.climate]</span>
+<span id="L449" class="line"><a href="#L449">449</a>             days = 90</span>
+<span id="L450" class="line"><a href="#L450">450</a>             [policy.diagnostic]</span>
+<span id="L451" class="line"><a href="#L451">451</a>             days = 3</span>
+<span id="L452" class="line"><a href="#L452">452</a>             [[point]]</span>
+<span id="L453" class="line"><a href="#L453">453</a>             match = &quot;z2m:cave/temperature&quot;</span>
+<span id="L454" class="line"><a href="#L454">454</a>             days = 365</span>
+<span id="L455" class="line"><a href="#L455">455</a>             &quot;#,</span>
+<span id="L456" class="line"><a href="#L456">456</a>         )</span>
+<span id="L457" class="line"><a href="#L457">457</a>         .compile(30)</span>
+<span id="L458" class="line"><a href="#L458">458</a>         .unwrap();</span>
+<span id="L459" class="line"><a href="#L459">459</a>         assert_eq!(retention.days(&quot;z2m:cave/temperature&quot;, Family::Climate), 365);</span>
+<span id="L460" class="line"><a href="#L460">460</a>         assert_eq!(retention.days(&quot;z2m:salon/temperature&quot;, Family::Climate), 90);</span>
+<span id="L461" class="line"><a href="#L461">461</a>         assert_eq!(retention.days(&quot;z2m:salon/battery&quot;, Family::Diagnostic), 3);</span>
+<span id="L462" class="line"><a href="#L462">462</a>         assert_eq!(retention.days(&quot;z2m:salon/state&quot;, Family::States), 30);</span>
+<span id="L463" class="line"><a href="#L463">463</a>         assert!(!filter.records(&quot;z2m:salon/linkquality&quot;));</span>
+<span id="L464" class="line"><a href="#L464">464</a>         assert!(!filter.records(&quot;tapo:plug/rssi&quot;));</span>
+<span id="L465" class="line"><a href="#L465">465</a>         assert!(filter.records(&quot;tapo:plug/power&quot;), &quot;include wins&quot;);</span>
+<span id="L466" class="line"><a href="#L466">466</a>         assert!(filter.records(&quot;z2m:salon/temperature&quot;));</span>
+<span id="L467" class="line"><a href="#L467">467</a>     }</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a>     #[test]</span>
+<span id="L470" class="line"><a href="#L470">470</a>     fn bad_rules_are_refused_with_a_reason() {</span>
+<span id="L471" class="line"><a href="#L471">471</a>         let err = |text: &amp;str| config(text).compile(30).unwrap_err();</span>
+<span id="L472" class="line"><a href="#L472">472</a>         assert!(err(&quot;[policy.climat]\ndays = 3&quot;).contains(&quot;climate&quot;));</span>
+<span id="L473" class="line"><a href="#L473">473</a>         assert!(err(&quot;[policy.climate]\ndays = 0&quot;).contains(&quot;[storage.policy.climate]&quot;));</span>
+<span id="L474" class="line"><a href="#L474">474</a>         assert!(err(&quot;[[point]]\nmatch = \&quot; \&quot;\ndays = 3&quot;).contains(&quot;[[storage.point]]&quot;));</span>
+<span id="L475" class="line"><a href="#L475">475</a>         assert!(err(&quot;[history]\nexclude = [\&quot;\&quot;]&quot;).contains(&quot;exclude&quot;));</span>
+<span id="L476" class="line"><a href="#L476">476</a>         assert!(toml::from_str::&lt;StorageConfig&gt;(&quot;[policy.climate]\nhot_days = 3&quot;).is_err());</span>
+<span id="L477" class="line"><a href="#L477">477</a>     }</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a>     #[test]</span>
+<span id="L480" class="line"><a href="#L480">480</a>     fn n0_diagnostics_win_over_units_without_changing_policy_precedence() {</span>
+<span id="L481" class="line"><a href="#L481">481</a>         let diagnostic: Semantic = serde_json::from_str(&quot;\&quot;diagnostic\&quot;&quot;).unwrap();</span>
+<span id="L482" class="line"><a href="#L482">482</a>         let (filter, retention) = config(</span>
+<span id="L483" class="line"><a href="#L483">483</a>             r#&quot;</span>
+<span id="L484" class="line"><a href="#L484">484</a>             [history]</span>
+<span id="L485" class="line"><a href="#L485">485</a>             exclude = [&quot;net:*/traffic&quot;]</span>
+<span id="L486" class="line"><a href="#L486">486</a>             include = [&quot;net:unit/traffic&quot;]</span>
+<span id="L487" class="line"><a href="#L487">487</a>             [policy.diagnostic]</span>
+<span id="L488" class="line"><a href="#L488">488</a>             days = 7</span>
+<span id="L489" class="line"><a href="#L489">489</a>             [policy.climate]</span>
+<span id="L490" class="line"><a href="#L490">490</a>             days = 90</span>
+<span id="L491" class="line"><a href="#L491">491</a>             [[point]]</span>
+<span id="L492" class="line"><a href="#L492">492</a>             match = &quot;net:special/traffic&quot;</span>
+<span id="L493" class="line"><a href="#L493">493</a>             days = 60</span>
+<span id="L494" class="line"><a href="#L494">494</a>             &quot;#,</span>
+<span id="L495" class="line"><a href="#L495">495</a>         )</span>
+<span id="L496" class="line"><a href="#L496">496</a>         .compile(30)</span>
+<span id="L497" class="line"><a href="#L497">497</a>         .unwrap();</span>
+<span id="L498" class="line"><a href="#L498">498</a>         let units = [</span>
+<span id="L499" class="line"><a href="#L499">499</a>             None,</span>
+<span id="L500" class="line"><a href="#L500">500</a>             Unit::parse(&quot;B&quot;),</span>
+<span id="L501" class="line"><a href="#L501">501</a>             Unit::parse(&quot;B/s&quot;),</span>
+<span id="L502" class="line"><a href="#L502">502</a>             Unit::parse(&quot;Mbit/s&quot;),</span>
+<span id="L503" class="line"><a href="#L503">503</a>             Some(Unit::Percent),</span>
+<span id="L504" class="line"><a href="#L504">504</a>             Some(Unit::Second),</span>
+<span id="L505" class="line"><a href="#L505">505</a>             Some(Unit::Celsius),</span>
+<span id="L506" class="line"><a href="#L506">506</a>         ];</span>
+<span id="L507" class="line"><a href="#L507">507</a>         for unit in units {</span>
+<span id="L508" class="line"><a href="#L508">508</a>             for kind in [</span>
+<span id="L509" class="line"><a href="#L509">509</a>                 NUMBER,</span>
+<span id="L510" class="line"><a href="#L510">510</a>                 Kind::Text,</span>
+<span id="L511" class="line"><a href="#L511">511</a>                 Kind::Binary,</span>
+<span id="L512" class="line"><a href="#L512">512</a>                 Kind::Enum {</span>
+<span id="L513" class="line"><a href="#L513">513</a>                     values: vec![&quot;ok&quot;.into()],</span>
+<span id="L514" class="line"><a href="#L514">514</a>                 },</span>
+<span id="L515" class="line"><a href="#L515">515</a>             ] {</span>
+<span id="L516" class="line"><a href="#L516">516</a>                 let spec = PointSpec {</span>
+<span id="L517" class="line"><a href="#L517">517</a>                     key: &quot;traffic&quot;.into(),</span>
+<span id="L518" class="line"><a href="#L518">518</a>                     label: &quot;Traffic&quot;.into(),</span>
+<span id="L519" class="line"><a href="#L519">519</a>                     kind,</span>
+<span id="L520" class="line"><a href="#L520">520</a>                     access: moli_core::Access {</span>
+<span id="L521" class="line"><a href="#L521">521</a>                         read: true,</span>
+<span id="L522" class="line"><a href="#L522">522</a>                         write: false,</span>
+<span id="L523" class="line"><a href="#L523">523</a>                     },</span>
+<span id="L524" class="line"><a href="#L524">524</a>                     unit: unit.clone(),</span>
+<span id="L525" class="line"><a href="#L525">525</a>                     semantic: diagnostic,</span>
+<span id="L526" class="line"><a href="#L526">526</a>                 };</span>
+<span id="L527" class="line"><a href="#L527">527</a>                 let classified = Family::of(&amp;spec);</span>
+<span id="L528" class="line"><a href="#L528">528</a>                 assert_eq!(classified, Family::Diagnostic);</span>
+<span id="L529" class="line"><a href="#L529">529</a>                 assert_eq!(retention.days(&quot;net:unit/traffic&quot;, classified), 7);</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 assert_eq!(retention.days(&quot;net:special/traffic&quot;, classified), 60);</span>
+<span id="L531" class="line"><a href="#L531">531</a>             }</span>
+<span id="L532" class="line"><a href="#L532">532</a>         }</span>
+<span id="L533" class="line"><a href="#L533">533</a>         assert!(filter.records(&quot;net:unit/traffic&quot;));</span>
+<span id="L534" class="line"><a href="#L534">534</a>         assert!(!filter.records(&quot;net:other/traffic&quot;));</span>
+<span id="L535" class="line"><a href="#L535">535</a>         let ambient = family(</span>
+<span id="L536" class="line"><a href="#L536">536</a>             Semantic::Temperature,</span>
+<span id="L537" class="line"><a href="#L537">537</a>             Some(&amp;Unit::Celsius),</span>
+<span id="L538" class="line"><a href="#L538">538</a>             &amp;NUMBER,</span>
+<span id="L539" class="line"><a href="#L539">539</a>             &quot;temperature&quot;,</span>
+<span id="L540" class="line"><a href="#L540">540</a>         );</span>
+<span id="L541" class="line"><a href="#L541">541</a>         assert_eq!(ambient, Family::Climate);</span>
+<span id="L542" class="line"><a href="#L542">542</a>         assert_eq!(retention.days(&quot;net:unit/temperature&quot;, ambient), 90);</span>
+<span id="L543" class="line"><a href="#L543">543</a>         let ordinary = family(</span>
+<span id="L544" class="line"><a href="#L544">544</a>             Semantic::Other,</span>
+<span id="L545" class="line"><a href="#L545">545</a>             Unit::parse(&quot;B&quot;).as_ref(),</span>
+<span id="L546" class="line"><a href="#L546">546</a>             &amp;NUMBER,</span>
+<span id="L547" class="line"><a href="#L547">547</a>             &quot;rx_bytes&quot;,</span>
+<span id="L548" class="line"><a href="#L548">548</a>         );</span>
+<span id="L549" class="line"><a href="#L549">549</a>         assert_eq!(ordinary, Family::Other);</span>
+<span id="L550" class="line"><a href="#L550">550</a>         assert_eq!(retention.days(&quot;net:unit/rx_bytes&quot;, ordinary), 30);</span>
+<span id="L551" class="line"><a href="#L551">551</a>         assert_eq!(</span>
+<span id="L552" class="line"><a href="#L552">552</a>             family(</span>
+<span id="L553" class="line"><a href="#L553">553</a>                 Semantic::Voltage,</span>
+<span id="L554" class="line"><a href="#L554">554</a>                 Some(&amp;Unit::MilliVolt),</span>
+<span id="L555" class="line"><a href="#L555">555</a>                 &amp;NUMBER,</span>
+<span id="L556" class="line"><a href="#L556">556</a>                 &quot;voltage&quot;</span>
+<span id="L557" class="line"><a href="#L557">557</a>             ),</span>
+<span id="L558" class="line"><a href="#L558">558</a>             Family::Diagnostic</span>
+<span id="L559" class="line"><a href="#L559">559</a>         );</span>
+<span id="L560" class="line"><a href="#L560">560</a>         assert_eq!(</span>
+<span id="L561" class="line"><a href="#L561">561</a>             family(</span>
+<span id="L562" class="line"><a href="#L562">562</a>                 Semantic::Other,</span>
+<span id="L563" class="line"><a href="#L563">563</a>                 Some(&amp;Unit::MilliVolt),</span>
+<span id="L564" class="line"><a href="#L564">564</a>                 &amp;NUMBER,</span>
+<span id="L565" class="line"><a href="#L565">565</a>                 &quot;battery_voltage&quot;</span>
+<span id="L566" class="line"><a href="#L566">566</a>             ),</span>
+<span id="L567" class="line"><a href="#L567">567</a>             Family::Diagnostic</span>
+<span id="L568" class="line"><a href="#L568">568</a>         );</span>
+<span id="L569" class="line"><a href="#L569">569</a>     }</span>
+<span id="L570" class="line"><a href="#L570">570</a> }</span></pre></body></html>

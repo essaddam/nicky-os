@@ -1,0 +1,277 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/nettoyage-banc/src/banc.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="banc.rs">Code brut</a></p><h1>tools/nettoyage-banc/src/banc.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>dfa526b442227a3e3002afad0ef60154289d17364ddde19c7ec262b0ecf64161</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Les mesures : lire par numéro (quatre formes), le passage du lot et du déménagement, et vingt ans</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! de la vie d&#x27;une maison sous trois règles (jamais libérer, des lots, des lots et un déménagement à</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! chaque fin de refonte).</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::hint::black_box;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::time::Instant;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use crate::maison::{self, Classe, Maison, Nature};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use crate::memoire::{Memoire, Sortie};</span>
+<span id="L10" class="line"><a href="#L10">10</a> use crate::numeros::{Numero, statut};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use crate::outils::{Alea, ns, poids, resultat};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use crate::refonte::{JOUR, T0, temps};</span>
+<span id="L13" class="line"><a href="#L13">13</a> use crate::valeurs::Vif;</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> fn cles(m: &amp;Maison, d: usize) -&gt; Vec&lt;(&amp;str, Nature)&gt; {</span>
+<span id="L16" class="line"><a href="#L16">16</a>     let a = &amp;m.appareils[d];</span>
+<span id="L17" class="line"><a href="#L17">17</a>     m.points[a.premier as usize..(a.premier + a.nb) as usize]</span>
+<span id="L18" class="line"><a href="#L18">18</a>         .iter()</span>
+<span id="L19" class="line"><a href="#L19">19</a>         .map(|p| (p.nom.split_once(&#x27;/&#x27;).expect(&quot;appareil/clé&quot;).1, p.nature))</span>
+<span id="L20" class="line"><a href="#L20">20</a>         .collect()</span>
+<span id="L21" class="line"><a href="#L21">21</a> }</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> fn declarer(m: &amp;mut Memoire, nom: &amp;str, cles: &amp;[(&amp;str, Nature)], classe: Classe) -&gt; Numero {</span>
+<span id="L24" class="line"><a href="#L24">24</a>     let d = m.preparer(nom, cles, classe);</span>
+<span id="L25" class="line"><a href="#L25">25</a>     let a = d.appareil;</span>
+<span id="L26" class="line"><a href="#L26">26</a>     m.appliquer(&amp;Sortie::Declaration(d)).expect(&quot;déclaration&quot;);</span>
+<span id="L27" class="line"><a href="#L27">27</a>     a</span>
+<span id="L28" class="line"><a href="#L28">28</a> }</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> fn maison_declaree(maison: &amp;Maison) -&gt; (Memoire, Vec&lt;Numero&gt;) {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     let mut m = Memoire::default();</span>
+<span id="L32" class="line"><a href="#L32">32</a>     let nums = (0..maison.appareils.len()).map(|d| declarer(&amp;mut m, &amp;maison.appareils[d].nom, &amp;cles(maison, d), maison.appareils[d].classe)).collect();</span>
+<span id="L33" class="line"><a href="#L33">33</a>     (m, nums)</span>
+<span id="L34" class="line"><a href="#L34">34</a> }</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> fn mediane_us(mut v: Vec&lt;f64&gt;) -&gt; f64 {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     v.sort_by(f64::total_cmp);</span>
+<span id="L38" class="line"><a href="#L38">38</a>     v[v.len() / 2]</span>
+<span id="L39" class="line"><a href="#L39">39</a> }</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> /// Lire une valeur au hasard : le numéro est l&#x27;adresse (v2) ; place et génération dans le numéro ;</span>
+<span id="L42" class="line"><a href="#L42">42</a> /// la même, génération vérifiée ; un numéro fixe qui passe par une table de places.</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub fn lecture(echelle: u32) {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     let sec = &quot;lecture&quot;;</span>
+<span id="L45" class="line"><a href="#L45">45</a>     let nb = 2_264 * echelle as usize;</span>
+<span id="L46" class="line"><a href="#L46">46</a>     let vifs: Vec&lt;Vif&gt; = (0..nb).map(|k| Vif { valeur: k as i64, ..Vif::default() }).collect();</span>
+<span id="L47" class="line"><a href="#L47">47</a>     let mut a = Alea::new(7);</span>
+<span id="L48" class="line"><a href="#L48">48</a>     let gens: Vec&lt;u8&gt; = (0..nb).map(|_| a.sous(3) as u8).collect();</span>
+<span id="L49" class="line"><a href="#L49">49</a>     let mut table: Vec&lt;u32&gt; = (0..nb as u32).collect();</span>
+<span id="L50" class="line"><a href="#L50">50</a>     for i in (1..nb).rev() {</span>
+<span id="L51" class="line"><a href="#L51">51</a>         table.swap(i, a.sous(i + 1));</span>
+<span id="L52" class="line"><a href="#L52">52</a>     }</span>
+<span id="L53" class="line"><a href="#L53">53</a>     const N: usize = 4_096;</span>
+<span id="L54" class="line"><a href="#L54">54</a>     let ordre: Vec&lt;u32&gt; = (0..N).map(|_| a.sous(nb) as u32).collect();</span>
+<span id="L55" class="line"><a href="#L55">55</a>     let numeros: Vec&lt;Numero&gt; = ordre.iter().map(|&amp;p| Numero::new(p, gens[p as usize])).collect();</span>
+<span id="L56" class="line"><a href="#L56">56</a>     let direct = ns(N, 31, || {</span>
+<span id="L57" class="line"><a href="#L57">57</a>         let mut x = 0i64;</span>
+<span id="L58" class="line"><a href="#L58">58</a>         for &amp;p in &amp;ordre {</span>
+<span id="L59" class="line"><a href="#L59">59</a>             x = x.wrapping_add(vifs[black_box(p) as usize].valeur);</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>         x as u64</span>
+<span id="L62" class="line"><a href="#L62">62</a>     });</span>
+<span id="L63" class="line"><a href="#L63">63</a>     let place = ns(N, 31, || {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         let mut x = 0i64;</span>
+<span id="L65" class="line"><a href="#L65">65</a>         for &amp;n in &amp;numeros {</span>
+<span id="L66" class="line"><a href="#L66">66</a>             x = x.wrapping_add(vifs[black_box(n).place()].valeur);</span>
+<span id="L67" class="line"><a href="#L67">67</a>         }</span>
+<span id="L68" class="line"><a href="#L68">68</a>         x as u64</span>
+<span id="L69" class="line"><a href="#L69">69</a>     });</span>
+<span id="L70" class="line"><a href="#L70">70</a>     let verifiee = ns(N, 31, || {</span>
+<span id="L71" class="line"><a href="#L71">71</a>         let mut x = 0i64;</span>
+<span id="L72" class="line"><a href="#L72">72</a>         for &amp;n in &amp;numeros {</span>
+<span id="L73" class="line"><a href="#L73">73</a>             let n = black_box(n);</span>
+<span id="L74" class="line"><a href="#L74">74</a>             let p = n.place();</span>
+<span id="L75" class="line"><a href="#L75">75</a>             if gens[p] == n.generation() {</span>
+<span id="L76" class="line"><a href="#L76">76</a>                 x = x.wrapping_add(vifs[p].valeur);</span>
+<span id="L77" class="line"><a href="#L77">77</a>             }</span>
+<span id="L78" class="line"><a href="#L78">78</a>         }</span>
+<span id="L79" class="line"><a href="#L79">79</a>         x as u64</span>
+<span id="L80" class="line"><a href="#L80">80</a>     });</span>
+<span id="L81" class="line"><a href="#L81">81</a>     let indirection = ns(N, 31, || {</span>
+<span id="L82" class="line"><a href="#L82">82</a>         let mut x = 0i64;</span>
+<span id="L83" class="line"><a href="#L83">83</a>         for &amp;k in &amp;ordre {</span>
+<span id="L84" class="line"><a href="#L84">84</a>             x = x.wrapping_add(vifs[table[black_box(k) as usize] as usize].valeur);</span>
+<span id="L85" class="line"><a href="#L85">85</a>         }</span>
+<span id="L86" class="line"><a href="#L86">86</a>         x as u64</span>
+<span id="L87" class="line"><a href="#L87">87</a>     });</span>
+<span id="L88" class="line"><a href="#L88">88</a>     resultat(sec, echelle, &quot;numero_adresse_v2&quot;, direct, &quot;ns&quot;);</span>
+<span id="L89" class="line"><a href="#L89">89</a>     resultat(sec, echelle, &quot;place_et_generation&quot;, place, &quot;ns&quot;);</span>
+<span id="L90" class="line"><a href="#L90">90</a>     resultat(sec, echelle, &quot;place_et_generation_verifiee&quot;, verifiee, &quot;ns&quot;);</span>
+<span id="L91" class="line"><a href="#L91">91</a>     resultat(sec, echelle, &quot;numero_fixe_par_une_table&quot;, indirection, &quot;ns&quot;);</span>
+<span id="L92" class="line"><a href="#L92">92</a> }</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> /// Les formes d&#x27;appareil de la maison ×1 (clés, natures, classe), pour en déclarer de neufs.</span>
+<span id="L95" class="line"><a href="#L95">95</a> fn formes() -&gt; Vec&lt;(Vec&lt;(String, Nature)&gt;, Classe)&gt; {</span>
+<span id="L96" class="line"><a href="#L96">96</a>     let m = maison::generer(1);</span>
+<span id="L97" class="line"><a href="#L97">97</a>     (0..m.appareils.len())</span>
+<span id="L98" class="line"><a href="#L98">98</a>         .map(|d| (cles(&amp;m, d).into_iter().map(|(c, n)| (c.to_owned(), n)).collect(), m.appareils[d].classe))</span>
+<span id="L99" class="line"><a href="#L99">99</a>         .collect()</span>
+<span id="L100" class="line"><a href="#L100">100</a> }</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a> /// Le passage : 30 % des appareils retirés, puis le lot ; ensuite le déménagement de ce qui reste ;</span>
+<span id="L103" class="line"><a href="#L103">103</a> /// enfin des appareils neufs dans les places libérées. Une copie neuve par essai, une seule à la fois.</span>
+<span id="L104" class="line"><a href="#L104">104</a> pub fn lot(echelle: u32) {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     let sec = &quot;lot&quot;;</span>
+<span id="L106" class="line"><a href="#L106">106</a>     let essais = if echelle &gt;= 100 { 3 } else { 9 };</span>
+<span id="L107" class="line"><a href="#L107">107</a>     let formes = formes();</span>
+<span id="L108" class="line"><a href="#L108">108</a>     let (mut m, nums) = {</span>
+<span id="L109" class="line"><a href="#L109">109</a>         let maison = maison::generer(echelle);</span>
+<span id="L110" class="line"><a href="#L110">110</a>         maison_declaree(&amp;maison)</span>
+<span id="L111" class="line"><a href="#L111">111</a>     };</span>
+<span id="L112" class="line"><a href="#L112">112</a>     let mut a = Alea::new(31);</span>
+<span id="L113" class="line"><a href="#L113">113</a>     let t = temps(T0 + JOUR);</span>
+<span id="L114" class="line"><a href="#L114">114</a>     for (k, &amp;n) in nums.iter().enumerate() {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         for p in m.points_de(n) {</span>
+<span id="L116" class="line"><a href="#L116">116</a>             m.appliquer(&amp;Sortie::Valeur { n: p, v: (k % 700) as i64, t }).expect(&quot;valeur&quot;);</span>
+<span id="L117" class="line"><a href="#L117">117</a>         }</span>
+<span id="L118" class="line"><a href="#L118">118</a>     }</span>
+<span id="L119" class="line"><a href="#L119">119</a>     let mut retires = 0u32;</span>
+<span id="L120" class="line"><a href="#L120">120</a>     for &amp;n in &amp;nums {</span>
+<span id="L121" class="line"><a href="#L121">121</a>         if a.sous(10) &lt; 3 {</span>
+<span id="L122" class="line"><a href="#L122">122</a>             m.appliquer(&amp;Sortie::Statut { a: n, statut: statut::RETIRE, t_ms: T0 }).expect(&quot;retrait&quot;);</span>
+<span id="L123" class="line"><a href="#L123">123</a>             retires += 1;</span>
+<span id="L124" class="line"><a href="#L124">124</a>         }</span>
+<span id="L125" class="line"><a href="#L125">125</a>     }</span>
+<span id="L126" class="line"><a href="#L126">126</a>     drop(nums);</span>
+<span id="L127" class="line"><a href="#L127">127</a>     // Les octets sont comptés sur des copies : leurs capacités sont exactes.</span>
+<span id="L128" class="line"><a href="#L128">128</a>     let m = {</span>
+<span id="L129" class="line"><a href="#L129">129</a>         let c = m.clone();</span>
+<span id="L130" class="line"><a href="#L130">130</a>         drop(m);</span>
+<span id="L131" class="line"><a href="#L131">131</a>         c</span>
+<span id="L132" class="line"><a href="#L132">132</a>     };</span>
+<span id="L133" class="line"><a href="#L133">133</a>     resultat(sec, echelle, &quot;points&quot;, m.points.len() as f64, &quot;&quot;);</span>
+<span id="L134" class="line"><a href="#L134">134</a>     resultat(sec, echelle, &quot;appareils_retires&quot;, f64::from(retires), &quot;&quot;);</span>
+<span id="L135" class="line"><a href="#L135">135</a>     resultat(sec, echelle, &quot;memoire_avant_lot&quot;, m.octets() as f64, &quot;o&quot;);</span>
+<span id="L136" class="line"><a href="#L136">136</a>     resultat(sec, echelle, &quot;noms_avant_lot&quot;, m.points.octets_noms() as f64, &quot;o&quot;);</span>
+<span id="L137" class="line"><a href="#L137">137</a>     resultat(sec, echelle, &quot;etat_complet_avant_lot&quot;, m.ranger().len() as f64, &quot;o&quot;);</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a>     let mut durees = Vec::new();</span>
+<span id="L140" class="line"><a href="#L140">140</a>     let mut apres = None;</span>
+<span id="L141" class="line"><a href="#L141">141</a>     for _ in 0..essais {</span>
+<span id="L142" class="line"><a href="#L142">142</a>         drop(apres.take());</span>
+<span id="L143" class="line"><a href="#L143">143</a>         let mut c = m.clone();</span>
+<span id="L144" class="line"><a href="#L144">144</a>         let d = Instant::now();</span>
+<span id="L145" class="line"><a href="#L145">145</a>         let l = c.choisir_lot(t.mur_ms, 0);</span>
+<span id="L146" class="line"><a href="#L146">146</a>         c.appliquer(&amp;Sortie::Lot(l.clone())).expect(&quot;lot&quot;);</span>
+<span id="L147" class="line"><a href="#L147">147</a>         durees.push(d.elapsed().as_secs_f64() * 1e6);</span>
+<span id="L148" class="line"><a href="#L148">148</a>         apres = Some((c, l));</span>
+<span id="L149" class="line"><a href="#L149">149</a>     }</span>
+<span id="L150" class="line"><a href="#L150">150</a>     drop(m);</span>
+<span id="L151" class="line"><a href="#L151">151</a>     let (m, l) = apres.expect(&quot;un essai&quot;);</span>
+<span id="L152" class="line"><a href="#L152">152</a>     resultat(sec, echelle, &quot;lot_duree&quot;, mediane_us(durees), &quot;µs&quot;);</span>
+<span id="L153" class="line"><a href="#L153">153</a>     resultat(sec, echelle, &quot;lot_points&quot;, l.points.len() as f64, &quot;&quot;);</span>
+<span id="L154" class="line"><a href="#L154">154</a>     resultat(sec, echelle, &quot;lot_message&quot;, l.octets() as f64, &quot;o&quot;);</span>
+<span id="L155" class="line"><a href="#L155">155</a>     resultat(sec, echelle, &quot;memoire_apres_lot&quot;, m.octets() as f64, &quot;o&quot;);</span>
+<span id="L156" class="line"><a href="#L156">156</a>     resultat(sec, echelle, &quot;noms_apres_lot&quot;, m.points.octets_noms() as f64, &quot;o&quot;);</span>
+<span id="L157" class="line"><a href="#L157">157</a>     resultat(sec, echelle, &quot;etat_complet_apres_lot&quot;, m.ranger().len() as f64, &quot;o&quot;);</span>
+<span id="L158" class="line"><a href="#L158">158</a>     resultat(sec, echelle, &quot;plages_libres&quot;, m.points.libres.len() as f64, &quot;&quot;);</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a>     // Le déménagement : la maison a rétréci de 30 %, les trous sont partout.</span>
+<span id="L161" class="line"><a href="#L161">161</a>     let colonnes = m.vifs.len();</span>
+<span id="L162" class="line"><a href="#L162">162</a>     let mut durees = Vec::new();</span>
+<span id="L163" class="line"><a href="#L163">163</a>     let mut fin = None;</span>
+<span id="L164" class="line"><a href="#L164">164</a>     for _ in 0..essais {</span>
+<span id="L165" class="line"><a href="#L165">165</a>         drop(fin.take());</span>
+<span id="L166" class="line"><a href="#L166">166</a>         let mut c = m.clone();</span>
+<span id="L167" class="line"><a href="#L167">167</a>         let d = Instant::now();</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let dm = c.demenager();</span>
+<span id="L169" class="line"><a href="#L169">169</a>         c.appliquer(&amp;Sortie::Demenagement(dm.clone())).expect(&quot;déménagement&quot;);</span>
+<span id="L170" class="line"><a href="#L170">170</a>         durees.push(d.elapsed().as_secs_f64() * 1e6);</span>
+<span id="L171" class="line"><a href="#L171">171</a>         fin = Some((c, dm));</span>
+<span id="L172" class="line"><a href="#L172">172</a>     }</span>
+<span id="L173" class="line"><a href="#L173">173</a>     let (c, dm) = fin.expect(&quot;un essai&quot;);</span>
+<span id="L174" class="line"><a href="#L174">174</a>     resultat(sec, echelle, &quot;demenagement_duree&quot;, mediane_us(durees), &quot;µs&quot;);</span>
+<span id="L175" class="line"><a href="#L175">175</a>     resultat(sec, echelle, &quot;demenagement_mouvements&quot;, (dm.points.len() + dm.appareils.len()) as f64, &quot;&quot;);</span>
+<span id="L176" class="line"><a href="#L176">176</a>     resultat(sec, echelle, &quot;demenagement_message&quot;, dm.octets() as f64, &quot;o&quot;);</span>
+<span id="L177" class="line"><a href="#L177">177</a>     resultat(sec, echelle, &quot;colonnes_avant_demenagement&quot;, colonnes as f64, &quot;places&quot;);</span>
+<span id="L178" class="line"><a href="#L178">178</a>     resultat(sec, echelle, &quot;colonnes_apres_demenagement&quot;, c.vifs.len() as f64, &quot;places&quot;);</span>
+<span id="L179" class="line"><a href="#L179">179</a>     resultat(sec, echelle, &quot;memoire_apres_demenagement&quot;, c.octets() as f64, &quot;o&quot;);</span>
+<span id="L180" class="line"><a href="#L180">180</a>     resultat(sec, echelle, &quot;etat_complet_apres_demenagement&quot;, c.ranger().len() as f64, &quot;o&quot;);</span>
+<span id="L181" class="line"><a href="#L181">181</a>     drop((c, dm));</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a>     // Après le lot, des appareils neufs reprennent les places (la moitié de ce qui est parti).</span>
+<span id="L184" class="line"><a href="#L184">184</a>     let mut m = m;</span>
+<span id="L185" class="line"><a href="#L185">185</a>     let avant = m.points.len();</span>
+<span id="L186" class="line"><a href="#L186">186</a>     let mut d_us = Vec::new();</span>
+<span id="L187" class="line"><a href="#L187">187</a>     for k in 0..retires / 2 {</span>
+<span id="L188" class="line"><a href="#L188">188</a>         let (cles, classe) = &amp;formes[a.sous(formes.len())];</span>
+<span id="L189" class="line"><a href="#L189">189</a>         let cles: Vec&lt;(&amp;str, Nature)&gt; = cles.iter().map(|(c, n)| (c.as_str(), *n)).collect();</span>
+<span id="L190" class="line"><a href="#L190">190</a>         let d = Instant::now();</span>
+<span id="L191" class="line"><a href="#L191">191</a>         declarer(&amp;mut m, &amp;format!(&quot;neuf:{k}&quot;), &amp;cles, *classe);</span>
+<span id="L192" class="line"><a href="#L192">192</a>         d_us.push(d.elapsed().as_secs_f64() * 1e6);</span>
+<span id="L193" class="line"><a href="#L193">193</a>     }</span>
+<span id="L194" class="line"><a href="#L194">194</a>     resultat(sec, echelle, &quot;declaration_dans_une_place_libre&quot;, mediane_us(d_us), &quot;µs&quot;);</span>
+<span id="L195" class="line"><a href="#L195">195</a>     resultat(sec, echelle, &quot;places_ajoutees_au_bout&quot;, (m.points.len() - avant) as f64, &quot;&quot;);</span>
+<span id="L196" class="line"><a href="#L196">196</a> }</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> #[derive(Clone, Copy, PartialEq, Eq)]</span>
+<span id="L199" class="line"><a href="#L199">199</a> enum Regle {</span>
+<span id="L200" class="line"><a href="#L200">200</a>     Jamais,</span>
+<span id="L201" class="line"><a href="#L201">201</a>     Lots,</span>
+<span id="L202" class="line"><a href="#L202">202</a>     LotsEtDemenagement,</span>
+<span id="L203" class="line"><a href="#L203">203</a> }</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a> /// Vingt ans : chaque mois, 0,5 % des appareils remplacés, 0,3 % retirés, 0,3 % ajoutés ; une</span>
+<span id="L206" class="line"><a href="#L206">206</a> /// grande refonte (la moitié des appareils remplacés) tous les cinq ans ; un lot par mois, délai de</span>
+<span id="L207" class="line"><a href="#L207">207</a> /// grâce 30 jours ; le déménagement le mois qui suit chaque grande refonte.</span>
+<span id="L208" class="line"><a href="#L208">208</a> fn vingt_ans(echelle: u32, regle: Regle, sec: &amp;str) -&gt; Memoire {</span>
+<span id="L209" class="line"><a href="#L209">209</a>     let maison = maison::generer(echelle);</span>
+<span id="L210" class="line"><a href="#L210">210</a>     let (mut m, nums) = maison_declaree(&amp;maison);</span>
+<span id="L211" class="line"><a href="#L211">211</a>     let mut vivants: Vec&lt;Numero&gt; = nums;</span>
+<span id="L212" class="line"><a href="#L212">212</a>     let mut a = Alea::new(2_026);</span>
+<span id="L213" class="line"><a href="#L213">213</a>     let (mut acc_r, mut acc_x, mut acc_a) = (0.0f64, 0.0f64, 0.0f64);</span>
+<span id="L214" class="line"><a href="#L214">214</a>     let mut neuf = 0u32;</span>
+<span id="L215" class="line"><a href="#L215">215</a>     let mut declares = maison.points.len();</span>
+<span id="L216" class="line"><a href="#L216">216</a>     let nom_de = |k: u32| format!(&quot;v:{k:07}&quot;);</span>
+<span id="L217" class="line"><a href="#L217">217</a>     for mois in 0..240u64 {</span>
+<span id="L218" class="line"><a href="#L218">218</a>         let t_ms = T0 + mois * 30 * JOUR;</span>
+<span id="L219" class="line"><a href="#L219">219</a>         let refonte = mois % 60 == 30;</span>
+<span id="L220" class="line"><a href="#L220">220</a>         let n = vivants.len() as f64;</span>
+<span id="L221" class="line"><a href="#L221">221</a>         acc_r += if refonte { 0.5 } else { 0.005 } * n;</span>
+<span id="L222" class="line"><a href="#L222">222</a>         acc_x += 0.003 * n;</span>
+<span id="L223" class="line"><a href="#L223">223</a>         acc_a += 0.003 * n;</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let remplaces = acc_r.floor() as usize;</span>
+<span id="L225" class="line"><a href="#L225">225</a>         acc_r -= remplaces as f64;</span>
+<span id="L226" class="line"><a href="#L226">226</a>         let retires = acc_x.floor() as usize;</span>
+<span id="L227" class="line"><a href="#L227">227</a>         acc_x -= retires as f64;</span>
+<span id="L228" class="line"><a href="#L228">228</a>         let ajoutes = acc_a.floor() as usize;</span>
+<span id="L229" class="line"><a href="#L229">229</a>         acc_a -= ajoutes as f64;</span>
+<span id="L230" class="line"><a href="#L230">230</a>         for _ in 0..remplaces + retires {</span>
+<span id="L231" class="line"><a href="#L231">231</a>             let i = a.sous(vivants.len());</span>
+<span id="L232" class="line"><a href="#L232">232</a>             let ancien = vivants.swap_remove(i);</span>
+<span id="L233" class="line"><a href="#L233">233</a>             m.appliquer(&amp;Sortie::Statut { a: ancien, statut: statut::RETIRE, t_ms }).expect(&quot;retrait&quot;);</span>
+<span id="L234" class="line"><a href="#L234">234</a>         }</span>
+<span id="L235" class="line"><a href="#L235">235</a>         for _ in 0..remplaces + ajoutes {</span>
+<span id="L236" class="line"><a href="#L236">236</a>             let modele = a.sous(maison.appareils.len());</span>
+<span id="L237" class="line"><a href="#L237">237</a>             vivants.push(declarer(&amp;mut m, &amp;nom_de(neuf), &amp;cles(&amp;maison, modele), maison.appareils[modele].classe));</span>
+<span id="L238" class="line"><a href="#L238">238</a>             declares += maison.appareils[modele].nb as usize;</span>
+<span id="L239" class="line"><a href="#L239">239</a>             neuf += 1;</span>
+<span id="L240" class="line"><a href="#L240">240</a>         }</span>
+<span id="L241" class="line"><a href="#L241">241</a>         if regle != Regle::Jamais {</span>
+<span id="L242" class="line"><a href="#L242">242</a>             let l = m.choisir_lot(t_ms, 30 * JOUR);</span>
+<span id="L243" class="line"><a href="#L243">243</a>             m.appliquer(&amp;Sortie::Lot(l)).expect(&quot;lot&quot;);</span>
+<span id="L244" class="line"><a href="#L244">244</a>         }</span>
+<span id="L245" class="line"><a href="#L245">245</a>         if regle == Regle::LotsEtDemenagement &amp;&amp; mois % 60 == 31 {</span>
+<span id="L246" class="line"><a href="#L246">246</a>             let dm = m.demenager();</span>
+<span id="L247" class="line"><a href="#L247">247</a>             m.appliquer(&amp;Sortie::Demenagement(dm)).expect(&quot;déménagement&quot;);</span>
+<span id="L248" class="line"><a href="#L248">248</a>             // Les numéros des vivants ont pu changer : on les relit par la place de leur nom.</span>
+<span id="L249" class="line"><a href="#L249">249</a>             vivants = (0..m.appareils.len())</span>
+<span id="L250" class="line"><a href="#L250">250</a>                 .filter(|&amp;p| m.appareils.statut[p] == statut::EN_SERVICE)</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 .map(|p| m.appareils.numero_de(p))</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 .collect();</span>
+<span id="L253" class="line"><a href="#L253">253</a>         }</span>
+<span id="L254" class="line"><a href="#L254">254</a>         if mois % 12 == 11 {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             let an = mois / 12 + 1;</span>
+<span id="L256" class="line"><a href="#L256">256</a>             resultat(sec, echelle, &amp;format!(&quot;an{an:02}_places&quot;), m.points.len() as f64, &quot;&quot;);</span>
+<span id="L257" class="line"><a href="#L257">257</a>             resultat(sec, echelle, &amp;format!(&quot;an{an:02}_colonnes&quot;), m.vifs.len() as f64, &quot;&quot;);</span>
+<span id="L258" class="line"><a href="#L258">258</a>             resultat(sec, echelle, &amp;format!(&quot;an{an:02}_en_service&quot;), m.points.statut.iter().filter(|&amp;&amp;s| s == statut::EN_SERVICE).count() as f64, &quot;&quot;);</span>
+<span id="L259" class="line"><a href="#L259">259</a>         }</span>
+<span id="L260" class="line"><a href="#L260">260</a>     }</span>
+<span id="L261" class="line"><a href="#L261">261</a>     resultat(sec, echelle, &quot;points_declares_en_vingt_ans&quot;, declares as f64, &quot;&quot;);</span>
+<span id="L262" class="line"><a href="#L262">262</a>     m</span>
+<span id="L263" class="line"><a href="#L263">263</a> }</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> pub fn vie(echelle: u32) {</span>
+<span id="L266" class="line"><a href="#L266">266</a>     for (regle, sec) in [(Regle::Jamais, &quot;vie_jamais&quot;), (Regle::Lots, &quot;vie_lots&quot;), (Regle::LotsEtDemenagement, &quot;vie_demenagement&quot;)] {</span>
+<span id="L267" class="line"><a href="#L267">267</a>         let (m, octets) = poids(|| vingt_ans(echelle, regle, sec));</span>
+<span id="L268" class="line"><a href="#L268">268</a>         resultat(sec, echelle, &quot;memoire&quot;, octets as f64, &quot;o&quot;);</span>
+<span id="L269" class="line"><a href="#L269">269</a>         resultat(sec, echelle, &quot;places&quot;, m.points.len() as f64, &quot;&quot;);</span>
+<span id="L270" class="line"><a href="#L270">270</a>         resultat(sec, echelle, &quot;colonnes&quot;, m.vifs.len() as f64, &quot;&quot;);</span>
+<span id="L271" class="line"><a href="#L271">271</a>         resultat(sec, echelle, &quot;noms_gardes&quot;, m.points.nommes() as f64, &quot;&quot;);</span>
+<span id="L272" class="line"><a href="#L272">272</a>         resultat(sec, echelle, &quot;noms_octets&quot;, m.points.octets_noms() as f64, &quot;o&quot;);</span>
+<span id="L273" class="line"><a href="#L273">273</a>         resultat(sec, echelle, &quot;etat_complet&quot;, m.ranger().len() as f64, &quot;o&quot;);</span>
+<span id="L274" class="line"><a href="#L274">274</a>         resultat(sec, echelle, &quot;places_condamnees&quot;, m.points.statut.iter().filter(|&amp;&amp;s| s == statut::CONDAMNE).count() as f64, &quot;&quot;);</span>
+<span id="L275" class="line"><a href="#L275">275</a>         black_box(&amp;m);</span>
+<span id="L276" class="line"><a href="#L276">276</a>     }</span>
+<span id="L277" class="line"><a href="#L277">277</a> }</span></pre></body></html>

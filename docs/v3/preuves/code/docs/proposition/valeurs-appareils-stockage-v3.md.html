@@ -1,0 +1,512 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/valeurs-appareils-stockage-v3.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="valeurs-appareils-stockage-v3.md">Code brut</a></p><h1>docs/proposition/valeurs-appareils-stockage-v3.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>b631e30e0c037734d68fadf24a99a9c0de674efb20fe580c8e66079e24b8a0dc</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Valeurs, appareils et stockage, V3 : la proposition consolidée</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; **Proposition V3, non livrée.** 21 octobre 2026, références au code vérifiées sur `bd1714d`.</span>
+<span id="L4" class="line"><a href="#L4">4</a> &gt; Elle remplace la [V1](valeurs-appareils-stockage.md) et la [V2](valeurs-appareils-stockage-v2.md)</span>
+<span id="L5" class="line"><a href="#L5">5</a> &gt; du même jour, gardées comme historique. Aucun code de production n&#x27;a été modifié. Tous les</span>
+<span id="L6" class="line"><a href="#L6">6</a> &gt; chiffres mesurés viennent de trois séries datées, produites par</span>
+<span id="L7" class="line"><a href="#L7">7</a> &gt; [`tools/storage-writes`](../../tools/storage-writes/README.md) :</span>
+<span id="L8" class="line"><a href="#L8">8</a> &gt;</span>
+<span id="L9" class="line"><a href="#L9">9</a> &gt; - [`mesure-ecritures-2026-10-21T114647Z`](../reports/mesure-ecritures-2026-10-21T114647Z.md) :</span>
+<span id="L10" class="line"><a href="#L10">10</a> &gt;   ce que coûte chaque façon d&#x27;écrire ;</span>
+<span id="L11" class="line"><a href="#L11">11</a> &gt; - [`profil-historique-2026-10-21T151507Z`](../reports/profil-historique-2026-10-21T151507Z.md) :</span>
+<span id="L12" class="line"><a href="#L12">12</a> &gt;   qui écrit l&#x27;historique, et combien ;</span>
+<span id="L13" class="line"><a href="#L13">13</a> &gt; - [`formes-parquet-2026-10-21T200551Z`](../reports/formes-parquet-2026-10-21T200551Z.md) : ce</span>
+<span id="L14" class="line"><a href="#L14">14</a> &gt;   que pèse chaque forme en Parquet, mesuré et non plus estimé.</span>
+<span id="L15" class="line"><a href="#L15">15</a> &gt;</span>
+<span id="L16" class="line"><a href="#L16">16</a> &gt; Page d&#x27;explication illustrée : [valeurs-appareils-stockage-v3.html](valeurs-appareils-stockage-v3.html).</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> ## Ce que la réanalyse a changé</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> J&#x27;ai relu la V2 en cherchant ce qu&#x27;elle affirmait sans preuve, ce qu&#x27;elle compliquait sans besoin,</span>
+<span id="L21" class="line"><a href="#L21">21</a> et ce qui contredisait une décision prise. Chaque ligne donne la raison, mesurée ou lue dans le</span>
+<span id="L22" class="line"><a href="#L22">22</a> code.</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> | Sujet | V2 | V3 | Pourquoi |</span>
+<span id="L25" class="line"><a href="#L25">25</a> | --- | --- | --- | --- |</span>
+<span id="L26" class="line"><a href="#L26">26</a> | Le premier levier | les paliers (heures creuses, jours) | **le format de l&#x27;archive** : colonnes typées, codes, dictionnaire, zstd | mesuré : le format actuel coûte 6,7 fois plus que le typé pour le brut, et **38 fois plus pour les heures** (série formes). Aucun palier ne rattrape ça |</span>
+<span id="L27" class="line"><a href="#L27">27</a> | Heures « creuses » | n&#x27;écrire une heure que si la valeur a changé | **les heures denses que `moli-rollup` calcule déjà** | mesuré : 5,5 fois moins de lignes, mais seulement 17 contre 12 Mo par an. Parquet compresse presque gratuitement une heure sans changement. La forme creuse aurait exigé l&#x27;historique de disponibilité pour lire un trou |</span>
+<span id="L28" class="line"><a href="#L28">28</a> | Coupure de la bande à chaque heure | une ligne de plus par point bavard et par heure, pour des heures « exactes » | **supprimée** : l&#x27;archive calcule les heures depuis les lignes à bande ; une heure à cheval sur un intervalle prend sa part au prorata, avec une erreur bornée par `[min, max]` de l&#x27;intervalle | la bande est la précision déclarée du point : une heure exacte « à la bande près » est exacte |</span>
+<span id="L29" class="line"><a href="#L29">29</a> | Agrégats locaux (`hours`, `agg_hour`) dans `moli.db` | gardés pour les courbes de 7 à 31 jours | **supprimés** | 31 jours de lignes à bande se lisent en quelques millisecondes (fiche 7 jours : 18 ms au banc D13, avant la bande). Les heures viennent de l&#x27;archive, ou se calculent à la volée en secours |</span>
+<span id="L30" class="line"><a href="#L30">30</a> | Transitions de sûreté « pour toujours » | toujours | **365 jours de détail (D13), puis durées et nombres par jour** ; « toujours » devient un choix explicite du propriétaire | vie privée : les ouvertures de porte sur dix ans sont un journal de présence. D13 fixe 365 jours ; on ne le dépasse pas en silence |</span>
+<span id="L31" class="line"><a href="#L31">31</a> | Codes dans le protocole d&#x27;export | une opération `dictionnaire` et des valeurs codées | **le dictionnaire voyage dans le catalogue** (déjà révisionné, `PUT /catalog`) ; la valeur voyage en code. Variante minimale : clé texte et dictionnaire Parquet | les octets ne sont pas la raison des codes : le dictionnaire Parquet les obtient aussi. Les vraies raisons sont la limite des 64 états et l&#x27;identité stable d&#x27;une valeur |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | Lectures longues | « D1 » | **un algorithme** : heures et jours par l&#x27;archive, brut et bande en local, secours local sans archive | une courbe de 90 jours doit avoir une seule réponse |</span>
+<span id="L33" class="line"><a href="#L33">33</a> | Bande | gain affirmé | **gain mesuré, sur des valeurs synthétiques** : 4,6 fois moins de lignes de mesure ; à confirmer sur des valeurs réelles | une affirmation devient une mesure, avec sa limite |</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> Ce qui ne change pas depuis la V1 et la V2 est listé au § 13.</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> ## En bref</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> 1. **Quatre étages, chacun sa technique** : la mémoire du hub, `maison.db` (état courant),</span>
+<span id="L40" class="line"><a href="#L40">40</a>    `moli.db` (le récent, Turso, 7 à 31 jours), l&#x27;archive (le long terme, Parquet). Un étage ne</span>
+<span id="L41" class="line"><a href="#L41">41</a>    garde jamais ce qui revient au suivant.</span>
+<span id="L42" class="line"><a href="#L42">42</a> 2. **Le format de l&#x27;archive d&#x27;abord.** Le format actuel répète le nom du point et l&#x27;opération en</span>
+<span id="L43" class="line"><a href="#L43">43</a>    JSON sur chaque ligne. Typé, codé et compressé en zstd, le long terme pèse 6,7 à 38 fois moins</span>
+<span id="L44" class="line"><a href="#L44">44</a>    (mesuré).</span>
+<span id="L45" class="line"><a href="#L45">45</a> 3. **Le type décide** : la nature déclarée d&#x27;un point fixe son encodage, son filtre, ses paliers,</span>
+<span id="L46" class="line"><a href="#L46">46</a>    et ce qu&#x27;on ne fait jamais.</span>
+<span id="L47" class="line"><a href="#L47">47</a> 4. **Tout est segment** : un intervalle `[début, fin)` et une charge utile selon la nature.</span>
+<span id="L48" class="line"><a href="#L48">48</a>    Vieillir, c&#x27;est fusionner des voisins.</span>
+<span id="L49" class="line"><a href="#L49">49</a> 5. **Mesures** : le relevé à bande au cœur (il résume ce qu&#x27;il a absorbé : moyenne, min, max),</span>
+<span id="L50" class="line"><a href="#L50">50</a>    puis les heures de `moli-rollup`, puis les jours. 4,6 fois moins de lignes dans le modèle</span>
+<span id="L51" class="line"><a href="#L51">51</a>    mesuré.</span>
+<span id="L52" class="line"><a href="#L52">52</a> 6. **États** (porte, serrure, mode) : transitions gardées telles quelles, jamais lissées ; durées</span>
+<span id="L53" class="line"><a href="#L53">53</a>    par jour en plus.</span>
+<span id="L54" class="line"><a href="#L54">54</a> 7. **Cumuls** (énergie, eau) : élagués, jamais moyennés. Deltas par heure, puis jour, puis mois,</span>
+<span id="L55" class="line"><a href="#L55">55</a>    index de fin gardé.</span>
+<span id="L56" class="line"><a href="#L56">56</a> 8. **Énumérations et textes** : des codes partout. Un titre n&#x27;est stocké qu&#x27;une fois et s&#x27;efface</span>
+<span id="L57" class="line"><a href="#L57">57</a>    en un point.</span>
+<span id="L58" class="line"><a href="#L58">58</a> 9. **Double écriture et nuit** (V1) : ≈ 0,32 Go écrits par jour contre ≈ 3,1 Go pour le chemin</span>
+<span id="L59" class="line"><a href="#L59">59</a>    de D13 (mesuré).</span>
+<span id="L60" class="line"><a href="#L60">60</a> 10. **Le long terme, pour la charge ×1 et le format typé** : 17 Mo par an d&#x27;heures, 4 Mo de</span>
+<span id="L61" class="line"><a href="#L61">61</a>     jours, 175 Mo par an de détail à bande, 368 Mo de brut (mesuré, valeurs synthétiques). En</span>
+<span id="L62" class="line"><a href="#L62">62</a>     format actuel : 650 Mo d&#x27;heures et 2,5 Go de brut.</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> ## 1. Le besoin, en une page</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> Ce que tu as demandé au fil de la journée, dans l&#x27;ordre où la proposition y répond :</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> | Demande | Réponse | § |</span>
+<span id="L69" class="line"><a href="#L69">69</a> | --- | --- | --- |</span>
+<span id="L70" class="line"><a href="#L70">70</a> | Valeur reçue ≠ stockée ≠ affichée ; énumérations en codes | valeur canonique au bord, code stocké, libellé à l&#x27;affichage | 4 |</span>
+<span id="L71" class="line"><a href="#L71">71</a> | Dernière mise à jour ≠ dernier changement | trois instants : observé, reçu, changé | 4 |</span>
+<span id="L72" class="line"><a href="#L72">72</a> | Anti-rebond par valeur | au bord, là où le rebond est prouvé | 4 |</span>
+<span id="L73" class="line"><a href="#L73">73</a> | Combien de temps on garde, combien de temps la valeur reste utilisable, lisser ou éclaircir | paliers par nature, fraîcheur attendue, jamais d&#x27;éclaircissement | 6, 7 |</span>
+<span id="L74" class="line"><a href="#L74">74</a> | « Luminosité &lt; 200 pendant 10 min » | condition avec durée, échéancier unique (V1 § 10) | 13 |</span>
+<span id="L75" class="line"><a href="#L75">75</a> | Appareils physiques et logiques, panne, mode dégradé | équipements par liaisons, cascade de pannes (V1 § 8, 9) | 13 |</span>
+<span id="L76" class="line"><a href="#L76">76</a> | Pas de double stockage, liaison visible | une copie par donnée ; recouvrement borné à une ligne par point | 5, 11 |</span>
+<span id="L77" class="line"><a href="#L77">77</a> | Valeurs cumulées à l&#x27;agrégation | un cumul s&#x27;élague, jamais ne se moyenne | 6.3 |</span>
+<span id="L78" class="line"><a href="#L78">78</a> | Algorithmes expliqués et améliorés | § 6, 8, 10, 12 | — |</span>
+<span id="L79" class="line"><a href="#L79">79</a> | Historique dans une base, fonctionnement direct dans une autre | `moli.db` et `maison.db`, un rédacteur chacune | 5 |</span>
+<span id="L80" class="line"><a href="#L80">80</a> | Turso : embarqué, multithread | deux bases, lecteurs sur leurs connexions ; vecteurs en BLOB (V1 § 13.5) | 13 |</span>
+<span id="L81" class="line"><a href="#L81">81</a> | Double écriture et travaux de nuit | oui, à trois conditions (V1 § 13.7 à 13.9) | 11 |</span>
+<span id="L82" class="line"><a href="#L82">82</a> | Le long terme dans la base optimisée dont on a parlé | l&#x27;archive Parquet, en format typé | 8 |</span>
+<span id="L83" class="line"><a href="#L83">83</a> | Agréger petit à petit selon le type ; valeur moyenne avec début et fin | segments et paliers par nature | 6, 7 |</span>
+<span id="L84" class="line"><a href="#L84">84</a> | Porte : on garde, on ne lisse pas | transitions sans perte | 6.2 |</span>
+<span id="L85" class="line"><a href="#L85">85</a> | Énergie : pas de moyenne, on élague | deltas élagués, index de fin | 6.3 |</span>
+<span id="L86" class="line"><a href="#L86">86</a> | Énumérations : pas de textes coûteux | codes de bout en bout | 9 |</span>
+<span id="L87" class="line"><a href="#L87">87</a> | Outils dans `tools/`, datés, reliés aux rapports | `tools/storage-writes`, trois séries datées | 15 |</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> ## 2. Ce qui existe (code à `bd1714d`)</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> | Sujet | Aujourd&#x27;hui | Conséquence |</span>
+<span id="L92" class="line"><a href="#L92">92</a> | --- | --- | --- |</span>
+<span id="L93" class="line"><a href="#L93">93</a> | Cœur | SQLite (`history.db`, `energy.db`). Turso (`moli.db`, C2) en développement, pas intégré | la proposition vise la cible ; décidée avant C2, rien n&#x27;est migré deux fois |</span>
+<span id="L94" class="line"><a href="#L94">94</a> | État courant | `state.json` réécrit en entier chaque minute ; valeurs relues réémises comme des changements au démarrage ([hub.rs:2144](../../crates/moli-runtime/src/hub.rs#L2144)) | ≈ 117 Mo écrits par jour (*estimation*), un relevé en double par point à chaque redémarrage |</span>
+<span id="L95" class="line"><a href="#L95">95</a> | Archive | `moli-archive` fusionné : binaire à part, HTTP, en option dans `compose.yaml`. Aucun crate du cœur ne l&#x27;appelle | le long terme existe, mais rien ne l&#x27;alimente ; sans archive, pas de long terme |</span>
+<span id="L96" class="line"><a href="#L96">96</a> | Format `archive_v1` | une seule forme de ligne : `entity` (nom du point en texte), `ts`, `seq`, `kind` (texte), `payload` (JSON complet de l&#x27;opération ou du résumé), `num`, `cost`, `covered_ms` ([parquet.rs:27](../../crates/moli-archive/src/parquet.rs#L27)). Snappy, dictionnaire désactivé, groupes de 256 lignes ([parquet.rs:190](../../crates/moli-archive/src/parquet.rs#L190)) | **mesuré** : 40,7 octets par relevé brut et 59,3 par heure résumée, contre 6,1 et 1,3 en colonnes typées |</span>
+<span id="L97" class="line"><a href="#L97">97</a> | Résumés | heures, jours et mois calculés par l&#x27;archive depuis le brut, avec `moli-rollup` (moyenne pondérée, min, max, somme, nombre, durées par état, couverture, qualité, origine) | le bon calcul existe ; il est rangé dans le mauvais format |</span>
+<span id="L98" class="line"><a href="#L98">98</a> | Vieillissement | aucun : rien n&#x27;est retiré. « La purge du détail relève d&#x27;E1 » ([archive-protocol.md](../components/archive-protocol.md)) | l&#x27;archive grossit au rythme du brut |</span>
+<span id="L99" class="line"><a href="#L99">99</a> | Horizons par famille | écrits dans D13 ([ARCHITECTURE.md:282](../ARCHITECTURE.md)), codés nulle part ; le cœur ne connaît que `history_days` = 30 | à coder dans B1 et E1 |</span>
+<span id="L100" class="line"><a href="#L100">100</a> | États, énumérations | valeur en texte ; plus de 64 états distincts dans une période font échouer la publication, l&#x27;archive se met en panne et rejoue le lot à chaque redémarrage ([lib.rs:236](../../crates/moli-rollup/src/lib.rs#L236), [store.rs:338](../../crates/moli-archive/src/store.rs#L338)) | une énumération bavarde peut bloquer l&#x27;archive |</span>
+<span id="L101" class="line"><a href="#L101">101</a> | Énergie | l&#x27;archive reçoit des heures dérivées des index par `meter.rs` ; seule `Sum` est interdite sur un index ([protocol.rs:277](../../crates/moli-archive/src/protocol.rs#L277)) | une moyenne d&#x27;index reste acceptée |</span>
+<span id="L102" class="line"><a href="#L102">102</a> | Lectures longues | `POST /query` : brut, heure, jour ou mois ; réponse en JSON brut ([manifest.rs:163](../../crates/moli-archive/src/manifest.rs#L163)) ; D1 pas fait | la base de la lecture fusionnée existe |</span>
+<span id="L103" class="line"><a href="#L103">103</a> | Tickets | D13 nomme C1 la bascule du cœur et C3 l&#x27;archive ; le plan, le code et `compose.yaml` nomment C1 l&#x27;archive | ce document suit le plan : C1 archive, C2 récent sur Turso, D1 lectures, E1 vieillissement |</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a> ## 3. Quatre étages</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> | Étage | Où | Contient | Horizon | Technique |</span>
+<span id="L108" class="line"><a href="#L108">108</a> | --- | --- | --- | --- | --- |</span>
+<span id="L109" class="line"><a href="#L109">109</a> | Vif | mémoire du hub | valeur, trois instants, qualité, bandes ouvertes | maintenant | structures en mémoire : une décision n&#x27;attend jamais le disque |</span>
+<span id="L110" class="line"><a href="#L110">110</a> | État courant | `maison.db` (Turso) | une ligne complète par point ; appareils, équipements, état métier, échéances | la dernière valeur | table écrite par lots de 60 s ; suffit au démarrage |</span>
+<span id="L111" class="line"><a href="#L111">111</a> | Récent | `moli.db` (Turso) | journal du jour, relevés à bande rangés par point, énergie de D13, catalogue, dictionnaires, garde B1 | fenêtres de D13 : 7 à 31 jours ; heures d&#x27;énergie 2 mois | lignes, rowid calculé ; courbes, export, purge par plages |</span>
+<span id="L112" class="line"><a href="#L112">112</a> | Long terme | archive Parquet (`moli-archive`) | paliers par nature (§ 7) | des mois à toujours | colonnes typées, zstd, fichiers immuables |</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a> - **Un étage ne garde jamais ce qui revient au suivant.** `moli.db` n&#x27;a plus d&#x27;agrégat ; l&#x27;archive</span>
+<span id="L115" class="line"><a href="#L115">115</a>   n&#x27;a pas d&#x27;état courant.</span>
+<span id="L116" class="line"><a href="#L116">116</a> - **Les passages** : de la mémoire aux deux bases par lots (§ 11) ; du récent à l&#x27;archive par</span>
+<span id="L117" class="line"><a href="#L117">117</a>   l&#x27;export, en lots de 5 000 opérations ; d&#x27;un palier à l&#x27;autre par la compaction de l&#x27;archive</span>
+<span id="L118" class="line"><a href="#L118">118</a>   (E1, § 7).</span>
+<span id="L119" class="line"><a href="#L119">119</a> - **L&#x27;archive est en option aujourd&#x27;hui** ([compose.yaml](../../compose.yaml)). Sans elle, il n&#x27;y a</span>
+<span id="L120" class="line"><a href="#L120">120</a>   pas de long terme. Dès qu&#x27;on veut garder plus que les fenêtres de D13, elle devient nécessaire :</span>
+<span id="L121" class="line"><a href="#L121">121</a>   c&#x27;est la décision 1.</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a> ## 4. La valeur : canonique, datée, qualifiée</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> Repris de la V1 (§ 4, 5, 8), inchangé :</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> | Sujet | Règle |</span>
+<span id="L128" class="line"><a href="#L128">128</a> | --- | --- |</span>
+<span id="L129" class="line"><a href="#L129">129</a> | Canonique au bord | le pilote ou le profil traduit une fois : sens (« ouvert » vaut vrai pour tout contact), échelle de la source (21,57 °C → `2157`), unité, code d&#x27;énumération, texte borné à 4 000 caractères, `Kind` contrôlé |</span>
+<span id="L130" class="line"><a href="#L130">130</a> | Stocké | le code, jamais le libellé ; le libellé vient de la sémantique et de la langue à l&#x27;affichage |</span>
+<span id="L131" class="line"><a href="#L131">131</a> | Trois instants | observé (mesure selon la source), reçu (dernier rapport, même identique), changé (dernier changement) |</span>
+<span id="L132" class="line"><a href="#L132">132</a> | Qualité | bonne, incertaine (en retard, ou relue après redémarrage), mauvaise (perdue, intégration en panne) ; un automatisme ne déclenche jamais sur une valeur mauvaise |</span>
+<span id="L133" class="line"><a href="#L133">133</a> | Fraîcheur | un rapport attendu par appareil (Linky ≈ 3 min, contact sur pile 24 h) ; une échéance par appareil dans l&#x27;échéancier unique |</span>
+<span id="L134" class="line"><a href="#L134">134</a> | Anti-rebond | au bord, seulement là où le rebond est prouvé |</span>
+<span id="L135" class="line"><a href="#L135">135</a> | Nature | déclarée par le profil ou le pilote, jamais déduite de l&#x27;unité |</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a> ## 5. Le type décide</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a> | Nature | Exemples | Encodage | Filtre à l&#x27;entrée de l&#x27;historique | Récent (`moli.db`) | Long terme (archive) | Jamais |</span>
+<span id="L140" class="line"><a href="#L140">140</a> | --- | --- | --- | --- | --- | --- | --- |</span>
+<span id="L141" class="line"><a href="#L141">141</a> | Mesure | température, humidité, luminosité, puissance | entier mis à l&#x27;échelle | la bande (§ 6.1) | relevés à bande | relevés à bande, puis heures, puis jours (`moli-rollup`) | éclaircir au hasard, moyenne simple |</span>
+<span id="L142" class="line"><a href="#L142">142</a> | État | porte, fenêtre, serrure, alarme, mode, programme | code (1 octet) | aucun | transitions | transitions telles quelles, puis durées et nombre de transitions par jour | lisser, moyenner, échantillonner |</span>
+<span id="L143" class="line"><a href="#L143">143</a> | Index cumulé | Linky, eau, gaz, production | entier mis à l&#x27;échelle | intervalle minimal seulement ; le dernier relevé avant une remise à zéro est toujours gardé | relevés, heures et totaux d&#x27;énergie (D13) | deltas par heure, puis jour, puis mois, avec l&#x27;index de fin | moyenne, « fin − début », durée par état |</span>
+<span id="L144" class="line"><a href="#L144">144</a> | Occurrence | bouton, sonnette, passage | code du geste | aucun | événements | événements, puis nombre par jour | — |</span>
+<span id="L145" class="line"><a href="#L145">145</a> | Texte, média | titre en cours, application | code de contenu | session : début, fin, contenu | sessions | sessions courtes et effaçables, puis durées par contenu | écrire le texte à chaque changement |</span>
+<span id="L146" class="line"><a href="#L146">146</a> | Diagnostic | qualité de lien, batterie | entier | la bande | relevés, 7 jours | rien (D13) | archiver le détail |</span>
+<span id="L147" class="line"><a href="#L147">147</a> | Résumé de période | énergie du jour | — | non historisé, recalculé | — | — | stocker un total tenu ailleurs |</span>
+<span id="L148" class="line"><a href="#L148">148</a> </span>
+<span id="L149" class="line"><a href="#L149">149</a> Les familles de D13 (`states`, `power`, `climate`, `energy`, `diagnostic`, `other`) donnent les</span>
+<span id="L150" class="line"><a href="#L150">150</a> horizons ; la nature donne la forme. Les deux se combinent au § 7.</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> ## 6. Tout est segment</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> Un segment est un intervalle `[début, fin)` et une charge utile. Pour chaque nature, une règle dit</span>
+<span id="L155" class="line"><a href="#L155">155</a> ce que porte un segment et comment deux voisins se fusionnent. Les heures, jours et mois ne sont</span>
+<span id="L156" class="line"><a href="#L156">156</a> que des fusions alignées sur le calendrier local, aux jours de 23 ou 25 heures, comme</span>
+<span id="L157" class="line"><a href="#L157">157</a> `moli-rollup` le fait déjà.</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a> | Nature | Charge utile | Fusion de deux voisins | Ce qu&#x27;on perd |</span>
+<span id="L160" class="line"><a href="#L160">160</a> | --- | --- | --- | --- |</span>
+<span id="L161" class="line"><a href="#L161">161</a> | Mesure | valeur tenue ; avec bande : moyenne pondérée par le temps, min, max, rapports absorbés | moyenne pondérée par les durées, min des min, max des max, nombres additionnés | la forme de la courbe dans le segment ; jamais ses extrêmes ni sa moyenne |</span>
+<span id="L162" class="line"><a href="#L162">162</a> | État | code | seulement si le code est le même | rien |</span>
+<span id="L163" class="line"><a href="#L163">163</a> | Index | delta, index de fin, remise à zéro éventuelle | deltas additionnés, index de fin du second, remises gardées | l&#x27;instant d&#x27;un relevé intermédiaire, jamais une quantité |</span>
+<span id="L164" class="line"><a href="#L164">164</a> | Occurrence | nombre par code | nombres additionnés | l&#x27;instant de chaque appui, au-delà du détail |</span>
+<span id="L165" class="line"><a href="#L165">165</a> | Texte, média | code de contenu | seulement si c&#x27;est le même contenu | rien |</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> ### 6.1 La mesure : le relevé à bande</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> C&#x27;est la « valeur moyenne avec date de début et de fin », appliquée dès l&#x27;entrée de l&#x27;historique,</span>
+<span id="L170" class="line"><a href="#L170">170</a> au cœur.</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> ```text</span>
+<span id="L173" class="line"><a href="#L173">173</a> pour chaque rapport (t, v) d&#x27;une mesure p :</span>
+<span id="L174" class="line"><a href="#L174">174</a>     b ← bande[p]</span>
+<span id="L175" class="line"><a href="#L175">175</a>     b.aire += b.tenue × (t − b.dernier_t) ; b.dernier_t ← t     -- la valeur précédente a tenu jusqu&#x27;à t</span>
+<span id="L176" class="line"><a href="#L176">176</a>     si |v − b.écrite| ≥ bande(p) et t − b.début ≥ intervalle_min(p) :</span>
+<span id="L177" class="line"><a href="#L177">177</a>         résumé ← b.n &gt; 1 ? (b.aire / (t − b.début), b.min, b.max, b.n) : rien</span>
+<span id="L178" class="line"><a href="#L178">178</a>         écrire (p, t, v, résumé)                                 -- la ligne ferme [b.début, t)</span>
+<span id="L179" class="line"><a href="#L179">179</a>         b ← (début = t, écrite = v, tenue = v, min = v, max = v, aire = 0, n = 1)</span>
+<span id="L180" class="line"><a href="#L180">180</a>     sinon :                                                      -- absorbé : rien n&#x27;est écrit</span>
+<span id="L181" class="line"><a href="#L181">181</a>         b.tenue ← v ; b.min ← min(b.min, v) ; b.max ← max(b.max, v) ; b.n += 1</span>
+<span id="L182" class="line"><a href="#L182">182</a> à l&#x27;arrêt propre : écrire chaque bande ouverte avec n &gt; 1 (même valeur, résumé), puis la rouvrir au démarrage</span>
+<span id="L183" class="line"><a href="#L183">183</a> ```</span>
+<span id="L184" class="line"><a href="#L184">184</a> </span>
+<span id="L185" class="line"><a href="#L185">185</a> - **Ce que dit une ligne** : « à partir de t, la valeur est v ; depuis la ligne précédente, elle a</span>
+<span id="L186" class="line"><a href="#L186">186</a>   varié entre min et max, avec cette moyenne, en n rapports ». Une ligne sans rapport absorbé n&#x27;a</span>
+<span id="L187" class="line"><a href="#L187">187</a>   pas de résumé : ses colonnes restent vides.</span>
+<span id="L188" class="line"><a href="#L188">188</a> - **Un seul mécanisme** remplace la bande morte, l&#x27;intervalle minimal « le dernier gagne » et</span>
+<span id="L189" class="line"><a href="#L189">189</a>   l&#x27;accumulateur horaire de la V1 : moyenne, min et max restent exacts par intervalle.</span>
+<span id="L190" class="line"><a href="#L190">190</a> - **Plus de coupure à l&#x27;heure** (V2). L&#x27;archive calcule les heures depuis ces lignes (§ 6.4).</span>
+<span id="L191" class="line"><a href="#L191">191</a> - **Ce qu&#x27;on perd en cas de coupure** : le résumé de la bande ouverte, jamais la valeur, qui est</span>
+<span id="L192" class="line"><a href="#L192">192</a>   dans `maison.db`.</span>
+<span id="L193" class="line"><a href="#L193">193</a> - **Mesuré** (série formes, valeurs synthétiques, bande de 5 W ou 0,05 °C) : 226 983 lignes de</span>
+<span id="L194" class="line"><a href="#L194">194</a>   mesure sur 1 039 955, soit 4,6 fois moins. Le gain réel dépend du bruit des capteurs : il se</span>
+<span id="L195" class="line"><a href="#L195">195</a>   mesure sur un export avec valeurs (§ 15).</span>
+<span id="L196" class="line"><a href="#L196">196</a> - Les 34 séries qui font 78 % des relevés (série profil) sont celles que la bande résume le plus.</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> ### 6.2 L&#x27;état : les transitions, sans perte</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> Une porte s&#x27;ouvre à 08:03 et se ferme à 08:05 : on garde exactement ces deux transitions,</span>
+<span id="L201" class="line"><a href="#L201">201</a> `(point, instant, code)`. La fin d&#x27;un segment est le début du suivant ; la disponibilité de</span>
+<span id="L202" class="line"><a href="#L202">202</a> l&#x27;appareil dit si la source vivait. On ne lisse jamais un état, on ne le ré-échantillonne pas.</span>
+<span id="L203" class="line"><a href="#L203">203</a> Pour les statistiques, des durées par jour s&#x27;y ajoutent : « porte ouverte 2 h 10 hier,</span>
+<span id="L204" class="line"><a href="#L204">204</a> 14 ouvertures ». Avec des codes, la limite des 64 états devient une alerte sur la taille du</span>
+<span id="L205" class="line"><a href="#L205">205</a> dictionnaire, jamais une panne de l&#x27;archive.</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> ### 6.3 L&#x27;index cumulé : l&#x27;élagage</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a> On ne moyenne jamais un cumul : **on l&#x27;élague**. On ne garde que des deltas de plus en plus</span>
+<span id="L210" class="line"><a href="#L210">210</a> larges, par heure, puis par jour, puis par mois, avec l&#x27;index de fin de chaque période pour</span>
+<span id="L211" class="line"><a href="#L211">211</a> comparer au compteur. L&#x27;élagage ne perd aucune quantité : remises à zéro, trous et changements de</span>
+<span id="L212" class="line"><a href="#L212">212</a> compteur sont traités avant, par les règles de `meter.rs` (V1 § 7.5), et un delta n&#x27;est jamais</span>
+<span id="L213" class="line"><a href="#L213">213</a> négatif. Les heures d&#x27;énergie que le cœur tient déjà (D13) sont le premier palier. Un index aux</span>
+<span id="L214" class="line"><a href="#L214">214</a> relevés rares a un delta réparti au prorata des heures (`meter.rs`) : l&#x27;index de fin d&#x27;une période</span>
+<span id="L215" class="line"><a href="#L215">215</a> est alors le dernier relevé réel, avec son instant, jamais une interpolation.</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> ### 6.4 Les heures et les jours : `moli-rollup`, nourri par les segments</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a> `moli-rollup` calcule déjà, par heure, la moyenne pondérée par le temps, le min, le max, la</span>
+<span id="L220" class="line"><a href="#L220">220</a> couverture, le nombre de changements, l&#x27;ancre et l&#x27;origine ; puis les jours et mois locaux par</span>
+<span id="L221" class="line"><a href="#L221">221</a> fusion. Il manque une seule chose : lire une ligne à bande comme un intervalle fermé.</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a> ```text</span>
+<span id="L224" class="line"><a href="#L224">224</a> pour une ligne à bande (t_i, v_i, résumé_i) qui ferme [t_{i−1}, t_i) :</span>
+<span id="L225" class="line"><a href="#L225">225</a>     sans résumé : la valeur v_{i−1} a tenu sur tout l&#x27;intervalle (règle actuelle)</span>
+<span id="L226" class="line"><a href="#L226">226</a>     avec résumé : l&#x27;intervalle vaut moyenne_i × durée, min_i, max_i</span>
+<span id="L227" class="line"><a href="#L227">227</a>     heure à cheval sur l&#x27;intervalle : chaque heure prend sa part de durée au prorata, le même</span>
+<span id="L228" class="line"><a href="#L228">228</a>         min et le même max ; l&#x27;erreur sur une heure est bornée par max_i − min_i,</span>
+<span id="L229" class="line"><a href="#L229">229</a>         lui-même borné par la bande du point</span>
+<span id="L230" class="line"><a href="#L230">230</a> ```</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> Les heures restent **denses** : une heure sans changement existe, avec sa couverture. C&#x27;est ce que</span>
+<span id="L233" class="line"><a href="#L233">233</a> `moli-rollup` produit, et Parquet la compresse presque gratuitement (17 contre 12 Mo par an pour</span>
+<span id="L234" class="line"><a href="#L234">234</a> la forme creuse, série formes). On ne crée pas de forme creuse.</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a> ### 6.5 Les segments à tolérance (option)</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a> Pour garder plus de détail que des heures pendant des mois, on fusionne les lignes à bande</span>
+<span id="L239" class="line"><a href="#L239">239</a> voisines tant que `max − min ≤ 2ε`. Toute valeur réelle reste dans `[min, max]`. C&#x27;est la</span>
+<span id="L240" class="line"><a href="#L240">240</a> compression des historiens industriels. Sa place entre le détail et les heures se décide après</span>
+<span id="L241" class="line"><a href="#L241">241</a> la mesure sur des valeurs réelles (§ 15).</span>
+<span id="L242" class="line"><a href="#L242">242</a> </span>
+<span id="L243" class="line"><a href="#L243">243</a> ## 7. Vieillir petit à petit : les paliers</span>
+<span id="L244" class="line"><a href="#L244">244</a> </span>
+<span id="L245" class="line"><a href="#L245">245</a> Pour chaque nature et chaque famille, ce que garde chaque étage. Les horizons marqués D13 sont</span>
+<span id="L246" class="line"><a href="#L246">246</a> décidés ; les autres sont proposés. « Toujours » est un choix explicite du propriétaire, pour la</span>
+<span id="L247" class="line"><a href="#L247">247</a> vie privée autant que pour la place.</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a> | Nature (famille D13) | Récent, `moli.db` | Archive, palier 1 | Palier 2 | Palier 3 |</span>
+<span id="L250" class="line"><a href="#L250">250</a> | --- | --- | --- | --- | --- |</span>
+<span id="L251" class="line"><a href="#L251">251</a> | Mesure, puissance (`power`) | bande, 7 j (D13) | bande, 30 j (D13) | heures, 10 ans (D13) | jours : au-delà, proposé |</span>
+<span id="L252" class="line"><a href="#L252">252</a> | Mesure, climat (`climate`) | bande, 14 j (D13) | bande, 90 j (D13) | heures, 5 ans (D13) | jours : au-delà, proposé |</span>
+<span id="L253" class="line"><a href="#L253">253</a> | États de sûreté : portes, fenêtres, serrures, alarme (`states`) | transitions, 31 j (D13) | transitions, 365 j (D13) | durées et nombres par jour : au-delà, proposé | « toujours » seulement sur choix explicite |</span>
+<span id="L254" class="line"><a href="#L254">254</a> | Autres états, occurrences (`states`) | 31 j (D13) | transitions et événements, 365 j (D13) | durées, transitions et nombres par jour, proposé | — |</span>
+<span id="L255" class="line"><a href="#L255">255</a> | Index cumulé (`energy`) | relevés, heures 2 mois, totaux 62 j et 13 mois (D13) | deltas par heure et index de fin, 10 ans (D13) | jours, proposé | mois, proposé |</span>
+<span id="L256" class="line"><a href="#L256">256</a> | Diagnostic | 7 j (D13) | rien (D13) | — | — |</span>
+<span id="L257" class="line"><a href="#L257">257</a> | Autres mesures (`other`) | 7 j (D13) | bande, 30 j (D13) | heures, 5 ans, proposé | jours, proposé |</span>
+<span id="L258" class="line"><a href="#L258">258</a> | Texte, média | sessions de la fenêtre | sessions courtes et effaçables, proposé | durées et nombres par contenu, proposé | — |</span>
+<span id="L259" class="line"><a href="#L259">259</a> </span>
+<span id="L260" class="line"><a href="#L260">260</a> **Ce que pèse chaque forme**, charge ×1, format typé, mesuré sur des valeurs synthétiques</span>
+<span id="L261" class="line"><a href="#L261">261</a> (série formes) :</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> | Forme | Lignes par semaine | Octets par ligne | Mo par an |</span>
+<span id="L264" class="line"><a href="#L264">264</a> | --- | --- | --- | --- |</span>
+<span id="L265" class="line"><a href="#L265">265</a> | Brut typé (mesures + états) | 1 161 366 | 6,1 | 368 |</span>
+<span id="L266" class="line"><a href="#L266">266</a> | Détail à bande (mesures à bande + états) | 348 394 | 9,7 | 175 |</span>
+<span id="L267" class="line"><a href="#L267">267</a> | Heures denses (`moli-rollup`) | 256 239 | 1,3 | 17 |</span>
+<span id="L268" class="line"><a href="#L268">268</a> | Heures creuses (écartées) | 46 523 | 5,0 | 12 |</span>
+<span id="L269" class="line"><a href="#L269">269</a> | Jours denses | 11 828 | 6,0 | 4 |</span>
+<span id="L270" class="line"><a href="#L270">270</a> </span>
+<span id="L271" class="line"><a href="#L271">271</a> - Dix ans d&#x27;heures tiennent dans ≈ 170 Mo ; 30 jours de détail à bande dans ≈ 15 Mo, 90 jours dans</span>
+<span id="L272" class="line"><a href="#L272">272</a>   ≈ 45 Mo. Les fenêtres de détail tournent sans grossir.</span>
+<span id="L273" class="line"><a href="#L273">273</a> - Ces chiffres supposent le format typé du § 8. En format actuel, les mêmes heures pèsent 650 Mo</span>
+<span id="L274" class="line"><a href="#L274">274</a>   par an et le brut 2,5 Go (mesuré).</span>
+<span id="L275" class="line"><a href="#L275">275</a> </span>
+<span id="L276" class="line"><a href="#L276">276</a> **Qui fait vieillir : l&#x27;archive (E1)**, par sa compaction. Les fichiers Parquet sont immuables :</span>
+<span id="L277" class="line"><a href="#L277">277</a> vieillir un mois revient à écrire ses paliers suivants puis à basculer le manifeste. C&#x27;est déjà le</span>
+<span id="L278" class="line"><a href="#L278">278</a> modèle de l&#x27;archive : révisions, `current.json`, ramasse-miettes.</span>
+<span id="L279" class="line"><a href="#L279">279</a> </span>
+<span id="L280" class="line"><a href="#L280">280</a> ```text</span>
+<span id="L281" class="line"><a href="#L281">281</a> chaque nuit, pour chaque (nature, mois) dont l&#x27;âge dépasse l&#x27;horizon de son palier :</span>
+<span id="L282" class="line"><a href="#L282">282</a>     lire le palier courant ; écrire le suivant (fusion selon la nature, § 6)</span>
+<span id="L283" class="line"><a href="#L283">283</a>     vérifier : mêmes totaux (deltas, durées, nombres), mêmes min et max, couverture identique</span>
+<span id="L284" class="line"><a href="#L284">284</a>     publier une révision du manifeste ; retirer l&#x27;ancien palier au ramasse-miettes</span>
+<span id="L285" class="line"><a href="#L285">285</a> jamais : retirer un palier avant que le suivant soit écrit, vérifié et publié</span>
+<span id="L286" class="line"><a href="#L286">286</a> raccourcir un horizon demande la validation humaine de B1, comme en local</span>
+<span id="L287" class="line"><a href="#L287">287</a> ```</span>
+<span id="L288" class="line"><a href="#L288">288</a> </span>
+<span id="L289" class="line"><a href="#L289">289</a> ## 8. Le long terme : `archive_v2`, typé</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a> ### 8.1 Mesuré : le format compte plus que tout le reste</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> | Forme | Octets par ligne | Mo par an |</span>
+<span id="L294" class="line"><a href="#L294">294</a> | --- | --- | --- |</span>
+<span id="L295" class="line"><a href="#L295">295</a> | `archive_v1` brut, réglages actuels (Snappy, sans dictionnaire, groupes de 256 lignes) | 40,7 | 2 459 |</span>
+<span id="L296" class="line"><a href="#L296">296</a> | `archive_v1` brut, mêmes colonnes, zstd + dictionnaire + grands groupes | 17,0 | 1 029 |</span>
+<span id="L297" class="line"><a href="#L297">297</a> | Typé brut | 6,1 | 368 |</span>
+<span id="L298" class="line"><a href="#L298">298</a> | `archive_v1` heures résumées, réglages actuels | 59,3 | 650 |</span>
+<span id="L299" class="line"><a href="#L299">299</a> | Typé heures | 1,3 | 17 |</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> Les réglages seuls divisent par 2,4 ; la forme fait le reste. Une heure résumée en format actuel</span>
+<span id="L302" class="line"><a href="#L302">302</a> pèse plus que dix relevés bruts typés : la colonne `payload` répète le résumé en JSON, avec le</span>
+<span id="L303" class="line"><a href="#L303">303</a> nom du point, la qualité et l&#x27;origine en toutes lettres.</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a> ### 8.2 Le jeu de fichiers</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> Un fichier par nature et par mois UTC, trié par (point, début). Les groupes actuels de l&#x27;archive</span>
+<span id="L308" class="line"><a href="#L308">308</a> (`numeric`, `events`, `energy`, `stats`, `corrections`, `other`) restent les dossiers ; seules les</span>
+<span id="L309" class="line"><a href="#L309">309</a> colonnes changent.</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a> | Fichier (groupe) | Colonnes | Palier |</span>
+<span id="L312" class="line"><a href="#L312">312</a> | --- | --- | --- |</span>
+<span id="L313" class="line"><a href="#L313">313</a> | `mesures` (`numeric`) | point INT32, début INT64, valeur INT32 mis à l&#x27;échelle (ou DOUBLE), moyenne, min, max, n (facultatifs) | 1 : relevés à bande |</span>
+<span id="L314" class="line"><a href="#L314">314</a> | `mesures_heures`, `mesures_jours` (`stats`) | point, début, moyenne, min, max, couvert_ms, changements, qualité INT8, origine INT8 | 2 et 3 : `moli-rollup` |</span>
+<span id="L315" class="line"><a href="#L315">315</a> | `etats` (`events`) | point, début, code INT16 | transitions |</span>
+<span id="L316" class="line"><a href="#L316">316</a> | `etats_jours` (`stats`) | point, jour, code, ms, transitions | durées |</span>
+<span id="L317" class="line"><a href="#L317">317</a> | `occurrences`, `occurrences_jours` | point, instant ou jour, code, nombre | — |</span>
+<span id="L318" class="line"><a href="#L318">318</a> | `index_heures` (`energy`) | compteur, heure, delta INT64 mis à l&#x27;échelle, index de fin, coût, origine | 1 : `energy_hour` |</span>
+<span id="L319" class="line"><a href="#L319">319</a> | `index_jours`, `index_mois` | compteur, période, delta, index de fin, coût | 2 et 3 |</span>
+<span id="L320" class="line"><a href="#L320">320</a> | `sessions` | point, début, fin, contenu INT32 | — |</span>
+<span id="L321" class="line"><a href="#L321">321</a> | `catalogue`, `dictionnaires` | points, natures, unités, échelles ; codes → clés | — |</span>
+<span id="L322" class="line"><a href="#L322">322</a> </span>
+<span id="L323" class="line"><a href="#L323">323</a> - **Écriture** : zstd, dictionnaire activé, groupes de dizaines de milliers de lignes,</span>
+<span id="L324" class="line"><a href="#L324">324</a>   statistiques sur `point` et `début` pour sauter les groupes inutiles, aucune colonne JSON.</span>
+<span id="L325" class="line"><a href="#L325">325</a> - **Le NDJSON reçu** reste dans le journal de réception jusqu&#x27;à sa publication : il sert à</span>
+<span id="L326" class="line"><a href="#L326">326</a>   l&#x27;idempotence, pas au stockage.</span>
+<span id="L327" class="line"><a href="#L327">327</a> - **Les lectures** (`POST /query`) se construisent depuis les colonnes et non plus depuis le JSON</span>
+<span id="L328" class="line"><a href="#L328">328</a>   stocké. Le contrat de réponse ne change pas.</span>
+<span id="L329" class="line"><a href="#L329">329</a> </span>
+<span id="L330" class="line"><a href="#L330">330</a> ### 8.3 Le protocole d&#x27;export, delta minimal</span>
+<span id="L331" class="line"><a href="#L331">331</a> </span>
+<span id="L332" class="line"><a href="#L332">332</a> Le protocole refuse les champs inconnus : l&#x27;archive est mise à jour avant le cœur</span>
+<span id="L333" class="line"><a href="#L333">333</a> ([archive-protocol.md](../components/archive-protocol.md)).</span>
+<span id="L334" class="line"><a href="#L334">334</a> </span>
+<span id="L335" class="line"><a href="#L335">335</a> | Changement | Détail |</span>
+<span id="L336" class="line"><a href="#L336">336</a> | --- | --- |</span>
+<span id="L337" class="line"><a href="#L337">337</a> | `sample` | quatre champs facultatifs : `lo`, `hi`, `mean`, `n`, le résumé de l&#x27;intervalle que la ligne ferme |</span>
+<span id="L338" class="line"><a href="#L338">338</a> | `kind` | `e` : énumération, `num` porte le code |</span>
+<span id="L339" class="line"><a href="#L339">339</a> | catalogue | par point : `nature`, `scale`, et pour une énumération la liste des clés, dont l&#x27;indice est le code ; déjà révisionné par `PUT /catalog` |</span>
+<span id="L340" class="line"><a href="#L340">340</a> | ordre | un code inconnu du catalogue reste un entier stockable, décodé à la révision suivante : aucune règle d&#x27;ordre à ajouter |</span>
+<span id="L341" class="line"><a href="#L341">341</a> | `energy_hour` | inchangé |</span>
+<span id="L342" class="line"><a href="#L342">342</a> </span>
+<span id="L343" class="line"><a href="#L343">343</a> **Variante minimale**, si on ne veut pas toucher au protocole tout de suite : la valeur voyage en</span>
+<span id="L344" class="line"><a href="#L344">344</a> clé texte (`t`), et l&#x27;archive active le dictionnaire Parquet, qui stocke chaque clé une fois par</span>
+<span id="L345" class="line"><a href="#L345">345</a> groupe de lignes. Les octets sont les mêmes ; on garde alors la limite des 64 états en texte.</span>
+<span id="L346" class="line"><a href="#L346">346</a> </span>
+<span id="L347" class="line"><a href="#L347">347</a> ### 8.4 Migration</span>
+<span id="L348" class="line"><a href="#L348">348</a> </span>
+<span id="L349" class="line"><a href="#L349">349</a> `archive_v1` → `archive_v2` se convertit une fois, par la compaction : chaque part est relue,</span>
+<span id="L350" class="line"><a href="#L350">350</a> réécrite dans les nouveaux fichiers, puis retirée au ramasse-miettes après publication de la</span>
+<span id="L351" class="line"><a href="#L351">351</a> révision. Le journal de réception et les reçus ne changent pas.</span>
+<span id="L352" class="line"><a href="#L352">352</a> </span>
+<span id="L353" class="line"><a href="#L353">353</a> ## 9. Énumérations et textes : des codes de bout en bout</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a> - **Dictionnaire en ajout seul**, par énumération : clé stable → code (V1 § 4.3). Un code n&#x27;est</span>
+<span id="L356" class="line"><a href="#L356">356</a>   jamais réutilisé ni renuméroté. Le code circule partout : `moli.db`, opérations d&#x27;export,</span>
+<span id="L357" class="line"><a href="#L357">357</a>   archive, durées par état.</span>
+<span id="L358" class="line"><a href="#L358">358</a> - **Pourquoi des codes, et pas seulement un dictionnaire Parquet** : la limite des 64 états devient</span>
+<span id="L359" class="line"><a href="#L359">359</a>   une alerte sur le dictionnaire ; un libellé qui change ne casse pas l&#x27;historique ; une</span>
+<span id="L360" class="line"><a href="#L360">360</a>   comparaison est entière ; une entrée s&#x27;efface en un point.</span>
+<span id="L361" class="line"><a href="#L361">361</a> - **Textes de contenu** (titres, applications) : un dictionnaire `contenu(id, titre, type,</span>
+<span id="L362" class="line"><a href="#L362">362</a>   application)` et des sessions `(appareil, début, fin, contenu)`. Un titre revu dix fois n&#x27;est</span>
+<span id="L363" class="line"><a href="#L363">363</a>   stocké qu&#x27;une fois. Effacer l&#x27;entrée efface le titre de toutes les sessions, sans réécrire un</span>
+<span id="L364" class="line"><a href="#L364">364</a>   fichier de l&#x27;archive.</span>
+<span id="L365" class="line"><a href="#L365">365</a> - **Texte libre** : borné à 4 000 caractères au bord ; non historisé, ou gardé peu de temps.</span>
+<span id="L366" class="line"><a href="#L366">366</a> - 9,1 % des changements sont des textes courts, presque tous des énumérations (série profil).</span>
+<span id="L367" class="line"><a href="#L367">367</a> </span>
+<span id="L368" class="line"><a href="#L368">368</a> ## 10. Le récent dans `moli.db`</span>
+<span id="L369" class="line"><a href="#L369">369</a> </span>
+<span id="L370" class="line"><a href="#L370">370</a> - **Contenu** : les opérations compactes (journal du jour et export, V1 § 13.8) ; les relevés à</span>
+<span id="L371" class="line"><a href="#L371">371</a>   bande, rangés par point à l&#x27;heure close ; l&#x27;énergie de D13 (heures 2 mois, totaux de jours et</span>
+<span id="L372" class="line"><a href="#L372">372</a>   de mois) ; le catalogue, les dictionnaires, la garde B1, `archive_ack`, `meta`, le progrès de la</span>
+<span id="L373" class="line"><a href="#L373">373</a>   nuit.</span>
+<span id="L374" class="line"><a href="#L374">374</a> - **Retiré** : tout agrégat (`agg_hour`, `agg_day`, `state_day`, `hours`). Une courbe locale à la</span>
+<span id="L375" class="line"><a href="#L375">375</a>   résolution heure se calcule à la volée depuis les lignes à bande, et seulement en secours (§ 12).</span>
+<span id="L376" class="line"><a href="#L376">376</a> - **Purge** : chaque nuit, par famille, aux horizons de D13, jamais au-delà de `published_upto` pour</span>
+<span id="L377" class="line"><a href="#L377">377</a>   une famille archivée.</span>
+<span id="L378" class="line"><a href="#L378">378</a> - **Taille en régime établi** : ≈ 50 à 80 Mo pour la charge ×1 (*estimation* : lignes à bande</span>
+<span id="L379" class="line"><a href="#L379">379</a>   dans les fenêtres, journal gardé 7 jours après publication, énergie).</span>
+<span id="L380" class="line"><a href="#L380">380</a> </span>
+<span id="L381" class="line"><a href="#L381">381</a> ```sql</span>
+<span id="L382" class="line"><a href="#L382">382</a> CREATE TABLE samples (            -- relevés à bande, rangés par point à l&#x27;heure close</span>
+<span id="L383" class="line"><a href="#L383">383</a>     id   INTEGER PRIMARY KEY,     -- (point &lt;&lt; 44) + ts en ms</span>
+<span id="L384" class="line"><a href="#L384">384</a>     seq  INTEGER NOT NULL,</span>
+<span id="L385" class="line"><a href="#L385">385</a>     num  ANY,                     -- valeur à partir de ts (code pour un état)</span>
+<span id="L386" class="line"><a href="#L386">386</a>     txt  TEXT,</span>
+<span id="L387" class="line"><a href="#L387">387</a>     q    INTEGER,                 -- marqueur rare</span>
+<span id="L388" class="line"><a href="#L388">388</a>     moy  ANY, lo ANY, hi ANY,     -- résumé de l&#x27;intervalle que ce relevé ferme ; NULL sans bande</span>
+<span id="L389" class="line"><a href="#L389">389</a>     n    INTEGER                  -- rapports absorbés</span>
+<span id="L390" class="line"><a href="#L390">390</a> ) STRICT;</span>
+<span id="L391" class="line"><a href="#L391">391</a> -- ops : opérations compactes (V1 § 14.6), avec les mêmes colonnes de bande</span>
+<span id="L392" class="line"><a href="#L392">392</a> -- inchangés de D13 : catalog, meter_state, energy_hour, energy_total, archive_ack, meta, garde B1</span>
+<span id="L393" class="line"><a href="#L393">393</a> -- ajoutés : dict_entry (V1 § 14.2), progress (V1 § 14.6)</span>
+<span id="L394" class="line"><a href="#L394">394</a> ```</span>
+<span id="L395" class="line"><a href="#L395">395</a> </span>
+<span id="L396" class="line"><a href="#L396">396</a> Les colonnes de bande coûtent un octet d&#x27;en-tête chacune quand elles sont vides : ≈ 4 octets par</span>
+<span id="L397" class="line"><a href="#L397">397</a> relevé sans bande, à vérifier au banc. Une table à part est l&#x27;autre option (décision 4).</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a> ## 11. État courant, double écriture, nuit</span>
+<span id="L400" class="line"><a href="#L400">400</a> </span>
+<span id="L401" class="line"><a href="#L401">401</a> Inchangés depuis la V1 (§ 13.7 à 13.9), mesurés (série écritures) :</span>
+<span id="L402" class="line"><a href="#L402">402</a> </span>
+<span id="L403" class="line"><a href="#L403">403</a> - `maison.db` garde une ligne complète par point et suffit au démarrage ; `moli.db` reçoit</span>
+<span id="L404" class="line"><a href="#L404">404</a>   l&#x27;historique en parallèle ; au démarrage, une réconciliation silencieuse garde la valeur la</span>
+<span id="L405" class="line"><a href="#L405">405</a>   plus récente ; aucune transaction commune aux deux fichiers.</span>
+<span id="L406" class="line"><a href="#L406">406</a> - `point_state` par lots de 60 s : ≈ 65 Mo écrits par jour, contre ≈ 117 Mo pour `state.json`</span>
+<span id="L407" class="line"><a href="#L407">407</a>   aujourd&#x27;hui (*estimation*).</span>
+<span id="L408" class="line"><a href="#L408">408</a> - Historique en journal compact rangé à l&#x27;heure close, lots de 2 s : ≈ 258 Mo par jour, contre</span>
+<span id="L409" class="line"><a href="#L409">409</a>   ≈ 3,1 Go pour le chemin de D13 tel que décidé.</span>
+<span id="L410" class="line"><a href="#L410">410</a> </span>
+<span id="L411" class="line"><a href="#L411">411</a> | Où | Quand | Quoi |</span>
+<span id="L412" class="line"><a href="#L412">412</a> | --- | --- | --- |</span>
+<span id="L413" class="line"><a href="#L413">413</a> | Cœur, au fil de l&#x27;eau | lots de 60 s et de 2 s | état courant ; relevés à bande et opérations compactes |</span>
+<span id="L414" class="line"><a href="#L414">414</a> | Cœur, à l&#x27;heure close | une transaction | rangement de l&#x27;heure par point |</span>
+<span id="L415" class="line"><a href="#L415">415</a> | Cœur, la nuit (03 h 30 – 06 h 00) | tranches courtes, reprenables | purge des fenêtres de D13, sauvegarde, point de contrôle |</span>
+<span id="L416" class="line"><a href="#L416">416</a> | Archive, à la réception | lot par lot | palier 1 de chaque nature ; heures par `moli-rollup` |</span>
+<span id="L417" class="line"><a href="#L417">417</a> | Archive, la nuit (E1) | après la nuit du cœur | paliers suivants, vérification, manifeste, ramasse-miettes |</span>
+<span id="L418" class="line"><a href="#L418">418</a> </span>
+<span id="L419" class="line"><a href="#L419">419</a> Le cœur ne calcule plus aucun agrégat : ses nuits raccourcissent.</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a> ## 12. Lire une courbe (D1)</span>
+<span id="L422" class="line"><a href="#L422">422</a> </span>
+<span id="L423" class="line"><a href="#L423">423</a> ```text</span>
+<span id="L424" class="line"><a href="#L424">424</a> courbe(p, [de, à], résolution) :</span>
+<span id="L425" class="line"><a href="#L425">425</a>     résolution heure, jour ou mois :</span>
+<span id="L426" class="line"><a href="#L426">426</a>         archive pour [de, min(à, published_upto)]             -- heures denses de moli-rollup</span>
+<span id="L427" class="line"><a href="#L427">427</a>         puis lignes à bande locales pour le reste, résumées à la volée</span>
+<span id="L428" class="line"><a href="#L428">428</a>         puis la valeur vive en mémoire comme dernier point</span>
+<span id="L429" class="line"><a href="#L429">429</a>     résolution brute :</span>
+<span id="L430" class="line"><a href="#L430">430</a>         moli.db pour la fenêtre locale ; archive au-delà (détail à bande s&#x27;il est encore là,</span>
+<span id="L431" class="line"><a href="#L431">431</a>         sinon le palier suivant, marqué comme tel)</span>
+<span id="L432" class="line"><a href="#L432">432</a>     archive injoignable : la partie locale seule, marquée &quot;archive&quot;: &quot;unavailable&quot; (D13)</span>
+<span id="L433" class="line"><a href="#L433">433</a> état : segments début–fin, jamais des points ; index : deltas, jamais une courbe d&#x27;index moyennée</span>
+<span id="L434" class="line"><a href="#L434">434</a> ```</span>
+<span id="L435" class="line"><a href="#L435">435</a> </span>
+<span id="L436" class="line"><a href="#L436">436</a> Une courbe ne retarde jamais d&#x27;un lot, et une seule réponse couvre toutes les durées.</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a> ## 13. Ce qui ne change pas depuis la V1 et la V2</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> | Sujet | Où |</span>
+<span id="L441" class="line"><a href="#L441">441</a> | --- | --- |</span>
+<span id="L442" class="line"><a href="#L442">442</a> | Valeur canonique au bord, échelle de la source, dictionnaires | V1 § 4 |</span>
+<span id="L443" class="line"><a href="#L443">443</a> | Trois instants ; fraîcheur, qualité, pannes en cascade | V1 § 5, § 8 |</span>
+<span id="L444" class="line"><a href="#L444">444</a> | Filtres : anti-rebond au bord seulement | V1 § 6 |</span>
+<span id="L445" class="line"><a href="#L445">445</a> | Valeurs cumulées : règles de `meter.rs`, « inclus dans », jamais de moyenne | V1 § 7.5 |</span>
+<span id="L446" class="line"><a href="#L446">446</a> | Équipements logiques par liaisons, mode dégradé | V1 § 9 |</span>
+<span id="L447" class="line"><a href="#L447">447</a> | Conditions avec durée, échéancier unique | V1 § 10, § 12.7 |</span>
+<span id="L448" class="line"><a href="#L448">448</a> | Familles particulières : Linky, notes scolaires, médias | V1 § 11 |</span>
+<span id="L449" class="line"><a href="#L449">449</a> | Deux bases, règle des noms stables, Turso embarqué et multithread, vecteurs en BLOB | V1 § 13.1 à 13.6 |</span>
+<span id="L450" class="line"><a href="#L450">450</a> | Double écriture, coût réel d&#x27;une écriture, nuit | V1 § 13.7 à 13.9 |</span>
+<span id="L451" class="line"><a href="#L451">451</a> | État métier en tables, politiques dans `[storage]` | V1 § 14.5, § 14.7 |</span>
+<span id="L452" class="line"><a href="#L452">452</a> | Quatre étages, le type décide, segments, paliers, codes | V2 § 3 à 7, corrigés ici |</span>
+<span id="L453" class="line"><a href="#L453">453</a> </span>
+<span id="L454" class="line"><a href="#L454">454</a> ## 14. Ce qu&#x27;on ne fait pas</span>
+<span id="L455" class="line"><a href="#L455">455</a> </span>
+<span id="L456" class="line"><a href="#L456">456</a> - Garder le long terme dans `moli.db`, ou un agrégat dans le cœur.</span>
+<span id="L457" class="line"><a href="#L457">457</a> - Écrire le nom du point ou l&#x27;opération en JSON sur chaque ligne du long terme.</span>
+<span id="L458" class="line"><a href="#L458">458</a> - Lisser, moyenner ou ré-échantillonner un état.</span>
+<span id="L459" class="line"><a href="#L459">459</a> - Moyenner un index, ou calculer une période par « index de fin − index de début ».</span>
+<span id="L460" class="line"><a href="#L460">460</a> - Inventer une forme « creuse » que Parquet rend inutile.</span>
+<span id="L461" class="line"><a href="#L461">461</a> - Couper une bande à l&#x27;heure pour une exactitude que la bande ne promet pas.</span>
+<span id="L462" class="line"><a href="#L462">462</a> - Garder dix ans de transitions de porte sans une décision explicite.</span>
+<span id="L463" class="line"><a href="#L463">463</a> - Retirer un palier avant que le suivant soit écrit, vérifié et publié.</span>
+<span id="L464" class="line"><a href="#L464">464</a> - Stocker le texte d&#x27;une énumération ou un titre répété.</span>
+<span id="L465" class="line"><a href="#L465">465</a> - Laisser un 65ᵉ état mettre l&#x27;archive en panne.</span>
+<span id="L466" class="line"><a href="#L466">466</a> - Et tout ce que la V1 écarte déjà (V1 § 15).</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a> ## 15. Mesures : faites et à faire</span>
+<span id="L469" class="line"><a href="#L469">469</a> </span>
+<span id="L470" class="line"><a href="#L470">470</a> | Mesure | État | Série ou suite |</span>
+<span id="L471" class="line"><a href="#L471">471</a> | --- | --- | --- |</span>
+<span id="L472" class="line"><a href="#L472">472</a> | Octets écrits par jour (double écriture, journal, lots) | faite | [`2026-10-21T114647Z`](../reports/mesure-ecritures-2026-10-21T114647Z.md) |</span>
+<span id="L473" class="line"><a href="#L473">473</a> | Profil de l&#x27;historique (qui écrit, types de valeurs) | faite | [`2026-10-21T151507Z`](../reports/profil-historique-2026-10-21T151507Z.md) |</span>
+<span id="L474" class="line"><a href="#L474">474</a> | Formes en Parquet : `archive_v1` contre typé, brut, bande, heures, jours | faite, valeurs synthétiques | [`2026-10-21T200551Z`](../reports/formes-parquet-2026-10-21T200551Z.md) |</span>
+<span id="L475" class="line"><a href="#L475">475</a> | Bande et segments à tolérance sur des valeurs réelles | à faire | export anonymisé **avec valeurs**, produit en local depuis la copie privée ; même outil, nouvelle série |</span>
+<span id="L476" class="line"><a href="#L476">476</a> | Octets écrits sur Turso, puis sur Pi Zero 2 W | à faire | porter les scénarios dans `tools/storage-bench` ; relancer `measure.py` sur le Pi |</span>
+<span id="L477" class="line"><a href="#L477">477</a> | E1 : durée d&#x27;un mois de paliers sur Pi, totaux vérifiés avant retrait | à faire | — |</span>
+<span id="L478" class="line"><a href="#L478">478</a> | Une énumération à plus de 64 valeurs ne bloque plus l&#x27;archive | à faire | test de `summaries.rs` avec codes |</span>
+<span id="L479" class="line"><a href="#L479">479</a> | Colonnes de bande dans `samples` : coût des NULL | à faire | banc ×2 |</span>
+<span id="L480" class="line"><a href="#L480">480</a> </span>
+<span id="L481" class="line"><a href="#L481">481</a> ## 16. Décisions à prendre</span>
+<span id="L482" class="line"><a href="#L482">482</a> </span>
+<span id="L483" class="line"><a href="#L483">483</a> 1. **Quatre étages** : le long terme dans l&#x27;archive seulement, `moli.db` limitée au récent, archive</span>
+<span id="L484" class="line"><a href="#L484">484</a>    lancée par défaut dès qu&#x27;on veut un long terme (proposé) ?</span>
+<span id="L485" class="line"><a href="#L485">485</a> 2. **`archive_v2` typé** (codes, dictionnaire, zstd, sans JSON par ligne), avec le delta de</span>
+<span id="L486" class="line"><a href="#L486">486</a>    protocole du § 8.3 : à présenter à la revue de D13 et de l&#x27;archive ? C&#x27;est le premier levier.</span>
+<span id="L487" class="line"><a href="#L487">487</a> 3. **Heures denses de `moli-rollup`** comme palier, sans forme creuse (proposé) ?</span>
+<span id="L488" class="line"><a href="#L488">488</a> 4. **Relevé à bande** au cœur, à la place de la bande morte et de l&#x27;intervalle minimal « le</span>
+<span id="L489" class="line"><a href="#L489">489</a>    dernier gagne » (proposé) ? Colonnes dans `samples`, ou table à part ?</span>
+<span id="L490" class="line"><a href="#L490">490</a> 5. **Paliers et horizons** (§ 7) : les « proposés » ; et « toujours », pour quelles natures, sur</span>
+<span id="L491" class="line"><a href="#L491">491</a>    décision explicite ?</span>
+<span id="L492" class="line"><a href="#L492">492</a> 6. **Codes de bout en bout** (proposé) ou variante minimale (clé texte + dictionnaire Parquet) ?</span>
+<span id="L493" class="line"><a href="#L493">493</a> 7. **Vieillissement par l&#x27;archive** (E1, proposé) ou par le cœur ?</span>
+<span id="L494" class="line"><a href="#L494">494</a> 8. **Lectures D1** : heure et jour par l&#x27;archive, brut en local, secours local (proposé) ?</span>
+<span id="L495" class="line"><a href="#L495">495</a> 9. **Segments à tolérance** : un palier de plus, après la mesure sur valeurs réelles ?</span>
+<span id="L496" class="line"><a href="#L496">496</a> 10. **Tickets** : aligner D13 sur le plan (C1 archive, C2 récent) ?</span>
+<span id="L497" class="line"><a href="#L497">497</a> 11. Les décisions encore ouvertes de la V1 (§ 16) : anti-rebond, `seq`, politiques dans</span>
+<span id="L498" class="line"><a href="#L498">498</a>     `[storage]`, noms des bases et place des vecteurs, reprise des durées, équipements, notes</span>
+<span id="L499" class="line"><a href="#L499">499</a>     scolaires, sous-compteurs, MVCC, lots de 60 s et de 2 s, fenêtre de nuit.</span>
+<span id="L500" class="line"><a href="#L500">500</a> </span>
+<span id="L501" class="line"><a href="#L501">501</a> ## 17. Méthode</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a> - Réanalyse : chaque affirmation de la V2 confrontée à une mesure ou au code ; celles qui ne</span>
+<span id="L504" class="line"><a href="#L504">504</a>   tenaient pas sont corrigées en tête de document, avec leur raison.</span>
+<span id="L505" class="line"><a href="#L505">505</a> - Premiers principes : ce que chaque nature doit permettre avant la technique de stockage.</span>
+<span id="L506" class="line"><a href="#L506">506</a> - Analyse morphologique par nature : forme, filtre, paliers, et ce qu&#x27;on ne fait jamais.</span>
+<span id="L507" class="line"><a href="#L507">507</a> - Analogies : RRDtool (archives consolidées), historiens industriels (compression par bande),</span>
+<span id="L508" class="line"><a href="#L508">508</a>   TimescaleDB et InfluxDB (rétention par palier, compression par série), Parquet (dictionnaire,</span>
+<span id="L509" class="line"><a href="#L509">509</a>   répétitions), arbres LSM (écrire en ajout, ranger plus tard).</span>
+<span id="L510" class="line"><a href="#L510">510</a> - Mesure plutôt qu&#x27;estimation : trois outils versionnés, trois séries datées, un rapport par</span>
+<span id="L511" class="line"><a href="#L511">511</a>   série.</span>
+<span id="L512" class="line"><a href="#L512">512</a> - Inversion : comment rater (§ 14).</span></pre></body></html>

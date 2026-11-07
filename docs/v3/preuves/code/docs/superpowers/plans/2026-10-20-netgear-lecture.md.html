@@ -1,0 +1,74 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-20-netgear-lecture.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-20-netgear-lecture.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-20-netgear-lecture.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6b0c9b0f98cf46d299f7f7f837b38b0ac4a949ead716fa32a0ca57058a424877</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Netgear : plan de lecture SOAP</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; Exécution directe par l&#x27;auteur ; revue du diff par Database.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> **But :** livrer N3 du ticket 26c60723 sans appel matériel, depuis main 892ccbb.</span>
+<span id="L6" class="line"><a href="#L6">6</a> **Contrat :** docs/components/reseau.md et reseau-qualification.md, N0 déjà intégré.</span>
+<span id="L7" class="line"><a href="#L7">7</a> **Architecture :** crate moli-netgear (configuration, XML borné, modèle, session SOAP,</span>
+<span id="L8" class="line"><a href="#L8">8</a> publication supervisée), transport moli-net, paquet integrations/netgear. Aucune écriture.</span>
+<span id="L9" class="line"><a href="#L9">9</a> **Source figée :** pynetgear d9b34149b110cd91fbccc5fff7a285a1221af5dd,</span>
+<span id="L10" class="line"><a href="#L10">10</a> router.py / const.py / helpers.py ; connaissance du protocole seulement, aucun code copié.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> ## Contraintes</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> - Hôte, port, transport, login v1/v2 et inventaire v1/v2 explicitement choisis ; aucune</span>
+<span id="L15" class="line"><a href="#L15">15</a>   recherche ni variante automatique. Options fermées ; période 60 s, inventaire 300 s,</span>
+<span id="L16" class="line"><a href="#L16">16</a>   informations stables 3600 s ; plancher 30 s.</span>
+<span id="L17" class="line"><a href="#L17">17</a> - HTTPS épinglé et empreinte au coffre avant identifiants ; HTTP seulement avec</span>
+<span id="L18" class="line"><a href="#L18">18</a>   allow_plain_auth=true. Secrets username/password/cert_sha256, sessions en mémoire.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - POST /soap/server_sa/ seulement. Couples : ParentalControl:1/Authenticate,</span>
+<span id="L20" class="line"><a href="#L20">20</a>   DeviceConfig:1/SOAPLogin, DeviceInfo:1/GetInfo, GetSystemInfo, GetAttachDevice(2),</span>
+<span id="L21" class="line"><a href="#L21">21</a>   WANEthernetLinkConfig:1/GetEthernetLinkStatus,</span>
+<span id="L22" class="line"><a href="#L22">22</a>   DeviceConfig:1/GetTrafficMeterStatistics. Aucun autre GetInfo, Set*, configuration,</span>
+<span id="L23" class="line"><a href="#L23">23</a>   activation de Traffic Meter, scan, speedtest ni logout de session humaine.</span>
+<span id="L24" class="line"><a href="#L24">24</a> - 1 Mio/5 s échange ; 30 s/16 échanges cycle ; un échange en vol ; 8 cookies/4 Kio,</span>
+<span id="L25" class="line"><a href="#L25">25</a>   CR/LF et contrôles refusés ; relogin unique avec rejeu de la seule lecture refusée.</span>
+<span id="L26" class="line"><a href="#L26">26</a> - XML : parseur maintenu, DTD/entités déclarées refusées, profondeur 16,</span>
+<span id="L27" class="line"><a href="#L27">27</a>   10 000 éléments, champ 4 Kio ; identité par URI et non préfixe SOAP.</span>
+<span id="L28" class="line"><a href="#L28">28</a> - Inventaire complet &lt;=512, sélection &lt;=32 vide par défaut ; aucun point nom/IP/MAC/SSID,</span>
+<span id="L29" class="line"><a href="#L29">29</a>   aucune connexion découverte. Doublon, compte incohérent, séparateur inconnu, XML partiel</span>
+<span id="L30" class="line"><a href="#L30">30</a>   ou identité absente rejettent le cycle avant publication.</span>
+<span id="L31" class="line"><a href="#L31">31</a> - Identité routeur : SerialNumber, conservée au coffre et vérifiée à chaque authentification et lecture des informations stables ;</span>
+<span id="L32" class="line"><a href="#L32">32</a>   satellite non identifié refusé, pas de repli IP/nom. Client : MAC native normalisée,</span>
+<span id="L33" class="line"><a href="#L33">33</a>   identité locale privée. Une liste attachée ne prouve pas une association actuelle :</span>
+<span id="L34" class="line"><a href="#L34">34</a>   associated reste absent sans preuve explicite, jamais faux sur simple absence.</span>
+<span id="L35" class="line"><a href="#L35">35</a> - Système CPU/mémoire et lien Ethernet selon champs connus ; trafic seulement si unité</span>
+<span id="L36" class="line"><a href="#L36">36</a>   prouvée dans la valeur, sinon inconnu (aucune supposition MB vers octets). Signal brut</span>
+<span id="L37" class="line"><a href="#L37">37</a>   sans unité supposée, débit de lien seulement lorsque l&#x27;unité est explicite.</span>
+<span id="L38" class="line"><a href="#L38">38</a> - &lt;=16 points équipement +4/client, publication set_state uniquement ; champ absent ou</span>
+<span id="L39" class="line"><a href="#L39">39</a>   erreur facultative =&gt; Null pour les points déjà déclarés ; identité invalide/échec</span>
+<span id="L40" class="line"><a href="#L40">40</a>   global =&gt; retour superviseur, hors ligne. Refus auth =&gt; waiting, aucune boucle.</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> ## Étapes et preuves</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> - [ ] 1. Tests rouges configuration/allowlist/XML (namespaces, DTD/XXE, profondeur,</span>
+<span id="L45" class="line"><a href="#L45">45</a>   taille, champ, éléments, document tronqué), puis implémentation et tests verts.</span>
+<span id="L46" class="line"><a href="#L46">46</a>   Fichiers : crates/moli-netgear/src/{lib,xml,protocol}.rs et tests associés ; Cargo.toml.</span>
+<span id="L47" class="line"><a href="#L47">47</a> - [ ] 2. Fixtures et tests modèle : identité, liste v1 comptée et XML v2, doublons,</span>
+<span id="L48" class="line"><a href="#L48">48</a>   513 clients, sélection 33, satellites, champs absents, trafic inactif et unités.</span>
+<span id="L49" class="line"><a href="#L49">49</a>   Fichiers : model.rs, model_tests.rs, integrations/netgear/fixtures/.</span>
+<span id="L50" class="line"><a href="#L50">50</a> - [ ] 3. Transport/session et tests serveur local : login choisi, en-têtes cookies,</span>
+<span id="L51" class="line"><a href="#L51">51</a>   redirections interdites, fautes HTTP200/500, capacité mémorisée, relogin borné,</span>
+<span id="L52" class="line"><a href="#L52">52</a>   délais, annulation. Ajouter à PinnedHttps un échange unique borné avec en-têtes,</span>
+<span id="L53" class="line"><a href="#L53">53</a>   sans changer le comportement de ses méthodes existantes.</span>
+<span id="L54" class="line"><a href="#L54">54</a> - [ ] 4. Publication et cycle supervisé : secrets manquants sans réseau, TLS avant</span>
+<span id="L55" class="line"><a href="#L55">55</a>   secrets, refus des commandes, cadences distinctes sans rattrapage, offline au drop,</span>
+<span id="L56" class="line"><a href="#L56">56</a>   aucun événement d&#x27;état sur relevé identique, budget de points et d&#x27;échanges.</span>
+<span id="L57" class="line"><a href="#L57">57</a> - [ ] 5. Enregistrer kind netgear dans moli-os ; manifeste/onboarding/README (repris,</span>
+<span id="L58" class="line"><a href="#L58">58</a>   supposé, restant), documentation des limites, traductions fr/en ; listes alphabétiques.</span>
+<span id="L59" class="line"><a href="#L59">59</a> - [ ] 6. Tests ciblés natifs Rust 1.99.1 -j2 (CARGO_BUILD_JOBS=2). Soumission après fmt, clippy workspace</span>
+<span id="L60" class="line"><a href="#L60">60</a>   et tests ciblés verts. Contrôle complet unique après approbation, seulement au tour</span>
+<span id="L61" class="line"><a href="#L61">61</a>   attribué dans la file de fusion : check.sh</span>
+<span id="L62" class="line"><a href="#L62">62</a>   natif sauf les quatre tests Linux moli-profile ; catalogue, i18n et fuites.</span>
+<span id="L63" class="line"><a href="#L63">63</a>   Docker gelé : aucun run/exec/build ; les quatre tests Linux sont différés sur main</span>
+<span id="L64" class="line"><a href="#L64">64</a>   après rétablissement de Docker, sans bloquer soumission ou fusion. Journaux hors</span>
+<span id="L65" class="line"><a href="#L65">65</a>   dépôt. Commit français, soumission du diff et résultats pour revue.</span>
+<span id="L66" class="line"><a href="#L66">66</a>   Test moli-archive authenticated_d13_transport_handles_replay_conflict_gap_and_read</span>
+<span id="L67" class="line"><a href="#L67">67</a>   exclu provisoirement du contrôle complet puisque ce lot ne touche pas moli-archive ;</span>
+<span id="L68" class="line"><a href="#L68">68</a>   mentionner cette exclusion au commentaire de fusion (décision propriétaire).</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> ## Attention de revue</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> Namespaces trompeurs, cookie renouvelé avec attribut Domain hostile, inventaire malformé</span>
+<span id="L73" class="line"><a href="#L73">73</a> présenté vide, routeur remplacé après reconnexion, fuite du corps SOAP dans une erreur :</span>
+<span id="L74" class="line"><a href="#L74">74</a> chacun doit avoir un test négatif. Aucun firmware ni budget CPU matériel n&#x27;est qualifié.</span></pre></body></html>

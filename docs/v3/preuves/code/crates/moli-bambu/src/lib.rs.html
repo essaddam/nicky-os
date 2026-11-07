@@ -1,0 +1,541 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-bambu/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-bambu/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>0170aad3ee8e875d6c7e0dd4dfb590263750b345831b5a19176b225d88875fd1</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Bambu Lab printers (A1, P1, X1) over their local MQTT (TLS 8883, user</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! `bblp`, the access code shown on the printer). Writes: the chamber</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! light, and `control` (pause, resume, stop), which the guard holds for a</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! human when an agent asks.</span>
+<span id="L5" class="line"><a href="#L5">5</a> //!</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! The printer&#x27;s certificate is pinned on first contact, before the access</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! code is sent. Reports are deltas: they are merged into the last known</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! state, and a full report (`pushall`) is asked for every few minutes.</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> mod ams;</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::collections::HashSet;</span>
+<span id="L13" class="line"><a href="#L13">13</a> use std::sync::Arc;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use std::time::Duration;</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> use anyhow::{Context as _, bail};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use moli_core::{Access, Device, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use moli_net::{PinnedHttps, PinnedTls};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use serde::Deserialize;</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde_json::{Map, Value as Json, json};</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> const ACCESS_CODE: &amp;str = &quot;access_code&quot;;</span>
+<span id="L25" class="line"><a href="#L25">25</a> const CERT: &amp;str = &quot;cert&quot;;</span>
+<span id="L26" class="line"><a href="#L26">26</a> const PORT: u16 = 8883;</span>
+<span id="L27" class="line"><a href="#L27">27</a> const PUSHALL_EVERY: Duration = Duration::from_secs(300);</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L30" class="line"><a href="#L30">30</a> #[serde(deny_unknown_fields)]</span>
+<span id="L31" class="line"><a href="#L31">31</a> pub struct Config {</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub host: String,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     /// Printed on the printer and in Bambu Studio.</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub serial: String,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     #[serde(default)]</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub name: Option&lt;String&gt;,</span>
+<span id="L37" class="line"><a href="#L37">37</a> }</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> #[derive(Debug)]</span>
+<span id="L40" class="line"><a href="#L40">40</a> pub struct Bambu {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     config: Config,</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> impl Bambu {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     #[must_use]</span>
+<span id="L46" class="line"><a href="#L46">46</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L47" class="line"><a href="#L47">47</a>         Self { config }</span>
+<span id="L48" class="line"><a href="#L48">48</a>     }</span>
+<span id="L49" class="line"><a href="#L49">49</a> }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> impl Driver for Bambu {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L53" class="line"><a href="#L53">53</a>         &quot;bambu&quot;</span>
+<span id="L54" class="line"><a href="#L54">54</a>     }</span>
+<span id="L55" class="line"><a href="#L55">55</a> </span>
+<span id="L56" class="line"><a href="#L56">56</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L57" class="line"><a href="#L57">57</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L58" class="line"><a href="#L58">58</a>     }</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> /// Moli point ← report field, and how to read it.</span>
+<span id="L62" class="line"><a href="#L62">62</a> #[derive(Clone, Copy)]</span>
+<span id="L63" class="line"><a href="#L63">63</a> enum Read {</span>
+<span id="L64" class="line"><a href="#L64">64</a>     Text,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     Lower,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     Number,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     Integer,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     Dbm,</span>
+<span id="L69" class="line"><a href="#L69">69</a> }</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> const FIELDS: [(&amp;str, &amp;str, &amp;str, Read); 12] = [</span>
+<span id="L72" class="line"><a href="#L72">72</a>     (&quot;state&quot;, &quot;gcode_state&quot;, &quot;pilotes.bambu.etat&quot;, Read::Lower),</span>
+<span id="L73" class="line"><a href="#L73">73</a>     (</span>
+<span id="L74" class="line"><a href="#L74">74</a>         &quot;progress&quot;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>         &quot;mc_percent&quot;,</span>
+<span id="L76" class="line"><a href="#L76">76</a>         &quot;pilotes.bambu.progression&quot;,</span>
+<span id="L77" class="line"><a href="#L77">77</a>         Read::Integer,</span>
+<span id="L78" class="line"><a href="#L78">78</a>     ),</span>
+<span id="L79" class="line"><a href="#L79">79</a>     (</span>
+<span id="L80" class="line"><a href="#L80">80</a>         &quot;remaining&quot;,</span>
+<span id="L81" class="line"><a href="#L81">81</a>         &quot;mc_remaining_time&quot;,</span>
+<span id="L82" class="line"><a href="#L82">82</a>         &quot;pilotes.bambu.temps_restant&quot;,</span>
+<span id="L83" class="line"><a href="#L83">83</a>         Read::Integer,</span>
+<span id="L84" class="line"><a href="#L84">84</a>     ),</span>
+<span id="L85" class="line"><a href="#L85">85</a>     (</span>
+<span id="L86" class="line"><a href="#L86">86</a>         &quot;nozzle_temperature&quot;,</span>
+<span id="L87" class="line"><a href="#L87">87</a>         &quot;nozzle_temper&quot;,</span>
+<span id="L88" class="line"><a href="#L88">88</a>         &quot;pilotes.bambu.buse&quot;,</span>
+<span id="L89" class="line"><a href="#L89">89</a>         Read::Number,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     ),</span>
+<span id="L91" class="line"><a href="#L91">91</a>     (</span>
+<span id="L92" class="line"><a href="#L92">92</a>         &quot;nozzle_target&quot;,</span>
+<span id="L93" class="line"><a href="#L93">93</a>         &quot;nozzle_target_temper&quot;,</span>
+<span id="L94" class="line"><a href="#L94">94</a>         &quot;pilotes.bambu.buse_consigne&quot;,</span>
+<span id="L95" class="line"><a href="#L95">95</a>         Read::Number,</span>
+<span id="L96" class="line"><a href="#L96">96</a>     ),</span>
+<span id="L97" class="line"><a href="#L97">97</a>     (</span>
+<span id="L98" class="line"><a href="#L98">98</a>         &quot;bed_temperature&quot;,</span>
+<span id="L99" class="line"><a href="#L99">99</a>         &quot;bed_temper&quot;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>         &quot;pilotes.bambu.plateau&quot;,</span>
+<span id="L101" class="line"><a href="#L101">101</a>         Read::Number,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     ),</span>
+<span id="L103" class="line"><a href="#L103">103</a>     (</span>
+<span id="L104" class="line"><a href="#L104">104</a>         &quot;bed_target&quot;,</span>
+<span id="L105" class="line"><a href="#L105">105</a>         &quot;bed_target_temper&quot;,</span>
+<span id="L106" class="line"><a href="#L106">106</a>         &quot;pilotes.bambu.plateau_consigne&quot;,</span>
+<span id="L107" class="line"><a href="#L107">107</a>         Read::Number,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     ),</span>
+<span id="L109" class="line"><a href="#L109">109</a>     (</span>
+<span id="L110" class="line"><a href="#L110">110</a>         &quot;job&quot;,</span>
+<span id="L111" class="line"><a href="#L111">111</a>         &quot;subtask_name&quot;,</span>
+<span id="L112" class="line"><a href="#L112">112</a>         &quot;pilotes.bambu.impression&quot;,</span>
+<span id="L113" class="line"><a href="#L113">113</a>         Read::Text,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     ),</span>
+<span id="L115" class="line"><a href="#L115">115</a>     (&quot;layer&quot;, &quot;layer_num&quot;, &quot;pilotes.bambu.couche&quot;, Read::Integer),</span>
+<span id="L116" class="line"><a href="#L116">116</a>     (</span>
+<span id="L117" class="line"><a href="#L117">117</a>         &quot;total_layers&quot;,</span>
+<span id="L118" class="line"><a href="#L118">118</a>         &quot;total_layer_num&quot;,</span>
+<span id="L119" class="line"><a href="#L119">119</a>         &quot;pilotes.bambu.couches&quot;,</span>
+<span id="L120" class="line"><a href="#L120">120</a>         Read::Integer,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     ),</span>
+<span id="L122" class="line"><a href="#L122">122</a>     (</span>
+<span id="L123" class="line"><a href="#L123">123</a>         &quot;error&quot;,</span>
+<span id="L124" class="line"><a href="#L124">124</a>         &quot;print_error&quot;,</span>
+<span id="L125" class="line"><a href="#L125">125</a>         &quot;pilotes.bambu.erreur&quot;,</span>
+<span id="L126" class="line"><a href="#L126">126</a>         Read::Integer,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     ),</span>
+<span id="L128" class="line"><a href="#L128">128</a>     (</span>
+<span id="L129" class="line"><a href="#L129">129</a>         &quot;wifi_signal&quot;,</span>
+<span id="L130" class="line"><a href="#L130">130</a>         &quot;wifi_signal&quot;,</span>
+<span id="L131" class="line"><a href="#L131">131</a>         &quot;pilotes.bambu.wifi&quot;,</span>
+<span id="L132" class="line"><a href="#L132">132</a>         Read::Dbm,</span>
+<span id="L133" class="line"><a href="#L133">133</a>     ),</span>
+<span id="L134" class="line"><a href="#L134">134</a> ];</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> fn spec(key: &amp;str, label: &amp;str, kind: Kind, write: bool, unit: Option&lt;Unit&gt;) -&gt; PointSpec {</span>
+<span id="L137" class="line"><a href="#L137">137</a>     PointSpec {</span>
+<span id="L138" class="line"><a href="#L138">138</a>         key: key.into(),</span>
+<span id="L139" class="line"><a href="#L139">139</a>         label: label.into(),</span>
+<span id="L140" class="line"><a href="#L140">140</a>         semantic: Semantic::infer(key, unit.as_ref()),</span>
+<span id="L141" class="line"><a href="#L141">141</a>         kind,</span>
+<span id="L142" class="line"><a href="#L142">142</a>         access: Access { read: true, write },</span>
+<span id="L143" class="line"><a href="#L143">143</a>         unit,</span>
+<span id="L144" class="line"><a href="#L144">144</a>     }</span>
+<span id="L145" class="line"><a href="#L145">145</a> }</span>
+<span id="L146" class="line"><a href="#L146">146</a> </span>
+<span id="L147" class="line"><a href="#L147">147</a> fn numeric() -&gt; Kind {</span>
+<span id="L148" class="line"><a href="#L148">148</a>     Kind::Numeric {</span>
+<span id="L149" class="line"><a href="#L149">149</a>         min: None,</span>
+<span id="L150" class="line"><a href="#L150">150</a>         max: None,</span>
+<span id="L151" class="line"><a href="#L151">151</a>         step: None,</span>
+<span id="L152" class="line"><a href="#L152">152</a>     }</span>
+<span id="L153" class="line"><a href="#L153">153</a> }</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> /// What the printer is called: its configured name, else a generic one.</span>
+<span id="L156" class="line"><a href="#L156">156</a> fn printer_name(config: &amp;Config) -&gt; String {</span>
+<span id="L157" class="line"><a href="#L157">157</a>     config</span>
+<span id="L158" class="line"><a href="#L158">158</a>         .name</span>
+<span id="L159" class="line"><a href="#L159">159</a>         .clone()</span>
+<span id="L160" class="line"><a href="#L160">160</a>         .unwrap_or_else(|| moli_i18n::tr!(&quot;pilotes.bambu.imprimante_3d&quot;))</span>
+<span id="L161" class="line"><a href="#L161">161</a> }</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a> fn device(ctx: &amp;DriverCtx, config: &amp;Config) -&gt; Device {</span>
+<span id="L164" class="line"><a href="#L164">164</a>     let unit = |key: &amp;str| match key {</span>
+<span id="L165" class="line"><a href="#L165">165</a>         &quot;progress&quot; =&gt; Some(Unit::Percent),</span>
+<span id="L166" class="line"><a href="#L166">166</a>         &quot;remaining&quot; =&gt; Some(Unit::Minute),</span>
+<span id="L167" class="line"><a href="#L167">167</a>         k if k.contains(&quot;temperature&quot;) || k.contains(&quot;target&quot;) =&gt; Some(Unit::Celsius),</span>
+<span id="L168" class="line"><a href="#L168">168</a>         &quot;wifi_signal&quot; =&gt; Unit::parse(&quot;dBm&quot;),</span>
+<span id="L169" class="line"><a href="#L169">169</a>         _ =&gt; None,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     };</span>
+<span id="L171" class="line"><a href="#L171">171</a>     let mut points: Vec&lt;PointSpec&gt; = FIELDS</span>
+<span id="L172" class="line"><a href="#L172">172</a>         .iter()</span>
+<span id="L173" class="line"><a href="#L173">173</a>         .map(|(key, _, label_key, read)| {</span>
+<span id="L174" class="line"><a href="#L174">174</a>             let kind = match read {</span>
+<span id="L175" class="line"><a href="#L175">175</a>                 Read::Text | Read::Lower =&gt; Kind::Text,</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 _ =&gt; numeric(),</span>
+<span id="L177" class="line"><a href="#L177">177</a>             };</span>
+<span id="L178" class="line"><a href="#L178">178</a>             spec(key, &amp;moli_i18n::tr(label_key), kind, false, unit(key))</span>
+<span id="L179" class="line"><a href="#L179">179</a>         })</span>
+<span id="L180" class="line"><a href="#L180">180</a>         .collect();</span>
+<span id="L181" class="line"><a href="#L181">181</a>     points.push(spec(</span>
+<span id="L182" class="line"><a href="#L182">182</a>         &quot;printing&quot;,</span>
+<span id="L183" class="line"><a href="#L183">183</a>         &amp;moli_i18n::tr!(&quot;pilotes.bambu.en_impression&quot;),</span>
+<span id="L184" class="line"><a href="#L184">184</a>         Kind::Binary,</span>
+<span id="L185" class="line"><a href="#L185">185</a>         false,</span>
+<span id="L186" class="line"><a href="#L186">186</a>         None,</span>
+<span id="L187" class="line"><a href="#L187">187</a>     ));</span>
+<span id="L188" class="line"><a href="#L188">188</a>     points.push(spec(</span>
+<span id="L189" class="line"><a href="#L189">189</a>         &quot;light&quot;,</span>
+<span id="L190" class="line"><a href="#L190">190</a>         &amp;moli_i18n::tr!(&quot;pilotes.bambu.lumiere&quot;),</span>
+<span id="L191" class="line"><a href="#L191">191</a>         Kind::Binary,</span>
+<span id="L192" class="line"><a href="#L192">192</a>         true,</span>
+<span id="L193" class="line"><a href="#L193">193</a>         None,</span>
+<span id="L194" class="line"><a href="#L194">194</a>     ));</span>
+<span id="L195" class="line"><a href="#L195">195</a>     let mut control = spec(</span>
+<span id="L196" class="line"><a href="#L196">196</a>         &quot;control&quot;,</span>
+<span id="L197" class="line"><a href="#L197">197</a>         &amp;moli_i18n::tr!(&quot;pilotes.bambu.commande&quot;),</span>
+<span id="L198" class="line"><a href="#L198">198</a>         Kind::Enum {</span>
+<span id="L199" class="line"><a href="#L199">199</a>             values: CONTROLS.iter().map(|c| (*c).into()).collect(),</span>
+<span id="L200" class="line"><a href="#L200">200</a>         },</span>
+<span id="L201" class="line"><a href="#L201">201</a>         true,</span>
+<span id="L202" class="line"><a href="#L202">202</a>         None,</span>
+<span id="L203" class="line"><a href="#L203">203</a>     );</span>
+<span id="L204" class="line"><a href="#L204">204</a>     control.semantic = Semantic::Control;</span>
+<span id="L205" class="line"><a href="#L205">205</a>     points.push(control);</span>
+<span id="L206" class="line"><a href="#L206">206</a>     Device {</span>
+<span id="L207" class="line"><a href="#L207">207</a>         id: ctx.device_id(&amp;config.serial),</span>
+<span id="L208" class="line"><a href="#L208">208</a>         instance: ctx.instance().clone(),</span>
+<span id="L209" class="line"><a href="#L209">209</a>         native_name: printer_name(config).into(),</span>
+<span id="L210" class="line"><a href="#L210">210</a>         manufacturer: Some(&quot;Bambu Lab&quot;.into()),</span>
+<span id="L211" class="line"><a href="#L211">211</a>         model: None,</span>
+<span id="L212" class="line"><a href="#L212">212</a>         description: None,</span>
+<span id="L213" class="line"><a href="#L213">213</a>         native_room: None,</span>
+<span id="L214" class="line"><a href="#L214">214</a>         members: Vec::new(),</span>
+<span id="L215" class="line"><a href="#L215">215</a>         points,</span>
+<span id="L216" class="line"><a href="#L216">216</a>     }</span>
+<span id="L217" class="line"><a href="#L217">217</a> }</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a> /// The Moli values a merged report holds.</span>
+<span id="L220" class="line"><a href="#L220">220</a> fn values(report: &amp;Map&lt;String, Json&gt;) -&gt; Vec&lt;(&amp;&#x27;static str, Value)&gt; {</span>
+<span id="L221" class="line"><a href="#L221">221</a>     let mut out: Vec&lt;(&amp;&#x27;static str, Value)&gt; = FIELDS</span>
+<span id="L222" class="line"><a href="#L222">222</a>         .iter()</span>
+<span id="L223" class="line"><a href="#L223">223</a>         .filter_map(|(key, field, _, read)| {</span>
+<span id="L224" class="line"><a href="#L224">224</a>             let raw = report.get(*field)?;</span>
+<span id="L225" class="line"><a href="#L225">225</a>             let value = match (read, raw) {</span>
+<span id="L226" class="line"><a href="#L226">226</a>                 (Read::Text, Json::String(s)) =&gt; Value::Text(s.trim().into()),</span>
+<span id="L227" class="line"><a href="#L227">227</a>                 (Read::Lower, Json::String(s)) =&gt; Value::Text(s.trim().to_lowercase().into()),</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 (Read::Number, v) =&gt; Value::Float((v.as_f64()? * 10.0).round() / 10.0),</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 (Read::Integer, v) =&gt; Value::Int(v.as_i64().or_else(|| v.as_str()?.parse().ok())?),</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 (Read::Dbm, Json::String(s)) =&gt; {</span>
+<span id="L231" class="line"><a href="#L231">231</a>                     Value::Int(s.trim_end_matches(&quot;dBm&quot;).trim().parse().ok()?)</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 }</span>
+<span id="L233" class="line"><a href="#L233">233</a>                 _ =&gt; return None,</span>
+<span id="L234" class="line"><a href="#L234">234</a>             };</span>
+<span id="L235" class="line"><a href="#L235">235</a>             Some((*key, value))</span>
+<span id="L236" class="line"><a href="#L236">236</a>         })</span>
+<span id="L237" class="line"><a href="#L237">237</a>         .collect();</span>
+<span id="L238" class="line"><a href="#L238">238</a>     if let Some(Json::String(state)) = report.get(&quot;gcode_state&quot;) {</span>
+<span id="L239" class="line"><a href="#L239">239</a>         out.push((</span>
+<span id="L240" class="line"><a href="#L240">240</a>             &quot;printing&quot;,</span>
+<span id="L241" class="line"><a href="#L241">241</a>             Value::Bool(matches!(state.as_str(), &quot;RUNNING&quot; | &quot;PREPARE&quot;)),</span>
+<span id="L242" class="line"><a href="#L242">242</a>         ));</span>
+<span id="L243" class="line"><a href="#L243">243</a>     }</span>
+<span id="L244" class="line"><a href="#L244">244</a>     let light = report</span>
+<span id="L245" class="line"><a href="#L245">245</a>         .get(&quot;lights_report&quot;)</span>
+<span id="L246" class="line"><a href="#L246">246</a>         .and_then(Json::as_array)</span>
+<span id="L247" class="line"><a href="#L247">247</a>         .and_then(|lights| lights.iter().find(|l| l[&quot;node&quot;] == &quot;chamber_light&quot;))</span>
+<span id="L248" class="line"><a href="#L248">248</a>         .and_then(|l| l[&quot;mode&quot;].as_str());</span>
+<span id="L249" class="line"><a href="#L249">249</a>     if let Some(mode) = light {</span>
+<span id="L250" class="line"><a href="#L250">250</a>         out.push((&quot;light&quot;, Value::Bool(mode == &quot;on&quot;)));</span>
+<span id="L251" class="line"><a href="#L251">251</a>     }</span>
+<span id="L252" class="line"><a href="#L252">252</a>     out</span>
+<span id="L253" class="line"><a href="#L253">253</a> }</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a> async fn first_pin(config: &amp;Config, ctx: &amp;DriverCtx) -&gt; anyhow::Result&lt;String&gt; {</span>
+<span id="L256" class="line"><a href="#L256">256</a>     if !ctx.can_store_secrets() {</span>
+<span id="L257" class="line"><a href="#L257">257</a>         bail!(&quot;cannot pin the printer&#x27;s certificate: the secret store is unavailable&quot;);</span>
+<span id="L258" class="line"><a href="#L258">258</a>     }</span>
+<span id="L259" class="line"><a href="#L259">259</a>     let probe = PinnedHttps::new(&amp;config.host, PORT, None)?;</span>
+<span id="L260" class="line"><a href="#L260">260</a>     probe.handshake().await.context(&quot;first contact&quot;)?;</span>
+<span id="L261" class="line"><a href="#L261">261</a>     let seen = probe.seen_fingerprint().context(&quot;no certificate seen&quot;)?;</span>
+<span id="L262" class="line"><a href="#L262">262</a>     ctx.store_secret(CERT, &amp;seen).await?;</span>
+<span id="L263" class="line"><a href="#L263">263</a>     tracing::info!(instance = %ctx.instance(), &quot;printer certificate pinned&quot;);</span>
+<span id="L264" class="line"><a href="#L264">264</a>     Ok(seen)</span>
+<span id="L265" class="line"><a href="#L265">265</a> }</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a> /// Waits `delay` while refusing orders. `false`: the driver is stopping.</span>
+<span id="L268" class="line"><a href="#L268">268</a> async fn idle(ctx: &amp;mut DriverCtx, delay: Duration) -&gt; bool {</span>
+<span id="L269" class="line"><a href="#L269">269</a>     let wake = tokio::time::sleep(delay);</span>
+<span id="L270" class="line"><a href="#L270">270</a>     tokio::pin!(wake);</span>
+<span id="L271" class="line"><a href="#L271">271</a>     loop {</span>
+<span id="L272" class="line"><a href="#L272">272</a>         tokio::select! {</span>
+<span id="L273" class="line"><a href="#L273">273</a>             () = &amp;mut wake =&gt; return true,</span>
+<span id="L274" class="line"><a href="#L274">274</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 Some(command) =&gt; command.reply(Err(moli_i18n::tr!(&quot;pilotes.bambu.injoignable&quot;))),</span>
+<span id="L276" class="line"><a href="#L276">276</a>                 None =&gt; return false,</span>
+<span id="L277" class="line"><a href="#L277">277</a>             },</span>
+<span id="L278" class="line"><a href="#L278">278</a>         }</span>
+<span id="L279" class="line"><a href="#L279">279</a>     }</span>
+<span id="L280" class="line"><a href="#L280">280</a> }</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> /// MQTT options with the access code. `MqttOptions`&#x27;s `Debug` prints the</span>
+<span id="L283" class="line"><a href="#L283">283</a> /// password: never log these.</span>
+<span id="L284" class="line"><a href="#L284">284</a> fn mqtt_options(ctx: &amp;DriverCtx, config: &amp;Config, code: String, tls: &amp;PinnedTls) -&gt; MqttOptions {</span>
+<span id="L285" class="line"><a href="#L285">285</a>     let mut options = MqttOptions::new(format!(&quot;moli-{}&quot;, ctx.instance()), &amp;config.host, PORT);</span>
+<span id="L286" class="line"><a href="#L286">286</a>     options.set_credentials(&quot;bblp&quot;, code);</span>
+<span id="L287" class="line"><a href="#L287">287</a>     options.set_keep_alive(Duration::from_secs(30));</span>
+<span id="L288" class="line"><a href="#L288">288</a>     options.set_max_packet_size(256 * 1024, 16 * 1024);</span>
+<span id="L289" class="line"><a href="#L289">289</a>     options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(</span>
+<span id="L290" class="line"><a href="#L290">290</a>         Arc::clone(&amp;tls.config),</span>
+<span id="L291" class="line"><a href="#L291">291</a>     )));</span>
+<span id="L292" class="line"><a href="#L292">292</a>     options</span>
+<span id="L293" class="line"><a href="#L293">293</a> }</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L296" class="line"><a href="#L296">296</a>     let Some(code) = ctx.secret(ACCESS_CODE) else {</span>
+<span id="L297" class="line"><a href="#L297">297</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L298" class="line"><a href="#L298">298</a>             &quot;pilotes.bambu.code_manquant&quot;,</span>
+<span id="L299" class="line"><a href="#L299">299</a>             instance = ctx.instance(),</span>
+<span id="L300" class="line"><a href="#L300">300</a>             key = ACCESS_CODE</span>
+<span id="L301" class="line"><a href="#L301">301</a>         ));</span>
+<span id="L302" class="line"><a href="#L302">302</a>         ctx.cancelled().await;</span>
+<span id="L303" class="line"><a href="#L303">303</a>         return Ok(());</span>
+<span id="L304" class="line"><a href="#L304">304</a>     };</span>
+<span id="L305" class="line"><a href="#L305">305</a>     let id = ctx.device_id(&amp;config.serial);</span>
+<span id="L306" class="line"><a href="#L306">306</a>     ctx.upsert_device(device(ctx, config));</span>
+<span id="L307" class="line"><a href="#L307">307</a>     ctx.set_availability(&amp;id, false);</span>
+<span id="L308" class="line"><a href="#L308">308</a>     ctx.ready();</span>
+<span id="L309" class="line"><a href="#L309">309</a>     // The certificate is pinned at first contact: wait for the printer</span>
+<span id="L310" class="line"><a href="#L310">310</a>     // (often switched off on a smart plug) instead of failing.</span>
+<span id="L311" class="line"><a href="#L311">311</a>     let pin = loop {</span>
+<span id="L312" class="line"><a href="#L312">312</a>         if let Some(pin) = ctx.secret(CERT) {</span>
+<span id="L313" class="line"><a href="#L313">313</a>             break pin;</span>
+<span id="L314" class="line"><a href="#L314">314</a>         }</span>
+<span id="L315" class="line"><a href="#L315">315</a>         match first_pin(config, ctx).await {</span>
+<span id="L316" class="line"><a href="#L316">316</a>             Ok(pin) =&gt; break pin,</span>
+<span id="L317" class="line"><a href="#L317">317</a>             Err(e) =&gt; {</span>
+<span id="L318" class="line"><a href="#L318">318</a>                 tracing::debug!(instance = %ctx.instance(), error = %format!(&quot;{e:#}&quot;), &quot;printer not reachable yet&quot;);</span>
+<span id="L319" class="line"><a href="#L319">319</a>                 if !idle(ctx, Duration::from_secs(60)).await {</span>
+<span id="L320" class="line"><a href="#L320">320</a>                     return Ok(());</span>
+<span id="L321" class="line"><a href="#L321">321</a>                 }</span>
+<span id="L322" class="line"><a href="#L322">322</a>             }</span>
+<span id="L323" class="line"><a href="#L323">323</a>         }</span>
+<span id="L324" class="line"><a href="#L324">324</a>     };</span>
+<span id="L325" class="line"><a href="#L325">325</a>     let tls = PinnedTls::new(Some(pin))?;</span>
+<span id="L326" class="line"><a href="#L326">326</a>     let (client, mut events) = AsyncClient::new(mqtt_options(ctx, config, code, &amp;tls), 16);</span>
+<span id="L327" class="line"><a href="#L327">327</a>     let report_topic = format!(&quot;device/{}/report&quot;, config.serial);</span>
+<span id="L328" class="line"><a href="#L328">328</a>     let request_topic = format!(&quot;device/{}/request&quot;, config.serial);</span>
+<span id="L329" class="line"><a href="#L329">329</a>     let pushall = json!({&quot;pushing&quot;: {&quot;sequence_id&quot;: &quot;0&quot;, &quot;command&quot;: &quot;pushall&quot;}}).to_string();</span>
+<span id="L330" class="line"><a href="#L330">330</a>     let mut state = Map::new();</span>
+<span id="L331" class="line"><a href="#L331">331</a>     // AMS units and the external spool, declared when first reported.</span>
+<span id="L332" class="line"><a href="#L332">332</a>     let mut filament: HashSet&lt;moli_core::DeviceId&gt; = HashSet::new();</span>
+<span id="L333" class="line"><a href="#L333">333</a>     let printer = printer_name(config);</span>
+<span id="L334" class="line"><a href="#L334">334</a>     let mut refresh = tokio::time::interval(PUSHALL_EVERY);</span>
+<span id="L335" class="line"><a href="#L335">335</a>     let mut connected = false;</span>
+<span id="L336" class="line"><a href="#L336">336</a>     let mut last_error: Option&lt;String&gt; = None;</span>
+<span id="L337" class="line"><a href="#L337">337</a>     let mut paused_until: Option&lt;tokio::time::Instant&gt; = None;</span>
+<span id="L338" class="line"><a href="#L338">338</a>     loop {</span>
+<span id="L339" class="line"><a href="#L339">339</a>         tokio::select! {</span>
+<span id="L340" class="line"><a href="#L340">340</a>             command = ctx.next_command() =&gt; {</span>
+<span id="L341" class="line"><a href="#L341">341</a>                 let Some(command) = command else { return Ok(()) };</span>
+<span id="L342" class="line"><a href="#L342">342</a>                 if connected {</span>
+<span id="L343" class="line"><a href="#L343">343</a>                     reply(&amp;client, &amp;request_topic, command);</span>
+<span id="L344" class="line"><a href="#L344">344</a>                 } else {</span>
+<span id="L345" class="line"><a href="#L345">345</a>                     // Queued now, sent when the printer comes back: refuse.</span>
+<span id="L346" class="line"><a href="#L346">346</a>                     command.reply(Err(moli_i18n::tr!(&quot;pilotes.bambu.injoignable&quot;)));</span>
+<span id="L347" class="line"><a href="#L347">347</a>                 }</span>
+<span id="L348" class="line"><a href="#L348">348</a>             }</span>
+<span id="L349" class="line"><a href="#L349">349</a>             _ = refresh.tick(), if connected =&gt; {</span>
+<span id="L350" class="line"><a href="#L350">350</a>                 let _ = client.try_publish(&amp;request_topic, QoS::AtMostOnce, false, pushall.clone());</span>
+<span id="L351" class="line"><a href="#L351">351</a>             }</span>
+<span id="L352" class="line"><a href="#L352">352</a>             () = async { tokio::time::sleep_until(paused_until.unwrap_or_else(tokio::time::Instant::now)).await }, if paused_until.is_some() =&gt; {</span>
+<span id="L353" class="line"><a href="#L353">353</a>                 paused_until = None;</span>
+<span id="L354" class="line"><a href="#L354">354</a>             }</span>
+<span id="L355" class="line"><a href="#L355">355</a>             event = events.poll(), if paused_until.is_none() =&gt; match event {</span>
+<span id="L356" class="line"><a href="#L356">356</a>                 Ok(Event::Incoming(Packet::ConnAck(_))) =&gt; {</span>
+<span id="L357" class="line"><a href="#L357">357</a>                     connected = true;</span>
+<span id="L358" class="line"><a href="#L358">358</a>                     last_error = None;</span>
+<span id="L359" class="line"><a href="#L359">359</a>                     if let Err(e) = client.try_subscribe(&amp;report_topic, QoS::AtMostOnce) {</span>
+<span id="L360" class="line"><a href="#L360">360</a>                         tracing::warn!(instance = %ctx.instance(), error = %e, &quot;printer subscription not sent&quot;);</span>
+<span id="L361" class="line"><a href="#L361">361</a>                     }</span>
+<span id="L362" class="line"><a href="#L362">362</a>                     let _ = client.try_publish(&amp;request_topic, QoS::AtMostOnce, false, pushall.clone());</span>
+<span id="L363" class="line"><a href="#L363">363</a>                     online(ctx, &amp;id, &amp;filament, true);</span>
+<span id="L364" class="line"><a href="#L364">364</a>                 }</span>
+<span id="L365" class="line"><a href="#L365">365</a>                 Ok(Event::Incoming(Packet::Publish(publish))) if publish.topic == report_topic =&gt; {</span>
+<span id="L366" class="line"><a href="#L366">366</a>                     let Ok(Json::Object(report)) = serde_json::from_slice::&lt;Json&gt;(&amp;publish.payload) else { continue };</span>
+<span id="L367" class="line"><a href="#L367">367</a>                     if let Some(Json::Object(print)) = report.get(&quot;print&quot;) {</span>
+<span id="L368" class="line"><a href="#L368">368</a>                         on_report(ctx, &amp;config.serial, &amp;printer, &amp;id, &amp;mut state, &amp;mut filament, print);</span>
+<span id="L369" class="line"><a href="#L369">369</a>                     }</span>
+<span id="L370" class="line"><a href="#L370">370</a>                 }</span>
+<span id="L371" class="line"><a href="#L371">371</a>                 Ok(_) =&gt; {}</span>
+<span id="L372" class="line"><a href="#L372">372</a>                 Err(e) =&gt; {</span>
+<span id="L373" class="line"><a href="#L373">373</a>                     connected = false;</span>
+<span id="L374" class="line"><a href="#L374">374</a>                     online(ctx, &amp;id, &amp;filament, false);</span>
+<span id="L375" class="line"><a href="#L375">375</a>                     if stopped_by(ctx, &amp;format!(&quot;{e:#}&quot;), &amp;mut last_error) {</span>
+<span id="L376" class="line"><a href="#L376">376</a>                         ctx.cancelled().await;</span>
+<span id="L377" class="line"><a href="#L377">377</a>                         return Ok(());</span>
+<span id="L378" class="line"><a href="#L378">378</a>                     }</span>
+<span id="L379" class="line"><a href="#L379">379</a>                     // Printer off: rumqttc reconnects on the next poll.</span>
+<span id="L380" class="line"><a href="#L380">380</a>                     paused_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));</span>
+<span id="L381" class="line"><a href="#L381">381</a>                 }</span>
+<span id="L382" class="line"><a href="#L382">382</a>             },</span>
+<span id="L383" class="line"><a href="#L383">383</a>         }</span>
+<span id="L384" class="line"><a href="#L384">384</a>     }</span>
+<span id="L385" class="line"><a href="#L385">385</a> }</span>
+<span id="L386" class="line"><a href="#L386">386</a> </span>
+<span id="L387" class="line"><a href="#L387">387</a> /// Why the connection dropped. A changed certificate or a refused access</span>
+<span id="L388" class="line"><a href="#L388">388</a> /// code waits for a person (`true`: the driver stops trying); anything else</span>
+<span id="L389" class="line"><a href="#L389">389</a> /// (the printer switched off) is said once per new reason, not every 30 s.</span>
+<span id="L390" class="line"><a href="#L390">390</a> fn stopped_by(ctx: &amp;DriverCtx, error: &amp;str, last_error: &amp;mut Option&lt;String&gt;) -&gt; bool {</span>
+<span id="L391" class="line"><a href="#L391">391</a>     let instance = ctx.instance();</span>
+<span id="L392" class="line"><a href="#L392">392</a>     if error.contains(moli_net::PIN_MISMATCH) {</span>
+<span id="L393" class="line"><a href="#L393">393</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L394" class="line"><a href="#L394">394</a>             &quot;pilotes.bambu.certificat_change&quot;,</span>
+<span id="L395" class="line"><a href="#L395">395</a>             instance = instance,</span>
+<span id="L396" class="line"><a href="#L396">396</a>             key = CERT</span>
+<span id="L397" class="line"><a href="#L397">397</a>         ));</span>
+<span id="L398" class="line"><a href="#L398">398</a>         return true;</span>
+<span id="L399" class="line"><a href="#L399">399</a>     }</span>
+<span id="L400" class="line"><a href="#L400">400</a>     if refused_code(error) {</span>
+<span id="L401" class="line"><a href="#L401">401</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L402" class="line"><a href="#L402">402</a>             &quot;pilotes.bambu.code_refuse&quot;,</span>
+<span id="L403" class="line"><a href="#L403">403</a>             instance = instance,</span>
+<span id="L404" class="line"><a href="#L404">404</a>             key = ACCESS_CODE</span>
+<span id="L405" class="line"><a href="#L405">405</a>         ));</span>
+<span id="L406" class="line"><a href="#L406">406</a>         return true;</span>
+<span id="L407" class="line"><a href="#L407">407</a>     }</span>
+<span id="L408" class="line"><a href="#L408">408</a>     if last_error.as_deref() == Some(error) {</span>
+<span id="L409" class="line"><a href="#L409">409</a>         tracing::debug!(%instance, error, &quot;printer unreachable&quot;);</span>
+<span id="L410" class="line"><a href="#L410">410</a>     } else {</span>
+<span id="L411" class="line"><a href="#L411">411</a>         tracing::warn!(%instance, error, &quot;printer unreachable&quot;);</span>
+<span id="L412" class="line"><a href="#L412">412</a>         *last_error = Some(error.to_owned());</span>
+<span id="L413" class="line"><a href="#L413">413</a>     }</span>
+<span id="L414" class="line"><a href="#L414">414</a>     false</span>
+<span id="L415" class="line"><a href="#L415">415</a> }</span>
+<span id="L416" class="line"><a href="#L416">416</a> </span>
+<span id="L417" class="line"><a href="#L417">417</a> /// The printer said no to the access code (MQTT `CONNACK` 4 or 5).</span>
+<span id="L418" class="line"><a href="#L418">418</a> fn refused_code(error: &amp;str) -&gt; bool {</span>
+<span id="L419" class="line"><a href="#L419">419</a>     error.contains(&quot;BadUserNamePassword&quot;) || error.contains(&quot;NotAuthorized&quot;)</span>
+<span id="L420" class="line"><a href="#L420">420</a> }</span>
+<span id="L421" class="line"><a href="#L421">421</a> </span>
+<span id="L422" class="line"><a href="#L422">422</a> /// One report: merged into what is known, then read into the printer&#x27;s</span>
+<span id="L423" class="line"><a href="#L423">423</a> /// points and the filament&#x27;s (AMS units and spool, declared when first seen).</span>
+<span id="L424" class="line"><a href="#L424">424</a> fn on_report(</span>
+<span id="L425" class="line"><a href="#L425">425</a>     ctx: &amp;DriverCtx,</span>
+<span id="L426" class="line"><a href="#L426">426</a>     serial: &amp;str,</span>
+<span id="L427" class="line"><a href="#L427">427</a>     printer: &amp;str,</span>
+<span id="L428" class="line"><a href="#L428">428</a>     id: &amp;moli_core::DeviceId,</span>
+<span id="L429" class="line"><a href="#L429">429</a>     state: &amp;mut Map&lt;String, Json&gt;,</span>
+<span id="L430" class="line"><a href="#L430">430</a>     filament: &amp;mut HashSet&lt;moli_core::DeviceId&gt;,</span>
+<span id="L431" class="line"><a href="#L431">431</a>     print: &amp;Map&lt;String, Json&gt;,</span>
+<span id="L432" class="line"><a href="#L432">432</a> ) {</span>
+<span id="L433" class="line"><a href="#L433">433</a>     ams::merge(state, print);</span>
+<span id="L434" class="line"><a href="#L434">434</a>     for (key, value) in values(state) {</span>
+<span id="L435" class="line"><a href="#L435">435</a>         ctx.set_state(id, key, value);</span>
+<span id="L436" class="line"><a href="#L436">436</a>     }</span>
+<span id="L437" class="line"><a href="#L437">437</a>     let read = ams::read(ctx, serial, printer, state);</span>
+<span id="L438" class="line"><a href="#L438">438</a>     for device in read.devices {</span>
+<span id="L439" class="line"><a href="#L439">439</a>         if filament.insert(device.id.clone()) {</span>
+<span id="L440" class="line"><a href="#L440">440</a>             let fid = device.id.clone();</span>
+<span id="L441" class="line"><a href="#L441">441</a>             ctx.upsert_device(device);</span>
+<span id="L442" class="line"><a href="#L442">442</a>             ctx.set_availability(&amp;fid, true);</span>
+<span id="L443" class="line"><a href="#L443">443</a>         }</span>
+<span id="L444" class="line"><a href="#L444">444</a>     }</span>
+<span id="L445" class="line"><a href="#L445">445</a>     for (fid, key, value) in read.values {</span>
+<span id="L446" class="line"><a href="#L446">446</a>         ctx.set_state(&amp;fid, key, value);</span>
+<span id="L447" class="line"><a href="#L447">447</a>     }</span>
+<span id="L448" class="line"><a href="#L448">448</a> }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a> /// The printer and its filament devices come and go together.</span>
+<span id="L451" class="line"><a href="#L451">451</a> fn online(</span>
+<span id="L452" class="line"><a href="#L452">452</a>     ctx: &amp;DriverCtx,</span>
+<span id="L453" class="line"><a href="#L453">453</a>     id: &amp;moli_core::DeviceId,</span>
+<span id="L454" class="line"><a href="#L454">454</a>     filament: &amp;HashSet&lt;moli_core::DeviceId&gt;,</span>
+<span id="L455" class="line"><a href="#L455">455</a>     up: bool,</span>
+<span id="L456" class="line"><a href="#L456">456</a> ) {</span>
+<span id="L457" class="line"><a href="#L457">457</a>     ctx.set_availability(id, up);</span>
+<span id="L458" class="line"><a href="#L458">458</a>     for f in filament {</span>
+<span id="L459" class="line"><a href="#L459">459</a>         ctx.set_availability(f, up);</span>
+<span id="L460" class="line"><a href="#L460">460</a>     }</span>
+<span id="L461" class="line"><a href="#L461">461</a> }</span>
+<span id="L462" class="line"><a href="#L462">462</a> </span>
+<span id="L463" class="line"><a href="#L463">463</a> /// What can be asked of a print (the printer&#x27;s own words: `stop` cancels).</span>
+<span id="L464" class="line"><a href="#L464">464</a> const CONTROLS: [&amp;str; 3] = [&quot;pause&quot;, &quot;resume&quot;, &quot;stop&quot;];</span>
+<span id="L465" class="line"><a href="#L465">465</a> </span>
+<span id="L466" class="line"><a href="#L466">466</a> /// The request a print order becomes (as ha-bambulab sends it).</span>
+<span id="L467" class="line"><a href="#L467">467</a> fn print_order(order: &amp;str) -&gt; Option&lt;Json&gt; {</span>
+<span id="L468" class="line"><a href="#L468">468</a>     CONTROLS</span>
+<span id="L469" class="line"><a href="#L469">469</a>         .contains(&amp;order)</span>
+<span id="L470" class="line"><a href="#L470">470</a>         .then(|| json!({&quot;print&quot;: {&quot;sequence_id&quot;: &quot;0&quot;, &quot;command&quot;: order, &quot;param&quot;: &quot;&quot;}}))</span>
+<span id="L471" class="line"><a href="#L471">471</a> }</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a> fn reply(client: &amp;AsyncClient, topic: &amp;str, command: CommandRequest) {</span>
+<span id="L474" class="line"><a href="#L474">474</a>     let result = match (&amp;*command.key, &amp;command.value) {</span>
+<span id="L475" class="line"><a href="#L475">475</a>         (&quot;control&quot;, Value::Text(order)) =&gt; match print_order(order) {</span>
+<span id="L476" class="line"><a href="#L476">476</a>             Some(payload) =&gt; client</span>
+<span id="L477" class="line"><a href="#L477">477</a>                 .try_publish(topic, QoS::AtMostOnce, false, payload.to_string())</span>
+<span id="L478" class="line"><a href="#L478">478</a>                 .map_err(|e| e.to_string()),</span>
+<span id="L479" class="line"><a href="#L479">479</a>             None =&gt; Err(moli_i18n::tr!(&quot;pilotes.bambu.ordre_inconnu&quot;, order = order)),</span>
+<span id="L480" class="line"><a href="#L480">480</a>         },</span>
+<span id="L481" class="line"><a href="#L481">481</a>         (&quot;light&quot;, Value::Bool(on)) =&gt; {</span>
+<span id="L482" class="line"><a href="#L482">482</a>             let payload = json!({&quot;system&quot;: {&quot;sequence_id&quot;: &quot;0&quot;, &quot;command&quot;: &quot;ledctrl&quot;,</span>
+<span id="L483" class="line"><a href="#L483">483</a>                 &quot;led_node&quot;: &quot;chamber_light&quot;, &quot;led_mode&quot;: if *on { &quot;on&quot; } else { &quot;off&quot; },</span>
+<span id="L484" class="line"><a href="#L484">484</a>                 &quot;led_on_time&quot;: 500, &quot;led_off_time&quot;: 500, &quot;loop_times&quot;: 0, &quot;interval_time&quot;: 0}});</span>
+<span id="L485" class="line"><a href="#L485">485</a>             client</span>
+<span id="L486" class="line"><a href="#L486">486</a>                 .try_publish(topic, QoS::AtMostOnce, false, payload.to_string())</span>
+<span id="L487" class="line"><a href="#L487">487</a>                 .map_err(|e| e.to_string())</span>
+<span id="L488" class="line"><a href="#L488">488</a>         }</span>
+<span id="L489" class="line"><a href="#L489">489</a>         (key, _) =&gt; Err(moli_i18n::tr!(&quot;pilotes.bambu.lecture_seule&quot;, point = key)),</span>
+<span id="L490" class="line"><a href="#L490">490</a>     };</span>
+<span id="L491" class="line"><a href="#L491">491</a>     command.reply(result);</span>
+<span id="L492" class="line"><a href="#L492">492</a> }</span>
+<span id="L493" class="line"><a href="#L493">493</a> </span>
+<span id="L494" class="line"><a href="#L494">494</a> #[cfg(test)]</span>
+<span id="L495" class="line"><a href="#L495">495</a> mod tests {</span>
+<span id="L496" class="line"><a href="#L496">496</a>     use super::*;</span>
+<span id="L497" class="line"><a href="#L497">497</a> </span>
+<span id="L498" class="line"><a href="#L498">498</a>     #[test]</span>
+<span id="L499" class="line"><a href="#L499">499</a>     fn a_refused_access_code_is_told_apart() {</span>
+<span id="L500" class="line"><a href="#L500">500</a>         for (error, refused) in [</span>
+<span id="L501" class="line"><a href="#L501">501</a>             (</span>
+<span id="L502" class="line"><a href="#L502">502</a>                 &quot;Connection refused, return code: `BadUserNamePassword`&quot;,</span>
+<span id="L503" class="line"><a href="#L503">503</a>                 true,</span>
+<span id="L504" class="line"><a href="#L504">504</a>             ),</span>
+<span id="L505" class="line"><a href="#L505">505</a>             (&quot;Connection refused, return code: `NotAuthorized`&quot;, true),</span>
+<span id="L506" class="line"><a href="#L506">506</a>             (&quot;I/O: Connection refused (os error 111)&quot;, false),</span>
+<span id="L507" class="line"><a href="#L507">507</a>             (&quot;Timeout&quot;, false),</span>
+<span id="L508" class="line"><a href="#L508">508</a>         ] {</span>
+<span id="L509" class="line"><a href="#L509">509</a>             assert_eq!(refused_code(error), refused, &quot;{error}&quot;);</span>
+<span id="L510" class="line"><a href="#L510">510</a>         }</span>
+<span id="L511" class="line"><a href="#L511">511</a>     }</span>
+<span id="L512" class="line"><a href="#L512">512</a> </span>
+<span id="L513" class="line"><a href="#L513">513</a>     #[test]</span>
+<span id="L514" class="line"><a href="#L514">514</a>     fn a_merged_report_reads_as_points() {</span>
+<span id="L515" class="line"><a href="#L515">515</a>         let report: Map&lt;String, Json&gt; = serde_json::from_value(json!({</span>
+<span id="L516" class="line"><a href="#L516">516</a>             &quot;gcode_state&quot;: &quot;RUNNING&quot;, &quot;mc_percent&quot;: 42, &quot;mc_remaining_time&quot;: 37,</span>
+<span id="L517" class="line"><a href="#L517">517</a>             &quot;nozzle_temper&quot;: 219.94, &quot;bed_temper&quot;: 65.0, &quot;subtask_name&quot;: &quot;Benchy &quot;,</span>
+<span id="L518" class="line"><a href="#L518">518</a>             &quot;layer_num&quot;: 12, &quot;total_layer_num&quot;: 150, &quot;print_error&quot;: 0, &quot;wifi_signal&quot;: &quot;-58dBm&quot;,</span>
+<span id="L519" class="line"><a href="#L519">519</a>             &quot;lights_report&quot;: [{&quot;node&quot;: &quot;chamber_light&quot;, &quot;mode&quot;: &quot;on&quot;}]</span>
+<span id="L520" class="line"><a href="#L520">520</a>         }))</span>
+<span id="L521" class="line"><a href="#L521">521</a>         .unwrap();</span>
+<span id="L522" class="line"><a href="#L522">522</a>         let v: std::collections::HashMap&lt;_, _&gt; = values(&amp;report).into_iter().collect();</span>
+<span id="L523" class="line"><a href="#L523">523</a>         assert_eq!(v[&quot;state&quot;], Value::Text(&quot;running&quot;.into()));</span>
+<span id="L524" class="line"><a href="#L524">524</a>         assert_eq!(v[&quot;printing&quot;], Value::Bool(true));</span>
+<span id="L525" class="line"><a href="#L525">525</a>         assert_eq!(v[&quot;progress&quot;], Value::Int(42));</span>
+<span id="L526" class="line"><a href="#L526">526</a>         assert_eq!(v[&quot;nozzle_temperature&quot;], Value::Float(219.9));</span>
+<span id="L527" class="line"><a href="#L527">527</a>         assert_eq!(v[&quot;job&quot;], Value::Text(&quot;Benchy&quot;.into()));</span>
+<span id="L528" class="line"><a href="#L528">528</a>         assert_eq!(v[&quot;wifi_signal&quot;], Value::Int(-58));</span>
+<span id="L529" class="line"><a href="#L529">529</a>         assert_eq!(v[&quot;light&quot;], Value::Bool(true));</span>
+<span id="L530" class="line"><a href="#L530">530</a>         assert!(!v.contains_key(&quot;nozzle_target&quot;));</span>
+<span id="L531" class="line"><a href="#L531">531</a>     }</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a>     #[test]</span>
+<span id="L534" class="line"><a href="#L534">534</a>     fn print_orders_are_the_printers_words() {</span>
+<span id="L535" class="line"><a href="#L535">535</a>         assert_eq!(</span>
+<span id="L536" class="line"><a href="#L536">536</a>             print_order(&quot;pause&quot;).unwrap(),</span>
+<span id="L537" class="line"><a href="#L537">537</a>             json!({&quot;print&quot;: {&quot;sequence_id&quot;: &quot;0&quot;, &quot;command&quot;: &quot;pause&quot;, &quot;param&quot;: &quot;&quot;}})</span>
+<span id="L538" class="line"><a href="#L538">538</a>         );</span>
+<span id="L539" class="line"><a href="#L539">539</a>         assert!(print_order(&quot;start&quot;).is_none());</span>
+<span id="L540" class="line"><a href="#L540">540</a>     }</span>
+<span id="L541" class="line"><a href="#L541">541</a> }</span></pre></body></html>

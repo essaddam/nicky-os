@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Service d’archive Parquet — plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-18-archive-parquet.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#global-constraints">Global Constraints</a><a class="h2" href="#review-focus">Review Focus</a><a class="h2" href="#fichiers-et-interfaces">Fichiers et interfaces</a><a class="h3" href="#1-réception-durable-et-contrat">1. Réception durable et contrat</a><a class="h3" href="#2-publication-parquet-et-corrections">2. Publication Parquet et corrections</a><a class="h3" href="#3-résumés-et-lectures-bornées">3. Résumés et lectures bornées</a><a class="h3" href="#4-transport-déplacement-et-budgets">4. Transport, déplacement et budgets</a><a class="h2" href="#arbitrages-du-plan">Arbitrages du plan</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="service-darchive-parquet--plan-dimplémentation">Service d’archive Parquet — plan d’implémentation</h1>
+<blockquote>
+<p><strong>For agentic workers:</strong> REQUIRED SUB-SKILL: Use superpowers:executing-plans. Exécution dans cette session, sans nouveau worker, puis revue du relecteur affecté.</p>
+</blockquote>
+<p><strong>Goal:</strong> Implémenter le service séparé de D13, local puis déplaçable, avec réception durable et publication Parquet vérifiable.</p>
+<p><strong>Architecture:</strong> Un seul travail de données à la fois, dans un volume propre au service. Un journal temporaire de lots et un index de reçus de taille fixe avec checksum assurent la reprise ; les fichiers Parquet et manifestes immuables assurent les lectures. Aucune seconde base relationnelle n’est nécessaire pour les seuls reçus.</p>
+<p><strong>Tech Stack:</strong> Rust, HTTP Axum, gzip, SHA-256, Parquet bas niveau sans Arrow, Snappy, calcul pur <code>moli-rollup</code>.</p>
+<p><strong>Spec:</strong> <code>docs/ARCHITECTURE.md</code>, D13 ; ticket C1 <code>e9f57b42-704d-4d6c-84a4-691c2bd40098</code>.</p>
+<h2 id="global-constraints">Global Constraints</h2>
+<ul>
+<li>Lots D13 : ≤ 5 000 opérations, ≤ 1 Mio gzip, ≤ 8 Mio décompressés ; SHA-256 des octets NDJSON originaux décompressés.</li>
+<li><code>durable_upto</code>, <code>published_upto</code>, <code>generation</code> distincts ; époque stable hors restauration, révision de publication séparée.</li>
+<li>Un service par installation ; identité validée et conservée, aucun disque partagé avec le cœur.</li>
+<li>Un travail à la fois ; mesurer sous 64 puis 128 Mio ; image ≤ 25 Mo ; aucun relèvement implicite.</li>
+<li>Rust déclaré 1.88 ; pas de relèvement de MSRV ; image séparée <code>FROM scratch</code>.</li>
+<li>Aucun changement du cœur C2, branchement D1, sauvegarde D2, purge E1 ou déploiement réel.</li>
+<li>Tous les contrôles lourds sont soumis au créneau de l’orchestrateur. <code>sh scripts/check.sh</code> avant commit.</li>
+</ul>
+<h2 id="review-focus">Review Focus</h2>
+<ul>
+<li>Erreur disque après une écriture partielle : arrêter les mutations jusqu’à réouverture et reconstruire les accusés depuis les seuls enregistrements validés.</li>
+<li>Catalogue tardif ou règle changée : préserver les reçus bruts, reconstruire les résumés et publier ensemble le catalogue et ses résultats.</li>
+<li>Même horodatage : conserver les événements distincts ; seule une opération énergie remplace la version précédente de la même heure.</li>
+<li>Import très ancien, fuseau et passage de mois : partitionner selon UTC ; regrouper les jours/mois selon le fuseau déclaré, avec couverture explicite.</li>
+<li>Lecteur ou future sauvegarde en cours : conserver les fichiers de son manifeste malgré publication et compactage.</li>
+</ul>
+<h2 id="fichiers-et-interfaces">Fichiers et interfaces</h2>
+<ul>
+<li><code>crates/moli-archive/src/protocol.rs</code> : <code>Operation</code>, <code>Status</code>, <code>Catalog</code>, <code>Query</code>, validation et décodage borné.</li>
+<li><code>receipt.rs</code> : index de reçus fixe, journal temporaire, fsync et récupération ; <code>receive(first,last,bytes)</code>.</li>
+<li><code>parquet.rs</code> : lignes triées, écriture par petits groupes, lecteur en flux et vérification des fichiers.</li>
+<li><code>manifest.rs</code> : <code>Manifest</code>, <code>Part</code>, <code>Snapshot</code>, publication atomique et protection des générations.</li>
+<li><code>store.rs</code> : orchestration <code>Archive::open/receive/publish/query/set_catalog/compact</code>, sans réseau.</li>
+<li><code>summaries.rs</code> : calcul horaire puis jour/mois avec A3, énergie résolue avant sommation.</li>
+<li><code>http.rs</code>, <code>main.rs</code> : authentification avant lecture du corps, admission bornée, HTTP et CLI.</li>
+<li><code>tests/durability.rs</code>, <code>tests/http.rs</code> : même sémantique sur stockage et transport, interruptions, corrections, concurrence et entrées invalides.</li>
+<li><code>docs/components/archive-protocol.md</code> : contrat catalogue/lecture D1, avec bornes et couverture.</li>
+<li><code>docker/archive.Dockerfile</code>, procédure de mesure et documentation d’exploitation.</li>
+</ul>
+<h3 id="1-réception-durable-et-contrat">1. Réception durable et contrat</h3>
+<ul>
+<li>[ ] Écrire les tests : doublon exact : statut courant, contenu différent → conflit, trou → conflit, gzip trop gros, entier hors domaine, nombre non fini et type incohérent refusés.</li>
+<li>[ ] Exécuter les tests rouges ciblés sous Linux à un job après feu vert.</li>
+<li>[ ] Implémenter <code>Operation::validate</code> et <code>ReceiptLog::receive</code>. Index fixe de 64 octets contenant bornes, hash, date de publication et CRC de l’enregistrement ; journal fsync avant index fsync. Vérifier l’index contigu à l’ouverture ; tronquer uniquement sa dernière écriture incomplète.</li>
+<li>[ ] Vérifier les mêmes tests verts, plus réouverture après chaque frontière d’écriture.</li>
+</ul>
+<h3 id="2-publication-parquet-et-corrections">2. Publication Parquet et corrections</h3>
+<ul>
+<li>[ ] Écrire les tests : aucune ligne visible avant manifeste ; failpoints de publication ; manifeste corrompu/fichier absent ; correction énergie et coût tardif sans doublon ; événements simultanés conservés.</li>
+<li>[ ] Implémenter staging, fsync fichier et répertoire, vérification complète avant manifeste versionné et pointeur atomique. Le manifeste fait autorité pour <code>published_upto</code> ; le journal fait autorité pour <code>durable_upto</code>.</li>
+<li>[ ] Implémenter fusion triée en flux par famille/mois ; résoudre l’énergie par séquence maximale et conserver les reçus d’origine.</li>
+<li>[ ] Vérifier reprise et absence de perte/double compte à chaque interruption.</li>
+</ul>
+<h3 id="3-résumés-et-lectures-bornées">3. Résumés et lectures bornées</h3>
+<ul>
+<li>[ ] Écrire les tests : catalogue absent/tardif, changement de règle, fraîcheur, durée, ancre inter-mois, DST, limite globale de sortie et borne de travail.</li>
+<li>[ ] Implémenter les résumés A3 heure/jour/mois et la réponse figée sur un <code>Snapshot</code>, avec qualité/couverture, origine et révision du catalogue.</li>
+<li>[ ] Vérifier que le compactage et la collecte respectent les générations épinglées, y compris lors d’une publication concurrente.</li>
+</ul>
+<h3 id="4-transport-déplacement-et-budgets">4. Transport, déplacement et budgets</h3>
+<ul>
+<li>[ ] Écrire les tests HTTP authentifiés : même suite métier, mauvais jeton, mauvais encodage, taille et concurrence bornées ; le client n’a pas accès au volume du service.</li>
+<li>[ ] Implémenter le binaire avec bouclage par défaut, jeton par fichier secret et une seule tâche lourde ; documenter l’époque à changer lors d’une restauration, pas lors d’un déplacement.</li>
+<li>[ ] Exécuter dans deux conteneurs sans volume partagé ; mesurer mémoire 64 puis 128 Mio et taille réelle binaire/image. Refuser la clôture si un budget échoue.</li>
+<li>[ ] Mettre à jour historique/exploitation, exécuter <code>sh scripts/check.sh</code>, commiter en français puis soumettre au relecteur affecté, sans push ni intégration.</li>
+</ul>
+<h2 id="arbitrages-du-plan">Arbitrages du plan</h2>
+<ul>
+<li>Revue architecte msg-0mvdtalrc-e16fe687 : extraction pure moli-rollup, aucun moteur SQL, un service par installation.</li>
+<li>Index : au plus sept jours de reçus publiés et 8 Mio ; reçus publiés évinçables plus tôt sous quota, non publiés jamais. Doublon : statut courant.</li>
+<li>Verrou distinct de l’index remplacé atomiquement ; CRC invalide final tronqué, corruption intérieure refusée. Lot sans reçu supprimé.</li>
+<li>Règle absente : famille other publiable, 30 jours par défaut B1, résumés inconnus explicites. Purge en E1.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-18-archive-parquet.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

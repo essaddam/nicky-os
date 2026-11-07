@@ -64,6 +64,7 @@ agent at `http://<host>:8790/mcp`.
 ## Develop
 
 No local Rust toolchain needed: see `AGENTS.md`. Architecture: [`docs/`](docs/README.md).
+Agent development loop and targeted checks: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 
 ## Credits
 

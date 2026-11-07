@@ -66,6 +66,7 @@ sur `http://<adresse>:8790/mcp`.
 ## Développer
 
 Aucune chaîne Rust à installer : voir `AGENTS.md`. Architecture : [`docs/`](docs/README.md).
+Boucle de développement avec un agent : [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 Traduire : [`docs/v3/reference/traduction.md`](docs/v3/reference/traduction.md).
 
 ## Remerciements

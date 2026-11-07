@@ -1,0 +1,117 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/alarme-profils.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="alarme-profils.md">Code brut</a></p><h1>docs/components/alarme-profils.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>d6648a4cb39060b87e2324cfb8e5c5167e99c63ad771f15bbddbb810839809b0</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Codes et profils d’alarme — lot 3/9</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Contrat de `moli-alarm-access`, en complément du moteur pur `moli-alarm` et de la</span>
+<span id="L4" class="line"><a href="#L4">4</a> spécification d’alarme validée (§ 6, 12 et 20). Le pilote interne est le lot 4/9 ; les</span>
+<span id="L5" class="line"><a href="#L5">5</a> routes REST/MCP, la CLI et le journal d’alarme sont le lot 7/9. La qualification réelle</span>
+<span id="L6" class="line"><a href="#L6">6</a> appartient au lot 9/9 après H1 ; Alarmo conserve le contrôle opérationnel jusque-là.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> ## Frontières</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> Le service gère les profils, le coffre, les refus et leur persistance. Le moteur pur ne</span>
+<span id="L11" class="line"><a href="#L11">11</a> reçoit qu’un `moli_alarm::Profiles` : une décision courante liée à un identifiant de</span>
+<span id="L12" class="line"><a href="#L12">12</a> demande interne, une source, un droit et un mode. Il ne reçoit aucun code ni HMAC dans</span>
+<span id="L13" class="line"><a href="#L13">13</a> ses événements, états, effets ou données de reprise.</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> Au démarrage d’une alarme configurée, le pilote obtient le service partagé par</span>
+<span id="L16" class="line"><a href="#L16">16</a> `Household::alarm_profiles(audit)`. L’annuaire est celui des personnes déjà ouvert par</span>
+<span id="L17" class="line"><a href="#L17">17</a> Moli. Ce constructeur ne crée ni route ni tâche de surveillance ; les opérations sont</span>
+<span id="L18" class="line"><a href="#L18">18</a> sérialisées et les transactions admises suivent leur issue même si leur appelant part.</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> Les futures routes de gestion prennent l’extracteur `AlarmOwner`, avant le corps :</span>
+<span id="L21" class="line"><a href="#L21">21</a> identité propriétaire **et** session humaine PIN valide liée à l’appelant. Le permis</span>
+<span id="L22" class="line"><a href="#L22">22</a> fourni est revérifié après attente. Un propriétaire sans session PIN, un membre ou un</span>
+<span id="L23" class="line"><a href="#L23">23</a> invité avec PIN et un PIN sans propriétaire identifié ne gèrent pas les profils. La</span>
+<span id="L24" class="line"><a href="#L24">24</a> politique des routes ordinaires de personnes reste indépendante. `OwnerPermit::new`</span>
+<span id="L25" class="line"><a href="#L25">25</a> est réservé aux adaptateurs internes de confiance ; aucun booléen ou rôle d’un corps</span>
+<span id="L26" class="line"><a href="#L26">26</a> client ne constitue cette preuve.</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> ## Profils</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> Identifiant aléatoire stable, nom (80 octets), personne facultative (64 octets),</span>
+<span id="L31" class="line"><a href="#L31">31</a> `can_arm`, `can_disarm`, modes (`away`, `home`, `night`, `vacation`, tous par défaut),</span>
+<span id="L32" class="line"><a href="#L32">32</a> `from` inclus et `until` exclu en millisecondes Unix. Une période inversée, un mode vide,</span>
+<span id="L33" class="line"><a href="#L33">33</a> un texte vide ou un caractère de contrôle est refusé. Au plus 128 profils, révoqués</span>
+<span id="L34" class="line"><a href="#L34">34</a> compris ; une capacité atteinte est explicite, aucun profil n’est évincé.</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> Un invité hérite de l’intersection avec `starts`/`expires`. Une fin est nécessaire pour</span>
+<span id="L37" class="line"><a href="#L37">37</a> son profil : si le séjour ne fournit pas de fin, le propriétaire la fixe. Les droits du</span>
+<span id="L38" class="line"><a href="#L38">38</a> compte et sa réservation éventuelle sont relus à chaque autorisation ; l’expiration, la</span>
+<span id="L39" class="line"><a href="#L39">39</a> fermeture ou la disparition de la personne ferment aussi son code.</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> Si le séjour évolue et que son intersection avec la période enregistrée devient vide,</span>
+<span id="L42" class="line"><a href="#L42">42</a> la vue représente cette fermeture par `[t, t)` (`from == until`). Elle reste listable,</span>
+<span id="L43" class="line"><a href="#L43">43</a> même pour un profil révoqué, et ne réécrit pas les droits persistés. Un invité devenu</span>
+<span id="L44" class="line"><a href="#L44">44</a> sans fin définie reçoit aussi une fenêtre d’affichage vide. Les nouveaux brouillons</span>
+<span id="L45" class="line"><a href="#L45">45</a> restent strictement validés : une fenêtre vide ou non bornée pour un invité est refusée.</span>
+<span id="L46" class="line"><a href="#L46">46</a> Après une écriture durable cohérente, le service publie son état avant de consulter le</span>
+<span id="L47" class="line"><a href="#L47">47</a> séjour vivant pour l’affichage ; cette consultation ne ferme pas les autres codes.</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> Révoquer est définitif pour cet identifiant. Les codes révoqués restent réservés : un</span>
+<span id="L50" class="line"><a href="#L50">50</a> autre profil ne les récupère pas. Modifier un code invalide les reçus préparés avec son</span>
+<span id="L51" class="line"><a href="#L51">51</a> ancien emplacement de coffre. Les autres changements de droits sont relus vivants.</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> Le retrait d’une personne révoque d’abord ses profils et garde le verrou du service</span>
+<span id="L54" class="line"><a href="#L54">54</a> jusqu’à la suppression de la personne. Cela couvre aussi une alarme dormante, via ses</span>
+<span id="L55" class="line"><a href="#L55">55</a> fichiers persistés. Une recréation portant le même identifiant de personne ne réactive</span>
+<span id="L56" class="line"><a href="#L56">56</a> pas un profil révoqué. Un échec de cette révocation empêche la suppression ; les droits</span>
+<span id="L57" class="line"><a href="#L57">57</a> ne continuent pas silencieusement avec des données incertaines.</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> ## Secrets</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> `Code` est emprunté pour une demande, sans `Serialize`, `Clone` ou affichage du contenu.</span>
+<span id="L62" class="line"><a href="#L62">62</a> Le format est strict : 4 à 8 **chiffres ASCII**, zéros initiaux conservés, aucun trim ni</span>
+<span id="L63" class="line"><a href="#L63">63</a> conversion de chiffres Unicode. La copie privée d’une transaction est limitée à huit</span>
+<span id="L64" class="line"><a href="#L64">64</a> octets et n’est pas journalisée.</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> Le coffre contient `alarm/code_key` (32 octets aléatoires) et `alarm/profile_codes`</span>
+<span id="L67" class="line"><a href="#L67">67</a> (HMAC-SHA256 et références de profil). Les comparaisons passent par `ring::hmac::verify`.</span>
+<span id="L68" class="line"><a href="#L68">68</a> Le fichier de profils ne contient qu’un emplacement opaque de coffre, aucun code ni</span>
+<span id="L69" class="line"><a href="#L69">69</a> HMAC. La clé est créée au premier ajout autorisé ; une clé perdue avec des données</span>
+<span id="L70" class="line"><a href="#L70">70</a> existantes n’est jamais régénérée automatiquement. Le namespace `alarm` est réservé</span>
+<span id="L71" class="line"><a href="#L71">71</a> pour empêcher un pilote configurable d’obtenir ces secrets.</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> Les sorties publiques `ProfileView`, `Receipt` et les erreurs n’exposent aucun code ni</span>
+<span id="L74" class="line"><a href="#L74">74</a> empreinte. Le reçu représente une admission, pas le verdict d’une commande physique :</span>
+<span id="L75" class="line"><a href="#L75">75</a> la surface rend le verdict obtenu après l’exécution du moteur. Les données de test sont</span>
+<span id="L76" class="line"><a href="#L76">76</a> fictives ; chaque personne saisira elle-même son code réel au jalon humain.</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> ## Politique et sources</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> - Armer depuis `disarmed` sans code reste permis selon la source et le moteur.</span>
+<span id="L81" class="line"><a href="#L81">81</a> - Tout code fourni est vérifié, y compris le droit d’armer ; un code faux n’est pas</span>
+<span id="L82" class="line"><a href="#L82">82</a>   assimilé à une absence de code.</span>
+<span id="L83" class="line"><a href="#L83">83</a> - Changer de mode exige le droit d’armer et un code. Exclure ou abréger la sortie utilise</span>
+<span id="L84" class="line"><a href="#L84">84</a>   aussi le droit d’armer ; désarmer exige le droit de désarmer et un code **à chaque fois**,</span>
+<span id="L85" class="line"><a href="#L85">85</a>   session PIN ou non.</span>
+<span id="L86" class="line"><a href="#L86">86</a> - Le permis est lié à la demande interne et à la source : un identifiant client ne</span>
+<span id="L87" class="line"><a href="#L87">87</a>   constitue jamais une autorisation. La source du tableau de bord est assignée par le</span>
+<span id="L88" class="line"><a href="#L88">88</a>   serveur ; ouvrir une session PIN ne change pas son compteur. Chaque clavier a sa source.</span>
+<span id="L89" class="line"><a href="#L89">89</a> - Le moteur conserve ses refus d’agent et d’automatisme ; les profils ne les contournent</span>
+<span id="L90" class="line"><a href="#L90">90</a>   pas. Une politique retardée ne peut pas autoriser un instant antérieur à sa fin.</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> ## Refus et fichiers</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> Cinq refus dans dix minutes verrouillent la source quinze minutes. Chaque récidive</span>
+<span id="L95" class="line"><a href="#L95">95</a> double cette durée, plafonnée à vingt-quatre heures. Pendant le verrou, les tentatives</span>
+<span id="L96" class="line"><a href="#L96">96</a> ne prolongent pas son échéance et ne produisent pas de nouvelle notification. Chaque</span>
+<span id="L97" class="line"><a href="#L97">97</a> nouveau verrou émet une seule notification à la maison. Les autres sources restent</span>
+<span id="L98" class="line"><a href="#L98">98</a> utilisables. Les succès n’effacent pas les refus encore dans la fenêtre.</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> Code inconnu, hors validité, révoqué ou sans droit : même sortie `invalid_code`. Le</span>
+<span id="L101" class="line"><a href="#L101">101</a> motif détaillé va à `Audit`, à raccorder au journal par le lot 7/9, jamais à la réponse</span>
+<span id="L102" class="line"><a href="#L102">102</a> publique. La notification traduit les textes en français et anglais et ne contient</span>
+<span id="L103" class="line"><a href="#L103">103</a> aucun code.</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a> `alarm-profiles.json` et `alarm.json` sont bornés à 512 Kio et écrits en 0600 par</span>
+<span id="L106" class="line"><a href="#L106">106</a> fichier temporaire privé, synchronisation, renommage et synchronisation du répertoire.</span>
+<span id="L107" class="line"><a href="#L107">107</a> Les liens symboliques sont refusés. Une donnée corrompue n’est pas remplacée par un</span>
+<span id="L108" class="line"><a href="#L108">108</a> registre vide. Une écriture incertaine ferme le service jusqu’à sa réouverture contrôlée.</span>
+<span id="L109" class="line"><a href="#L109">109</a> Les HMAC orphelins d’une publication interrompue ne donnent aucun droit.</span>
+<span id="L110" class="line"><a href="#L110">110</a> </span>
+<span id="L111" class="line"><a href="#L111">111</a> Les verrous de source sont dans `alarm.json`, avec au plus 1 024 sources ; les identités</span>
+<span id="L112" class="line"><a href="#L112">112</a> sont hachées séparément des codes. `write_runtime_state` et `runtime_state` donnent au</span>
+<span id="L113" class="line"><a href="#L113">113</a> lot 4/9 une section de l’enveloppe partagée : ce lot doit réutiliser ce sérialiseur, pas</span>
+<span id="L114" class="line"><a href="#L114">114</a> écraser le fichier depuis un second rédacteur. Les règles de `.bak`, d’état du moteur</span>
+<span id="L115" class="line"><a href="#L115">115</a> et de reprise restent à raccorder dans ce lot. Les anciens verrous ne sont pas effacés</span>
+<span id="L116" class="line"><a href="#L116">116</a> pour faire de la place ; une capacité atteinte est refusée explicitement. Un recul</span>
+<span id="L117" class="line"><a href="#L117">117</a> d’horloge ne raccourcit pas un verrou.</span></pre></body></html>

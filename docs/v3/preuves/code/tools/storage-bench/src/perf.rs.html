@@ -1,0 +1,820 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/storage-bench/src/perf.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="perf.rs">Code brut</a></p><h1>tools/storage-bench/src/perf.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>839424b267d9f092ccbd4ab0a7521986c9bfa754e4fe00be874ae90ec63bacc9</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! La charge ×2 de l&#x27;étude, rejouée sur le schéma cible avec Turso.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Le jeu vient de `dashboard-workload-shape.json` (passé en argument, jamais</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! copié dans le dépôt) : nombre de relevés par point et par heure sur sept</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! jours, ×2 répliques, 114 compteurs, bornes de calendrier. Les valeurs sont</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! fictives, comme dans l&#x27;étude.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::collections::{BTreeMap, HashMap};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::sync::Arc;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::thread;</span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::time::{Duration, Instant};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use serde::Deserialize;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use serde_json::{Value as Json, json};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use turso::{Connection, Value};</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> use crate::schema::{ENERGY_UPSERT, OP_ENERGY_HOUR, OP_SAMPLE, SAMPLE_INSERT, TARGET, TOTAL_UPSERT, hour_key, key, local_day_month};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use crate::util::{R, block_on, connect, emit, exec, file_size, int, memory, ms, one, open, quantiles, real, remove_db, rows};</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> const HOUR: u64 = 3_600_000;</span>
+<span id="L22" class="line"><a href="#L22">22</a> const DAY: u64 = 24 * HOUR;</span>
+<span id="L23" class="line"><a href="#L23">23</a> /// Taille d&#x27;une transaction de chargement (comme l&#x27;essai redb de l&#x27;étude).</span>
+<span id="L24" class="line"><a href="#L24">24</a> const LOAD_BATCH: usize = 500;</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> #[derive(Deserialize)]</span>
+<span id="L27" class="line"><a href="#L27">27</a> struct Series {</span>
+<span id="L28" class="line"><a href="#L28">28</a>     id: u64,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     hours: Vec&lt;u64&gt;,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     power: bool,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     event: bool,</span>
+<span id="L32" class="line"><a href="#L32">32</a> }</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> #[derive(Deserialize)]</span>
+<span id="L35" class="line"><a href="#L35">35</a> pub struct Shape {</span>
+<span id="L36" class="line"><a href="#L36">36</a>     replicas: u64,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     series: Vec&lt;Series&gt;,</span>
+<span id="L38" class="line"><a href="#L38">38</a>     base_series: u64,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     choices: HashMap&lt;String, u64&gt;,</span>
+<span id="L40" class="line"><a href="#L40">40</a>     raw_fixture_epoch_ms: u64,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     raw_fixture_end_ms: u64,</span>
+<span id="L42" class="line"><a href="#L42">42</a>     energy_meters: u64,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     energy_now_ms: u64,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     chart_days: Vec&lt;u64&gt;,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     chart_months: Vec&lt;u64&gt;,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     periods: BTreeMap&lt;String, Vec&lt;u64&gt;&gt;,</span>
+<span id="L47" class="line"><a href="#L47">47</a> }</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> pub fn shape(path: &amp;str) -&gt; R&lt;Shape&gt; {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     Ok(serde_json::from_slice(&amp;std::fs::read(path)?)?)</span>
+<span id="L51" class="line"><a href="#L51">51</a> }</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> fn point_name(point: u64) -&gt; String {</span>
+<span id="L54" class="line"><a href="#L54">54</a>     format!(&quot;fixture:{point}/value&quot;)</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> fn i(v: u64) -&gt; i64 {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     i64::try_from(v).unwrap_or(i64::MAX)</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> /// Le prix et la consommation fictifs de l&#x27;étude, par heure et compteur.</span>
+<span id="L62" class="line"><a href="#L62">62</a> fn energy_amount(hour_ms: u64, meter: u64) -&gt; (f64, f64) {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     let h = hour_ms / HOUR;</span>
+<span id="L64" class="line"><a href="#L64">64</a>     let kwh = 0.02 + (meter % 11) as f64 * 0.003 + (h % 24) as f64 / 10_000.0;</span>
+<span id="L65" class="line"><a href="#L65">65</a>     (kwh, kwh * if h % 24 &lt; 8 { 0.16 } else { 0.25 })</span>
+<span id="L66" class="line"><a href="#L66">66</a> }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> /// Charge : le catalogue, puis les relevés dans l&#x27;ordre du temps (tous les</span>
+<span id="L69" class="line"><a href="#L69">69</a> /// points entremêlés, comme en production), par transactions durables de 500</span>
+<span id="L70" class="line"><a href="#L70">70</a> /// opérations (échantillon + entrée d&#x27;outbox + séquence), puis la fenêtre</span>
+<span id="L71" class="line"><a href="#L71">71</a> /// locale d&#x27;énergie (deux mois calendaires × 114 compteurs).</span>
+<span id="L72" class="line"><a href="#L72">72</a> pub fn load(s: &amp;Shape, path: &amp;str) -&gt; R&lt;()&gt; {</span>
+<span id="L73" class="line"><a href="#L73">73</a>     remove_db(path);</span>
+<span id="L74" class="line"><a href="#L74">74</a>     let (_db, c) = open(path)?;</span>
+<span id="L75" class="line"><a href="#L75">75</a>     exec(&amp;c, TARGET)?;</span>
+<span id="L76" class="line"><a href="#L76">76</a>     exec(&amp;c, &quot;PRAGMA synchronous = FULL&quot;)?;</span>
+<span id="L77" class="line"><a href="#L77">77</a>     exec(&amp;c, &quot;BEGIN&quot;)?;</span>
+<span id="L78" class="line"><a href="#L78">78</a>     for replica in 0..s.replicas {</span>
+<span id="L79" class="line"><a href="#L79">79</a>         for series in &amp;s.series {</span>
+<span id="L80" class="line"><a href="#L80">80</a>             let family = if series.power {</span>
+<span id="L81" class="line"><a href="#L81">81</a>                 &quot;power&quot;</span>
+<span id="L82" class="line"><a href="#L82">82</a>             } else if series.event {</span>
+<span id="L83" class="line"><a href="#L83">83</a>                 &quot;event&quot;</span>
+<span id="L84" class="line"><a href="#L84">84</a>             } else {</span>
+<span id="L85" class="line"><a href="#L85">85</a>                 &quot;other&quot;</span>
+<span id="L86" class="line"><a href="#L86">86</a>             };</span>
+<span id="L87" class="line"><a href="#L87">87</a>             block_on(c.execute(</span>
+<span id="L88" class="line"><a href="#L88">88</a>                 &quot;INSERT INTO catalog (id, point, family) VALUES (?1, ?2, ?3)&quot;,</span>
+<span id="L89" class="line"><a href="#L89">89</a>                 (i(series.id + replica * s.base_series), point_name(series.id + replica * s.base_series), family),</span>
+<span id="L90" class="line"><a href="#L90">90</a>             ))?;</span>
+<span id="L91" class="line"><a href="#L91">91</a>         }</span>
+<span id="L92" class="line"><a href="#L92">92</a>     }</span>
+<span id="L93" class="line"><a href="#L93">93</a>     exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a>     let started = Instant::now();</span>
+<span id="L96" class="line"><a href="#L96">96</a>     let mut seq: i64 = 1;</span>
+<span id="L97" class="line"><a href="#L97">97</a>     let mut in_tx = 0usize;</span>
+<span id="L98" class="line"><a href="#L98">98</a>     let mut tx_times = Vec::new();</span>
+<span id="L99" class="line"><a href="#L99">99</a>     let mut tx_started = Instant::now();</span>
+<span id="L100" class="line"><a href="#L100">100</a>     let mut hour_rows: Vec&lt;(u64, u64, bool)&gt; = Vec::new();</span>
+<span id="L101" class="line"><a href="#L101">101</a>     let hours = s.series.first().map_or(0, |x| x.hours.len());</span>
+<span id="L102" class="line"><a href="#L102">102</a>     for hour in 0..hours {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         hour_rows.clear();</span>
+<span id="L104" class="line"><a href="#L104">104</a>         for replica in 0..s.replicas {</span>
+<span id="L105" class="line"><a href="#L105">105</a>             for series in &amp;s.series {</span>
+<span id="L106" class="line"><a href="#L106">106</a>                 let count = series.hours[hour];</span>
+<span id="L107" class="line"><a href="#L107">107</a>                 for j in 0..count {</span>
+<span id="L108" class="line"><a href="#L108">108</a>                     let ts = s.raw_fixture_epoch_ms + hour as u64 * HOUR + j * HOUR / count.max(1);</span>
+<span id="L109" class="line"><a href="#L109">109</a>                     hour_rows.push((ts, series.id + replica * s.base_series, series.event));</span>
+<span id="L110" class="line"><a href="#L110">110</a>                 }</span>
+<span id="L111" class="line"><a href="#L111">111</a>             }</span>
+<span id="L112" class="line"><a href="#L112">112</a>         }</span>
+<span id="L113" class="line"><a href="#L113">113</a>         hour_rows.sort_by_key(|r| r.0);</span>
+<span id="L114" class="line"><a href="#L114">114</a>         for &amp;(ts, point, event) in &amp;hour_rows {</span>
+<span id="L115" class="line"><a href="#L115">115</a>             if in_tx == 0 {</span>
+<span id="L116" class="line"><a href="#L116">116</a>                 tx_started = Instant::now();</span>
+<span id="L117" class="line"><a href="#L117">117</a>                 exec(&amp;c, &quot;BEGIN&quot;)?;</span>
+<span id="L118" class="line"><a href="#L118">118</a>             }</span>
+<span id="L119" class="line"><a href="#L119">119</a>             let added = if event {</span>
+<span id="L120" class="line"><a href="#L120">120</a>                 block_on(c.execute(</span>
+<span id="L121" class="line"><a href="#L121">121</a>                     &quot;INSERT INTO samples (id, point_id, ts, seq, kind, txt) VALUES ((?1 &lt;&lt; 44) + ?2, ?1, ?2, ?3, &#x27;t&#x27;, &#x27;short_release&#x27;)</span>
+<span id="L122" class="line"><a href="#L122">122</a>                      ON CONFLICT (id) DO NOTHING&quot;,</span>
+<span id="L123" class="line"><a href="#L123">123</a>                     (i(point), i(ts), seq),</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 ))?</span>
+<span id="L125" class="line"><a href="#L125">125</a>             } else {</span>
+<span id="L126" class="line"><a href="#L126">126</a>                 block_on(c.execute(SAMPLE_INSERT, (i(point), i(ts), seq, 100.0 + (seq % 2000) as f64 / 100.0)))?</span>
+<span id="L127" class="line"><a href="#L127">127</a>             };</span>
+<span id="L128" class="line"><a href="#L128">128</a>             if added == 0 {</span>
+<span id="L129" class="line"><a href="#L129">129</a>                 return Err(format!(&quot;point {point} : deux relevés à {ts} ms&quot;).into());</span>
+<span id="L130" class="line"><a href="#L130">130</a>             }</span>
+<span id="L131" class="line"><a href="#L131">131</a>             crate::journal::append(&amp;c, seq, OP_SAMPLE, key(i(point), i(ts)))?;</span>
+<span id="L132" class="line"><a href="#L132">132</a>             seq += 1;</span>
+<span id="L133" class="line"><a href="#L133">133</a>             in_tx += 1;</span>
+<span id="L134" class="line"><a href="#L134">134</a>             if in_tx == LOAD_BATCH {</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq,)))?;</span>
+<span id="L136" class="line"><a href="#L136">136</a>                 exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L137" class="line"><a href="#L137">137</a>                 tx_times.push(ms(tx_started));</span>
+<span id="L138" class="line"><a href="#L138">138</a>                 in_tx = 0;</span>
+<span id="L139" class="line"><a href="#L139">139</a>             }</span>
+<span id="L140" class="line"><a href="#L140">140</a>         }</span>
+<span id="L141" class="line"><a href="#L141">141</a>     }</span>
+<span id="L142" class="line"><a href="#L142">142</a>     if in_tx &gt; 0 {</span>
+<span id="L143" class="line"><a href="#L143">143</a>         block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq,)))?;</span>
+<span id="L144" class="line"><a href="#L144">144</a>         exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L145" class="line"><a href="#L145">145</a>         tx_times.push(ms(tx_started));</span>
+<span id="L146" class="line"><a href="#L146">146</a>         in_tx = 0;</span>
+<span id="L147" class="line"><a href="#L147">147</a>     }</span>
+<span id="L148" class="line"><a href="#L148">148</a>     let samples_ms = ms(started);</span>
+<span id="L149" class="line"><a href="#L149">149</a>     let samples = seq - 1;</span>
+<span id="L150" class="line"><a href="#L150">150</a>     emit(&amp;json!({</span>
+<span id="L151" class="line"><a href="#L151">151</a>         &quot;phase&quot;: &quot;load_samples&quot;, &quot;rows&quot;: samples, &quot;points&quot;: s.base_series * s.replicas,</span>
+<span id="L152" class="line"><a href="#L152">152</a>         &quot;batch&quot;: LOAD_BATCH, &quot;synchronous&quot;: &quot;FULL&quot;, &quot;elapsed_ms&quot;: samples_ms,</span>
+<span id="L153" class="line"><a href="#L153">153</a>         &quot;ops_per_s&quot;: samples as f64 / (samples_ms / 1000.0),</span>
+<span id="L154" class="line"><a href="#L154">154</a>         &quot;commit&quot;: quantiles(&amp;mut tx_times),</span>
+<span id="L155" class="line"><a href="#L155">155</a>         &quot;db_bytes&quot;: file_size(path), &quot;wal_bytes&quot;: file_size(&amp;format!(&quot;{path}-wal&quot;)),</span>
+<span id="L156" class="line"><a href="#L156">156</a>         &quot;memory&quot;: memory(),</span>
+<span id="L157" class="line"><a href="#L157">157</a>     }));</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a>     // Fenêtre locale d&#x27;énergie : depuis le début du mois précédent, heure par</span>
+<span id="L160" class="line"><a href="#L160">160</a>     // heure (UPSERT, séquence, outbox), totaux de jour et de mois écrits à la</span>
+<span id="L161" class="line"><a href="#L161">161</a>     // fin (la charge est un import : le chemin vivant les tient à chaque</span>
+<span id="L162" class="line"><a href="#L162">162</a>     // apport, voir `burst`), plus douze mois de totaux mensuels déjà là.</span>
+<span id="L163" class="line"><a href="#L163">163</a>     let started = Instant::now();</span>
+<span id="L164" class="line"><a href="#L164">164</a>     let from = s.periods[&quot;previous_month&quot;][0];</span>
+<span id="L165" class="line"><a href="#L165">165</a>     let offset = local_offset(s);</span>
+<span id="L166" class="line"><a href="#L166">166</a>     exec(&amp;c, &quot;BEGIN&quot;)?;</span>
+<span id="L167" class="line"><a href="#L167">167</a>     for meter in 0..s.energy_meters {</span>
+<span id="L168" class="line"><a href="#L168">168</a>         block_on(c.execute(</span>
+<span id="L169" class="line"><a href="#L169">169</a>             &quot;INSERT INTO meter_state (id, meter, last_kwh, last_ts, first_ts) VALUES (?1, ?2, 1000.0, ?3, ?4)&quot;,</span>
+<span id="L170" class="line"><a href="#L170">170</a>             (i(meter), meter_name(meter), i(s.energy_now_ms), i(from)),</span>
+<span id="L171" class="line"><a href="#L171">171</a>         ))?;</span>
+<span id="L172" class="line"><a href="#L172">172</a>     }</span>
+<span id="L173" class="line"><a href="#L173">173</a>     exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L174" class="line"><a href="#L174">174</a>     let mut energy_rows = 0u64;</span>
+<span id="L175" class="line"><a href="#L175">175</a>     let mut totals: BTreeMap&lt;(&amp;str, i64, u64), (f64, f64)&gt; = BTreeMap::new();</span>
+<span id="L176" class="line"><a href="#L176">176</a>     let mut hour = from;</span>
+<span id="L177" class="line"><a href="#L177">177</a>     while hour &lt; s.energy_now_ms {</span>
+<span id="L178" class="line"><a href="#L178">178</a>         for meter in 0..s.energy_meters {</span>
+<span id="L179" class="line"><a href="#L179">179</a>             if in_tx == 0 {</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 exec(&amp;c, &quot;BEGIN&quot;)?;</span>
+<span id="L181" class="line"><a href="#L181">181</a>             }</span>
+<span id="L182" class="line"><a href="#L182">182</a>             let (kwh, cost) = energy_amount(hour, meter);</span>
+<span id="L183" class="line"><a href="#L183">183</a>             block_on(c.execute(ENERGY_UPSERT, (i(meter), i(hour), kwh, cost, seq)))?;</span>
+<span id="L184" class="line"><a href="#L184">184</a>             let id = hour_key(i(meter), i(hour));</span>
+<span id="L185" class="line"><a href="#L185">185</a>             crate::journal::append(&amp;c, seq, OP_ENERGY_HOUR, id)?;</span>
+<span id="L186" class="line"><a href="#L186">186</a>             let (day, month) = local_day_month(i(hour), offset);</span>
+<span id="L187" class="line"><a href="#L187">187</a>             for k in [(&quot;day&quot;, day, meter), (&quot;month&quot;, month, meter)] {</span>
+<span id="L188" class="line"><a href="#L188">188</a>                 let e = totals.entry(k).or_default();</span>
+<span id="L189" class="line"><a href="#L189">189</a>                 e.0 += kwh;</span>
+<span id="L190" class="line"><a href="#L190">190</a>                 e.1 += cost;</span>
+<span id="L191" class="line"><a href="#L191">191</a>             }</span>
+<span id="L192" class="line"><a href="#L192">192</a>             seq += 1;</span>
+<span id="L193" class="line"><a href="#L193">193</a>             in_tx += 1;</span>
+<span id="L194" class="line"><a href="#L194">194</a>             energy_rows += 1;</span>
+<span id="L195" class="line"><a href="#L195">195</a>             if in_tx == LOAD_BATCH {</span>
+<span id="L196" class="line"><a href="#L196">196</a>                 block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq,)))?;</span>
+<span id="L197" class="line"><a href="#L197">197</a>                 exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 in_tx = 0;</span>
+<span id="L199" class="line"><a href="#L199">199</a>             }</span>
+<span id="L200" class="line"><a href="#L200">200</a>         }</span>
+<span id="L201" class="line"><a href="#L201">201</a>         hour += HOUR;</span>
+<span id="L202" class="line"><a href="#L202">202</a>     }</span>
+<span id="L203" class="line"><a href="#L203">203</a>     if in_tx == 0 {</span>
+<span id="L204" class="line"><a href="#L204">204</a>         exec(&amp;c, &quot;BEGIN&quot;)?;</span>
+<span id="L205" class="line"><a href="#L205">205</a>     }</span>
+<span id="L206" class="line"><a href="#L206">206</a>     for (&amp;(span, start, meter), &amp;(kwh, cost)) in &amp;totals {</span>
+<span id="L207" class="line"><a href="#L207">207</a>         block_on(c.execute(TOTAL_UPSERT, (span, start, i(meter), kwh, cost)))?;</span>
+<span id="L208" class="line"><a href="#L208">208</a>     }</span>
+<span id="L209" class="line"><a href="#L209">209</a>     for &amp;start in s.chart_months.iter().filter(|m| **m &lt; from) {</span>
+<span id="L210" class="line"><a href="#L210">210</a>         for meter in 0..s.energy_meters {</span>
+<span id="L211" class="line"><a href="#L211">211</a>             let (kwh, cost) = energy_amount(start, meter);</span>
+<span id="L212" class="line"><a href="#L212">212</a>             block_on(c.execute(TOTAL_UPSERT, (&quot;month&quot;, i(start), i(meter), kwh * 720.0, cost * 720.0)))?;</span>
+<span id="L213" class="line"><a href="#L213">213</a>         }</span>
+<span id="L214" class="line"><a href="#L214">214</a>     }</span>
+<span id="L215" class="line"><a href="#L215">215</a>     block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1, first_energy_hour = ?2&quot;, (seq, i(from))))?;</span>
+<span id="L216" class="line"><a href="#L216">216</a>     exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L217" class="line"><a href="#L217">217</a>     emit(&amp;json!({</span>
+<span id="L218" class="line"><a href="#L218">218</a>         &quot;phase&quot;: &quot;load_energy_window&quot;, &quot;rows&quot;: energy_rows, &quot;meters&quot;: s.energy_meters,</span>
+<span id="L219" class="line"><a href="#L219">219</a>         &quot;totals&quot;: totals.len(), &quot;window_from&quot;: from, &quot;elapsed_ms&quot;: ms(started),</span>
+<span id="L220" class="line"><a href="#L220">220</a>         &quot;db_bytes&quot;: file_size(path), &quot;wal_bytes&quot;: file_size(&amp;format!(&quot;{path}-wal&quot;)),</span>
+<span id="L221" class="line"><a href="#L221">221</a>         &quot;memory&quot;: memory(),</span>
+<span id="L222" class="line"><a href="#L222">222</a>     }));</span>
+<span id="L223" class="line"><a href="#L223">223</a>     let t = Instant::now();</span>
+<span id="L224" class="line"><a href="#L224">224</a>     rows(&amp;c, &quot;PRAGMA wal_checkpoint(TRUNCATE)&quot;, ())?;</span>
+<span id="L225" class="line"><a href="#L225">225</a>     emit(&amp;json!({</span>
+<span id="L226" class="line"><a href="#L226">226</a>         &quot;phase&quot;: &quot;load_done&quot;, &quot;checkpoint_ms&quot;: ms(t), &quot;next_seq&quot;: seq,</span>
+<span id="L227" class="line"><a href="#L227">227</a>         &quot;db_bytes&quot;: file_size(path), &quot;wal_bytes&quot;: file_size(&amp;format!(&quot;{path}-wal&quot;)),</span>
+<span id="L228" class="line"><a href="#L228">228</a>         &quot;memory&quot;: memory(),</span>
+<span id="L229" class="line"><a href="#L229">229</a>     }));</span>
+<span id="L230" class="line"><a href="#L230">230</a>     Ok(())</span>
+<span id="L231" class="line"><a href="#L231">231</a> }</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> #[derive(Default)]</span>
+<span id="L234" class="line"><a href="#L234">234</a> struct Shape_ {</span>
+<span id="L235" class="line"><a href="#L235">235</a>     scanned: u64,</span>
+<span id="L236" class="line"><a href="#L236">236</a>     emitted: u64,</span>
+<span id="L237" class="line"><a href="#L237">237</a>     bytes: usize,</span>
+<span id="L238" class="line"><a href="#L238">238</a> }</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a> fn sample_json(r: &amp;[Value]) -&gt; Json {</span>
+<span id="L241" class="line"><a href="#L241">241</a>     let value = match (&amp;r[1], &amp;r[2], &amp;r[3]) {</span>
+<span id="L242" class="line"><a href="#L242">242</a>         (Value::Text(k), _, Value::Text(t)) if k == &quot;t&quot; =&gt; Json::from(t.clone()),</span>
+<span id="L243" class="line"><a href="#L243">243</a>         (_, Value::Real(f), _) =&gt; Json::from(*f),</span>
+<span id="L244" class="line"><a href="#L244">244</a>         (_, Value::Integer(n), _) =&gt; Json::from(*n),</span>
+<span id="L245" class="line"><a href="#L245">245</a>         _ =&gt; Json::Null,</span>
+<span id="L246" class="line"><a href="#L246">246</a>     };</span>
+<span id="L247" class="line"><a href="#L247">247</a>     json!([int(&amp;r[0]), value])</span>
+<span id="L248" class="line"><a href="#L248">248</a> }</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> /// `moli-history::Store::series`, porté tel quel sur le schéma cible : les</span>
+<span id="L251" class="line"><a href="#L251">251</a> /// mêmes requêtes (identifiant, valeur d&#x27;ancrage, compte, bords, puis brut ou</span>
+<span id="L252" class="line"><a href="#L252">252</a> /// seaux en SQL), sérialisé en JSON.</span>
+<span id="L253" class="line"><a href="#L253">253</a> fn series(c: &amp;Connection, point: &amp;str, from: u64, to: u64, max_points: usize) -&gt; R&lt;Shape_&gt; {</span>
+<span id="L254" class="line"><a href="#L254">254</a>     let Some(id) = rows(c, &quot;SELECT id FROM catalog WHERE point = ?1&quot;, (point,))?.first().map(|r| int(&amp;r[0])) else {</span>
+<span id="L255" class="line"><a href="#L255">255</a>         return Ok(Shape_::default());</span>
+<span id="L256" class="line"><a href="#L256">256</a>     };</span>
+<span id="L257" class="line"><a href="#L257">257</a>     // Les requêtes de `Store::series`, la condition `point_id = ? AND ts …`</span>
+<span id="L258" class="line"><a href="#L258">258</a>     // devenue une plage de rowid (voir `schema::key`).</span>
+<span id="L259" class="line"><a href="#L259">259</a>     let (f, t) = (i(from), i(to));</span>
+<span id="L260" class="line"><a href="#L260">260</a>     let (start, a, b) = (key(id, 0), key(id, f), key(id, t));</span>
+<span id="L261" class="line"><a href="#L261">261</a>     let before = rows(c, &quot;SELECT ts, kind, num, txt FROM samples WHERE id &gt;= ?1 AND id &lt; ?2 ORDER BY id DESC LIMIT 1&quot;, (start, a))?;</span>
+<span id="L262" class="line"><a href="#L262">262</a>     let counts = rows(c, &quot;SELECT COUNT(*), COUNT(num) FROM samples WHERE id BETWEEN ?1 AND ?2&quot;, (a, b))?;</span>
+<span id="L263" class="line"><a href="#L263">263</a>     let (total, numeric) = (int(&amp;counts[0][0]), int(&amp;counts[0][1]));</span>
+<span id="L264" class="line"><a href="#L264">264</a>     let first = rows(c, &quot;SELECT ts, kind, num, txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id ASC LIMIT 1&quot;, (a, b))?;</span>
+<span id="L265" class="line"><a href="#L265">265</a>     let last = rows(c, &quot;SELECT ts, kind, num, txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT 1&quot;, (a, b))?;</span>
+<span id="L266" class="line"><a href="#L266">266</a>     let max = i64::try_from(max_points.max(1)).unwrap_or(i64::MAX);</span>
+<span id="L267" class="line"><a href="#L267">267</a>     let (raw, buckets): (Vec&lt;Json&gt;, Vec&lt;Json&gt;) = if total &lt;= max {</span>
+<span id="L268" class="line"><a href="#L268">268</a>         let r = rows(c, &quot;SELECT ts, kind, num, txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id&quot;, (a, b))?;</span>
+<span id="L269" class="line"><a href="#L269">269</a>         (r.iter().map(|x| sample_json(x)).collect(), Vec::new())</span>
+<span id="L270" class="line"><a href="#L270">270</a>     } else if numeric &gt; 0 {</span>
+<span id="L271" class="line"><a href="#L271">271</a>         let width = ((t - f) / max).max(1);</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let r = rows(</span>
+<span id="L273" class="line"><a href="#L273">273</a>             c,</span>
+<span id="L274" class="line"><a href="#L274">274</a>             &quot;SELECT MIN(ts), AVG(num), MIN(num), MAX(num), COUNT(*) FROM samples</span>
+<span id="L275" class="line"><a href="#L275">275</a>              WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL</span>
+<span id="L276" class="line"><a href="#L276">276</a>              GROUP BY (ts - ?3) / ?4 ORDER BY 1&quot;,</span>
+<span id="L277" class="line"><a href="#L277">277</a>             (a, b, f, width),</span>
+<span id="L278" class="line"><a href="#L278">278</a>         )?;</span>
+<span id="L279" class="line"><a href="#L279">279</a>         (</span>
+<span id="L280" class="line"><a href="#L280">280</a>             Vec::new(),</span>
+<span id="L281" class="line"><a href="#L281">281</a>             r.iter()</span>
+<span id="L282" class="line"><a href="#L282">282</a>                 .map(|b| json!({&quot;ts&quot;: int(&amp;b[0]), &quot;avg&quot;: real(&amp;b[1]), &quot;min&quot;: real(&amp;b[2]), &quot;max&quot;: real(&amp;b[3]), &quot;count&quot;: int(&amp;b[4])}))</span>
+<span id="L283" class="line"><a href="#L283">283</a>                 .collect(),</span>
+<span id="L284" class="line"><a href="#L284">284</a>         )</span>
+<span id="L285" class="line"><a href="#L285">285</a>     } else {</span>
+<span id="L286" class="line"><a href="#L286">286</a>         let mut r = rows(c, &quot;SELECT ts, kind, num, txt FROM samples WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC LIMIT ?3&quot;, (a, b, max))?;</span>
+<span id="L287" class="line"><a href="#L287">287</a>         r.reverse();</span>
+<span id="L288" class="line"><a href="#L288">288</a>         (r.iter().map(|x| sample_json(x)).collect(), Vec::new())</span>
+<span id="L289" class="line"><a href="#L289">289</a>     };</span>
+<span id="L290" class="line"><a href="#L290">290</a>     let emitted = (raw.len() + buckets.len()) as u64;</span>
+<span id="L291" class="line"><a href="#L291">291</a>     let body = json!({</span>
+<span id="L292" class="line"><a href="#L292">292</a>         &quot;point&quot;: point, &quot;from&quot;: from, &quot;to&quot;: to, &quot;total&quot;: total,</span>
+<span id="L293" class="line"><a href="#L293">293</a>         &quot;before&quot;: before.first().map(|x| sample_json(x)),</span>
+<span id="L294" class="line"><a href="#L294">294</a>         &quot;first&quot;: first.first().map(|x| sample_json(x)),</span>
+<span id="L295" class="line"><a href="#L295">295</a>         &quot;last&quot;: last.first().map(|x| sample_json(x)),</span>
+<span id="L296" class="line"><a href="#L296">296</a>         &quot;raw&quot;: raw, &quot;buckets&quot;: buckets,</span>
+<span id="L297" class="line"><a href="#L297">297</a>     });</span>
+<span id="L298" class="line"><a href="#L298">298</a>     Ok(Shape_ { scanned: u64::try_from(total).unwrap_or(0), emitted, bytes: serde_json::to_vec(&amp;body)?.len() })</span>
+<span id="L299" class="line"><a href="#L299">299</a> }</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> fn meter_name(meter: u64) -&gt; String {</span>
+<span id="L302" class="line"><a href="#L302">302</a>     format!(&quot;meter-{meter:03}&quot;)</span>
+<span id="L303" class="line"><a href="#L303">303</a> }</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a> /// Décalage du fuseau aux bornes de l&#x27;étude (minuit local en ms UTC).</span>
+<span id="L306" class="line"><a href="#L306">306</a> fn local_offset(s: &amp;Shape) -&gt; i64 {</span>
+<span id="L307" class="line"><a href="#L307">307</a>     let d = i(DAY);</span>
+<span id="L308" class="line"><a href="#L308">308</a>     (d - i(s.periods[&quot;today&quot;][0]) % d) % d</span>
+<span id="L309" class="line"><a href="#L309">309</a> }</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a> /// Lignes `(compteur, instant, kWh, coût)` regroupées selon `bounds`, puis la</span>
+<span id="L312" class="line"><a href="#L312">312</a> /// réponse JSON de `/api/energy/series` (méta des compteurs comprise), comme</span>
+<span id="L313" class="line"><a href="#L313">313</a> /// l&#x27;étude.</span>
+<span id="L314" class="line"><a href="#L314">314</a> fn energy_body(s: &amp;Shape, bounds: &amp;[u64], r: &amp;[Vec&lt;Value&gt;]) -&gt; R&lt;Shape_&gt; {</span>
+<span id="L315" class="line"><a href="#L315">315</a>     let meters = s.energy_meters as usize;</span>
+<span id="L316" class="line"><a href="#L316">316</a>     let mut sums = vec![(0.0f64, 0.0f64, 0u32); (bounds.len() - 1) * meters];</span>
+<span id="L317" class="line"><a href="#L317">317</a>     for row in r {</span>
+<span id="L318" class="line"><a href="#L318">318</a>         let m = usize::try_from(int(&amp;row[0])).unwrap_or(0).min(meters - 1);</span>
+<span id="L319" class="line"><a href="#L319">319</a>         let at = u64::try_from(int(&amp;row[1])).unwrap_or(0);</span>
+<span id="L320" class="line"><a href="#L320">320</a>         let b = bounds.partition_point(|x| *x &lt;= at).saturating_sub(1).min(bounds.len() - 2);</span>
+<span id="L321" class="line"><a href="#L321">321</a>         let cell = &amp;mut sums[b * meters + m];</span>
+<span id="L322" class="line"><a href="#L322">322</a>         cell.0 += real(&amp;row[2]);</span>
+<span id="L323" class="line"><a href="#L323">323</a>         cell.1 += real(&amp;row[3]);</span>
+<span id="L324" class="line"><a href="#L324">324</a>         cell.2 += 1;</span>
+<span id="L325" class="line"><a href="#L325">325</a>     }</span>
+<span id="L326" class="line"><a href="#L326">326</a>     let buckets: Vec&lt;Json&gt; = (0..bounds.len() - 1)</span>
+<span id="L327" class="line"><a href="#L327">327</a>         .map(|b| {</span>
+<span id="L328" class="line"><a href="#L328">328</a>             let m: serde_json::Map&lt;String, Json&gt; = (0..meters)</span>
+<span id="L329" class="line"><a href="#L329">329</a>                 .filter(|m| sums[b * meters + m].2 &gt; 0)</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 .map(|m| {</span>
+<span id="L331" class="line"><a href="#L331">331</a>                     let v = sums[b * meters + m];</span>
+<span id="L332" class="line"><a href="#L332">332</a>                     (meter_name(m as u64), json!({&quot;kwh&quot;: (v.0 * 1000.0).round() / 1000.0, &quot;cost&quot;: (v.1 * 1000.0).round() / 1000.0}))</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 })</span>
+<span id="L334" class="line"><a href="#L334">334</a>                 .collect();</span>
+<span id="L335" class="line"><a href="#L335">335</a>             json!({&quot;start&quot;: bounds[b], &quot;meters&quot;: m})</span>
+<span id="L336" class="line"><a href="#L336">336</a>         })</span>
+<span id="L337" class="line"><a href="#L337">337</a>         .collect();</span>
+<span id="L338" class="line"><a href="#L338">338</a>     let metadata: Vec&lt;Json&gt; = (0..s.energy_meters)</span>
+<span id="L339" class="line"><a href="#L339">339</a>         .map(|m| json!({&quot;id&quot;: meter_name(m), &quot;name&quot;: format!(&quot;Appareil {m:03}&quot;), &quot;role&quot;: if m &lt; 2 {&quot;grid&quot;} else if m == 2 {&quot;total&quot;} else if m &lt; 23 {&quot;circuit&quot;} else {&quot;appliance&quot;}, &quot;point&quot;: format!(&quot;fixture:meter-{m:03}/energy&quot;), &quot;power&quot;: format!(&quot;fixture:meter-{m:03}/power&quot;)}))</span>
+<span id="L340" class="line"><a href="#L340">340</a>         .collect();</span>
+<span id="L341" class="line"><a href="#L341">341</a>     let body = json!({&quot;timezone&quot;: &quot;Europe/Paris&quot;, &quot;currency&quot;: &quot;EUR&quot;, &quot;meters&quot;: metadata, &quot;buckets&quot;: buckets});</span>
+<span id="L342" class="line"><a href="#L342">342</a>     Ok(Shape_ { scanned: r.len() as u64, emitted: buckets.len() as u64, bytes: serde_json::to_vec(&amp;body)?.len() })</span>
+<span id="L343" class="line"><a href="#L343">343</a> }</span>
+<span id="L344" class="line"><a href="#L344">344</a> </span>
+<span id="L345" class="line"><a href="#L345">345</a> /// Heures `[from, to)` : une plage de rowid (voir `schema::hour_key`).</span>
+<span id="L346" class="line"><a href="#L346">346</a> fn hours(c: &amp;Connection, from: u64, to: u64) -&gt; R&lt;Vec&lt;Vec&lt;Value&gt;&gt;&gt; {</span>
+<span id="L347" class="line"><a href="#L347">347</a>     rows(</span>
+<span id="L348" class="line"><a href="#L348">348</a>         c,</span>
+<span id="L349" class="line"><a href="#L349">349</a>         &quot;SELECT meter_id, hour, kwh, cost FROM energy_hour WHERE id &gt;= ?1 AND id &lt; ?2 ORDER BY id&quot;,</span>
+<span id="L350" class="line"><a href="#L350">350</a>         (hour_key(0, i(from)), hour_key(0, i(to))),</span>
+<span id="L351" class="line"><a href="#L351">351</a>     )</span>
+<span id="L352" class="line"><a href="#L352">352</a> }</span>
+<span id="L353" class="line"><a href="#L353">353</a> </span>
+<span id="L354" class="line"><a href="#L354">354</a> /// Graphique depuis les heures.</span>
+<span id="L355" class="line"><a href="#L355">355</a> fn energy(c: &amp;Connection, s: &amp;Shape, bounds: &amp;[u64]) -&gt; R&lt;Shape_&gt; {</span>
+<span id="L356" class="line"><a href="#L356">356</a>     energy_body(s, bounds, &amp;hours(c, bounds[0], *bounds.last().unwrap())?)</span>
+<span id="L357" class="line"><a href="#L357">357</a> }</span>
+<span id="L358" class="line"><a href="#L358">358</a> </span>
+<span id="L359" class="line"><a href="#L359">359</a> /// Graphique depuis les totaux de jour ou de mois (bornes = débuts de période).</span>
+<span id="L360" class="line"><a href="#L360">360</a> fn energy_totals(c: &amp;Connection, s: &amp;Shape, span: &amp;str, bounds: &amp;[u64]) -&gt; R&lt;Shape_&gt; {</span>
+<span id="L361" class="line"><a href="#L361">361</a>     let r = rows(</span>
+<span id="L362" class="line"><a href="#L362">362</a>         c,</span>
+<span id="L363" class="line"><a href="#L363">363</a>         &quot;SELECT meter_id, start, kwh, cost FROM energy_total WHERE span = ?1 AND start &gt;= ?2 AND start &lt; ?3 ORDER BY start&quot;,</span>
+<span id="L364" class="line"><a href="#L364">364</a>         (span, i(bounds[0]), i(*bounds.last().unwrap())),</span>
+<span id="L365" class="line"><a href="#L365">365</a>     )?;</span>
+<span id="L366" class="line"><a href="#L366">366</a>     energy_body(s, bounds, &amp;r)</span>
+<span id="L367" class="line"><a href="#L367">367</a> }</span>
+<span id="L368" class="line"><a href="#L368">368</a> </span>
+<span id="L369" class="line"><a href="#L369">369</a> /// Option « fenêtre locale » : `Energy::summary()` inchangé, qui charge les</span>
+<span id="L370" class="line"><a href="#L370">370</a> /// heures depuis le début du mois précédent dans un Vec, puis additionne</span>
+<span id="L371" class="line"><a href="#L371">371</a> /// aujourd&#x27;hui, hier, le mois et le mois précédent.</span>
+<span id="L372" class="line"><a href="#L372">372</a> fn summary(c: &amp;Connection, s: &amp;Shape) -&gt; R&lt;(Shape_, Json)&gt; {</span>
+<span id="L373" class="line"><a href="#L373">373</a>     struct HourRow {</span>
+<span id="L374" class="line"><a href="#L374">374</a>         meter: i64,</span>
+<span id="L375" class="line"><a href="#L375">375</a>         hour: u64,</span>
+<span id="L376" class="line"><a href="#L376">376</a>         kwh: f64,</span>
+<span id="L377" class="line"><a href="#L377">377</a>         cost: Option&lt;f64&gt;,</span>
+<span id="L378" class="line"><a href="#L378">378</a>     }</span>
+<span id="L379" class="line"><a href="#L379">379</a>     let from = s.periods[&quot;previous_month&quot;][0].min(s.periods[&quot;yesterday&quot;][0]);</span>
+<span id="L380" class="line"><a href="#L380">380</a>     let hours: Vec&lt;HourRow&gt; = hours(c, from, s.energy_now_ms + DAY)?</span>
+<span id="L381" class="line"><a href="#L381">381</a>         .into_iter()</span>
+<span id="L382" class="line"><a href="#L382">382</a>         .map(|row| HourRow {</span>
+<span id="L383" class="line"><a href="#L383">383</a>             meter: int(&amp;row[0]),</span>
+<span id="L384" class="line"><a href="#L384">384</a>             hour: u64::try_from(int(&amp;row[1])).unwrap_or(0),</span>
+<span id="L385" class="line"><a href="#L385">385</a>             kwh: real(&amp;row[2]),</span>
+<span id="L386" class="line"><a href="#L386">386</a>             cost: match row[3] {</span>
+<span id="L387" class="line"><a href="#L387">387</a>                 Value::Null =&gt; None,</span>
+<span id="L388" class="line"><a href="#L388">388</a>                 ref v =&gt; Some(real(v)),</span>
+<span id="L389" class="line"><a href="#L389">389</a>             },</span>
+<span id="L390" class="line"><a href="#L390">390</a>         })</span>
+<span id="L391" class="line"><a href="#L391">391</a>         .collect();</span>
+<span id="L392" class="line"><a href="#L392">392</a>     let mut out = serde_json::Map::new();</span>
+<span id="L393" class="line"><a href="#L393">393</a>     for name in [&quot;today&quot;, &quot;yesterday&quot;, &quot;month&quot;, &quot;previous_month&quot;] {</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let b = &amp;s.periods[name];</span>
+<span id="L395" class="line"><a href="#L395">395</a>         let mut per_meter: BTreeMap&lt;String, (f64, f64)&gt; = BTreeMap::new();</span>
+<span id="L396" class="line"><a href="#L396">396</a>         for h in hours.iter().filter(|h| h.hour &gt;= b[0] &amp;&amp; h.hour &lt; b[1]) {</span>
+<span id="L397" class="line"><a href="#L397">397</a>             let e = per_meter.entry(meter_name(h.meter as u64)).or_default();</span>
+<span id="L398" class="line"><a href="#L398">398</a>             e.0 += h.kwh;</span>
+<span id="L399" class="line"><a href="#L399">399</a>             e.1 += h.cost.unwrap_or(0.0);</span>
+<span id="L400" class="line"><a href="#L400">400</a>         }</span>
+<span id="L401" class="line"><a href="#L401">401</a>         out.insert(name.into(), json!(per_meter));</span>
+<span id="L402" class="line"><a href="#L402">402</a>     }</span>
+<span id="L403" class="line"><a href="#L403">403</a>     let bytes = serde_json::to_vec(&amp;out)?.len();</span>
+<span id="L404" class="line"><a href="#L404">404</a>     Ok((Shape_ { scanned: hours.len() as u64, emitted: 4, bytes }, Json::Object(out)))</span>
+<span id="L405" class="line"><a href="#L405">405</a> }</span>
+<span id="L406" class="line"><a href="#L406">406</a> </span>
+<span id="L407" class="line"><a href="#L407">407</a> /// Option « accumulateurs » : les quatre totaux lus tels quels.</span>
+<span id="L408" class="line"><a href="#L408">408</a> fn summary_from_totals(c: &amp;Connection, s: &amp;Shape) -&gt; R&lt;(Shape_, Json)&gt; {</span>
+<span id="L409" class="line"><a href="#L409">409</a>     let mut out = serde_json::Map::new();</span>
+<span id="L410" class="line"><a href="#L410">410</a>     let mut scanned = 0;</span>
+<span id="L411" class="line"><a href="#L411">411</a>     for (name, span) in [(&quot;today&quot;, &quot;day&quot;), (&quot;yesterday&quot;, &quot;day&quot;), (&quot;month&quot;, &quot;month&quot;), (&quot;previous_month&quot;, &quot;month&quot;)] {</span>
+<span id="L412" class="line"><a href="#L412">412</a>         let r = rows(</span>
+<span id="L413" class="line"><a href="#L413">413</a>             c,</span>
+<span id="L414" class="line"><a href="#L414">414</a>             &quot;SELECT meter_id, kwh, cost FROM energy_total WHERE span = ?1 AND start = ?2&quot;,</span>
+<span id="L415" class="line"><a href="#L415">415</a>             (span, i(s.periods[name][0])),</span>
+<span id="L416" class="line"><a href="#L416">416</a>         )?;</span>
+<span id="L417" class="line"><a href="#L417">417</a>         scanned += r.len() as u64;</span>
+<span id="L418" class="line"><a href="#L418">418</a>         let per_meter: BTreeMap&lt;String, (f64, f64)&gt; =</span>
+<span id="L419" class="line"><a href="#L419">419</a>             r.iter().map(|x| (meter_name(int(&amp;x[0]) as u64), (real(&amp;x[1]), real(&amp;x[2])))).collect();</span>
+<span id="L420" class="line"><a href="#L420">420</a>         out.insert(name.into(), json!(per_meter));</span>
+<span id="L421" class="line"><a href="#L421">421</a>     }</span>
+<span id="L422" class="line"><a href="#L422">422</a>     let bytes = serde_json::to_vec(&amp;out)?.len();</span>
+<span id="L423" class="line"><a href="#L423">423</a>     Ok((Shape_ { scanned, emitted: 4, bytes }, Json::Object(out)))</span>
+<span id="L424" class="line"><a href="#L424">424</a> }</span>
+<span id="L425" class="line"><a href="#L425">425</a> </span>
+<span id="L426" class="line"><a href="#L426">426</a> /// Deux réponses de `summary` : mêmes périodes, mêmes compteurs, mêmes</span>
+<span id="L427" class="line"><a href="#L427">427</a> /// valeurs à 1e-9 près (l&#x27;ordre des additions peut différer).</span>
+<span id="L428" class="line"><a href="#L428">428</a> fn same_totals(a: &amp;Json, b: &amp;Json) -&gt; bool {</span>
+<span id="L429" class="line"><a href="#L429">429</a>     let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false };</span>
+<span id="L430" class="line"><a href="#L430">430</a>     a.len() == b.len()</span>
+<span id="L431" class="line"><a href="#L431">431</a>         &amp;&amp; a.iter().all(|(period, x)| {</span>
+<span id="L432" class="line"><a href="#L432">432</a>             let (Some(x), Some(y)) = (x.as_object(), b.get(period).and_then(Json::as_object)) else { return false };</span>
+<span id="L433" class="line"><a href="#L433">433</a>             x.len() == y.len()</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 &amp;&amp; x.iter().all(|(meter, v)| {</span>
+<span id="L435" class="line"><a href="#L435">435</a>                     y.get(meter).is_some_and(|w| {</span>
+<span id="L436" class="line"><a href="#L436">436</a>                         (0..2).all(|k| (v[k].as_f64().unwrap_or(f64::NAN) - w[k].as_f64().unwrap_or(f64::NAN)).abs() &lt; 1e-9)</span>
+<span id="L437" class="line"><a href="#L437">437</a>                     })</span>
+<span id="L438" class="line"><a href="#L438">438</a>                 })</span>
+<span id="L439" class="line"><a href="#L439">439</a>         })</span>
+<span id="L440" class="line"><a href="#L440">440</a> }</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> /// Un lot d&#x27;export du contrat : `n` opérations consécutives depuis `after`,</span>
+<span id="L443" class="line"><a href="#L443">443</a> /// échantillons et heures d&#x27;énergie, autonomes (point ou compteur nommé),</span>
+<span id="L444" class="line"><a href="#L444">444</a> /// encodées en NDJSON.</span>
+<span id="L445" class="line"><a href="#L445">445</a> pub(crate) fn export_ndjson(c: &amp;Connection, after: i64, n: i64) -&gt; R&lt;Vec&lt;u8&gt;&gt; {</span>
+<span id="L446" class="line"><a href="#L446">446</a>     crate::journal::body(c, after, n)</span>
+<span id="L447" class="line"><a href="#L447">447</a> }</span>
+<span id="L448" class="line"><a href="#L448">448</a> </span>
+<span id="L449" class="line"><a href="#L449">449</a> fn export_batch(c: &amp;Connection, after: i64, n: i64) -&gt; R&lt;Shape_&gt; {</span>
+<span id="L450" class="line"><a href="#L450">450</a>     let body = export_ndjson(c, after, n)?;</span>
+<span id="L451" class="line"><a href="#L451">451</a>     let count = body.iter().filter(|b| **b == b&#x27;\n&#x27;).count() as u64;</span>
+<span id="L452" class="line"><a href="#L452">452</a>     Ok(Shape_ { scanned: count, emitted: count, bytes: body.len() })</span>
+<span id="L453" class="line"><a href="#L453">453</a> }</span>
+<span id="L454" class="line"><a href="#L454">454</a> </span>
+<span id="L455" class="line"><a href="#L455">455</a> fn bench(name: &amp;str, n: usize, mut action: impl FnMut() -&gt; R&lt;Shape_&gt;) -&gt; R&lt;()&gt; {</span>
+<span id="L456" class="line"><a href="#L456">456</a>     let t = Instant::now();</span>
+<span id="L457" class="line"><a href="#L457">457</a>     let first = action()?;</span>
+<span id="L458" class="line"><a href="#L458">458</a>     let first_ms = ms(t);</span>
+<span id="L459" class="line"><a href="#L459">459</a>     let mut times = Vec::with_capacity(n);</span>
+<span id="L460" class="line"><a href="#L460">460</a>     let mut last = first;</span>
+<span id="L461" class="line"><a href="#L461">461</a>     for _ in 0..n {</span>
+<span id="L462" class="line"><a href="#L462">462</a>         let t = Instant::now();</span>
+<span id="L463" class="line"><a href="#L463">463</a>         last = action()?;</span>
+<span id="L464" class="line"><a href="#L464">464</a>         times.push(ms(t));</span>
+<span id="L465" class="line"><a href="#L465">465</a>     }</span>
+<span id="L466" class="line"><a href="#L466">466</a>     let mut out = quantiles(&amp;mut times);</span>
+<span id="L467" class="line"><a href="#L467">467</a>     out[&quot;name&quot;] = name.into();</span>
+<span id="L468" class="line"><a href="#L468">468</a>     out[&quot;first_ms&quot;] = first_ms.into();</span>
+<span id="L469" class="line"><a href="#L469">469</a>     out[&quot;rows_scanned&quot;] = last.scanned.into();</span>
+<span id="L470" class="line"><a href="#L470">470</a>     out[&quot;values_returned&quot;] = last.emitted.into();</span>
+<span id="L471" class="line"><a href="#L471">471</a>     out[&quot;json_bytes&quot;] = last.bytes.into();</span>
+<span id="L472" class="line"><a href="#L472">472</a>     emit(&amp;out);</span>
+<span id="L473" class="line"><a href="#L473">473</a>     Ok(())</span>
+<span id="L474" class="line"><a href="#L474">474</a> }</span>
+<span id="L475" class="line"><a href="#L475">475</a> </span>
+<span id="L476" class="line"><a href="#L476">476</a> fn hourly(s: &amp;Shape, hours: u64) -&gt; Vec&lt;u64&gt; {</span>
+<span id="L477" class="line"><a href="#L477">477</a>     (0..=hours).map(|k| s.energy_now_ms - (hours - k) * HOUR).collect()</span>
+<span id="L478" class="line"><a href="#L478">478</a> }</span>
+<span id="L479" class="line"><a href="#L479">479</a> </span>
+<span id="L480" class="line"><a href="#L480">480</a> /// Les lectures du dashboard, mêmes cas et mêmes répétitions que l&#x27;étude.</span>
+<span id="L481" class="line"><a href="#L481">481</a> pub fn reads(s: &amp;Shape, path: &amp;str) -&gt; R&lt;()&gt; {</span>
+<span id="L482" class="line"><a href="#L482">482</a>     let (_db, c) = open(path)?;</span>
+<span id="L483" class="line"><a href="#L483">483</a>     let end = s.raw_fixture_end_ms;</span>
+<span id="L484" class="line"><a href="#L484">484</a>     let cases: [(&amp;str, u64, u64, usize); 6] = [</span>
+<span id="L485" class="line"><a href="#L485">485</a>         (&quot;plug_24h_stable&quot;, s.choices[&quot;stable_power&quot;], 24, 300),</span>
+<span id="L486" class="line"><a href="#L486">486</a>         (&quot;plug_24h_median&quot;, s.choices[&quot;median_power&quot;], 24, 300),</span>
+<span id="L487" class="line"><a href="#L487">487</a>         (&quot;plug_24h_busy&quot;, s.choices[&quot;busy_power&quot;], 24, 300),</span>
+<span id="L488" class="line"><a href="#L488">488</a>         (&quot;plug_7d_busy&quot;, s.choices[&quot;busy_power&quot;], 168, 2000),</span>
+<span id="L489" class="line"><a href="#L489">489</a>         (&quot;plug_24h_worst_point&quot;, s.choices[&quot;busiest_any&quot;], 24, 300),</span>
+<span id="L490" class="line"><a href="#L490">490</a>         (&quot;security_720h_events&quot;, s.series.iter().filter(|x| x.event).max_by_key(|x| x.hours.iter().sum::&lt;u64&gt;()).map_or(1, |x| x.id), 720, 5000),</span>
+<span id="L491" class="line"><a href="#L491">491</a>     ];</span>
+<span id="L492" class="line"><a href="#L492">492</a>     for (name, point, hours, max) in cases {</span>
+<span id="L493" class="line"><a href="#L493">493</a>         let p = point_name(point);</span>
+<span id="L494" class="line"><a href="#L494">494</a>         bench(name, 100, || series(&amp;c, &amp;p, end - hours * HOUR, end, max))?;</span>
+<span id="L495" class="line"><a href="#L495">495</a>     }</span>
+<span id="L496" class="line"><a href="#L496">496</a>     let mut power: Vec&lt;&amp;Series&gt; = s.series.iter().filter(|x| x.power).collect();</span>
+<span id="L497" class="line"><a href="#L497">497</a>     power.sort_by_key(|x| std::cmp::Reverse(x.hours.iter().sum::&lt;u64&gt;()));</span>
+<span id="L498" class="line"><a href="#L498">498</a>     let chosen: Vec&lt;String&gt; = power.iter().take(20).map(|x| point_name(x.id)).collect();</span>
+<span id="L499" class="line"><a href="#L499">499</a>     bench(&quot;dashboard_20_sparklines&quot;, 50, || {</span>
+<span id="L500" class="line"><a href="#L500">500</a>         let mut out = Shape_::default();</span>
+<span id="L501" class="line"><a href="#L501">501</a>         for p in &amp;chosen {</span>
+<span id="L502" class="line"><a href="#L502">502</a>             let r = series(&amp;c, p, end - DAY, end, 90)?;</span>
+<span id="L503" class="line"><a href="#L503">503</a>             out.scanned += r.scanned;</span>
+<span id="L504" class="line"><a href="#L504">504</a>             out.emitted += r.emitted;</span>
+<span id="L505" class="line"><a href="#L505">505</a>             out.bytes += r.bytes;</span>
+<span id="L506" class="line"><a href="#L506">506</a>         }</span>
+<span id="L507" class="line"><a href="#L507">507</a>         Ok(out)</span>
+<span id="L508" class="line"><a href="#L508">508</a>     })?;</span>
+<span id="L509" class="line"><a href="#L509">509</a>     bench(&quot;energy_24h_hourly&quot;, 50, || energy(&amp;c, s, &amp;hourly(s, 24)))?;</span>
+<span id="L510" class="line"><a href="#L510">510</a>     bench(&quot;energy_168h_hourly&quot;, 30, || energy(&amp;c, s, &amp;hourly(s, 168)))?;</span>
+<span id="L511" class="line"><a href="#L511">511</a>     bench(&quot;energy_30d_daily_from_hours&quot;, 30, || energy(&amp;c, s, &amp;s.chart_days))?;</span>
+<span id="L512" class="line"><a href="#L512">512</a>     bench(&quot;energy_30d_daily_from_totals&quot;, 100, || energy_totals(&amp;c, s, &quot;day&quot;, &amp;s.chart_days))?;</span>
+<span id="L513" class="line"><a href="#L513">513</a>     bench(&quot;energy_12m_monthly_from_totals&quot;, 100, || energy_totals(&amp;c, s, &quot;month&quot;, &amp;s.chart_months))?;</span>
+<span id="L514" class="line"><a href="#L514">514</a>     bench(&quot;energy_summary_two_month_window&quot;, 30, || summary(&amp;c, s).map(|x| x.0))?;</span>
+<span id="L515" class="line"><a href="#L515">515</a>     bench(&quot;energy_summary_from_totals&quot;, 100, || summary_from_totals(&amp;c, s).map(|x| x.0))?;</span>
+<span id="L516" class="line"><a href="#L516">516</a>     let (window, totals) = (summary(&amp;c, s)?.1, summary_from_totals(&amp;c, s)?.1);</span>
+<span id="L517" class="line"><a href="#L517">517</a>     let totals_pass = same_totals(&amp;window, &amp;totals) &amp;&amp; window[&quot;today&quot;].as_object().is_some_and(|m| !m.is_empty());</span>
+<span id="L518" class="line"><a href="#L518">518</a>     emit(&amp;json!({&quot;test&quot;: &quot;summary_window_equals_totals&quot;, &quot;pass&quot;: totals_pass}));</span>
+<span id="L519" class="line"><a href="#L519">519</a>     if !totals_pass { return Err(&quot;les résumés d&#x27;énergie divergent&quot;.into()) }</span>
+<span id="L520" class="line"><a href="#L520">520</a>     let next = one(&amp;c, &quot;SELECT next_seq FROM meta&quot;, ())?;</span>
+<span id="L521" class="line"><a href="#L521">521</a>     let first_energy = one(&amp;c, &quot;SELECT min(seq) FROM outbox WHERE kind = 2&quot;, ())?;</span>
+<span id="L522" class="line"><a href="#L522">522</a>     let sample_rows = first_energy - 1;</span>
+<span id="L523" class="line"><a href="#L523">523</a>     let energy_rows = next - first_energy;</span>
+<span id="L524" class="line"><a href="#L524">524</a>     if sample_rows &lt; 5_000 || energy_rows &lt; 5_000 {</span>
+<span id="L525" class="line"><a href="#L525">525</a>         return Err(&quot;le jeu doit couvrir un lot complet de chaque famille&quot;.into());</span>
+<span id="L526" class="line"><a href="#L526">526</a>     }</span>
+<span id="L527" class="line"><a href="#L527">527</a>     let mut offset = 0i64;</span>
+<span id="L528" class="line"><a href="#L528">528</a>     bench(&quot;export_samples_batch_5000_ops&quot;, 20, || {</span>
+<span id="L529" class="line"><a href="#L529">529</a>         offset = (offset + 104_729) % (sample_rows - 4_999);</span>
+<span id="L530" class="line"><a href="#L530">530</a>         export_batch(&amp;c, offset, 5_000)</span>
+<span id="L531" class="line"><a href="#L531">531</a>     })?;</span>
+<span id="L532" class="line"><a href="#L532">532</a>     let mut offset = 0i64;</span>
+<span id="L533" class="line"><a href="#L533">533</a>     bench(&quot;export_energy_batch_5000_ops&quot;, 20, || {</span>
+<span id="L534" class="line"><a href="#L534">534</a>         offset = (offset + 7_919) % (energy_rows - 4_999);</span>
+<span id="L535" class="line"><a href="#L535">535</a>         export_batch(&amp;c, first_energy - 1 + offset, 5_000)</span>
+<span id="L536" class="line"><a href="#L536">536</a>     })?;</span>
+<span id="L537" class="line"><a href="#L537">537</a>     bench(&quot;export_mixed_batch_5000_ops&quot;, 20, || export_batch(&amp;c, first_energy - 2_501, 5_000))?;</span>
+<span id="L538" class="line"><a href="#L538">538</a>     let count_types = |after: i64| -&gt; R&lt;(usize, usize)&gt; {</span>
+<span id="L539" class="line"><a href="#L539">539</a>         let body = export_ndjson(&amp;c, after, 5_000)?;</span>
+<span id="L540" class="line"><a href="#L540">540</a>         let (mut samples, mut energy) = (0, 0);</span>
+<span id="L541" class="line"><a href="#L541">541</a>         for line in body.split(|b| *b == b&#x27;\n&#x27;).filter(|line| !line.is_empty()) {</span>
+<span id="L542" class="line"><a href="#L542">542</a>             let operation: Json = serde_json::from_slice(line)?;</span>
+<span id="L543" class="line"><a href="#L543">543</a>             match operation[&quot;type&quot;].as_str() {</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 Some(&quot;sample&quot;) =&gt; samples += 1,</span>
+<span id="L545" class="line"><a href="#L545">545</a>                 Some(&quot;energy_hour&quot;) =&gt; energy += 1,</span>
+<span id="L546" class="line"><a href="#L546">546</a>                 _ =&gt; return Err(&quot;opération d&#x27;export inconnue&quot;.into()),</span>
+<span id="L547" class="line"><a href="#L547">547</a>             }</span>
+<span id="L548" class="line"><a href="#L548">548</a>         }</span>
+<span id="L549" class="line"><a href="#L549">549</a>         Ok((samples, energy))</span>
+<span id="L550" class="line"><a href="#L550">550</a>     };</span>
+<span id="L551" class="line"><a href="#L551">551</a>     let sample_batch = count_types(0)?;</span>
+<span id="L552" class="line"><a href="#L552">552</a>     let energy_batch = count_types(first_energy - 1)?;</span>
+<span id="L553" class="line"><a href="#L553">553</a>     let mixed_batch = count_types(first_energy - 2_501)?;</span>
+<span id="L554" class="line"><a href="#L554">554</a>     let coverage = sample_batch == (5_000, 0) &amp;&amp; energy_batch == (0, 5_000) &amp;&amp; mixed_batch == (2_500, 2_500);</span>
+<span id="L555" class="line"><a href="#L555">555</a>     emit(&amp;json!({&quot;test&quot;: &quot;export_batches_cover_samples_and_energy&quot;, &quot;pass&quot;: coverage,</span>
+<span id="L556" class="line"><a href="#L556">556</a>                  &quot;samples_only&quot;: sample_batch, &quot;energy_only&quot;: energy_batch, &quot;mixed&quot;: mixed_batch}));</span>
+<span id="L557" class="line"><a href="#L557">557</a>     if !coverage { return Err(&quot;couverture des lots d&#x27;export incorrecte&quot;.into()) }</span>
+<span id="L558" class="line"><a href="#L558">558</a>     emit(&amp;json!({&quot;phase&quot;: &quot;reads_done&quot;, &quot;memory&quot;: memory()}));</span>
+<span id="L559" class="line"><a href="#L559">559</a>     Ok(())</span>
+<span id="L560" class="line"><a href="#L560">560</a> }</span>
+<span id="L561" class="line"><a href="#L561">561</a> </span>
+<span id="L562" class="line"><a href="#L562">562</a> /// Cinq lecteurs (courbe 24 h du point actif, 300 points, 100 fois chacun,</span>
+<span id="L563" class="line"><a href="#L563">563</a> /// 50 ms entre deux) pendant qu&#x27;un rédacteur valide `rate` opérations par</span>
+<span id="L564" class="line"><a href="#L564">564</a> /// seconde (lots toutes les 100 ms, durables), comme l&#x27;étude.</span>
+<span id="L565" class="line"><a href="#L565">565</a> pub fn burst(s: &amp;Shape, path: &amp;str, rate: u64) -&gt; R&lt;()&gt; {</span>
+<span id="L566" class="line"><a href="#L566">566</a>     let (db, c) = open(path)?;</span>
+<span id="L567" class="line"><a href="#L567">567</a>     let stop = Arc::new(AtomicBool::new(false));</span>
+<span id="L568" class="line"><a href="#L568">568</a>     let written = Arc::new(AtomicU64::new(0));</span>
+<span id="L569" class="line"><a href="#L569">569</a>     let end = s.raw_fixture_end_ms;</span>
+<span id="L570" class="line"><a href="#L570">570</a>     let busy = point_name(s.choices[&quot;busy_power&quot;]);</span>
+<span id="L571" class="line"><a href="#L571">571</a>     let points = s.base_series * s.replicas;</span>
+<span id="L572" class="line"><a href="#L572">572</a>     let mut seq = one(&amp;c, &quot;SELECT next_seq FROM meta&quot;, ())?;</span>
+<span id="L573" class="line"><a href="#L573">573</a>     let first_seq = seq;</span>
+<span id="L574" class="line"><a href="#L574">574</a>     drop(c);</span>
+<span id="L575" class="line"><a href="#L575">575</a>     let writer = {</span>
+<span id="L576" class="line"><a href="#L576">576</a>         let (db, stop, written) = (db.clone(), stop.clone(), written.clone());</span>
+<span id="L577" class="line"><a href="#L577">577</a>         let busy_id = i(s.choices[&quot;busy_power&quot;]);</span>
+<span id="L578" class="line"><a href="#L578">578</a>         let meters = s.energy_meters;</span>
+<span id="L579" class="line"><a href="#L579">579</a>         let hour = i(s.energy_now_ms - HOUR);</span>
+<span id="L580" class="line"><a href="#L580">580</a>         let offset = local_offset(s);</span>
+<span id="L581" class="line"><a href="#L581">581</a>         thread::spawn(move || -&gt; R&lt;Vec&lt;f64&gt;&gt; {</span>
+<span id="L582" class="line"><a href="#L582">582</a>             let w = connect(&amp;db)?;</span>
+<span id="L583" class="line"><a href="#L583">583</a>             exec(&amp;w, &quot;PRAGMA synchronous = FULL&quot;)?;</span>
+<span id="L584" class="line"><a href="#L584">584</a>             let per_tick = rate.div_ceil(10).max(1);</span>
+<span id="L585" class="line"><a href="#L585">585</a>             let tick = Duration::from_secs_f64(per_tick as f64 / rate as f64);</span>
+<span id="L586" class="line"><a href="#L586">586</a>             let mut commits = Vec::new();</span>
+<span id="L587" class="line"><a href="#L587">587</a>             while !stop.load(Ordering::Relaxed) {</span>
+<span id="L588" class="line"><a href="#L588">588</a>                 let t = Instant::now();</span>
+<span id="L589" class="line"><a href="#L589">589</a>                 exec(&amp;w, &quot;BEGIN IMMEDIATE&quot;)?;</span>
+<span id="L590" class="line"><a href="#L590">590</a>                 for k in 0..per_tick {</span>
+<span id="L591" class="line"><a href="#L591">591</a>                     if seq % 10 == 0 {</span>
+<span id="L592" class="line"><a href="#L592">592</a>                         // Le chemin vivant : l&#x27;heure, puis le même apport sur</span>
+<span id="L593" class="line"><a href="#L593">593</a>                         // les totaux du jour et du mois, dans la transaction.</span>
+<span id="L594" class="line"><a href="#L594">594</a>                         let meter = i(seq as u64 % meters);</span>
+<span id="L595" class="line"><a href="#L595">595</a>                         block_on(w.execute(ENERGY_UPSERT, (meter, hour, 0.001, Some(0.0002), seq)))?;</span>
+<span id="L596" class="line"><a href="#L596">596</a>                         let id = hour_key(meter, hour);</span>
+<span id="L597" class="line"><a href="#L597">597</a>                         let (day, month) = local_day_month(hour, offset);</span>
+<span id="L598" class="line"><a href="#L598">598</a>                         block_on(w.execute(TOTAL_UPSERT, (&quot;day&quot;, day, meter, 0.001, Some(0.0002))))?;</span>
+<span id="L599" class="line"><a href="#L599">599</a>                         block_on(w.execute(TOTAL_UPSERT, (&quot;month&quot;, month, meter, 0.001, Some(0.0002))))?;</span>
+<span id="L600" class="line"><a href="#L600">600</a>                         crate::journal::append(&amp;w, seq, OP_ENERGY_HOUR, id)?;</span>
+<span id="L601" class="line"><a href="#L601">601</a>                         block_on(w.execute(</span>
+<span id="L602" class="line"><a href="#L602">602</a>                             &quot;UPDATE meter_state SET last_kwh = last_kwh + 0.001, last_ts = ?2 WHERE id = ?1&quot;,</span>
+<span id="L603" class="line"><a href="#L603">603</a>                             (meter, i(end)),</span>
+<span id="L604" class="line"><a href="#L604">604</a>                         ))?;</span>
+<span id="L605" class="line"><a href="#L605">605</a>                     } else {</span>
+<span id="L606" class="line"><a href="#L606">606</a>                         // Après la fin du jeu, une milliseconde par opération :</span>
+<span id="L607" class="line"><a href="#L607">607</a>                         // jamais deux fois la même clé.</span>
+<span id="L608" class="line"><a href="#L608">608</a>                         let point = if k % 10 == 1 { busy_id } else { 1 + seq % i(points) };</span>
+<span id="L609" class="line"><a href="#L609">609</a>                         let ts = i(end) + seq - first_seq;</span>
+<span id="L610" class="line"><a href="#L610">610</a>                         block_on(w.execute(SAMPLE_INSERT, (point, ts, seq, 200.0)))?;</span>
+<span id="L611" class="line"><a href="#L611">611</a>                         crate::journal::append(&amp;w, seq, OP_SAMPLE, key(point, ts))?;</span>
+<span id="L612" class="line"><a href="#L612">612</a>                     }</span>
+<span id="L613" class="line"><a href="#L613">613</a>                     seq += 1;</span>
+<span id="L614" class="line"><a href="#L614">614</a>                 }</span>
+<span id="L615" class="line"><a href="#L615">615</a>                 block_on(w.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq,)))?;</span>
+<span id="L616" class="line"><a href="#L616">616</a>                 exec(&amp;w, &quot;COMMIT&quot;)?;</span>
+<span id="L617" class="line"><a href="#L617">617</a>                 commits.push(ms(t));</span>
+<span id="L618" class="line"><a href="#L618">618</a>                 written.fetch_add(per_tick, Ordering::Relaxed);</span>
+<span id="L619" class="line"><a href="#L619">619</a>                 if let Some(rest) = tick.checked_sub(t.elapsed()) {</span>
+<span id="L620" class="line"><a href="#L620">620</a>                     thread::sleep(rest);</span>
+<span id="L621" class="line"><a href="#L621">621</a>                 }</span>
+<span id="L622" class="line"><a href="#L622">622</a>             }</span>
+<span id="L623" class="line"><a href="#L623">623</a>             Ok(commits)</span>
+<span id="L624" class="line"><a href="#L624">624</a>         })</span>
+<span id="L625" class="line"><a href="#L625">625</a>     };</span>
+<span id="L626" class="line"><a href="#L626">626</a>     let started = Instant::now();</span>
+<span id="L627" class="line"><a href="#L627">627</a>     let readers: Vec&lt;_&gt; = (0..5)</span>
+<span id="L628" class="line"><a href="#L628">628</a>         .map(|_| {</span>
+<span id="L629" class="line"><a href="#L629">629</a>             let (db, p) = (db.clone(), busy.clone());</span>
+<span id="L630" class="line"><a href="#L630">630</a>             thread::spawn(move || -&gt; R&lt;Vec&lt;f64&gt;&gt; {</span>
+<span id="L631" class="line"><a href="#L631">631</a>                 let c = connect(&amp;db)?;</span>
+<span id="L632" class="line"><a href="#L632">632</a>                 let mut times = Vec::new();</span>
+<span id="L633" class="line"><a href="#L633">633</a>                 for _ in 0..100 {</span>
+<span id="L634" class="line"><a href="#L634">634</a>                     let t = Instant::now();</span>
+<span id="L635" class="line"><a href="#L635">635</a>                     series(&amp;c, &amp;p, end - DAY, end, 300)?;</span>
+<span id="L636" class="line"><a href="#L636">636</a>                     times.push(ms(t));</span>
+<span id="L637" class="line"><a href="#L637">637</a>                     thread::sleep(Duration::from_millis(50));</span>
+<span id="L638" class="line"><a href="#L638">638</a>                 }</span>
+<span id="L639" class="line"><a href="#L639">639</a>                 Ok(times)</span>
+<span id="L640" class="line"><a href="#L640">640</a>             })</span>
+<span id="L641" class="line"><a href="#L641">641</a>         })</span>
+<span id="L642" class="line"><a href="#L642">642</a>         .collect();</span>
+<span id="L643" class="line"><a href="#L643">643</a>     let mut times = Vec::new();</span>
+<span id="L644" class="line"><a href="#L644">644</a>     for r in readers {</span>
+<span id="L645" class="line"><a href="#L645">645</a>         times.extend(r.join().map_err(|_| &quot;reader panicked&quot;)??);</span>
+<span id="L646" class="line"><a href="#L646">646</a>     }</span>
+<span id="L647" class="line"><a href="#L647">647</a>     stop.store(true, Ordering::Relaxed);</span>
+<span id="L648" class="line"><a href="#L648">648</a>     let mut commits = writer.join().map_err(|_| &quot;writer panicked&quot;)??;</span>
+<span id="L649" class="line"><a href="#L649">649</a>     let elapsed = started.elapsed().as_secs_f64();</span>
+<span id="L650" class="line"><a href="#L650">650</a>     let n = written.load(Ordering::Relaxed);</span>
+<span id="L651" class="line"><a href="#L651">651</a>     let mut out = quantiles(&amp;mut times);</span>
+<span id="L652" class="line"><a href="#L652">652</a>     out[&quot;name&quot;] = format!(&quot;five_readers_with_{rate}_writes_per_s&quot;).into();</span>
+<span id="L653" class="line"><a href="#L653">653</a>     out[&quot;writes_committed&quot;] = n.into();</span>
+<span id="L654" class="line"><a href="#L654">654</a>     out[&quot;achieved_writes_per_s&quot;] = (n as f64 / elapsed).into();</span>
+<span id="L655" class="line"><a href="#L655">655</a>     out[&quot;elapsed_s&quot;] = elapsed.into();</span>
+<span id="L656" class="line"><a href="#L656">656</a>     out[&quot;commit&quot;] = quantiles(&amp;mut commits);</span>
+<span id="L657" class="line"><a href="#L657">657</a>     out[&quot;memory&quot;] = memory();</span>
+<span id="L658" class="line"><a href="#L658">658</a>     emit(&amp;out);</span>
+<span id="L659" class="line"><a href="#L659">659</a>     Ok(())</span>
+<span id="L660" class="line"><a href="#L660">660</a> }</span>
+<span id="L661" class="line"><a href="#L661">661</a> </span>
+<span id="L662" class="line"><a href="#L662">662</a> /// Purge d&#x27;un jour de relevés (1/7 du récent) une fois l&#x27;archive confirmée :</span>
+<span id="L663" class="line"><a href="#L663">663</a> /// par point, en gardant la valeur d&#x27;ancrage juste avant la limite, une</span>
+<span id="L664" class="line"><a href="#L664">664</a> /// transaction par point ; puis nettoyage de l&#x27;outbox par tranches.</span>
+<span id="L665" class="line"><a href="#L665">665</a> pub fn purge(s: &amp;Shape, path: &amp;str) -&gt; R&lt;()&gt; {</span>
+<span id="L666" class="line"><a href="#L666">666</a>     let (_db, c) = open(path)?;</span>
+<span id="L667" class="line"><a href="#L667">667</a>     let next = one(&amp;c, &quot;SELECT next_seq FROM meta&quot;, ())?;</span>
+<span id="L668" class="line"><a href="#L668">668</a>     let published = next - 1;</span>
+<span id="L669" class="line"><a href="#L669">669</a>     let acknowledged_at = i(s.raw_fixture_end_ms);</span>
+<span id="L670" class="line"><a href="#L670">670</a>     let ack_started = Instant::now();</span>
+<span id="L671" class="line"><a href="#L671">671</a>     let mut upto = 0;</span>
+<span id="L672" class="line"><a href="#L672">672</a>     while upto &lt; published {</span>
+<span id="L673" class="line"><a href="#L673">673</a>         upto = (upto + 5_000).min(published);</span>
+<span id="L674" class="line"><a href="#L674">674</a>         crate::journal::acknowledge(&amp;c, 1, upto, upto, acknowledged_at)?;</span>
+<span id="L675" class="line"><a href="#L675">675</a>     }</span>
+<span id="L676" class="line"><a href="#L676">676</a>     let ack_ms = ms(ack_started);</span>
+<span id="L677" class="line"><a href="#L677">677</a>     let pending_after_ack = one(&amp;c, &quot;SELECT count(*) FROM outbox&quot;, ())?;</span>
+<span id="L678" class="line"><a href="#L678">678</a>     let protected_deleted = crate::journal::prune(&amp;c, acknowledged_at, 10_000)?;</span>
+<span id="L679" class="line"><a href="#L679">679</a>     let retained = one(&amp;c, &quot;SELECT count(*) FROM export_journal&quot;, ())?;</span>
+<span id="L680" class="line"><a href="#L680">680</a>     let cutoff = i(s.raw_fixture_end_ms - 6 * DAY);</span>
+<span id="L681" class="line"><a href="#L681">681</a>     let before_bytes = file_size(path);</span>
+<span id="L682" class="line"><a href="#L682">682</a>     let points: Vec&lt;i64&gt; = rows(&amp;c, &quot;SELECT id FROM catalog ORDER BY id&quot;, ())?.iter().map(|r| int(&amp;r[0])).collect();</span>
+<span id="L683" class="line"><a href="#L683">683</a>     let started = Instant::now();</span>
+<span id="L684" class="line"><a href="#L684">684</a>     let mut deleted = 0u64;</span>
+<span id="L685" class="line"><a href="#L685">685</a>     let mut anchored = 0i64;</span>
+<span id="L686" class="line"><a href="#L686">686</a>     let mut tx_times = Vec::new();</span>
+<span id="L687" class="line"><a href="#L687">687</a>     for &amp;p in &amp;points {</span>
+<span id="L688" class="line"><a href="#L688">688</a>         let t = Instant::now();</span>
+<span id="L689" class="line"><a href="#L689">689</a>         exec(&amp;c, &quot;BEGIN IMMEDIATE&quot;)?;</span>
+<span id="L690" class="line"><a href="#L690">690</a>         let anchor = rows(&amp;c, &quot;SELECT id FROM samples WHERE id &gt;= ?1 AND id &lt; ?2 ORDER BY id DESC LIMIT 1&quot;, (key(p, 0), key(p, cutoff)))?;</span>
+<span id="L691" class="line"><a href="#L691">691</a>         if let Some(anchor) = anchor.first().map(|r| int(&amp;r[0])) {</span>
+<span id="L692" class="line"><a href="#L692">692</a>             anchored += 1;</span>
+<span id="L693" class="line"><a href="#L693">693</a>             deleted += block_on(c.execute(</span>
+<span id="L694" class="line"><a href="#L694">694</a>                 &quot;DELETE FROM samples WHERE id &gt;= ?1 AND id &lt; ?2 AND seq &lt;= ?3&quot;,</span>
+<span id="L695" class="line"><a href="#L695">695</a>                 (key(p, 0), anchor, published),</span>
+<span id="L696" class="line"><a href="#L696">696</a>             ))?;</span>
+<span id="L697" class="line"><a href="#L697">697</a>         }</span>
+<span id="L698" class="line"><a href="#L698">698</a>         exec(&amp;c, &quot;COMMIT&quot;)?;</span>
+<span id="L699" class="line"><a href="#L699">699</a>         tx_times.push(ms(t));</span>
+<span id="L700" class="line"><a href="#L700">700</a>     }</span>
+<span id="L701" class="line"><a href="#L701">701</a>     let samples_ms = ms(started);</span>
+<span id="L702" class="line"><a href="#L702">702</a>     // Ancrage : chaque point qui avait une valeur avant la limite en garde</span>
+<span id="L703" class="line"><a href="#L703">703</a>     // exactement une, la dernière.</span>
+<span id="L704" class="line"><a href="#L704">704</a>     let left = rows(</span>
+<span id="L705" class="line"><a href="#L705">705</a>         &amp;c,</span>
+<span id="L706" class="line"><a href="#L706">706</a>         &quot;SELECT (SELECT count(*) FROM samples s WHERE s.id &gt;= (c.id &lt;&lt; 44) AND s.id &lt; (c.id &lt;&lt; 44) + ?1) FROM catalog c&quot;,</span>
+<span id="L707" class="line"><a href="#L707">707</a>         (cutoff,),</span>
+<span id="L708" class="line"><a href="#L708">708</a>     )?;</span>
+<span id="L709" class="line"><a href="#L709">709</a>     let with_anchor = left.iter().filter(|r| int(&amp;r[0]) == 1).count() as i64;</span>
+<span id="L710" class="line"><a href="#L710">710</a>     let with_extra = left.iter().filter(|r| int(&amp;r[0]) &gt; 1).count();</span>
+<span id="L711" class="line"><a href="#L711">711</a>     let started = Instant::now();</span>
+<span id="L712" class="line"><a href="#L712">712</a>     let mut journal_times = Vec::new();</span>
+<span id="L713" class="line"><a href="#L713">713</a>     let mut journal_deleted = 0u64;</span>
+<span id="L714" class="line"><a href="#L714">714</a>     loop {</span>
+<span id="L715" class="line"><a href="#L715">715</a>         let t = Instant::now();</span>
+<span id="L716" class="line"><a href="#L716">716</a>         let deleted = crate::journal::prune(&amp;c, acknowledged_at + crate::journal::REPLAY_WINDOW_MS + 1, 10_000)?;</span>
+<span id="L717" class="line"><a href="#L717">717</a>         if deleted == 0 { break }</span>
+<span id="L718" class="line"><a href="#L718">718</a>         journal_deleted += deleted;</span>
+<span id="L719" class="line"><a href="#L719">719</a>         journal_times.push(ms(t));</span>
+<span id="L720" class="line"><a href="#L720">720</a>     }</span>
+<span id="L721" class="line"><a href="#L721">721</a>     let journal_ms = ms(started);</span>
+<span id="L722" class="line"><a href="#L722">722</a>     let floor = one(&amp;c, &quot;SELECT replay_floor FROM archive_ack&quot;, ())?;</span>
+<span id="L723" class="line"><a href="#L723">723</a>     let journal_pass = pending_after_ack == 0 &amp;&amp; protected_deleted == 0 &amp;&amp; retained == published</span>
+<span id="L724" class="line"><a href="#L724">724</a>         &amp;&amp; journal_deleted as i64 == published &amp;&amp; floor == published;</span>
+<span id="L725" class="line"><a href="#L725">725</a>     let anchors_pass = with_anchor == anchored &amp;&amp; with_extra == 0;</span>
+<span id="L726" class="line"><a href="#L726">726</a>     let t = Instant::now();</span>
+<span id="L727" class="line"><a href="#L727">727</a>     rows(&amp;c, &quot;PRAGMA wal_checkpoint(TRUNCATE)&quot;, ())?;</span>
+<span id="L728" class="line"><a href="#L728">728</a>     emit(&amp;json!({</span>
+<span id="L729" class="line"><a href="#L729">729</a>         &quot;phase&quot;: &quot;purge&quot;,</span>
+<span id="L730" class="line"><a href="#L730">730</a>         &quot;samples_deleted&quot;: deleted, &quot;points&quot;: points.len(), &quot;samples_ms&quot;: samples_ms,</span>
+<span id="L731" class="line"><a href="#L731">731</a>         &quot;per_point_tx&quot;: quantiles(&amp;mut tx_times),</span>
+<span id="L732" class="line"><a href="#L732">732</a>         &quot;anchors&quot;: {&quot;points_with_data_before_cutoff&quot;: anchored, &quot;kept_exactly_one&quot;: with_anchor, &quot;kept_more&quot;: with_extra, &quot;pass&quot;: anchors_pass},</span>
+<span id="L733" class="line"><a href="#L733">733</a>         &quot;outbox_deleted&quot;: published, &quot;outbox_ms&quot;: ack_ms,</span>
+<span id="L734" class="line"><a href="#L734">734</a>         &quot;journal_deleted&quot;: journal_deleted, &quot;journal_ms&quot;: journal_ms, &quot;journal_chunk_10k&quot;: quantiles(&amp;mut journal_times),</span>
+<span id="L735" class="line"><a href="#L735">735</a>         &quot;journal_retention&quot;: {&quot;pass&quot;: journal_pass, &quot;pending_after_ack&quot;: pending_after_ack,</span>
+<span id="L736" class="line"><a href="#L736">736</a>             &quot;retained_after_ack&quot;: retained, &quot;deleted_before_window&quot;: protected_deleted, &quot;replay_floor&quot;: floor},</span>
+<span id="L737" class="line"><a href="#L737">737</a>         &quot;checkpoint_ms&quot;: ms(t),</span>
+<span id="L738" class="line"><a href="#L738">738</a>         &quot;db_bytes_before&quot;: before_bytes, &quot;db_bytes_after&quot;: file_size(path),</span>
+<span id="L739" class="line"><a href="#L739">739</a>         &quot;memory&quot;: memory(),</span>
+<span id="L740" class="line"><a href="#L740">740</a>     }));</span>
+<span id="L741" class="line"><a href="#L741">741</a>     if !anchors_pass || !journal_pass { return Err(&quot;ancrages ou rétention du journal incorrects&quot;.into()) }</span>
+<span id="L742" class="line"><a href="#L742">742</a>     Ok(())</span>
+<span id="L743" class="line"><a href="#L743">743</a> }</span>
+<span id="L744" class="line"><a href="#L744">744</a> </span>
+<span id="L745" class="line"><a href="#L745">745</a> /// Réouverture : ouverture, première lecture, première courbe ; puis</span>
+<span id="L746" class="line"><a href="#L746">746</a> /// `integrity_check` complet sur le fichier ×2.</span>
+<span id="L747" class="line"><a href="#L747">747</a> pub fn reopen(s: &amp;Shape, path: &amp;str) -&gt; R&lt;()&gt; {</span>
+<span id="L748" class="line"><a href="#L748">748</a>     let t = Instant::now();</span>
+<span id="L749" class="line"><a href="#L749">749</a>     let (_db, c) = open(path)?;</span>
+<span id="L750" class="line"><a href="#L750">750</a>     let open_ms = ms(t);</span>
+<span id="L751" class="line"><a href="#L751">751</a>     let next = one(&amp;c, &quot;SELECT next_seq FROM meta&quot;, ())?;</span>
+<span id="L752" class="line"><a href="#L752">752</a>     let first_query_ms = ms(t);</span>
+<span id="L753" class="line"><a href="#L753">753</a>     let curve = series(&amp;c, &amp;point_name(s.choices[&quot;busy_power&quot;]), s.raw_fixture_end_ms - DAY, s.raw_fixture_end_ms, 300)?;</span>
+<span id="L754" class="line"><a href="#L754">754</a>     let first_curve_ms = ms(t);</span>
+<span id="L755" class="line"><a href="#L755">755</a>     let mem = memory();</span>
+<span id="L756" class="line"><a href="#L756">756</a>     let t = Instant::now();</span>
+<span id="L757" class="line"><a href="#L757">757</a>     let integrity = rows(&amp;c, &quot;PRAGMA integrity_check&quot;, ())?;</span>
+<span id="L758" class="line"><a href="#L758">758</a>     let integrity = match integrity.first().and_then(|r| r.first()) {</span>
+<span id="L759" class="line"><a href="#L759">759</a>         Some(Value::Text(value)) =&gt; value.clone(),</span>
+<span id="L760" class="line"><a href="#L760">760</a>         other =&gt; format!(&quot;{other:?}&quot;),</span>
+<span id="L761" class="line"><a href="#L761">761</a>     };</span>
+<span id="L762" class="line"><a href="#L762">762</a>     emit(&amp;json!({</span>
+<span id="L763" class="line"><a href="#L763">763</a>         &quot;phase&quot;: &quot;reopen&quot;, &quot;open_ms&quot;: open_ms, &quot;first_query_ms&quot;: first_query_ms, &quot;first_curve_ms&quot;: first_curve_ms,</span>
+<span id="L764" class="line"><a href="#L764">764</a>         &quot;curve_rows&quot;: curve.scanned, &quot;next_seq&quot;: next, &quot;memory_after_first_curve&quot;: mem,</span>
+<span id="L765" class="line"><a href="#L765">765</a>         &quot;integrity&quot;: integrity, &quot;integrity_ms&quot;: ms(t),</span>
+<span id="L766" class="line"><a href="#L766">766</a>         &quot;db_bytes&quot;: file_size(path), &quot;memory&quot;: memory(),</span>
+<span id="L767" class="line"><a href="#L767">767</a>     }));</span>
+<span id="L768" class="line"><a href="#L768">768</a>     if integrity != &quot;ok&quot; { return Err(&quot;vérification d&#x27;intégrité incorrecte&quot;.into()) }</span>
+<span id="L769" class="line"><a href="#L769">769</a>     Ok(())</span>
+<span id="L770" class="line"><a href="#L770">770</a> }</span>
+<span id="L771" class="line"><a href="#L771">771</a> </span>
+<span id="L772" class="line"><a href="#L772">772</a> #[cfg(test)]</span>
+<span id="L773" class="line"><a href="#L773">773</a> mod review_regressions {</span>
+<span id="L774" class="line"><a href="#L774">774</a>     use super::*;</span>
+<span id="L775" class="line"><a href="#L775">775</a>     use crate::schema::TARGET;</span>
+<span id="L776" class="line"><a href="#L776">776</a> </span>
+<span id="L777" class="line"><a href="#L777">777</a>     fn fixture(label: &amp;str) -&gt; R&lt;(turso::Database, Connection, String)&gt; {</span>
+<span id="L778" class="line"><a href="#L778">778</a>         let path = format!(&quot;/tmp/moli-bench-{label}-{}.db&quot;, std::process::id());</span>
+<span id="L779" class="line"><a href="#L779">779</a>         remove_db(&amp;path);</span>
+<span id="L780" class="line"><a href="#L780">780</a>         let (db, c) = open(&amp;path)?;</span>
+<span id="L781" class="line"><a href="#L781">781</a>         exec(&amp;c, TARGET)?;</span>
+<span id="L782" class="line"><a href="#L782">782</a>         exec(&amp;c, &quot;INSERT INTO meter_state (id, meter) VALUES (0, &#x27;meter-test&#x27;)&quot;)?;</span>
+<span id="L783" class="line"><a href="#L783">783</a>         Ok((db, c, path))</span>
+<span id="L784" class="line"><a href="#L784">784</a>     }</span>
+<span id="L785" class="line"><a href="#L785">785</a> </span>
+<span id="L786" class="line"><a href="#L786">786</a>     fn write_hour(c: &amp;Connection, seq: i64, kwh: f64) -&gt; R&lt;()&gt; {</span>
+<span id="L787" class="line"><a href="#L787">787</a>         exec(c, &quot;BEGIN IMMEDIATE&quot;)?;</span>
+<span id="L788" class="line"><a href="#L788">788</a>         block_on(c.execute(ENERGY_UPSERT, (0i64, 0i64, kwh, Some(kwh * 0.2), seq)))?;</span>
+<span id="L789" class="line"><a href="#L789">789</a>         crate::journal::append(c, seq, OP_ENERGY_HOUR, 0)?;</span>
+<span id="L790" class="line"><a href="#L790">790</a>         block_on(c.execute(&quot;UPDATE meta SET next_seq = ?1&quot;, (seq + 1,)))?;</span>
+<span id="L791" class="line"><a href="#L791">791</a>         exec(c, &quot;COMMIT&quot;)</span>
+<span id="L792" class="line"><a href="#L792">792</a>     }</span>
+<span id="L793" class="line"><a href="#L793">793</a> </span>
+<span id="L794" class="line"><a href="#L794">794</a>     #[test]</span>
+<span id="L795" class="line"><a href="#L795">795</a>     fn retry_keeps_the_original_energy_operation() -&gt; R&lt;()&gt; {</span>
+<span id="L796" class="line"><a href="#L796">796</a>         let (db, c, path) = fixture(&quot;retry&quot;)?;</span>
+<span id="L797" class="line"><a href="#L797">797</a>         write_hour(&amp;c, 1, 1.0)?;</span>
+<span id="L798" class="line"><a href="#L798">798</a>         let first = export_ndjson(&amp;c, 0, 1)?;</span>
+<span id="L799" class="line"><a href="#L799">799</a>         write_hour(&amp;c, 2, 1.0)?;</span>
+<span id="L800" class="line"><a href="#L800">800</a>         drop(c);</span>
+<span id="L801" class="line"><a href="#L801">801</a>         drop(db);</span>
+<span id="L802" class="line"><a href="#L802">802</a>         let (_db, c) = open(&amp;path)?;</span>
+<span id="L803" class="line"><a href="#L803">803</a>         assert_eq!(first, export_ndjson(&amp;c, 0, 1)?, &quot;le même lot change après une mise à jour et une réouverture&quot;);</span>
+<span id="L804" class="line"><a href="#L804">804</a>         Ok(())</span>
+<span id="L805" class="line"><a href="#L805">805</a>     }</span>
+<span id="L806" class="line"><a href="#L806">806</a> </span>
+<span id="L807" class="line"><a href="#L807">807</a>     #[test]</span>
+<span id="L808" class="line"><a href="#L808">808</a>     fn published_operations_can_replay_after_outbox_is_drained() -&gt; R&lt;()&gt; {</span>
+<span id="L809" class="line"><a href="#L809">809</a>         let (_db, c, _path) = fixture(&quot;restore&quot;)?;</span>
+<span id="L810" class="line"><a href="#L810">810</a>         write_hour(&amp;c, 1, 1.0)?;</span>
+<span id="L811" class="line"><a href="#L811">811</a>         let first = export_ndjson(&amp;c, 0, 1)?;</span>
+<span id="L812" class="line"><a href="#L812">812</a>         write_hour(&amp;c, 2, 1.0)?;</span>
+<span id="L813" class="line"><a href="#L813">813</a>         let second = export_ndjson(&amp;c, 1, 1)?;</span>
+<span id="L814" class="line"><a href="#L814">814</a>         exec(&amp;c, &quot;DELETE FROM outbox; DELETE FROM energy_hour&quot;)?;</span>
+<span id="L815" class="line"><a href="#L815">815</a>         let mut expected = first;</span>
+<span id="L816" class="line"><a href="#L816">816</a>         expected.extend(second);</span>
+<span id="L817" class="line"><a href="#L817">817</a>         assert_eq!(expected, export_ndjson(&amp;c, 0, 2)?, &quot;les tables courantes ne reconstruisent pas le journal publié&quot;);</span>
+<span id="L818" class="line"><a href="#L818">818</a>         Ok(())</span>
+<span id="L819" class="line"><a href="#L819">819</a>     }</span>
+<span id="L820" class="line"><a href="#L820">820</a> }</span></pre></body></html>

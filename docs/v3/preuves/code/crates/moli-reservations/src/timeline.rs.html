@@ -1,0 +1,112 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-reservations/src/timeline.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="timeline.rs">Code brut</a></p><h1>crates/moli-reservations/src/timeline.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>96143583f8806d384e40a584cc40c71f1c0262587a0bd0d79fabf994210e9304</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Live boundaries only. Restoring a calendar is not an arrival.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use jiff::Timestamp;</span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::collections::BTreeMap;</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use crate::{CalendarError, Reservation};</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]</span>
+<span id="L9" class="line"><a href="#L9">9</a> pub enum Boundary {</span>
+<span id="L10" class="line"><a href="#L10">10</a>     Departure,</span>
+<span id="L11" class="line"><a href="#L11">11</a>     Arrival,</span>
+<span id="L12" class="line"><a href="#L12">12</a> }</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L15" class="line"><a href="#L15">15</a> pub struct Transition {</span>
+<span id="L16" class="line"><a href="#L16">16</a>     pub reservation: String,</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub at: Timestamp,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     pub boundary: Boundary,</span>
+<span id="L19" class="line"><a href="#L19">19</a> }</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> #[derive(Debug, Default)]</span>
+<span id="L22" class="line"><a href="#L22">22</a> pub struct Timeline {</span>
+<span id="L23" class="line"><a href="#L23">23</a>     previous: BTreeMap&lt;String, Reservation&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     last: Option&lt;Timestamp&gt;,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     high_water: Option&lt;Timestamp&gt;,</span>
+<span id="L26" class="line"><a href="#L26">26</a> }</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> impl Timeline {</span>
+<span id="L29" class="line"><a href="#L29">29</a>     pub fn update(</span>
+<span id="L30" class="line"><a href="#L30">30</a>         &amp;mut self,</span>
+<span id="L31" class="line"><a href="#L31">31</a>         snapshot: Option&lt;&amp;[Reservation]&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a>         now: Timestamp,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     ) -&gt; Result&lt;Vec&lt;Transition&gt;, CalendarError&gt; {</span>
+<span id="L34" class="line"><a href="#L34">34</a>         let old_high_water = self.high_water;</span>
+<span id="L35" class="line"><a href="#L35">35</a>         self.high_water = Some(self.high_water.map_or(now, |high| high.max(now)));</span>
+<span id="L36" class="line"><a href="#L36">36</a>         let Some(snapshot) = snapshot else {</span>
+<span id="L37" class="line"><a href="#L37">37</a>             self.previous.clear();</span>
+<span id="L38" class="line"><a href="#L38">38</a>             self.last = None;</span>
+<span id="L39" class="line"><a href="#L39">39</a>             return Ok(Vec::new());</span>
+<span id="L40" class="line"><a href="#L40">40</a>         };</span>
+<span id="L41" class="line"><a href="#L41">41</a>         let next = match indexed(snapshot) {</span>
+<span id="L42" class="line"><a href="#L42">42</a>             Ok(next) =&gt; next,</span>
+<span id="L43" class="line"><a href="#L43">43</a>             Err(error) =&gt; {</span>
+<span id="L44" class="line"><a href="#L44">44</a>                 self.previous.clear();</span>
+<span id="L45" class="line"><a href="#L45">45</a>                 self.last = None;</span>
+<span id="L46" class="line"><a href="#L46">46</a>                 return Err(error);</span>
+<span id="L47" class="line"><a href="#L47">47</a>             }</span>
+<span id="L48" class="line"><a href="#L48">48</a>         };</span>
+<span id="L49" class="line"><a href="#L49">49</a>         let previous = std::mem::replace(&amp;mut self.previous, next);</span>
+<span id="L50" class="line"><a href="#L50">50</a>         let Some(last) = self.last.replace(now) else {</span>
+<span id="L51" class="line"><a href="#L51">51</a>             return Ok(Vec::new());</span>
+<span id="L52" class="line"><a href="#L52">52</a>         };</span>
+<span id="L53" class="line"><a href="#L53">53</a>         // A restored snapshot, a backwards clock or a scheduling outage is</span>
+<span id="L54" class="line"><a href="#L54">54</a>         // state reconciliation, never a queue of historical physical actions.</span>
+<span id="L55" class="line"><a href="#L55">55</a>         if now &lt;= last</span>
+<span id="L56" class="line"><a href="#L56">56</a>             || old_high_water.is_some_and(|high| now &lt;= high)</span>
+<span id="L57" class="line"><a href="#L57">57</a>             || now.as_millisecond() - last.as_millisecond() &gt; 2_000</span>
+<span id="L58" class="line"><a href="#L58">58</a>         {</span>
+<span id="L59" class="line"><a href="#L59">59</a>             return Ok(Vec::new());</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>         let mut events = Vec::new();</span>
+<span id="L62" class="line"><a href="#L62">62</a>         for (id, current) in &amp;self.previous {</span>
+<span id="L63" class="line"><a href="#L63">63</a>             if previous.get(id) != Some(current) {</span>
+<span id="L64" class="line"><a href="#L64">64</a>                 continue;</span>
+<span id="L65" class="line"><a href="#L65">65</a>             }</span>
+<span id="L66" class="line"><a href="#L66">66</a>             if last &lt; current.start &amp;&amp; current.start &lt;= now &amp;&amp; now &lt; current.end {</span>
+<span id="L67" class="line"><a href="#L67">67</a>                 events.push(Transition {</span>
+<span id="L68" class="line"><a href="#L68">68</a>                     reservation: id.clone(),</span>
+<span id="L69" class="line"><a href="#L69">69</a>                     at: current.start,</span>
+<span id="L70" class="line"><a href="#L70">70</a>                     boundary: Boundary::Arrival,</span>
+<span id="L71" class="line"><a href="#L71">71</a>                 });</span>
+<span id="L72" class="line"><a href="#L72">72</a>             }</span>
+<span id="L73" class="line"><a href="#L73">73</a>             if last &lt; current.end &amp;&amp; current.end &lt;= now {</span>
+<span id="L74" class="line"><a href="#L74">74</a>                 events.push(Transition {</span>
+<span id="L75" class="line"><a href="#L75">75</a>                     reservation: id.clone(),</span>
+<span id="L76" class="line"><a href="#L76">76</a>                     at: current.end,</span>
+<span id="L77" class="line"><a href="#L77">77</a>                     boundary: Boundary::Departure,</span>
+<span id="L78" class="line"><a href="#L78">78</a>                 });</span>
+<span id="L79" class="line"><a href="#L79">79</a>             }</span>
+<span id="L80" class="line"><a href="#L80">80</a>         }</span>
+<span id="L81" class="line"><a href="#L81">81</a>         events.sort_by(|left, right| {</span>
+<span id="L82" class="line"><a href="#L82">82</a>             (left.at, left.boundary, &amp;left.reservation).cmp(&amp;(</span>
+<span id="L83" class="line"><a href="#L83">83</a>                 right.at,</span>
+<span id="L84" class="line"><a href="#L84">84</a>                 right.boundary,</span>
+<span id="L85" class="line"><a href="#L85">85</a>                 &amp;right.reservation,</span>
+<span id="L86" class="line"><a href="#L86">86</a>             ))</span>
+<span id="L87" class="line"><a href="#L87">87</a>         });</span>
+<span id="L88" class="line"><a href="#L88">88</a>         Ok(events)</span>
+<span id="L89" class="line"><a href="#L89">89</a>     }</span>
+<span id="L90" class="line"><a href="#L90">90</a> }</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> fn indexed(snapshot: &amp;[Reservation]) -&gt; Result&lt;BTreeMap&lt;String, Reservation&gt;, CalendarError&gt; {</span>
+<span id="L93" class="line"><a href="#L93">93</a>     if snapshot.len() &gt; 4096 {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         return Err(CalendarError);</span>
+<span id="L95" class="line"><a href="#L95">95</a>     }</span>
+<span id="L96" class="line"><a href="#L96">96</a>     let mut indexed = BTreeMap::new();</span>
+<span id="L97" class="line"><a href="#L97">97</a>     for reservation in snapshot {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         if reservation.start &gt;= reservation.end</span>
+<span id="L99" class="line"><a href="#L99">99</a>             || reservation.id.is_empty()</span>
+<span id="L100" class="line"><a href="#L100">100</a>             || reservation.id.len() &gt; 64</span>
+<span id="L101" class="line"><a href="#L101">101</a>             || reservation.id.chars().any(char::is_control)</span>
+<span id="L102" class="line"><a href="#L102">102</a>         {</span>
+<span id="L103" class="line"><a href="#L103">103</a>             return Err(CalendarError);</span>
+<span id="L104" class="line"><a href="#L104">104</a>         }</span>
+<span id="L105" class="line"><a href="#L105">105</a>         if let Some(previous) = indexed.insert(reservation.id.clone(), reservation.clone())</span>
+<span id="L106" class="line"><a href="#L106">106</a>             &amp;&amp; previous != *reservation</span>
+<span id="L107" class="line"><a href="#L107">107</a>         {</span>
+<span id="L108" class="line"><a href="#L108">108</a>             return Err(CalendarError);</span>
+<span id="L109" class="line"><a href="#L109">109</a>         }</span>
+<span id="L110" class="line"><a href="#L110">110</a>     }</span>
+<span id="L111" class="line"><a href="#L111">111</a>     Ok(indexed)</span>
+<span id="L112" class="line"><a href="#L112">112</a> }</span></pre></body></html>

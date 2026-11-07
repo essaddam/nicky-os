@@ -1,0 +1,64 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-twinkly/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-twinkly/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>91bfc9dec42d10d915f2eb65582cb835f866119646739c5e9863d6371b60a27a</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Local Twinkly API v1; no device discovery or real-device qualification.</span>
+<span id="L2" class="line"><a href="#L2">2</a> mod api;</span>
+<span id="L3" class="line"><a href="#L3">3</a> mod model;</span>
+<span id="L4" class="line"><a href="#L4">4</a> mod runtime;</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use moli_runtime::{BoxFuture, Driver, DriverCtx};</span>
+<span id="L7" class="line"><a href="#L7">7</a> use serde::Deserialize;</span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::net::Ipv4Addr;</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> /// A human-selected local endpoint and stable device identity.</span>
+<span id="L11" class="line"><a href="#L11">11</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L12" class="line"><a href="#L12">12</a> #[serde(deny_unknown_fields)]</span>
+<span id="L13" class="line"><a href="#L13">13</a> pub struct Config {</span>
+<span id="L14" class="line"><a href="#L14">14</a>     pub host: Ipv4Addr,</span>
+<span id="L15" class="line"><a href="#L15">15</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L16" class="line"><a href="#L16">16</a>     pub port: u16,</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub mac: String,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     #[serde(default)]</span>
+<span id="L19" class="line"><a href="#L19">19</a>     pub resume_mode: Option&lt;ResumeMode&gt;,</span>
+<span id="L20" class="line"><a href="#L20">20</a> }</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> fn default_port() -&gt; u16 {</span>
+<span id="L23" class="line"><a href="#L23">23</a>     80</span>
+<span id="L24" class="line"><a href="#L24">24</a> }</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> /// An explicitly selected compatible mode; never an arbitrary default.</span>
+<span id="L27" class="line"><a href="#L27">27</a> #[derive(Clone, Copy, Debug, Deserialize)]</span>
+<span id="L28" class="line"><a href="#L28">28</a> #[serde(rename_all = &quot;lowercase&quot;)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> pub enum ResumeMode {</span>
+<span id="L30" class="line"><a href="#L30">30</a>     Color,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     Movie,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     Playlist,</span>
+<span id="L33" class="line"><a href="#L33">33</a> }</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> #[derive(Debug)]</span>
+<span id="L36" class="line"><a href="#L36">36</a> pub struct Twinkly {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     config: Config,</span>
+<span id="L38" class="line"><a href="#L38">38</a>     native: String,</span>
+<span id="L39" class="line"><a href="#L39">39</a> }</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> impl Twinkly {</span>
+<span id="L42" class="line"><a href="#L42">42</a>     pub fn new(config: Config) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L43" class="line"><a href="#L43">43</a>         let native = model::identity(&amp;config.mac).map_err(|_| {</span>
+<span id="L44" class="line"><a href="#L44">44</a>             anyhow::anyhow!(moli_i18n::tr!(&quot;pilotes.twinkly.configuration_invalide&quot;))</span>
+<span id="L45" class="line"><a href="#L45">45</a>         })?;</span>
+<span id="L46" class="line"><a href="#L46">46</a>         if !(config.host.is_private() || config.host.is_loopback()) || config.port == 0 {</span>
+<span id="L47" class="line"><a href="#L47">47</a>             anyhow::bail!(moli_i18n::tr!(&quot;pilotes.twinkly.configuration_invalide&quot;));</span>
+<span id="L48" class="line"><a href="#L48">48</a>         }</span>
+<span id="L49" class="line"><a href="#L49">49</a>         Ok(Self { config, native })</span>
+<span id="L50" class="line"><a href="#L50">50</a>     }</span>
+<span id="L51" class="line"><a href="#L51">51</a> }</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> impl Driver for Twinkly {</span>
+<span id="L54" class="line"><a href="#L54">54</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L55" class="line"><a href="#L55">55</a>         &quot;twinkly&quot;</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L58" class="line"><a href="#L58">58</a>         Box::pin(runtime::run(&amp;self.config, &amp;self.native, ctx))</span>
+<span id="L59" class="line"><a href="#L59">59</a>     }</span>
+<span id="L60" class="line"><a href="#L60">60</a> }</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> #[cfg(test)]</span>
+<span id="L63" class="line"><a href="#L63">63</a> #[path = &quot;runtime_tests.rs&quot;]</span>
+<span id="L64" class="line"><a href="#L64">64</a> mod tests;</span></pre></body></html>

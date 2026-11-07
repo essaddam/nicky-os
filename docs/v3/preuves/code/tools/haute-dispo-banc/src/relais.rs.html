@@ -1,0 +1,125 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/relais.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="relais.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/relais.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6980847b6a8b8f36492d7365c36c640136db58600df98aaafb944bc4494bf141</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Un relais TCP qui imite le lien entre les deux machines : coupure, délai, gigue, débit. Il compte</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! les octets et les écritures dans chaque sens.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::net::SocketAddr;</span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::sync::Arc;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use tokio::io::{AsyncReadExt, AsyncWriteExt};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};</span>
+<span id="L10" class="line"><a href="#L10">10</a> use tokio::net::{TcpListener, TcpStream};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use tokio::sync::{Notify, mpsc};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use tokio::time::{Duration, Instant, sleep_until};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> #[derive(Default)]</span>
+<span id="L15" class="line"><a href="#L15">15</a> pub struct Lien {</span>
+<span id="L16" class="line"><a href="#L16">16</a>     pub coupe: AtomicBool,</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub generation: AtomicU64,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     pub coupure: Notify,</span>
+<span id="L19" class="line"><a href="#L19">19</a>     pub delai_ms: AtomicU32,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     pub gigue_ms: AtomicU32,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     /// Octets par seconde dans chaque sens ; 0 : sans limite.</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub debit: AtomicU64,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     /// Secours → actif (demandes, accusés).</span>
+<span id="L24" class="line"><a href="#L24">24</a>     pub octets_aller: AtomicU64,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     /// Actif → secours (le flux, les tronçons).</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub octets_retour: AtomicU64,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub ecritures_retour: AtomicU64,</span>
+<span id="L28" class="line"><a href="#L28">28</a> }</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> impl Lien {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// Coupe le lien : les connexions ouvertes tombent, les nouvelles sont refusées.</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub fn couper(&amp;self) {</span>
+<span id="L33" class="line"><a href="#L33">33</a>         self.coupe.store(true, Relaxed);</span>
+<span id="L34" class="line"><a href="#L34">34</a>         self.generation.fetch_add(1, Relaxed);</span>
+<span id="L35" class="line"><a href="#L35">35</a>         self.coupure.notify_waiters();</span>
+<span id="L36" class="line"><a href="#L36">36</a>     }</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub fn retablir(&amp;self) {</span>
+<span id="L38" class="line"><a href="#L38">38</a>         self.coupe.store(false, Relaxed);</span>
+<span id="L39" class="line"><a href="#L39">39</a>     }</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub fn regler(&amp;self, delai_ms: u32, gigue_ms: u32, debit_octets_s: u64) {</span>
+<span id="L41" class="line"><a href="#L41">41</a>         self.delai_ms.store(delai_ms, Relaxed);</span>
+<span id="L42" class="line"><a href="#L42">42</a>         self.gigue_ms.store(gigue_ms, Relaxed);</span>
+<span id="L43" class="line"><a href="#L43">43</a>         self.debit.store(debit_octets_s, Relaxed);</span>
+<span id="L44" class="line"><a href="#L44">44</a>     }</span>
+<span id="L45" class="line"><a href="#L45">45</a> }</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> /// Relaie `ecoute` vers `cible` jusqu&#x27;à la fin du programme.</span>
+<span id="L48" class="line"><a href="#L48">48</a> pub async fn relayer(ecoute: TcpListener, cible: SocketAddr, lien: Arc&lt;Lien&gt;) {</span>
+<span id="L49" class="line"><a href="#L49">49</a>     let diag = std::env::var_os(&quot;HD_DIAG&quot;).is_some();</span>
+<span id="L50" class="line"><a href="#L50">50</a>     let t0 = Instant::now();</span>
+<span id="L51" class="line"><a href="#L51">51</a>     loop {</span>
+<span id="L52" class="line"><a href="#L52">52</a>         let Ok((client, _)) = ecoute.accept().await else { continue };</span>
+<span id="L53" class="line"><a href="#L53">53</a>         if lien.coupe.load(Relaxed) {</span>
+<span id="L54" class="line"><a href="#L54">54</a>             drop(client);</span>
+<span id="L55" class="line"><a href="#L55">55</a>             continue;</span>
+<span id="L56" class="line"><a href="#L56">56</a>         }</span>
+<span id="L57" class="line"><a href="#L57">57</a>         let serveur = TcpStream::connect(cible).await;</span>
+<span id="L58" class="line"><a href="#L58">58</a>         if diag {</span>
+<span id="L59" class="line"><a href="#L59">59</a>             eprintln!(&quot;relais : connexion à {:.1} s, vers l&#x27;actif : {}&quot;, t0.elapsed().as_secs_f64(), if serveur.is_ok() { &quot;ouverte&quot; } else { &quot;refusée&quot; });</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>         let Ok(serveur) = serveur else { continue };</span>
+<span id="L62" class="line"><a href="#L62">62</a>         let _ = client.set_nodelay(true);</span>
+<span id="L63" class="line"><a href="#L63">63</a>         let _ = serveur.set_nodelay(true);</span>
+<span id="L64" class="line"><a href="#L64">64</a>         let g = lien.generation.load(Relaxed);</span>
+<span id="L65" class="line"><a href="#L65">65</a>         let (cr, cw) = client.into_split();</span>
+<span id="L66" class="line"><a href="#L66">66</a>         let (sr, sw) = serveur.into_split();</span>
+<span id="L67" class="line"><a href="#L67">67</a>         tokio::spawn(pompe(cr, sw, lien.clone(), g, false));</span>
+<span id="L68" class="line"><a href="#L68">68</a>         tokio::spawn(pompe(sr, cw, lien.clone(), g, true));</span>
+<span id="L69" class="line"><a href="#L69">69</a>     }</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> /// Un sens du lien : lire, retarder (sans jamais réordonner), limiter le débit, écrire.</span>
+<span id="L73" class="line"><a href="#L73">73</a> async fn pompe(mut r: OwnedReadHalf, mut w: OwnedWriteHalf, lien: Arc&lt;Lien&gt;, g: u64, retour: bool) {</span>
+<span id="L74" class="line"><a href="#L74">74</a>     let (tx, mut rx) = mpsc::unbounded_channel::&lt;(Instant, Vec&lt;u8&gt;)&gt;();</span>
+<span id="L75" class="line"><a href="#L75">75</a>     let l2 = lien.clone();</span>
+<span id="L76" class="line"><a href="#L76">76</a>     let ecrivain = tokio::spawn(async move {</span>
+<span id="L77" class="line"><a href="#L77">77</a>         let mut libre = Instant::now();</span>
+<span id="L78" class="line"><a href="#L78">78</a>         while let Some((quand, octets)) = rx.recv().await {</span>
+<span id="L79" class="line"><a href="#L79">79</a>             let debit = l2.debit.load(Relaxed);</span>
+<span id="L80" class="line"><a href="#L80">80</a>             let debut = quand.max(libre);</span>
+<span id="L81" class="line"><a href="#L81">81</a>             let fin = if debit == 0 { debut } else { debut + Duration::from_secs_f64(octets.len() as f64 / debit as f64) };</span>
+<span id="L82" class="line"><a href="#L82">82</a>             tokio::select! {</span>
+<span id="L83" class="line"><a href="#L83">83</a>                 _ = sleep_until(fin) =&gt; {}</span>
+<span id="L84" class="line"><a href="#L84">84</a>                 _ = l2.coupure.notified() =&gt; break,</span>
+<span id="L85" class="line"><a href="#L85">85</a>             }</span>
+<span id="L86" class="line"><a href="#L86">86</a>             if l2.generation.load(Relaxed) != g || w.write_all(&amp;octets).await.is_err() {</span>
+<span id="L87" class="line"><a href="#L87">87</a>                 break;</span>
+<span id="L88" class="line"><a href="#L88">88</a>             }</span>
+<span id="L89" class="line"><a href="#L89">89</a>             libre = fin;</span>
+<span id="L90" class="line"><a href="#L90">90</a>             if retour {</span>
+<span id="L91" class="line"><a href="#L91">91</a>                 l2.octets_retour.fetch_add(octets.len() as u64, Relaxed);</span>
+<span id="L92" class="line"><a href="#L92">92</a>                 l2.ecritures_retour.fetch_add(1, Relaxed);</span>
+<span id="L93" class="line"><a href="#L93">93</a>             } else {</span>
+<span id="L94" class="line"><a href="#L94">94</a>                 l2.octets_aller.fetch_add(octets.len() as u64, Relaxed);</span>
+<span id="L95" class="line"><a href="#L95">95</a>             }</span>
+<span id="L96" class="line"><a href="#L96">96</a>         }</span>
+<span id="L97" class="line"><a href="#L97">97</a>         let _ = w.shutdown().await;</span>
+<span id="L98" class="line"><a href="#L98">98</a>     });</span>
+<span id="L99" class="line"><a href="#L99">99</a>     let mut buf = vec![0u8; 16 * 1024];</span>
+<span id="L100" class="line"><a href="#L100">100</a>     let mut dernier = Instant::now();</span>
+<span id="L101" class="line"><a href="#L101">101</a>     let mut alea = 0x2545_F491_4F6C_DD1Du64 ^ g ^ u64::from(retour);</span>
+<span id="L102" class="line"><a href="#L102">102</a>     loop {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         let n = tokio::select! {</span>
+<span id="L104" class="line"><a href="#L104">104</a>             n = r.read(&amp;mut buf) =&gt; n,</span>
+<span id="L105" class="line"><a href="#L105">105</a>             _ = lien.coupure.notified() =&gt; break,</span>
+<span id="L106" class="line"><a href="#L106">106</a>         };</span>
+<span id="L107" class="line"><a href="#L107">107</a>         let Ok(n) = n else { break };</span>
+<span id="L108" class="line"><a href="#L108">108</a>         if n == 0 || lien.generation.load(Relaxed) != g {</span>
+<span id="L109" class="line"><a href="#L109">109</a>             break;</span>
+<span id="L110" class="line"><a href="#L110">110</a>         }</span>
+<span id="L111" class="line"><a href="#L111">111</a>         alea ^= alea &lt;&lt; 13;</span>
+<span id="L112" class="line"><a href="#L112">112</a>         alea ^= alea &gt;&gt; 7;</span>
+<span id="L113" class="line"><a href="#L113">113</a>         alea ^= alea &lt;&lt; 17;</span>
+<span id="L114" class="line"><a href="#L114">114</a>         let gigue = lien.gigue_ms.load(Relaxed);</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let d = lien.delai_ms.load(Relaxed) + if gigue == 0 { 0 } else { (alea % u64::from(gigue + 1)) as u32 };</span>
+<span id="L116" class="line"><a href="#L116">116</a>         // Un lien TCP ne réordonne pas : un morceau ne part jamais avant le précédent.</span>
+<span id="L117" class="line"><a href="#L117">117</a>         let quand = (Instant::now() + Duration::from_millis(u64::from(d))).max(dernier);</span>
+<span id="L118" class="line"><a href="#L118">118</a>         dernier = quand;</span>
+<span id="L119" class="line"><a href="#L119">119</a>         if tx.send((quand, buf[..n].to_vec())).is_err() {</span>
+<span id="L120" class="line"><a href="#L120">120</a>             break;</span>
+<span id="L121" class="line"><a href="#L121">121</a>         }</span>
+<span id="L122" class="line"><a href="#L122">122</a>     }</span>
+<span id="L123" class="line"><a href="#L123">123</a>     drop(tx);</span>
+<span id="L124" class="line"><a href="#L124">124</a>     let _ = ecrivain.await;</span>
+<span id="L125" class="line"><a href="#L125">125</a> }</span></pre></body></html>

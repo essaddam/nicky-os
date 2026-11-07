@@ -1,0 +1,568 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/flux.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="flux.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/flux.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>fc631523b9eb543b564e2a03c4eb02906aef1df48abf07a9a2f1d8a747da168c</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Le flux de sortie du hub actif, et la réplique qui l&#x27;applique.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! L&#x27;actif publie ce qu&#x27;il a décidé, avec SES instants et un rang `s` sans trou (V7 § 7.3), plus le</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! numéro du point `i` (mémoire v2 § 4.4) :</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! - `val/` : une valeur qui change ;</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! - `vu/` : un rapport identique, qui ne fait avancer que « observé » et « reçu » (le `$vu` des</span>
+<span id="L7" class="line"><a href="#L7">7</a> //!   modules, V7 § 5.2, repris dans le flux du hub) ;</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! - `wf/` (v2) : l&#x27;état d&#x27;une exécution de workflow (sa cause, son départ, son réveil), dans le MÊME</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!   rang `s` : un seul ordre pour tout ce qui est critique, que le récepteur rétablit.</span>
+<span id="L10" class="line"><a href="#L10">10</a> //!</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! La réplique applique ces sorties dans l&#x27;ordre de `s` et ne date rien elle-même : c&#x27;est ce qui rend</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! la copie exacte. Seules ses échéances (santé, fraîcheur) sont à elle, en horloge monotone locale.</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! Quand un trou dépasse la file en mémoire de l&#x27;actif, la réplique reçoit l&#x27;**état complet** (v2) :</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! toute la mémoire répliquée au rang `s0`, construite en mémoire, envoyée par MQTT, sans disque.</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> use std::collections::BTreeMap;</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> use sha2::{Digest, Sha256};</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use crate::maison::Maison;</span>
+<span id="L21" class="line"><a href="#L21">21</a> use crate::outils::Temps;</span>
+<span id="L22" class="line"><a href="#L22">22</a> use crate::valeurs::{Etat, vie};</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> /// Une publication du hub actif : `val/`, `vu/` ou `wf/`.</span>
+<span id="L25" class="line"><a href="#L25">25</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]</span>
+<span id="L26" class="line"><a href="#L26">26</a> pub struct Sortie {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     /// Le rang dans le flux du hub, sans trou.</span>
+<span id="L28" class="line"><a href="#L28">28</a>     pub s: u64,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     /// Le numéro du point ; pour `wf/`, la case de l&#x27;exécution.</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub i: u32,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// La valeur ; pour `wf/`, le point qui a causé l&#x27;exécution.</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub v: i64,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     /// Observé ; pour `wf/`, le réveil (heure murale, ms).</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub o_ms: u64,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// Reçu ; pour `wf/`, le départ.</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub r_ms: u64,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     /// Changé ; pour `wf/`, l&#x27;instant de la cause.</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub c_ms: u64,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     /// La qualité ; pour `wf/`, l&#x27;état de l&#x27;exécution.</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub q: u8,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     /// Un rapport identique : seuls « observé » et « reçu » avancent.</span>
+<span id="L42" class="line"><a href="#L42">42</a>     pub vu: bool,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     /// L&#x27;état d&#x27;une exécution de workflow (v2).</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub wf: bool,</span>
+<span id="L45" class="line"><a href="#L45">45</a> }</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> /// Taille d&#x27;une sortie rangée en binaire (file en mémoire, tronçons, état complet).</span>
+<span id="L48" class="line"><a href="#L48">48</a> pub const OCTETS_BINAIRE: usize = 46;</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> /// La fiche d&#x27;une exécution, telle que la réplique la tient (le reste des 64 o de la mémoire v2 se</span>
+<span id="L51" class="line"><a href="#L51">51</a> /// recalcule ou n&#x27;a pas besoin de voyager pour ce banc).</span>
+<span id="L52" class="line"><a href="#L52">52</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]</span>
+<span id="L53" class="line"><a href="#L53">53</a> pub struct Fiche {</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub cause: u32,</span>
+<span id="L55" class="line"><a href="#L55">55</a>     pub cause_ms: u64,</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub depart_ms: u64,</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub reveil_ms: u64,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     pub etat: u8,</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> /// Les cases d&#x27;exécution du banc : une par automatisme (mémoire v2 § 8.4).</span>
+<span id="L62" class="line"><a href="#L62">62</a> pub const CASES: usize = 400;</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> impl Sortie {</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub fn sujet(&amp;self, nom: &amp;str) -&gt; String {</span>
+<span id="L66" class="line"><a href="#L66">66</a>         if self.wf {</span>
+<span id="L67" class="line"><a href="#L67">67</a>             format!(&quot;moli/v1/wf/{}&quot;, self.i)</span>
+<span id="L68" class="line"><a href="#L68">68</a>         } else if self.vu {</span>
+<span id="L69" class="line"><a href="#L69">69</a>             format!(&quot;moli/v1/vu/{nom}&quot;)</span>
+<span id="L70" class="line"><a href="#L70">70</a>         } else {</span>
+<span id="L71" class="line"><a href="#L71">71</a>             format!(&quot;moli/v1/val/{nom}&quot;)</span>
+<span id="L72" class="line"><a href="#L72">72</a>         }</span>
+<span id="L73" class="line"><a href="#L73">73</a>     }</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a>     /// La charge JSON telle que le hub la publie (V7 § 7.3, plus `i` de la mémoire v2 § 4.4).</span>
+<span id="L76" class="line"><a href="#L76">76</a>     pub fn charge(&amp;self, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L77" class="line"><a href="#L77">77</a>         use std::io::Write;</span>
+<span id="L78" class="line"><a href="#L78">78</a>         b.clear();</span>
+<span id="L79" class="line"><a href="#L79">79</a>         if self.wf {</span>
+<span id="L80" class="line"><a href="#L80">80</a>             let _ = write!(b, r#&quot;{{&quot;x&quot;:{},&quot;o&quot;:{},&quot;r&quot;:{},&quot;c&quot;:{},&quot;s&quot;:{},&quot;i&quot;:{},&quot;e&quot;:{}}}&quot;#, self.v, self.o_ms, self.r_ms, self.c_ms, self.s, self.i, self.q);</span>
+<span id="L81" class="line"><a href="#L81">81</a>         } else if self.vu {</span>
+<span id="L82" class="line"><a href="#L82">82</a>             let _ = write!(b, r#&quot;{{&quot;o&quot;:{},&quot;r&quot;:{},&quot;s&quot;:{},&quot;i&quot;:{}}}&quot;#, self.o_ms, self.r_ms, self.s, self.i);</span>
+<span id="L83" class="line"><a href="#L83">83</a>         } else {</span>
+<span id="L84" class="line"><a href="#L84">84</a>             let _ = write!(b, r#&quot;{{&quot;v&quot;:{},&quot;o&quot;:{},&quot;r&quot;:{},&quot;c&quot;:{},&quot;s&quot;:{},&quot;i&quot;:{}&quot;#, self.v, self.o_ms, self.r_ms, self.c_ms, self.s, self.i);</span>
+<span id="L85" class="line"><a href="#L85">85</a>             match self.q {</span>
+<span id="L86" class="line"><a href="#L86">86</a>                 0 =&gt; {}</span>
+<span id="L87" class="line"><a href="#L87">87</a>                 1 =&gt; b.extend_from_slice(br#&quot;,&quot;q&quot;:&quot;u&quot;&quot;#),</span>
+<span id="L88" class="line"><a href="#L88">88</a>                 _ =&gt; b.extend_from_slice(br#&quot;,&quot;q&quot;:&quot;m&quot;&quot;#),</span>
+<span id="L89" class="line"><a href="#L89">89</a>             }</span>
+<span id="L90" class="line"><a href="#L90">90</a>             b.push(b&#x27;}&#x27;);</span>
+<span id="L91" class="line"><a href="#L91">91</a>         }</span>
+<span id="L92" class="line"><a href="#L92">92</a>     }</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a>     /// Relit une charge JSON du hub. Rend `None` si elle n&#x27;en est pas une.</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub fn lire(charge: &amp;[u8]) -&gt; Option&lt;Sortie&gt; {</span>
+<span id="L96" class="line"><a href="#L96">96</a>         let mut so = Sortie { vu: true, ..Sortie::default() };</span>
+<span id="L97" class="line"><a href="#L97">97</a>         let (mut a_s, mut a_i) = (false, false);</span>
+<span id="L98" class="line"><a href="#L98">98</a>         let mut k = 0;</span>
+<span id="L99" class="line"><a href="#L99">99</a>         while k &lt; charge.len() {</span>
+<span id="L100" class="line"><a href="#L100">100</a>             if charge[k] != b&#x27;&quot;&#x27; {</span>
+<span id="L101" class="line"><a href="#L101">101</a>                 k += 1;</span>
+<span id="L102" class="line"><a href="#L102">102</a>                 continue;</span>
+<span id="L103" class="line"><a href="#L103">103</a>             }</span>
+<span id="L104" class="line"><a href="#L104">104</a>             let cle = *charge.get(k + 1)?;</span>
+<span id="L105" class="line"><a href="#L105">105</a>             if charge.get(k + 2) != Some(&amp;b&#x27;&quot;&#x27;) || charge.get(k + 3) != Some(&amp;b&#x27;:&#x27;) {</span>
+<span id="L106" class="line"><a href="#L106">106</a>                 return None;</span>
+<span id="L107" class="line"><a href="#L107">107</a>             }</span>
+<span id="L108" class="line"><a href="#L108">108</a>             k += 4;</span>
+<span id="L109" class="line"><a href="#L109">109</a>             if cle == b&#x27;q&#x27; {</span>
+<span id="L110" class="line"><a href="#L110">110</a>                 so.q = match charge.get(k + 1)? {</span>
+<span id="L111" class="line"><a href="#L111">111</a>                     b&#x27;u&#x27; =&gt; 1,</span>
+<span id="L112" class="line"><a href="#L112">112</a>                     _ =&gt; 2,</span>
+<span id="L113" class="line"><a href="#L113">113</a>                 };</span>
+<span id="L114" class="line"><a href="#L114">114</a>                 k += 3;</span>
+<span id="L115" class="line"><a href="#L115">115</a>                 continue;</span>
+<span id="L116" class="line"><a href="#L116">116</a>             }</span>
+<span id="L117" class="line"><a href="#L117">117</a>             let neg = charge.get(k) == Some(&amp;b&#x27;-&#x27;);</span>
+<span id="L118" class="line"><a href="#L118">118</a>             if neg {</span>
+<span id="L119" class="line"><a href="#L119">119</a>                 k += 1;</span>
+<span id="L120" class="line"><a href="#L120">120</a>             }</span>
+<span id="L121" class="line"><a href="#L121">121</a>             let mut x: u64 = 0;</span>
+<span id="L122" class="line"><a href="#L122">122</a>             let debut = k;</span>
+<span id="L123" class="line"><a href="#L123">123</a>             while k &lt; charge.len() &amp;&amp; charge[k].is_ascii_digit() {</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 x = x.checked_mul(10)?.checked_add(u64::from(charge[k] - b&#x27;0&#x27;))?;</span>
+<span id="L125" class="line"><a href="#L125">125</a>                 k += 1;</span>
+<span id="L126" class="line"><a href="#L126">126</a>             }</span>
+<span id="L127" class="line"><a href="#L127">127</a>             if k == debut {</span>
+<span id="L128" class="line"><a href="#L128">128</a>                 return None;</span>
+<span id="L129" class="line"><a href="#L129">129</a>             }</span>
+<span id="L130" class="line"><a href="#L130">130</a>             let signe = |x: u64| if neg { -(x as i64) } else { x as i64 };</span>
+<span id="L131" class="line"><a href="#L131">131</a>             match cle {</span>
+<span id="L132" class="line"><a href="#L132">132</a>                 b&#x27;v&#x27; =&gt; {</span>
+<span id="L133" class="line"><a href="#L133">133</a>                     so.v = signe(x);</span>
+<span id="L134" class="line"><a href="#L134">134</a>                     so.vu = false;</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 }</span>
+<span id="L136" class="line"><a href="#L136">136</a>                 b&#x27;x&#x27; =&gt; {</span>
+<span id="L137" class="line"><a href="#L137">137</a>                     so.v = signe(x);</span>
+<span id="L138" class="line"><a href="#L138">138</a>                     so.vu = false;</span>
+<span id="L139" class="line"><a href="#L139">139</a>                     so.wf = true;</span>
+<span id="L140" class="line"><a href="#L140">140</a>                 }</span>
+<span id="L141" class="line"><a href="#L141">141</a>                 b&#x27;e&#x27; =&gt; so.q = u8::try_from(x).ok()?,</span>
+<span id="L142" class="line"><a href="#L142">142</a>                 b&#x27;o&#x27; =&gt; so.o_ms = x,</span>
+<span id="L143" class="line"><a href="#L143">143</a>                 b&#x27;r&#x27; =&gt; so.r_ms = x,</span>
+<span id="L144" class="line"><a href="#L144">144</a>                 b&#x27;c&#x27; =&gt; so.c_ms = x,</span>
+<span id="L145" class="line"><a href="#L145">145</a>                 b&#x27;s&#x27; =&gt; (so.s, a_s) = (x, true),</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 b&#x27;i&#x27; =&gt; (so.i, a_i) = (u32::try_from(x).ok()?, true),</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 _ =&gt; return None,</span>
+<span id="L148" class="line"><a href="#L148">148</a>             }</span>
+<span id="L149" class="line"><a href="#L149">149</a>         }</span>
+<span id="L150" class="line"><a href="#L150">150</a>         (a_s &amp;&amp; a_i).then_some(so)</span>
+<span id="L151" class="line"><a href="#L151">151</a>     }</span>
+<span id="L152" class="line"><a href="#L152">152</a> </span>
+<span id="L153" class="line"><a href="#L153">153</a>     /// 46 octets, sans en-tête : la forme de la file en mémoire et des tronçons de rattrapage.</span>
+<span id="L154" class="line"><a href="#L154">154</a>     pub fn ranger(&amp;self, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L155" class="line"><a href="#L155">155</a>         b.extend_from_slice(&amp;self.s.to_le_bytes());</span>
+<span id="L156" class="line"><a href="#L156">156</a>         b.extend_from_slice(&amp;self.i.to_le_bytes());</span>
+<span id="L157" class="line"><a href="#L157">157</a>         b.extend_from_slice(&amp;self.v.to_le_bytes());</span>
+<span id="L158" class="line"><a href="#L158">158</a>         b.extend_from_slice(&amp;self.o_ms.to_le_bytes());</span>
+<span id="L159" class="line"><a href="#L159">159</a>         b.extend_from_slice(&amp;self.r_ms.to_le_bytes());</span>
+<span id="L160" class="line"><a href="#L160">160</a>         b.extend_from_slice(&amp;self.c_ms.to_le_bytes());</span>
+<span id="L161" class="line"><a href="#L161">161</a>         b.push(self.q);</span>
+<span id="L162" class="line"><a href="#L162">162</a>         b.push(if self.wf { 2 } else { u8::from(self.vu) });</span>
+<span id="L163" class="line"><a href="#L163">163</a>     }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a>     pub fn relire(b: &amp;[u8]) -&gt; Sortie {</span>
+<span id="L166" class="line"><a href="#L166">166</a>         let u = |a: usize| u64::from_le_bytes(b[a..a + 8].try_into().unwrap());</span>
+<span id="L167" class="line"><a href="#L167">167</a>         Sortie {</span>
+<span id="L168" class="line"><a href="#L168">168</a>             s: u(0),</span>
+<span id="L169" class="line"><a href="#L169">169</a>             i: u32::from_le_bytes(b[8..12].try_into().unwrap()),</span>
+<span id="L170" class="line"><a href="#L170">170</a>             v: u(12) as i64,</span>
+<span id="L171" class="line"><a href="#L171">171</a>             o_ms: u(20),</span>
+<span id="L172" class="line"><a href="#L172">172</a>             r_ms: u(28),</span>
+<span id="L173" class="line"><a href="#L173">173</a>             c_ms: u(36),</span>
+<span id="L174" class="line"><a href="#L174">174</a>             q: b[44],</span>
+<span id="L175" class="line"><a href="#L175">175</a>             vu: b[45] == 1,</span>
+<span id="L176" class="line"><a href="#L176">176</a>             wf: b[45] == 2,</span>
+<span id="L177" class="line"><a href="#L177">177</a>         }</span>
+<span id="L178" class="line"><a href="#L178">178</a>     }</span>
+<span id="L179" class="line"><a href="#L179">179</a> </span>
+<span id="L180" class="line"><a href="#L180">180</a>     /// Octets d&#x27;un PUBLISH MQTT 3.1.1 en QoS 0 (en-tête fixe, longueur restante, sujet, charge).</span>
+<span id="L181" class="line"><a href="#L181">181</a>     pub fn octets_mqtt(sujet: usize, charge: usize) -&gt; usize {</span>
+<span id="L182" class="line"><a href="#L182">182</a>         let reste = 2 + sujet + charge;</span>
+<span id="L183" class="line"><a href="#L183">183</a>         1 + if reste &lt; 128 { 1 } else if reste &lt; 16_384 { 2 } else { 3 } + reste</span>
+<span id="L184" class="line"><a href="#L184">184</a>     }</span>
+<span id="L185" class="line"><a href="#L185">185</a> }</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a> /// Le hub actif, réduit à ce qui compte ici : la mémoire des valeurs de la v2, les cases</span>
+<span id="L188" class="line"><a href="#L188">188</a> /// d&#x27;exécution du moteur, le rang `s` et la suite de ses sorties.</span>
+<span id="L189" class="line"><a href="#L189">189</a> pub struct Actif {</span>
+<span id="L190" class="line"><a href="#L190">190</a>     pub etat: Etat,</span>
+<span id="L191" class="line"><a href="#L191">191</a>     pub moteur: Vec&lt;Fiche&gt;,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     pub s: u64,</span>
+<span id="L193" class="line"><a href="#L193">193</a>     pub journal: Vec&lt;Sortie&gt;,</span>
+<span id="L194" class="line"><a href="#L194">194</a> }</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a> impl Actif {</span>
+<span id="L197" class="line"><a href="#L197">197</a>     pub fn new(m: &amp;Maison) -&gt; Self {</span>
+<span id="L198" class="line"><a href="#L198">198</a>         Actif { etat: Etat::depuis(m), moteur: vec![Fiche::default(); CASES], s: 0, journal: Vec::new() }</span>
+<span id="L199" class="line"><a href="#L199">199</a>     }</span>
+<span id="L200" class="line"><a href="#L200">200</a> </span>
+<span id="L201" class="line"><a href="#L201">201</a>     /// Un rapport d&#x27;un module : le hub le date avec SON horloge (« une seule horloge de référence</span>
+<span id="L202" class="line"><a href="#L202">202</a>     /// pour toute la maison », V7 § 10.1), l&#x27;écrit et le publie.</span>
+<span id="L203" class="line"><a href="#L203">203</a>     pub fn rapport(&amp;mut self, n: u32, valeur: i64, t: Temps) -&gt; Sortie {</span>
+<span id="L204" class="line"><a href="#L204">204</a>         let change = self.etat.rapport(n, valeur, t.mur_ms, t.mono);</span>
+<span id="L205" class="line"><a href="#L205">205</a>         self.s += 1;</span>
+<span id="L206" class="line"><a href="#L206">206</a>         let v = self.etat.vifs[n as usize];</span>
+<span id="L207" class="line"><a href="#L207">207</a>         let so = Sortie { s: self.s, i: n, v: v.valeur, o_ms: v.observe_ms, r_ms: t.mur_ms, c_ms: v.change_ms, q: v.qualite, vu: !change, wf: false };</span>
+<span id="L208" class="line"><a href="#L208">208</a>         self.journal.push(so);</span>
+<span id="L209" class="line"><a href="#L209">209</a>         so</span>
+<span id="L210" class="line"><a href="#L210">210</a>     }</span>
+<span id="L211" class="line"><a href="#L211">211</a> </span>
+<span id="L212" class="line"><a href="#L212">212</a>     /// Une exécution démarre et attend 10 min (le moteur la publie, dans le même rang que les valeurs).</span>
+<span id="L213" class="line"><a href="#L213">213</a>     pub fn execution(&amp;mut self, case: u32, cause: u32, cause_ms: u64, t: Temps) -&gt; Sortie {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         self.s += 1;</span>
+<span id="L215" class="line"><a href="#L215">215</a>         let f = Fiche { cause, cause_ms, depart_ms: t.mur_ms, reveil_ms: t.mur_ms + 600_000, etat: 1 };</span>
+<span id="L216" class="line"><a href="#L216">216</a>         self.moteur[case as usize] = f;</span>
+<span id="L217" class="line"><a href="#L217">217</a>         let so = Sortie { s: self.s, i: case, v: i64::from(cause), o_ms: f.reveil_ms, r_ms: f.depart_ms, c_ms: cause_ms, q: f.etat, vu: false, wf: true };</span>
+<span id="L218" class="line"><a href="#L218">218</a>         self.journal.push(so);</span>
+<span id="L219" class="line"><a href="#L219">219</a>         so</span>
+<span id="L220" class="line"><a href="#L220">220</a>     }</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a>     /// Le tronçon `[de, a]` (rangs inclus), pour combler un trou.</span>
+<span id="L223" class="line"><a href="#L223">223</a>     pub fn troncon(&amp;self, de: u64, a: u64) -&gt; &amp;[Sortie] {</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let a = a.min(self.s);</span>
+<span id="L225" class="line"><a href="#L225">225</a>         if de == 0 || de &gt; a {</span>
+<span id="L226" class="line"><a href="#L226">226</a>             return &amp;[];</span>
+<span id="L227" class="line"><a href="#L227">227</a>         }</span>
+<span id="L228" class="line"><a href="#L228">228</a>         &amp;self.journal[(de - 1) as usize..a as usize]</span>
+<span id="L229" class="line"><a href="#L229">229</a>     }</span>
+<span id="L230" class="line"><a href="#L230">230</a> }</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> /// La réplique : la même mémoire, tenue par les sorties de l&#x27;actif.</span>
+<span id="L233" class="line"><a href="#L233">233</a> pub struct Replique {</span>
+<span id="L234" class="line"><a href="#L234">234</a>     pub etat: Etat,</span>
+<span id="L235" class="line"><a href="#L235">235</a>     pub moteur: Vec&lt;Fiche&gt;,</span>
+<span id="L236" class="line"><a href="#L236">236</a>     /// Le dernier rang appliqué.</span>
+<span id="L237" class="line"><a href="#L237">237</a>     pub dernier: u64,</span>
+<span id="L238" class="line"><a href="#L238">238</a>     /// Les sorties arrivées en avance, en attendant le trou.</span>
+<span id="L239" class="line"><a href="#L239">239</a>     pub tampon: BTreeMap&lt;u64, Sortie&gt;,</span>
+<span id="L240" class="line"><a href="#L240">240</a>     pub doublons: u64,</span>
+<span id="L241" class="line"><a href="#L241">241</a>     pub appliquees: u64,</span>
+<span id="L242" class="line"><a href="#L242">242</a> }</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a> /// L&#x27;instant `mur_ms` de l&#x27;actif, en secondes de l&#x27;horloge monotone locale (les deux horloges murales</span>
+<span id="L245" class="line"><a href="#L245">245</a> /// sont tenues par NTP ; l&#x27;écart, quelques ms, ne compte pas à la seconde).</span>
+<span id="L246" class="line"><a href="#L246">246</a> pub fn mono_local(t: Temps, mur_ms: u64) -&gt; u32 {</span>
+<span id="L247" class="line"><a href="#L247">247</a>     t.mono.saturating_sub((t.mur_ms.saturating_sub(mur_ms) / 1_000) as u32)</span>
+<span id="L248" class="line"><a href="#L248">248</a> }</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> impl Replique {</span>
+<span id="L251" class="line"><a href="#L251">251</a>     pub fn new(m: &amp;Maison) -&gt; Self {</span>
+<span id="L252" class="line"><a href="#L252">252</a>         Replique { etat: Etat::depuis(m), moteur: vec![Fiche::default(); CASES], dernier: 0, tampon: BTreeMap::new(), doublons: 0, appliquees: 0 }</span>
+<span id="L253" class="line"><a href="#L253">253</a>     }</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a>     /// Reçoit une sortie. Rend le trou `[de, a]` à demander, s&#x27;il s&#x27;en ouvre un.</span>
+<span id="L256" class="line"><a href="#L256">256</a>     pub fn recevoir(&amp;mut self, so: Sortie, t: Temps) -&gt; Option&lt;(u64, u64)&gt; {</span>
+<span id="L257" class="line"><a href="#L257">257</a>         if so.s &lt;= self.dernier || self.tampon.contains_key(&amp;so.s) {</span>
+<span id="L258" class="line"><a href="#L258">258</a>             self.doublons += 1;</span>
+<span id="L259" class="line"><a href="#L259">259</a>             return None;</span>
+<span id="L260" class="line"><a href="#L260">260</a>         }</span>
+<span id="L261" class="line"><a href="#L261">261</a>         if so.s != self.dernier + 1 {</span>
+<span id="L262" class="line"><a href="#L262">262</a>             let de = self.dernier + 1;</span>
+<span id="L263" class="line"><a href="#L263">263</a>             let deja = self.tampon.keys().next().copied();</span>
+<span id="L264" class="line"><a href="#L264">264</a>             self.tampon.insert(so.s, so);</span>
+<span id="L265" class="line"><a href="#L265">265</a>             // Un trou n&#x27;est demandé qu&#x27;une fois : à la première sortie arrivée en avance.</span>
+<span id="L266" class="line"><a href="#L266">266</a>             return if deja.is_none() { Some((de, so.s - 1)) } else { None };</span>
+<span id="L267" class="line"><a href="#L267">267</a>         }</span>
+<span id="L268" class="line"><a href="#L268">268</a>         self.appliquer(so, t);</span>
+<span id="L269" class="line"><a href="#L269">269</a>         while let Some(x) = self.tampon.remove(&amp;(self.dernier + 1)) {</span>
+<span id="L270" class="line"><a href="#L270">270</a>             self.appliquer(x, t);</span>
+<span id="L271" class="line"><a href="#L271">271</a>         }</span>
+<span id="L272" class="line"><a href="#L272">272</a>         None</span>
+<span id="L273" class="line"><a href="#L273">273</a>     }</span>
+<span id="L274" class="line"><a href="#L274">274</a> </span>
+<span id="L275" class="line"><a href="#L275">275</a>     fn appliquer(&amp;mut self, so: Sortie, t: Temps) {</span>
+<span id="L276" class="line"><a href="#L276">276</a>         self.dernier = so.s;</span>
+<span id="L277" class="line"><a href="#L277">277</a>         self.appliquees += 1;</span>
+<span id="L278" class="line"><a href="#L278">278</a>         if so.wf {</span>
+<span id="L279" class="line"><a href="#L279">279</a>             self.moteur[so.i as usize] = Fiche { cause: so.v as u32, cause_ms: so.c_ms, depart_ms: so.r_ms, reveil_ms: so.o_ms, etat: so.q };</span>
+<span id="L280" class="line"><a href="#L280">280</a>             return;</span>
+<span id="L281" class="line"><a href="#L281">281</a>         }</span>
+<span id="L282" class="line"><a href="#L282">282</a>         let i = so.i as usize;</span>
+<span id="L283" class="line"><a href="#L283">283</a>         let e = &amp;mut self.etat;</span>
+<span id="L284" class="line"><a href="#L284">284</a>         let v = &amp;mut e.vifs[i];</span>
+<span id="L285" class="line"><a href="#L285">285</a>         if !so.vu {</span>
+<span id="L286" class="line"><a href="#L286">286</a>             // La précédente se déduit : aucune sortie n&#x27;a manqué, `s` le garantit.</span>
+<span id="L287" class="line"><a href="#L287">287</a>             v.precedente = v.valeur;</span>
+<span id="L288" class="line"><a href="#L288">288</a>             v.valeur = so.v;</span>
+<span id="L289" class="line"><a href="#L289">289</a>             v.change_ms = so.c_ms;</span>
+<span id="L290" class="line"><a href="#L290">290</a>         }</span>
+<span id="L291" class="line"><a href="#L291">291</a>         v.observe_ms = so.o_ms;</span>
+<span id="L292" class="line"><a href="#L292">292</a>         v.recu_s = (so.r_ms / 1_000) as u32;</span>
+<span id="L293" class="line"><a href="#L293">293</a>         v.qualite = so.q;</span>
+<span id="L294" class="line"><a href="#L294">294</a>         let d = e.defs[i].appareil as usize;</span>
+<span id="L295" class="line"><a href="#L295">295</a>         e.sante[d].contact_s = v.recu_s;</span>
+<span id="L296" class="line"><a href="#L296">296</a>         e.sante[d].vie = vie::VIVANT;</span>
+<span id="L297" class="line"><a href="#L297">297</a>         let recu = mono_local(t, so.r_ms);</span>
+<span id="L298" class="line"><a href="#L298">298</a>         if e.delai[d] != 0 {</span>
+<span id="L299" class="line"><a href="#L299">299</a>             e.echeance[d] = recu.saturating_add(e.delai[d]);</span>
+<span id="L300" class="line"><a href="#L300">300</a>         }</span>
+<span id="L301" class="line"><a href="#L301">301</a>         if e.fraicheur[i] != 0 {</span>
+<span id="L302" class="line"><a href="#L302">302</a>             e.perime[i] = recu.saturating_add(e.fraicheur[i]);</span>
+<span id="L303" class="line"><a href="#L303">303</a>         }</span>
+<span id="L304" class="line"><a href="#L304">304</a>     }</span>
+<span id="L305" class="line"><a href="#L305">305</a> </span>
+<span id="L306" class="line"><a href="#L306">306</a>     /// Prend un état complet au rang `s0` (v2) : la mémoire répliquée entière remplace la sienne ;</span>
+<span id="L307" class="line"><a href="#L307">307</a>     /// les sorties gardées au-delà de `s0` s&#x27;appliquent ensuite, dans l&#x27;ordre.</span>
+<span id="L308" class="line"><a href="#L308">308</a>     pub fn prendre_etat(&amp;mut self, b: &amp;[u8], t: Temps) -&gt; Option&lt;u64&gt; {</span>
+<span id="L309" class="line"><a href="#L309">309</a>         let s0 = lire_etat(b, &amp;mut self.etat, &amp;mut self.moteur, t)?;</span>
+<span id="L310" class="line"><a href="#L310">310</a>         self.dernier = s0;</span>
+<span id="L311" class="line"><a href="#L311">311</a>         self.tampon.retain(|&amp;s, _| s &gt; s0);</span>
+<span id="L312" class="line"><a href="#L312">312</a>         while let Some(x) = self.tampon.remove(&amp;(self.dernier + 1)) {</span>
+<span id="L313" class="line"><a href="#L313">313</a>             self.appliquer(x, t);</span>
+<span id="L314" class="line"><a href="#L314">314</a>         }</span>
+<span id="L315" class="line"><a href="#L315">315</a>         Some(s0)</span>
+<span id="L316" class="line"><a href="#L316">316</a>     }</span>
+<span id="L317" class="line"><a href="#L317">317</a> }</span>
+<span id="L318" class="line"><a href="#L318">318</a> </span>
+<span id="L319" class="line"><a href="#L319">319</a> /// Les champs répliqués d&#x27;un point, dans un ordre fixe : 38 octets (sans l&#x27;octet de remplissage de</span>
+<span id="L320" class="line"><a href="#L320">320</a> /// la fiche, dont le contenu n&#x27;est pas défini).</span>
+<span id="L321" class="line"><a href="#L321">321</a> pub fn ranger_vif(e: &amp;Etat, n: usize, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L322" class="line"><a href="#L322">322</a>     let v = &amp;e.vifs[n];</span>
+<span id="L323" class="line"><a href="#L323">323</a>     b.extend_from_slice(&amp;v.valeur.to_le_bytes());</span>
+<span id="L324" class="line"><a href="#L324">324</a>     b.extend_from_slice(&amp;v.precedente.to_le_bytes());</span>
+<span id="L325" class="line"><a href="#L325">325</a>     b.extend_from_slice(&amp;v.observe_ms.to_le_bytes());</span>
+<span id="L326" class="line"><a href="#L326">326</a>     b.extend_from_slice(&amp;v.change_ms.to_le_bytes());</span>
+<span id="L327" class="line"><a href="#L327">327</a>     b.extend_from_slice(&amp;v.recu_s.to_le_bytes());</span>
+<span id="L328" class="line"><a href="#L328">328</a>     b.push(v.genres);</span>
+<span id="L329" class="line"><a href="#L329">329</a>     b.push(v.qualite);</span>
+<span id="L330" class="line"><a href="#L330">330</a> }</span>
+<span id="L331" class="line"><a href="#L331">331</a> </span>
+<span id="L332" class="line"><a href="#L332">332</a> fn ranger_fiche(f: &amp;Fiche, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L333" class="line"><a href="#L333">333</a>     b.extend_from_slice(&amp;f.cause.to_le_bytes());</span>
+<span id="L334" class="line"><a href="#L334">334</a>     b.extend_from_slice(&amp;f.cause_ms.to_le_bytes());</span>
+<span id="L335" class="line"><a href="#L335">335</a>     b.extend_from_slice(&amp;f.depart_ms.to_le_bytes());</span>
+<span id="L336" class="line"><a href="#L336">336</a>     b.extend_from_slice(&amp;f.reveil_ms.to_le_bytes());</span>
+<span id="L337" class="line"><a href="#L337">337</a>     b.push(f.etat);</span>
+<span id="L338" class="line"><a href="#L338">338</a> }</span>
+<span id="L339" class="line"><a href="#L339">339</a> </span>
+<span id="L340" class="line"><a href="#L340">340</a> /// L&#x27;état complet au rang `s0` : en-tête (s0, nombre de points, d&#x27;appareils, de cases), puis les</span>
+<span id="L341" class="line"><a href="#L341">341</a> /// fiches de valeur (38 o), le contact de chaque appareil (5 o), les cases d&#x27;exécution (29 o).</span>
+<span id="L342" class="line"><a href="#L342">342</a> pub fn etat_complet(e: &amp;Etat, moteur: &amp;[Fiche], s0: u64) -&gt; Vec&lt;u8&gt; {</span>
+<span id="L343" class="line"><a href="#L343">343</a>     let mut b = Vec::with_capacity(20 + e.vifs.len() * 38 + e.sante.len() * 5 + moteur.len() * 29);</span>
+<span id="L344" class="line"><a href="#L344">344</a>     b.extend_from_slice(&amp;s0.to_le_bytes());</span>
+<span id="L345" class="line"><a href="#L345">345</a>     b.extend_from_slice(&amp;(e.vifs.len() as u32).to_le_bytes());</span>
+<span id="L346" class="line"><a href="#L346">346</a>     b.extend_from_slice(&amp;(e.sante.len() as u32).to_le_bytes());</span>
+<span id="L347" class="line"><a href="#L347">347</a>     b.extend_from_slice(&amp;(moteur.len() as u32).to_le_bytes());</span>
+<span id="L348" class="line"><a href="#L348">348</a>     for n in 0..e.vifs.len() {</span>
+<span id="L349" class="line"><a href="#L349">349</a>         ranger_vif(e, n, &amp;mut b);</span>
+<span id="L350" class="line"><a href="#L350">350</a>     }</span>
+<span id="L351" class="line"><a href="#L351">351</a>     for s in &amp;e.sante {</span>
+<span id="L352" class="line"><a href="#L352">352</a>         b.extend_from_slice(&amp;s.contact_s.to_le_bytes());</span>
+<span id="L353" class="line"><a href="#L353">353</a>         b.push(s.vie);</span>
+<span id="L354" class="line"><a href="#L354">354</a>     }</span>
+<span id="L355" class="line"><a href="#L355">355</a>     for f in moteur {</span>
+<span id="L356" class="line"><a href="#L356">356</a>         ranger_fiche(f, &amp;mut b);</span>
+<span id="L357" class="line"><a href="#L357">357</a>     }</span>
+<span id="L358" class="line"><a href="#L358">358</a>     b</span>
+<span id="L359" class="line"><a href="#L359">359</a> }</span>
+<span id="L360" class="line"><a href="#L360">360</a> </span>
+<span id="L361" class="line"><a href="#L361">361</a> /// Relit un état complet dans une mémoire ; refait les échéances monotones locales. Rend `s0`.</span>
+<span id="L362" class="line"><a href="#L362">362</a> pub fn lire_etat(b: &amp;[u8], e: &amp;mut Etat, moteur: &amp;mut [Fiche], t: Temps) -&gt; Option&lt;u64&gt; {</span>
+<span id="L363" class="line"><a href="#L363">363</a>     let u32_ = |a: usize| -&gt; Option&lt;u32&gt; { Some(u32::from_le_bytes(b.get(a..a + 4)?.try_into().ok()?)) };</span>
+<span id="L364" class="line"><a href="#L364">364</a>     let u64_ = |a: usize| -&gt; Option&lt;u64&gt; { Some(u64::from_le_bytes(b.get(a..a + 8)?.try_into().ok()?)) };</span>
+<span id="L365" class="line"><a href="#L365">365</a>     let s0 = u64_(0)?;</span>
+<span id="L366" class="line"><a href="#L366">366</a>     let (np, na, nc) = (u32_(8)? as usize, u32_(12)? as usize, u32_(16)? as usize);</span>
+<span id="L367" class="line"><a href="#L367">367</a>     if np != e.vifs.len() || na != e.sante.len() || nc != moteur.len() || b.len() != 20 + np * 38 + na * 5 + nc * 29 {</span>
+<span id="L368" class="line"><a href="#L368">368</a>         return None;</span>
+<span id="L369" class="line"><a href="#L369">369</a>     }</span>
+<span id="L370" class="line"><a href="#L370">370</a>     let mut k = 20;</span>
+<span id="L371" class="line"><a href="#L371">371</a>     for n in 0..np {</span>
+<span id="L372" class="line"><a href="#L372">372</a>         let v = &amp;mut e.vifs[n];</span>
+<span id="L373" class="line"><a href="#L373">373</a>         v.valeur = u64_(k)? as i64;</span>
+<span id="L374" class="line"><a href="#L374">374</a>         v.precedente = u64_(k + 8)? as i64;</span>
+<span id="L375" class="line"><a href="#L375">375</a>         v.observe_ms = u64_(k + 16)?;</span>
+<span id="L376" class="line"><a href="#L376">376</a>         v.change_ms = u64_(k + 24)?;</span>
+<span id="L377" class="line"><a href="#L377">377</a>         v.recu_s = u32_(k + 32)?;</span>
+<span id="L378" class="line"><a href="#L378">378</a>         v.genres = b[k + 36];</span>
+<span id="L379" class="line"><a href="#L379">379</a>         v.qualite = b[k + 37];</span>
+<span id="L380" class="line"><a href="#L380">380</a>         k += 38;</span>
+<span id="L381" class="line"><a href="#L381">381</a>     }</span>
+<span id="L382" class="line"><a href="#L382">382</a>     for d in 0..na {</span>
+<span id="L383" class="line"><a href="#L383">383</a>         e.sante[d].contact_s = u32_(k)?;</span>
+<span id="L384" class="line"><a href="#L384">384</a>         e.sante[d].vie = b[k + 4];</span>
+<span id="L385" class="line"><a href="#L385">385</a>         k += 5;</span>
+<span id="L386" class="line"><a href="#L386">386</a>     }</span>
+<span id="L387" class="line"><a href="#L387">387</a>     for f in moteur.iter_mut() {</span>
+<span id="L388" class="line"><a href="#L388">388</a>         *f = Fiche { cause: u32_(k)?, cause_ms: u64_(k + 4)?, depart_ms: u64_(k + 12)?, reveil_ms: u64_(k + 20)?, etat: b[k + 28] };</span>
+<span id="L389" class="line"><a href="#L389">389</a>         k += 29;</span>
+<span id="L390" class="line"><a href="#L390">390</a>     }</span>
+<span id="L391" class="line"><a href="#L391">391</a>     // Les échéances monotones sont à cette machine : elles se refont depuis « reçu », en heure murale.</span>
+<span id="L392" class="line"><a href="#L392">392</a>     for n in 0..np {</span>
+<span id="L393" class="line"><a href="#L393">393</a>         let i = e.defs[n].appareil as usize;</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let recu = mono_local(t, u64::from(e.vifs[n].recu_s) * 1_000);</span>
+<span id="L395" class="line"><a href="#L395">395</a>         if e.delai[i] != 0 {</span>
+<span id="L396" class="line"><a href="#L396">396</a>             e.echeance[i] = e.echeance[i].max(recu.saturating_add(e.delai[i]));</span>
+<span id="L397" class="line"><a href="#L397">397</a>         }</span>
+<span id="L398" class="line"><a href="#L398">398</a>         if e.fraicheur[n] != 0 {</span>
+<span id="L399" class="line"><a href="#L399">399</a>             e.perime[n] = recu.saturating_add(e.fraicheur[n]);</span>
+<span id="L400" class="line"><a href="#L400">400</a>         }</span>
+<span id="L401" class="line"><a href="#L401">401</a>     }</span>
+<span id="L402" class="line"><a href="#L402">402</a>     Some(s0)</span>
+<span id="L403" class="line"><a href="#L403">403</a> }</span>
+<span id="L404" class="line"><a href="#L404">404</a> </span>
+<span id="L405" class="line"><a href="#L405">405</a> /// L&#x27;empreinte de l&#x27;état répliqué, par blocs de `BLOC` points : valeurs, instants, qualité, puis un</span>
+<span id="L406" class="line"><a href="#L406">406</a> /// bloc pour le contact de chaque appareil, puis un bloc pour les cases d&#x27;exécution. Les échéances</span>
+<span id="L407" class="line"><a href="#L407">407</a> /// monotones sont exclues : elles appartiennent à chaque machine. Un bloc qui diffère se recopie seul.</span>
+<span id="L408" class="line"><a href="#L408">408</a> pub const BLOC: usize = 256;</span>
+<span id="L409" class="line"><a href="#L409">409</a> </span>
+<span id="L410" class="line"><a href="#L410">410</a> pub fn empreintes_moteur(e: &amp;Etat, moteur: &amp;[Fiche]) -&gt; Vec&lt;u32&gt; {</span>
+<span id="L411" class="line"><a href="#L411">411</a>     let mut sortie = Vec::with_capacity(e.vifs.len() / BLOC + 3);</span>
+<span id="L412" class="line"><a href="#L412">412</a>     let mut b = Vec::with_capacity(BLOC * 38);</span>
+<span id="L413" class="line"><a href="#L413">413</a>     for debut in (0..e.vifs.len()).step_by(BLOC) {</span>
+<span id="L414" class="line"><a href="#L414">414</a>         b.clear();</span>
+<span id="L415" class="line"><a href="#L415">415</a>         for n in debut..(debut + BLOC).min(e.vifs.len()) {</span>
+<span id="L416" class="line"><a href="#L416">416</a>             ranger_vif(e, n, &amp;mut b);</span>
+<span id="L417" class="line"><a href="#L417">417</a>         }</span>
+<span id="L418" class="line"><a href="#L418">418</a>         sortie.push(crc32fast::hash(&amp;b));</span>
+<span id="L419" class="line"><a href="#L419">419</a>     }</span>
+<span id="L420" class="line"><a href="#L420">420</a>     b.clear();</span>
+<span id="L421" class="line"><a href="#L421">421</a>     for s in &amp;e.sante {</span>
+<span id="L422" class="line"><a href="#L422">422</a>         b.extend_from_slice(&amp;s.contact_s.to_le_bytes());</span>
+<span id="L423" class="line"><a href="#L423">423</a>         b.push(s.vie);</span>
+<span id="L424" class="line"><a href="#L424">424</a>     }</span>
+<span id="L425" class="line"><a href="#L425">425</a>     sortie.push(crc32fast::hash(&amp;b));</span>
+<span id="L426" class="line"><a href="#L426">426</a>     b.clear();</span>
+<span id="L427" class="line"><a href="#L427">427</a>     for f in moteur {</span>
+<span id="L428" class="line"><a href="#L428">428</a>         ranger_fiche(f, &amp;mut b);</span>
+<span id="L429" class="line"><a href="#L429">429</a>     }</span>
+<span id="L430" class="line"><a href="#L430">430</a>     sortie.push(crc32fast::hash(&amp;b));</span>
+<span id="L431" class="line"><a href="#L431">431</a>     sortie</span>
+<span id="L432" class="line"><a href="#L432">432</a> }</span>
+<span id="L433" class="line"><a href="#L433">433</a> </span>
+<span id="L434" class="line"><a href="#L434">434</a> /// Les empreintes de la seule mémoire des valeurs (sans moteur).</span>
+<span id="L435" class="line"><a href="#L435">435</a> pub fn empreintes(e: &amp;Etat) -&gt; Vec&lt;u32&gt; {</span>
+<span id="L436" class="line"><a href="#L436">436</a>     let mut v = empreintes_moteur(e, &amp;[]);</span>
+<span id="L437" class="line"><a href="#L437">437</a>     v.pop();</span>
+<span id="L438" class="line"><a href="#L438">438</a>     v</span>
+<span id="L439" class="line"><a href="#L439">439</a> }</span>
+<span id="L440" class="line"><a href="#L440">440</a> </span>
+<span id="L441" class="line"><a href="#L441">441</a> /// L&#x27;empreinte de tout l&#x27;état répliqué (SHA-256 des empreintes de blocs).</span>
+<span id="L442" class="line"><a href="#L442">442</a> pub fn empreinte_moteur(e: &amp;Etat, moteur: &amp;[Fiche]) -&gt; [u8; 32] {</span>
+<span id="L443" class="line"><a href="#L443">443</a>     let mut h = Sha256::new();</span>
+<span id="L444" class="line"><a href="#L444">444</a>     for x in empreintes_moteur(e, moteur) {</span>
+<span id="L445" class="line"><a href="#L445">445</a>         h.update(x.to_le_bytes());</span>
+<span id="L446" class="line"><a href="#L446">446</a>     }</span>
+<span id="L447" class="line"><a href="#L447">447</a>     h.finalize().into()</span>
+<span id="L448" class="line"><a href="#L448">448</a> }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a> /// L&#x27;empreinte de la seule mémoire des valeurs.</span>
+<span id="L451" class="line"><a href="#L451">451</a> pub fn empreinte(e: &amp;Etat) -&gt; [u8; 32] {</span>
+<span id="L452" class="line"><a href="#L452">452</a>     let mut h = Sha256::new();</span>
+<span id="L453" class="line"><a href="#L453">453</a>     for x in empreintes(e) {</span>
+<span id="L454" class="line"><a href="#L454">454</a>         h.update(x.to_le_bytes());</span>
+<span id="L455" class="line"><a href="#L455">455</a>     }</span>
+<span id="L456" class="line"><a href="#L456">456</a>     h.finalize().into()</span>
+<span id="L457" class="line"><a href="#L457">457</a> }</span>
+<span id="L458" class="line"><a href="#L458">458</a> </span>
+<span id="L459" class="line"><a href="#L459">459</a> /// Les fiches qui diffèrent entre deux états : (valeur ou précédente, instant « changé », autre).</span>
+<span id="L460" class="line"><a href="#L460">460</a> pub fn differences(a: &amp;Etat, b: &amp;Etat) -&gt; (u32, u32, u32) {</span>
+<span id="L461" class="line"><a href="#L461">461</a>     let (mut val, mut chg, mut autre) = (0, 0, 0);</span>
+<span id="L462" class="line"><a href="#L462">462</a>     for (x, y) in a.vifs.iter().zip(&amp;b.vifs) {</span>
+<span id="L463" class="line"><a href="#L463">463</a>         if x.valeur != y.valeur || x.precedente != y.precedente {</span>
+<span id="L464" class="line"><a href="#L464">464</a>             val += 1;</span>
+<span id="L465" class="line"><a href="#L465">465</a>         } else if x.change_ms != y.change_ms {</span>
+<span id="L466" class="line"><a href="#L466">466</a>             chg += 1;</span>
+<span id="L467" class="line"><a href="#L467">467</a>         } else if x.observe_ms != y.observe_ms || x.recu_s != y.recu_s || x.qualite != y.qualite {</span>
+<span id="L468" class="line"><a href="#L468">468</a>             autre += 1;</span>
+<span id="L469" class="line"><a href="#L469">469</a>         }</span>
+<span id="L470" class="line"><a href="#L470">470</a>     }</span>
+<span id="L471" class="line"><a href="#L471">471</a>     (val, chg, autre)</span>
+<span id="L472" class="line"><a href="#L472">472</a> }</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> #[cfg(test)]</span>
+<span id="L475" class="line"><a href="#L475">475</a> mod tests {</span>
+<span id="L476" class="line"><a href="#L476">476</a>     use super::*;</span>
+<span id="L477" class="line"><a href="#L477">477</a> </span>
+<span id="L478" class="line"><a href="#L478">478</a>     #[test]</span>
+<span id="L479" class="line"><a href="#L479">479</a>     fn une_charge_se_relit_a_l_identique() {</span>
+<span id="L480" class="line"><a href="#L480">480</a>         let mut b = Vec::new();</span>
+<span id="L481" class="line"><a href="#L481">481</a>         for so in [</span>
+<span id="L482" class="line"><a href="#L482">482</a>             Sortie { s: 918_273, i: 1234, v: -2150, o_ms: 1_792_675_624_123, r_ms: 1_792_675_624_125, c_ms: 1_792_675_624_123, ..Sortie::default() },</span>
+<span id="L483" class="line"><a href="#L483">483</a>             Sortie { s: 7, i: 3, v: 1, o_ms: 10, r_ms: 11, c_ms: 9, q: 2, ..Sortie::default() },</span>
+<span id="L484" class="line"><a href="#L484">484</a>             Sortie { s: 8, i: 4, o_ms: 12, r_ms: 13, vu: true, ..Sortie::default() },</span>
+<span id="L485" class="line"><a href="#L485">485</a>             Sortie { s: 9, i: 17, v: 1234, o_ms: 600_100, r_ms: 100, c_ms: 90, q: 1, wf: true, ..Sortie::default() },</span>
+<span id="L486" class="line"><a href="#L486">486</a>         ] {</span>
+<span id="L487" class="line"><a href="#L487">487</a>             so.charge(&amp;mut b);</span>
+<span id="L488" class="line"><a href="#L488">488</a>             assert_eq!(Sortie::lire(&amp;b), Some(so), &quot;{}&quot;, String::from_utf8_lossy(&amp;b));</span>
+<span id="L489" class="line"><a href="#L489">489</a>             let mut r = Vec::new();</span>
+<span id="L490" class="line"><a href="#L490">490</a>             so.ranger(&amp;mut r);</span>
+<span id="L491" class="line"><a href="#L491">491</a>             assert_eq!(r.len(), OCTETS_BINAIRE);</span>
+<span id="L492" class="line"><a href="#L492">492</a>             assert_eq!(Sortie::relire(&amp;r), so);</span>
+<span id="L493" class="line"><a href="#L493">493</a>         }</span>
+<span id="L494" class="line"><a href="#L494">494</a>         // La charge de la mémoire v2 (§ 4.4) : 124 octets avec son sujet, en QoS 0.</span>
+<span id="L495" class="line"><a href="#L495">495</a>         let so = Sortie { s: 918_273, i: 1234, v: 2150, o_ms: 1_792_675_624_123, r_ms: 1_792_675_624_125, c_ms: 1_792_675_624_123, ..Sortie::default() };</span>
+<span id="L496" class="line"><a href="#L496">496</a>         so.charge(&amp;mut b);</span>
+<span id="L497" class="line"><a href="#L497">497</a>         assert_eq!(Sortie::octets_mqtt(&quot;moli/v1/val/salon_thermo/temperature&quot;.len(), b.len()), 124);</span>
+<span id="L498" class="line"><a href="#L498">498</a>     }</span>
+<span id="L499" class="line"><a href="#L499">499</a> </span>
+<span id="L500" class="line"><a href="#L500">500</a>     fn temps(k: u64) -&gt; Temps {</span>
+<span id="L501" class="line"><a href="#L501">501</a>         Temps { mono: 100 + k as u32, mur_ms: 1_800_000_000_000 + k * 1_000 }</span>
+<span id="L502" class="line"><a href="#L502">502</a>     }</span>
+<span id="L503" class="line"><a href="#L503">503</a> </span>
+<span id="L504" class="line"><a href="#L504">504</a>     #[test]</span>
+<span id="L505" class="line"><a href="#L505">505</a>     fn la_replique_comble_un_trou_et_ecarte_les_doublons() {</span>
+<span id="L506" class="line"><a href="#L506">506</a>         let m = crate::maison::generer(1);</span>
+<span id="L507" class="line"><a href="#L507">507</a>         let mut actif = Actif::new(&amp;m);</span>
+<span id="L508" class="line"><a href="#L508">508</a>         let mut rep = Replique::new(&amp;m);</span>
+<span id="L509" class="line"><a href="#L509">509</a>         let mut sorties = Vec::new();</span>
+<span id="L510" class="line"><a href="#L510">510</a>         for k in 0..50u64 {</span>
+<span id="L511" class="line"><a href="#L511">511</a>             sorties.push(actif.rapport((k * 7 % 2264) as u32, k as i64, temps(k)));</span>
+<span id="L512" class="line"><a href="#L512">512</a>             if k % 10 == 3 {</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 sorties.push(actif.execution((k % 400) as u32, (k * 7 % 2264) as u32, temps(k).mur_ms, temps(k)));</span>
+<span id="L514" class="line"><a href="#L514">514</a>             }</span>
+<span id="L515" class="line"><a href="#L515">515</a>         }</span>
+<span id="L516" class="line"><a href="#L516">516</a>         let n = sorties.len();</span>
+<span id="L517" class="line"><a href="#L517">517</a>         for so in &amp;sorties[..10] {</span>
+<span id="L518" class="line"><a href="#L518">518</a>             assert_eq!(rep.recevoir(*so, temps(10)), None);</span>
+<span id="L519" class="line"><a href="#L519">519</a>         }</span>
+<span id="L520" class="line"><a href="#L520">520</a>         // 10 à 19 perdues : la première arrivée en avance ouvre le trou, une seule fois.</span>
+<span id="L521" class="line"><a href="#L521">521</a>         assert_eq!(rep.recevoir(sorties[20], temps(21)), Some((11, 20)));</span>
+<span id="L522" class="line"><a href="#L522">522</a>         assert_eq!(rep.recevoir(sorties[21], temps(22)), None);</span>
+<span id="L523" class="line"><a href="#L523">523</a>         for so in actif.troncon(11, 20) {</span>
+<span id="L524" class="line"><a href="#L524">524</a>             rep.recevoir(*so, temps(23));</span>
+<span id="L525" class="line"><a href="#L525">525</a>         }</span>
+<span id="L526" class="line"><a href="#L526">526</a>         for so in &amp;sorties[22..] {</span>
+<span id="L527" class="line"><a href="#L527">527</a>             rep.recevoir(*so, temps(60));</span>
+<span id="L528" class="line"><a href="#L528">528</a>         }</span>
+<span id="L529" class="line"><a href="#L529">529</a>         rep.recevoir(sorties[5], temps(60));</span>
+<span id="L530" class="line"><a href="#L530">530</a>         assert_eq!(rep.dernier, n as u64);</span>
+<span id="L531" class="line"><a href="#L531">531</a>         assert_eq!(rep.doublons, 1);</span>
+<span id="L532" class="line"><a href="#L532">532</a>         assert_eq!(empreinte_moteur(&amp;rep.etat, &amp;rep.moteur), empreinte_moteur(&amp;actif.etat, &amp;actif.moteur));</span>
+<span id="L533" class="line"><a href="#L533">533</a>     }</span>
+<span id="L534" class="line"><a href="#L534">534</a> </span>
+<span id="L535" class="line"><a href="#L535">535</a>     #[test]</span>
+<span id="L536" class="line"><a href="#L536">536</a>     fn un_etat_complet_remplace_un_trou_trop_long_sans_disque() {</span>
+<span id="L537" class="line"><a href="#L537">537</a>         let m = crate::maison::generer(1);</span>
+<span id="L538" class="line"><a href="#L538">538</a>         let mut actif = Actif::new(&amp;m);</span>
+<span id="L539" class="line"><a href="#L539">539</a>         let mut rep = Replique::new(&amp;m);</span>
+<span id="L540" class="line"><a href="#L540">540</a>         let mut sorties = Vec::new();</span>
+<span id="L541" class="line"><a href="#L541">541</a>         for k in 0..400u64 {</span>
+<span id="L542" class="line"><a href="#L542">542</a>             sorties.push(actif.rapport((k * 13 % 2264) as u32, (k % 50) as i64, temps(k)));</span>
+<span id="L543" class="line"><a href="#L543">543</a>             if k % 9 == 0 {</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 sorties.push(actif.execution((k % 400) as u32, (k * 13 % 2264) as u32, temps(k).mur_ms, temps(k)));</span>
+<span id="L545" class="line"><a href="#L545">545</a>             }</span>
+<span id="L546" class="line"><a href="#L546">546</a>         }</span>
+<span id="L547" class="line"><a href="#L547">547</a>         // La réplique a vu les 30 premières, puis plus rien jusqu&#x27;aux dernières.</span>
+<span id="L548" class="line"><a href="#L548">548</a>         for so in &amp;sorties[..30] {</span>
+<span id="L549" class="line"><a href="#L549">549</a>             rep.recevoir(*so, temps(30));</span>
+<span id="L550" class="line"><a href="#L550">550</a>         }</span>
+<span id="L551" class="line"><a href="#L551">551</a>         let fin = sorties.len();</span>
+<span id="L552" class="line"><a href="#L552">552</a>         for so in &amp;sorties[fin - 5..] {</span>
+<span id="L553" class="line"><a href="#L553">553</a>             rep.recevoir(*so, temps(500));</span>
+<span id="L554" class="line"><a href="#L554">554</a>         }</span>
+<span id="L555" class="line"><a href="#L555">555</a>         // L&#x27;actif envoie son état complet au rang de son avant-dernière sortie gardée.</span>
+<span id="L556" class="line"><a href="#L556">556</a>         let s0 = sorties[fin - 6].s;</span>
+<span id="L557" class="line"><a href="#L557">557</a>         let mut miroir = Replique::new(&amp;m);</span>
+<span id="L558" class="line"><a href="#L558">558</a>         for so in &amp;sorties[..fin - 5] {</span>
+<span id="L559" class="line"><a href="#L559">559</a>             miroir.recevoir(*so, temps(500));</span>
+<span id="L560" class="line"><a href="#L560">560</a>         }</span>
+<span id="L561" class="line"><a href="#L561">561</a>         let b = etat_complet(&amp;miroir.etat, &amp;miroir.moteur, s0);</span>
+<span id="L562" class="line"><a href="#L562">562</a>         assert_eq!(rep.prendre_etat(&amp;b, temps(500)), Some(s0));</span>
+<span id="L563" class="line"><a href="#L563">563</a>         assert_eq!(rep.dernier, fin as u64);</span>
+<span id="L564" class="line"><a href="#L564">564</a>         assert_eq!(empreinte_moteur(&amp;rep.etat, &amp;rep.moteur), empreinte_moteur(&amp;actif.etat, &amp;actif.moteur));</span>
+<span id="L565" class="line"><a href="#L565">565</a>         // Un état abîmé est refusé.</span>
+<span id="L566" class="line"><a href="#L566">566</a>         assert_eq!(rep.prendre_etat(&amp;b[..b.len() - 1], temps(500)), None);</span>
+<span id="L567" class="line"><a href="#L567">567</a>     }</span>
+<span id="L568" class="line"><a href="#L568">568</a> }</span></pre></body></html>

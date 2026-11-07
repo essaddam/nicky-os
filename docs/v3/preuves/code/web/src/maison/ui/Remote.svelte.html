@@ -1,0 +1,667 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : web/src/maison/ui/Remote.svelte</title><link rel="stylesheet" href="../../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../../tests/README.html">Tests et preuves</a> · <a href="Remote.svelte">Code brut</a></p><h1>web/src/maison/ui/Remote.svelte</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>4b9bd425a2b626676b5cf7e9408dbf48bceea7cff245d526ca50221029aa6f51</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> &lt;script&gt;</span>
+<span id="L2" class="line"><a href="#L2">2</a>   import { act, value, reachable, savePref, num, hub, home } from &#x27;../lib/home.svelte.js&#x27;;</span>
+<span id="L3" class="line"><a href="#L3">3</a>   import { t } from &#x27;../../lib/i18n.svelte.js&#x27;;</span>
+<span id="L4" class="line"><a href="#L4">4</a>   import Icon from &#x27;./Icon.svelte&#x27;;</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a>   /** The living-room remote. Keys go straight to the TV, one press each.</span>
+<span id="L7" class="line"><a href="#L7">7</a>    *  `speaker`: a soundbar beside it; while it plays the TV (its `source`</span>
+<span id="L8" class="line"><a href="#L8">8</a>    *  is `tv`), the volume is the speaker&#x27;s: the TV&#x27;s own then sets its</span>
+<span id="L9" class="line"><a href="#L9">9</a>    *  silent speakers. By default, the living room&#x27;s of the layout. */</span>
+<span id="L10" class="line"><a href="#L10">10</a>   let { tv, speaker = null } = $props();</span>
+<span id="L11" class="line"><a href="#L11">11</a>   const soundbar = $derived(speaker ?? (home.config?.salon?.tv === tv ? home.config?.salon?.speaker : null));</span>
+<span id="L12" class="line"><a href="#L12">12</a>   const sound = $derived(soundbar &amp;&amp; value(soundbar, &#x27;source&#x27;) === &#x27;tv&#x27; ? soundbar : null);</span>
+<span id="L13" class="line"><a href="#L13">13</a>   const target = $derived(sound ?? tv);</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a>   let mode = $state(readMode());</span>
+<span id="L16" class="line"><a href="#L16">16</a>   let flash = $state(null);</span>
+<span id="L17" class="line"><a href="#L17">17</a>   let busy = $state(false);</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a>   function readMode() {</span>
+<span id="L20" class="line"><a href="#L20">20</a>     try {</span>
+<span id="L21" class="line"><a href="#L21">21</a>       return localStorage.getItem(&#x27;maison-remote&#x27;) === &#x27;pad&#x27; ? &#x27;pad&#x27; : &#x27;keys&#x27;;</span>
+<span id="L22" class="line"><a href="#L22">22</a>     } catch {</span>
+<span id="L23" class="line"><a href="#L23">23</a>       return &#x27;keys&#x27;;</span>
+<span id="L24" class="line"><a href="#L24">24</a>     }</span>
+<span id="L25" class="line"><a href="#L25">25</a>   }</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a>   const on = $derived(value(tv, &#x27;power&#x27;) === true);</span>
+<span id="L28" class="line"><a href="#L28">28</a>   const ok = $derived(reachable(tv));</span>
+<span id="L29" class="line"><a href="#L29">29</a>   const volume = $derived(value(target, &#x27;volume&#x27;));</span>
+<span id="L30" class="line"><a href="#L30">30</a>   const muted = $derived(value(target, &#x27;mute&#x27;) === true);</span>
+<span id="L31" class="line"><a href="#L31">31</a>   const points = $derived(hub.devices[tv]?.points ?? []);</span>
+<span id="L32" class="line"><a href="#L32">32</a>   const maxVolume = $derived((hub.devices[target]?.points ?? []).find((p) =&gt; p.key === &#x27;volume&#x27;)?.kind?.max ?? 100);</span>
+<span id="L33" class="line"><a href="#L33">33</a>   const canWrite = $derived(points.some((p) =&gt; p.key === &#x27;text&#x27;));</span>
+<span id="L34" class="line"><a href="#L34">34</a>   const volumeLabel = $derived(sound ? (hub.devices[sound]?.model ?? hub.devices[sound]?.native_name ?? &#x27;&#x27;).toUpperCase() : t(&#x27;salon.tele.volume_tv&#x27;));</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a>   /** One step, or mute: the speaker&#x27;s own when it plays the TV. */</span>
+<span id="L37" class="line"><a href="#L37">37</a>   function step(delta) {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     if (!sound) return key(delta &gt; 0 ? &#x27;VolumeUp&#x27; : &#x27;VolumeDown&#x27;);</span>
+<span id="L39" class="line"><a href="#L39">39</a>     if (shown == null) return;</span>
+<span id="L40" class="line"><a href="#L40">40</a>     const level = Math.min(maxVolume, Math.max(0, shown + delta));</span>
+<span id="L41" class="line"><a href="#L41">41</a>     held = level;</span>
+<span id="L42" class="line"><a href="#L42">42</a>     sent = null;</span>
+<span id="L43" class="line"><a href="#L43">43</a>     sendVolume(level);</span>
+<span id="L44" class="line"><a href="#L44">44</a>   }</span>
+<span id="L45" class="line"><a href="#L45">45</a> </span>
+<span id="L46" class="line"><a href="#L46">46</a>   function toggleMute() {</span>
+<span id="L47" class="line"><a href="#L47">47</a>     if (!sound) return key(&#x27;Mute&#x27;);</span>
+<span id="L48" class="line"><a href="#L48">48</a>     act(`${sound}/mute`, !muted, t(&#x27;salon.couper_son&#x27;));</span>
+<span id="L49" class="line"><a href="#L49">49</a>   }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a>   // The volume rail: slid from the bottom up, the TV follows as it moves</span>
+<span id="L52" class="line"><a href="#L52">52</a>   // (an exact level, a few times a second), the last one when let go.</span>
+<span id="L53" class="line"><a href="#L53">53</a>   let sliding = $state(null);</span>
+<span id="L54" class="line"><a href="#L54">54</a>   let held = $state(null);</span>
+<span id="L55" class="line"><a href="#L55">55</a>   let sent = null;</span>
+<span id="L56" class="line"><a href="#L56">56</a>   let sentAt = 0;</span>
+<span id="L57" class="line"><a href="#L57">57</a>   let later = null;</span>
+<span id="L58" class="line"><a href="#L58">58</a>   const shown = $derived(sliding ?? held ?? volume);</span>
+<span id="L59" class="line"><a href="#L59">59</a>   const fill = $derived(shown != null &amp;&amp; maxVolume &gt; 0 ? Math.min(1, Math.max(0, shown / maxVolume)) : 0);</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a>   function sendVolume(level) {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     if (level === sent) return;</span>
+<span id="L63" class="line"><a href="#L63">63</a>     sent = level;</span>
+<span id="L64" class="line"><a href="#L64">64</a>     sentAt = Date.now();</span>
+<span id="L65" class="line"><a href="#L65">65</a>     act(`${target}/volume`, level, volumeLabel);</span>
+<span id="L66" class="line"><a href="#L66">66</a>   }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a>   function slideTo(level) {</span>
+<span id="L69" class="line"><a href="#L69">69</a>     sliding = level;</span>
+<span id="L70" class="line"><a href="#L70">70</a>     clearTimeout(later);</span>
+<span id="L71" class="line"><a href="#L71">71</a>     const wait = 250 - (Date.now() - sentAt);</span>
+<span id="L72" class="line"><a href="#L72">72</a>     if (wait &lt;= 0) sendVolume(level);</span>
+<span id="L73" class="line"><a href="#L73">73</a>     else later = setTimeout(() =&gt; sendVolume(level), wait);</span>
+<span id="L74" class="line"><a href="#L74">74</a>   }</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a>   function levelAt(e, rail) {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     const box = rail.getBoundingClientRect();</span>
+<span id="L78" class="line"><a href="#L78">78</a>     const part = 1 - (e.clientY - box.top) / box.height;</span>
+<span id="L79" class="line"><a href="#L79">79</a>     return Math.round(Math.min(1, Math.max(0, part)) * maxVolume);</span>
+<span id="L80" class="line"><a href="#L80">80</a>   }</span>
+<span id="L81" class="line"><a href="#L81">81</a> </span>
+<span id="L82" class="line"><a href="#L82">82</a>   function railDown(e) {</span>
+<span id="L83" class="line"><a href="#L83">83</a>     if (!on) return;</span>
+<span id="L84" class="line"><a href="#L84">84</a>     e.currentTarget.setPointerCapture(e.pointerId);</span>
+<span id="L85" class="line"><a href="#L85">85</a>     sent = null;</span>
+<span id="L86" class="line"><a href="#L86">86</a>     slideTo(levelAt(e, e.currentTarget));</span>
+<span id="L87" class="line"><a href="#L87">87</a>   }</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a>   function railMove(e) {</span>
+<span id="L90" class="line"><a href="#L90">90</a>     if (sliding != null) slideTo(levelAt(e, e.currentTarget));</span>
+<span id="L91" class="line"><a href="#L91">91</a>   }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a>   function railUp() {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     if (sliding == null) return;</span>
+<span id="L95" class="line"><a href="#L95">95</a>     clearTimeout(later);</span>
+<span id="L96" class="line"><a href="#L96">96</a>     sendVolume(sliding);</span>
+<span id="L97" class="line"><a href="#L97">97</a>     // Shown as set until the TV reports it (it is read every few seconds).</span>
+<span id="L98" class="line"><a href="#L98">98</a>     held = sliding;</span>
+<span id="L99" class="line"><a href="#L99">99</a>     sliding = null;</span>
+<span id="L100" class="line"><a href="#L100">100</a>     setTimeout(() =&gt; (held = null), 6000);</span>
+<span id="L101" class="line"><a href="#L101">101</a>   }</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a>   $effect(() =&gt; {</span>
+<span id="L104" class="line"><a href="#L104">104</a>     if (held != null &amp;&amp; volume === held) held = null;</span>
+<span id="L105" class="line"><a href="#L105">105</a>   });</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a>   function railKey(e) {</span>
+<span id="L108" class="line"><a href="#L108">108</a>     const step = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 5, PageDown: -5 }[e.key];</span>
+<span id="L109" class="line"><a href="#L109">109</a>     if (!step || !on || shown == null) return;</span>
+<span id="L110" class="line"><a href="#L110">110</a>     e.preventDefault();</span>
+<span id="L111" class="line"><a href="#L111">111</a>     const level = Math.min(maxVolume, Math.max(0, shown + step));</span>
+<span id="L112" class="line"><a href="#L112">112</a>     held = level;</span>
+<span id="L113" class="line"><a href="#L113">113</a>     sent = null;</span>
+<span id="L114" class="line"><a href="#L114">114</a>     sendVolume(level);</span>
+<span id="L115" class="line"><a href="#L115">115</a>   }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a>   // The keyboard: what is typed goes into the text field open on the TV</span>
+<span id="L118" class="line"><a href="#L118">118</a>   // (a search), a moment after the last key; Enter starts the search.</span>
+<span id="L119" class="line"><a href="#L119">119</a>   let typing = $state(false);</span>
+<span id="L120" class="line"><a href="#L120">120</a>   let text = $state(&#x27;&#x27;);</span>
+<span id="L121" class="line"><a href="#L121">121</a>   let typed = null;</span>
+<span id="L122" class="line"><a href="#L122">122</a>   let field = $state(null);</span>
+<span id="L123" class="line"><a href="#L123">123</a> </span>
+<span id="L124" class="line"><a href="#L124">124</a>   function toggleTyping() {</span>
+<span id="L125" class="line"><a href="#L125">125</a>     typing = !typing;</span>
+<span id="L126" class="line"><a href="#L126">126</a>     if (typing) setTimeout(() =&gt; field?.focus(), 0);</span>
+<span id="L127" class="line"><a href="#L127">127</a>   }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a>   function onText() {</span>
+<span id="L130" class="line"><a href="#L130">130</a>     clearTimeout(typed);</span>
+<span id="L131" class="line"><a href="#L131">131</a>     if (!text.trim()) return;</span>
+<span id="L132" class="line"><a href="#L132">132</a>     typed = setTimeout(() =&gt; act(`${tv}/text`, text, t(&#x27;salon.tele.clavier&#x27;)), 350);</span>
+<span id="L133" class="line"><a href="#L133">133</a>   }</span>
+<span id="L134" class="line"><a href="#L134">134</a> </span>
+<span id="L135" class="line"><a href="#L135">135</a>   function search(e) {</span>
+<span id="L136" class="line"><a href="#L136">136</a>     e.preventDefault();</span>
+<span id="L137" class="line"><a href="#L137">137</a>     clearTimeout(typed);</span>
+<span id="L138" class="line"><a href="#L138">138</a>     if (!on) return;</span>
+<span id="L139" class="line"><a href="#L139">139</a>     act(`${tv}/text`, `${text}\n`, t(&#x27;salon.tele.clavier&#x27;));</span>
+<span id="L140" class="line"><a href="#L140">140</a>     text = &#x27;&#x27;;</span>
+<span id="L141" class="line"><a href="#L141">141</a>   }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a>   async function key(name) {</span>
+<span id="L144" class="line"><a href="#L144">144</a>     if (!on) return;</span>
+<span id="L145" class="line"><a href="#L145">145</a>     flash = name;</span>
+<span id="L146" class="line"><a href="#L146">146</a>     setTimeout(() =&gt; flash === name &amp;&amp; (flash = null), 180);</span>
+<span id="L147" class="line"><a href="#L147">147</a>     if (navigator.vibrate) navigator.vibrate(8);</span>
+<span id="L148" class="line"><a href="#L148">148</a>     await act(`${tv}/key`, name, t(&#x27;salon.tele.label&#x27;));</span>
+<span id="L149" class="line"><a href="#L149">149</a>   }</span>
+<span id="L150" class="line"><a href="#L150">150</a> </span>
+<span id="L151" class="line"><a href="#L151">151</a>   async function power() {</span>
+<span id="L152" class="line"><a href="#L152">152</a>     busy = true;</span>
+<span id="L153" class="line"><a href="#L153">153</a>     await act(`${tv}/power`, !on, on ? t(&#x27;salon.tele.eteindre&#x27;) : t(&#x27;salon.tele.allumer&#x27;));</span>
+<span id="L154" class="line"><a href="#L154">154</a>     busy = false;</span>
+<span id="L155" class="line"><a href="#L155">155</a>   }</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a>   function setMode(m) {</span>
+<span id="L158" class="line"><a href="#L158">158</a>     mode = m;</span>
+<span id="L159" class="line"><a href="#L159">159</a>     savePref(&#x27;maison-remote&#x27;, m);</span>
+<span id="L160" class="line"><a href="#L160">160</a>   }</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a>   // Touchpad: a swipe moves, a tap validates. Long swipes repeat.</span>
+<span id="L163" class="line"><a href="#L163">163</a>   let start = null;</span>
+<span id="L164" class="line"><a href="#L164">164</a>   let moved = false;</span>
+<span id="L165" class="line"><a href="#L165">165</a>   const STEP = 38;</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a>   function down(e) {</span>
+<span id="L168" class="line"><a href="#L168">168</a>     e.currentTarget.setPointerCapture(e.pointerId);</span>
+<span id="L169" class="line"><a href="#L169">169</a>     start = { x: e.clientX, y: e.clientY };</span>
+<span id="L170" class="line"><a href="#L170">170</a>     moved = false;</span>
+<span id="L171" class="line"><a href="#L171">171</a>   }</span>
+<span id="L172" class="line"><a href="#L172">172</a> </span>
+<span id="L173" class="line"><a href="#L173">173</a>   function move(e) {</span>
+<span id="L174" class="line"><a href="#L174">174</a>     if (!start) return;</span>
+<span id="L175" class="line"><a href="#L175">175</a>     const dx = e.clientX - start.x;</span>
+<span id="L176" class="line"><a href="#L176">176</a>     const dy = e.clientY - start.y;</span>
+<span id="L177" class="line"><a href="#L177">177</a>     if (Math.max(Math.abs(dx), Math.abs(dy)) &lt; STEP) return;</span>
+<span id="L178" class="line"><a href="#L178">178</a>     moved = true;</span>
+<span id="L179" class="line"><a href="#L179">179</a>     key(Math.abs(dx) &gt; Math.abs(dy) ? (dx &gt; 0 ? &#x27;CursorRight&#x27; : &#x27;CursorLeft&#x27;) : dy &gt; 0 ? &#x27;CursorDown&#x27; : &#x27;CursorUp&#x27;);</span>
+<span id="L180" class="line"><a href="#L180">180</a>     start = { x: e.clientX, y: e.clientY };</span>
+<span id="L181" class="line"><a href="#L181">181</a>   }</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a>   function up() {</span>
+<span id="L184" class="line"><a href="#L184">184</a>     if (start &amp;&amp; !moved) key(&#x27;Confirm&#x27;);</span>
+<span id="L185" class="line"><a href="#L185">185</a>     start = null;</span>
+<span id="L186" class="line"><a href="#L186">186</a>   }</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a>   function onkey(e) {</span>
+<span id="L189" class="line"><a href="#L189">189</a>     if (e.defaultPrevented || e.target.closest?.(&#x27;input, textarea, select, button, [contenteditable]&#x27;)) return;</span>
+<span id="L190" class="line"><a href="#L190">190</a>     const map = { ArrowUp: &#x27;CursorUp&#x27;, ArrowDown: &#x27;CursorDown&#x27;, ArrowLeft: &#x27;CursorLeft&#x27;, ArrowRight: &#x27;CursorRight&#x27;, Enter: &#x27;Confirm&#x27;, Backspace: &#x27;Back&#x27; };</span>
+<span id="L191" class="line"><a href="#L191">191</a>     if (map[e.key]) {</span>
+<span id="L192" class="line"><a href="#L192">192</a>       e.preventDefault();</span>
+<span id="L193" class="line"><a href="#L193">193</a>       key(map[e.key]);</span>
+<span id="L194" class="line"><a href="#L194">194</a>     }</span>
+<span id="L195" class="line"><a href="#L195">195</a>   }</span>
+<span id="L196" class="line"><a href="#L196">196</a> &lt;/script&gt;</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> &lt;svelte:window onkeydown={onkey} /&gt;</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> &lt;section class=&quot;remote&quot; class:on aria-label={t(&#x27;salon.tele.region&#x27;)}&gt;</span>
+<span id="L201" class="line"><a href="#L201">201</a>   &lt;header&gt;</span>
+<span id="L202" class="line"><a href="#L202">202</a>     &lt;div class=&quot;modes&quot; role=&quot;group&quot; aria-label={t(&#x27;salon.tele.navigation&#x27;)}&gt;</span>
+<span id="L203" class="line"><a href="#L203">203</a>       &lt;button aria-pressed={mode === &#x27;keys&#x27;} onclick={() =&gt; setMode(&#x27;keys&#x27;)}&gt;{t(&#x27;salon.tele.touches&#x27;)}&lt;/button&gt;</span>
+<span id="L204" class="line"><a href="#L204">204</a>       &lt;button aria-pressed={mode === &#x27;pad&#x27;} onclick={() =&gt; setMode(&#x27;pad&#x27;)}&gt;{t(&#x27;salon.tele.pave&#x27;)}&lt;/button&gt;</span>
+<span id="L205" class="line"><a href="#L205">205</a>     &lt;/div&gt;</span>
+<span id="L206" class="line"><a href="#L206">206</a>     {#if canWrite}</span>
+<span id="L207" class="line"><a href="#L207">207</a>       &lt;button class=&quot;typing&quot; class:lit={typing} onclick={toggleTyping} disabled={!on} aria-pressed={typing} aria-label={t(&#x27;salon.tele.clavier&#x27;)}&gt;</span>
+<span id="L208" class="line"><a href="#L208">208</a>         &lt;Icon name=&quot;keyboard&quot; size={22} /&gt;</span>
+<span id="L209" class="line"><a href="#L209">209</a>       &lt;/button&gt;</span>
+<span id="L210" class="line"><a href="#L210">210</a>     {/if}</span>
+<span id="L211" class="line"><a href="#L211">211</a>     &lt;button class=&quot;power&quot; class:lit={on} onclick={power} disabled={busy} aria-label={on ? t(&#x27;salon.tele.eteindre_television&#x27;) : t(&#x27;salon.tele.allumer_television&#x27;)}&gt;</span>
+<span id="L212" class="line"><a href="#L212">212</a>       &lt;Icon name=&quot;power&quot; size={24} /&gt;</span>
+<span id="L213" class="line"><a href="#L213">213</a>     &lt;/button&gt;</span>
+<span id="L214" class="line"><a href="#L214">214</a>   &lt;/header&gt;</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a>   {#if typing &amp;&amp; canWrite}</span>
+<span id="L217" class="line"><a href="#L217">217</a>     &lt;form class=&quot;write&quot; onsubmit={search}&gt;</span>
+<span id="L218" class="line"><a href="#L218">218</a>       &lt;input</span>
+<span id="L219" class="line"><a href="#L219">219</a>         bind:this={field}</span>
+<span id="L220" class="line"><a href="#L220">220</a>         bind:value={text}</span>
+<span id="L221" class="line"><a href="#L221">221</a>         oninput={onText}</span>
+<span id="L222" class="line"><a href="#L222">222</a>         placeholder={t(&#x27;salon.tele.clavier_placeholder&#x27;)}</span>
+<span id="L223" class="line"><a href="#L223">223</a>         aria-label={t(&#x27;salon.tele.clavier&#x27;)}</span>
+<span id="L224" class="line"><a href="#L224">224</a>         enterkeyhint=&quot;search&quot;</span>
+<span id="L225" class="line"><a href="#L225">225</a>         autocomplete=&quot;off&quot;</span>
+<span id="L226" class="line"><a href="#L226">226</a>         spellcheck=&quot;false&quot;</span>
+<span id="L227" class="line"><a href="#L227">227</a>         disabled={!on} /&gt;</span>
+<span id="L228" class="line"><a href="#L228">228</a>       &lt;button class=&quot;go&quot; disabled={!on} aria-label={t(&#x27;salon.tele.chercher&#x27;)}&gt;&lt;Icon name=&quot;send&quot; size={20} /&gt;&lt;/button&gt;</span>
+<span id="L229" class="line"><a href="#L229">229</a>       &lt;small&gt;{t(&#x27;salon.tele.clavier_aide&#x27;)}&lt;/small&gt;</span>
+<span id="L230" class="line"><a href="#L230">230</a>     &lt;/form&gt;</span>
+<span id="L231" class="line"><a href="#L231">231</a>   {/if}</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a>   &lt;div class=&quot;middle&quot;&gt;</span>
+<span id="L234" class="line"><a href="#L234">234</a>   {#if mode === &#x27;keys&#x27;}</span>
+<span id="L235" class="line"><a href="#L235">235</a>     &lt;div class=&quot;dpad&quot; role=&quot;group&quot; aria-label={t(&#x27;salon.tele.fleches&#x27;)}&gt;</span>
+<span id="L236" class="line"><a href="#L236">236</a>       &lt;button class=&quot;up&quot; class:flash={flash === &#x27;CursorUp&#x27;} onclick={() =&gt; key(&#x27;CursorUp&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.haut&#x27;)}&gt;&lt;Icon name=&quot;chevron-up&quot; size={30} /&gt;&lt;/button&gt;</span>
+<span id="L237" class="line"><a href="#L237">237</a>       &lt;button class=&quot;left&quot; class:flash={flash === &#x27;CursorLeft&#x27;} onclick={() =&gt; key(&#x27;CursorLeft&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.gauche&#x27;)}&gt;&lt;Icon name=&quot;chevron-left&quot; size={30} /&gt;&lt;/button&gt;</span>
+<span id="L238" class="line"><a href="#L238">238</a>       &lt;button class=&quot;ok&quot; class:flash={flash === &#x27;Confirm&#x27;} onclick={() =&gt; key(&#x27;Confirm&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.valider&#x27;)}&gt;OK&lt;/button&gt;</span>
+<span id="L239" class="line"><a href="#L239">239</a>       &lt;button class=&quot;right&quot; class:flash={flash === &#x27;CursorRight&#x27;} onclick={() =&gt; key(&#x27;CursorRight&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.droite&#x27;)}&gt;&lt;Icon name=&quot;chevron-right&quot; size={30} /&gt;&lt;/button&gt;</span>
+<span id="L240" class="line"><a href="#L240">240</a>       &lt;button class=&quot;down&quot; class:flash={flash === &#x27;CursorDown&#x27;} onclick={() =&gt; key(&#x27;CursorDown&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.bas&#x27;)}&gt;&lt;Icon name=&quot;chevron-down&quot; size={30} /&gt;&lt;/button&gt;</span>
+<span id="L241" class="line"><a href="#L241">241</a>     &lt;/div&gt;</span>
+<span id="L242" class="line"><a href="#L242">242</a>   {:else}</span>
+<span id="L243" class="line"><a href="#L243">243</a>     &lt;div</span>
+<span id="L244" class="line"><a href="#L244">244</a>       class=&quot;pad&quot;</span>
+<span id="L245" class="line"><a href="#L245">245</a>       class:disabled={!on}</span>
+<span id="L246" class="line"><a href="#L246">246</a>       role=&quot;button&quot;</span>
+<span id="L247" class="line"><a href="#L247">247</a>       tabindex=&quot;0&quot;</span>
+<span id="L248" class="line"><a href="#L248">248</a>       aria-label={t(&#x27;salon.tele.pave_aide&#x27;)}</span>
+<span id="L249" class="line"><a href="#L249">249</a>       onpointerdown={down}</span>
+<span id="L250" class="line"><a href="#L250">250</a>       onpointermove={move}</span>
+<span id="L251" class="line"><a href="#L251">251</a>       onpointerup={up}</span>
+<span id="L252" class="line"><a href="#L252">252</a>       onpointercancel={() =&gt; (start = null)}&gt;</span>
+<span id="L253" class="line"><a href="#L253">253</a>       &lt;span class=&quot;pad-hint&quot;&gt;</span>
+<span id="L254" class="line"><a href="#L254">254</a>         &lt;b&gt;OK&lt;/b&gt;</span>
+<span id="L255" class="line"><a href="#L255">255</a>         &lt;small&gt;{t(&#x27;salon.tele.glisser&#x27;)}&lt;br /&gt;{t(&#x27;salon.tele.toucher&#x27;)}&lt;/small&gt;</span>
+<span id="L256" class="line"><a href="#L256">256</a>       &lt;/span&gt;</span>
+<span id="L257" class="line"><a href="#L257">257</a>       {#if flash}&lt;i class=&quot;ripple&quot;&gt;&lt;/i&gt;{/if}</span>
+<span id="L258" class="line"><a href="#L258">258</a>     &lt;/div&gt;</span>
+<span id="L259" class="line"><a href="#L259">259</a>   {/if}</span>
+<span id="L260" class="line"><a href="#L260">260</a>     &lt;div</span>
+<span id="L261" class="line"><a href="#L261">261</a>       class=&quot;rail&quot;</span>
+<span id="L262" class="line"><a href="#L262">262</a>       class:off={!on}</span>
+<span id="L263" class="line"><a href="#L263">263</a>       class:muted</span>
+<span id="L264" class="line"><a href="#L264">264</a>       class:moving={sliding != null}</span>
+<span id="L265" class="line"><a href="#L265">265</a>       role=&quot;slider&quot;</span>
+<span id="L266" class="line"><a href="#L266">266</a>       tabindex={on ? 0 : -1}</span>
+<span id="L267" class="line"><a href="#L267">267</a>       aria-label={t(&#x27;salon.tele.volume_jauge&#x27;)}</span>
+<span id="L268" class="line"><a href="#L268">268</a>       aria-orientation=&quot;vertical&quot;</span>
+<span id="L269" class="line"><a href="#L269">269</a>       aria-valuemin=&quot;0&quot;</span>
+<span id="L270" class="line"><a href="#L270">270</a>       aria-valuemax={maxVolume}</span>
+<span id="L271" class="line"><a href="#L271">271</a>       aria-valuenow={shown ?? 0}</span>
+<span id="L272" class="line"><a href="#L272">272</a>       aria-disabled={!on}</span>
+<span id="L273" class="line"><a href="#L273">273</a>       onpointerdown={railDown}</span>
+<span id="L274" class="line"><a href="#L274">274</a>       onpointermove={railMove}</span>
+<span id="L275" class="line"><a href="#L275">275</a>       onpointerup={railUp}</span>
+<span id="L276" class="line"><a href="#L276">276</a>       onpointercancel={railUp}</span>
+<span id="L277" class="line"><a href="#L277">277</a>       onkeydown={railKey}&gt;</span>
+<span id="L278" class="line"><a href="#L278">278</a>       &lt;i class=&quot;level&quot; style:height=&quot;{fill * 100}%&quot;&gt;&lt;/i&gt;</span>
+<span id="L279" class="line"><a href="#L279">279</a>       &lt;b class=&quot;num&quot; style:bottom=&quot;calc({fill * 100}% - {fill * 30}px)&quot;&gt;{shown != null ? num(shown) : &#x27;—&#x27;}&lt;/b&gt;</span>
+<span id="L280" class="line"><a href="#L280">280</a>     &lt;/div&gt;</span>
+<span id="L281" class="line"><a href="#L281">281</a>   &lt;/div&gt;</span>
+<span id="L282" class="line"><a href="#L282">282</a> </span>
+<span id="L283" class="line"><a href="#L283">283</a>   &lt;div class=&quot;row three&quot;&gt;</span>
+<span id="L284" class="line"><a href="#L284">284</a>     &lt;button onclick={() =&gt; key(&#x27;Back&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.retour&#x27;)}&gt;&lt;Icon name=&quot;back&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L285" class="line"><a href="#L285">285</a>     &lt;button onclick={() =&gt; key(&#x27;Home&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.accueil&#x27;)}&gt;&lt;Icon name=&quot;home&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L286" class="line"><a href="#L286">286</a>     &lt;button onclick={() =&gt; key(&#x27;Options&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.options&#x27;)}&gt;&lt;Icon name=&quot;dots&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L287" class="line"><a href="#L287">287</a>   &lt;/div&gt;</span>
+<span id="L288" class="line"><a href="#L288">288</a> </span>
+<span id="L289" class="line"><a href="#L289">289</a>   &lt;div class=&quot;row three&quot;&gt;</span>
+<span id="L290" class="line"><a href="#L290">290</a>     &lt;button onclick={() =&gt; key(&#x27;Previous&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.precedent&#x27;)}&gt;&lt;Icon name=&quot;previous&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L291" class="line"><a href="#L291">291</a>     &lt;button class=&quot;primary&quot; onclick={() =&gt; key(&#x27;PlayPause&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.lecture_pause&#x27;)}&gt;&lt;Icon name=&quot;play-pause&quot; size={26} /&gt;&lt;/button&gt;</span>
+<span id="L292" class="line"><a href="#L292">292</a>     &lt;button onclick={() =&gt; key(&#x27;Next&#x27;)} disabled={!on} aria-label={t(&#x27;salon.tele.suivant&#x27;)}&gt;&lt;Icon name=&quot;next&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L293" class="line"><a href="#L293">293</a>   &lt;/div&gt;</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a>   &lt;div class=&quot;volume&quot;&gt;</span>
+<span id="L296" class="line"><a href="#L296">296</a>     &lt;button onclick={() =&gt; step(-1)} disabled={!on} aria-label={t(&#x27;salon.tele.volume_moins&#x27;)}&gt;&lt;Icon name=&quot;volume-minus&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L297" class="line"><a href="#L297">297</a>     &lt;div class=&quot;readout&quot;&gt;</span>
+<span id="L298" class="line"><a href="#L298">298</a>       &lt;small&gt;{volumeLabel}&lt;/small&gt;</span>
+<span id="L299" class="line"><a href="#L299">299</a>       &lt;b class=&quot;num&quot;&gt;{muted ? t(&#x27;salon.tele.muet&#x27;) : volume != null ? num(volume) : &#x27;—&#x27;}&lt;/b&gt;</span>
+<span id="L300" class="line"><a href="#L300">300</a>     &lt;/div&gt;</span>
+<span id="L301" class="line"><a href="#L301">301</a>     &lt;button onclick={() =&gt; step(1)} disabled={!on} aria-label={t(&#x27;salon.tele.volume_plus&#x27;)}&gt;&lt;Icon name=&quot;volume-plus&quot; size={24} /&gt;&lt;/button&gt;</span>
+<span id="L302" class="line"><a href="#L302">302</a>     &lt;button class=&quot;mute&quot; class:active={muted} onclick={toggleMute} disabled={!on} aria-label={t(&#x27;salon.couper_son&#x27;)}&gt;&lt;Icon name={muted ? &#x27;volume-off&#x27; : &#x27;volume-high&#x27;} size={22} /&gt;&lt;/button&gt;</span>
+<span id="L303" class="line"><a href="#L303">303</a>   &lt;/div&gt;</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>   &lt;p class=&quot;status&quot; role=&quot;status&quot;&gt;{busy ? t(&#x27;salon.tele.un_instant&#x27;) : !ok ? t(&#x27;salon.tele.veille_profonde&#x27;) : on ? t(&#x27;salon.tele.allumee&#x27;) : t(&#x27;salon.tele.en_veille&#x27;)}&lt;/p&gt;</span>
+<span id="L306" class="line"><a href="#L306">306</a> &lt;/section&gt;</span>
+<span id="L307" class="line"><a href="#L307">307</a> </span>
+<span id="L308" class="line"><a href="#L308">308</a> &lt;style&gt;</span>
+<span id="L309" class="line"><a href="#L309">309</a>   /* A porcelain remote: soft body, keys that press in. */</span>
+<span id="L310" class="line"><a href="#L310">310</a>   .remote {</span>
+<span id="L311" class="line"><a href="#L311">311</a>     --key: var(--surface);</span>
+<span id="L312" class="line"><a href="#L312">312</a>     --key-shadow: 0 3px 0 color-mix(in srgb, var(--ink) 10%, transparent), 0 8px 18px -8px color-mix(in srgb, var(--ink) 30%, transparent);</span>
+<span id="L313" class="line"><a href="#L313">313</a>     background: linear-gradient(180deg, var(--surface-2), var(--surface-3));</span>
+<span id="L314" class="line"><a href="#L314">314</a>     border-radius: 44px;</span>
+<span id="L315" class="line"><a href="#L315">315</a>     padding: 22px 22px 18px;</span>
+<span id="L316" class="line"><a href="#L316">316</a>     box-shadow: var(--shadow-lift), inset 0 1px 0 rgb(255 255 255 / 60%);</span>
+<span id="L317" class="line"><a href="#L317">317</a>     display: grid;</span>
+<span id="L318" class="line"><a href="#L318">318</a>     gap: 18px;</span>
+<span id="L319" class="line"><a href="#L319">319</a>     max-width: 380px;</span>
+<span id="L320" class="line"><a href="#L320">320</a>     width: 100%;</span>
+<span id="L321" class="line"><a href="#L321">321</a>     margin: 0 auto;</span>
+<span id="L322" class="line"><a href="#L322">322</a>     touch-action: manipulation;</span>
+<span id="L323" class="line"><a href="#L323">323</a>   }</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a>   header {</span>
+<span id="L326" class="line"><a href="#L326">326</a>     display: flex;</span>
+<span id="L327" class="line"><a href="#L327">327</a>     justify-content: space-between;</span>
+<span id="L328" class="line"><a href="#L328">328</a>     align-items: center;</span>
+<span id="L329" class="line"><a href="#L329">329</a>   }</span>
+<span id="L330" class="line"><a href="#L330">330</a> </span>
+<span id="L331" class="line"><a href="#L331">331</a>   .modes {</span>
+<span id="L332" class="line"><a href="#L332">332</a>     display: inline-flex;</span>
+<span id="L333" class="line"><a href="#L333">333</a>     background: var(--surface-3);</span>
+<span id="L334" class="line"><a href="#L334">334</a>     border-radius: 999px;</span>
+<span id="L335" class="line"><a href="#L335">335</a>     padding: 3px;</span>
+<span id="L336" class="line"><a href="#L336">336</a>   }</span>
+<span id="L337" class="line"><a href="#L337">337</a> </span>
+<span id="L338" class="line"><a href="#L338">338</a>   .modes button {</span>
+<span id="L339" class="line"><a href="#L339">339</a>     border: 0;</span>
+<span id="L340" class="line"><a href="#L340">340</a>     background: none;</span>
+<span id="L341" class="line"><a href="#L341">341</a>     padding: 7px 12px;</span>
+<span id="L342" class="line"><a href="#L342">342</a>     border-radius: 999px;</span>
+<span id="L343" class="line"><a href="#L343">343</a>     font-size: 12px;</span>
+<span id="L344" class="line"><a href="#L344">344</a>     font-weight: 650;</span>
+<span id="L345" class="line"><a href="#L345">345</a>     color: var(--ink-3);</span>
+<span id="L346" class="line"><a href="#L346">346</a>   }</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a>   .modes button[aria-pressed=&#x27;true&#x27;] {</span>
+<span id="L349" class="line"><a href="#L349">349</a>     background: var(--surface);</span>
+<span id="L350" class="line"><a href="#L350">350</a>     color: var(--ink);</span>
+<span id="L351" class="line"><a href="#L351">351</a>     box-shadow: var(--shadow);</span>
+<span id="L352" class="line"><a href="#L352">352</a>   }</span>
+<span id="L353" class="line"><a href="#L353">353</a> </span>
+<span id="L354" class="line"><a href="#L354">354</a>   button {</span>
+<span id="L355" class="line"><a href="#L355">355</a>     border: 0;</span>
+<span id="L356" class="line"><a href="#L356">356</a>     background: var(--key);</span>
+<span id="L357" class="line"><a href="#L357">357</a>     border-radius: 18px;</span>
+<span id="L358" class="line"><a href="#L358">358</a>     box-shadow: var(--key-shadow);</span>
+<span id="L359" class="line"><a href="#L359">359</a>     display: grid;</span>
+<span id="L360" class="line"><a href="#L360">360</a>     place-items: center;</span>
+<span id="L361" class="line"><a href="#L361">361</a>     color: var(--ink-2);</span>
+<span id="L362" class="line"><a href="#L362">362</a>     transition: transform 0.08s, box-shadow 0.08s, background 0.2s;</span>
+<span id="L363" class="line"><a href="#L363">363</a>   }</span>
+<span id="L364" class="line"><a href="#L364">364</a> </span>
+<span id="L365" class="line"><a href="#L365">365</a>   button:active:not(:disabled),</span>
+<span id="L366" class="line"><a href="#L366">366</a>   .flash {</span>
+<span id="L367" class="line"><a href="#L367">367</a>     transform: translateY(3px);</span>
+<span id="L368" class="line"><a href="#L368">368</a>     box-shadow: 0 0 0 transparent;</span>
+<span id="L369" class="line"><a href="#L369">369</a>   }</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a>   button:disabled {</span>
+<span id="L372" class="line"><a href="#L372">372</a>     opacity: 0.45;</span>
+<span id="L373" class="line"><a href="#L373">373</a>   }</span>
+<span id="L374" class="line"><a href="#L374">374</a> </span>
+<span id="L375" class="line"><a href="#L375">375</a>   .modes button:active {</span>
+<span id="L376" class="line"><a href="#L376">376</a>     transform: none;</span>
+<span id="L377" class="line"><a href="#L377">377</a>   }</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a>   .power {</span>
+<span id="L380" class="line"><a href="#L380">380</a>     width: 54px;</span>
+<span id="L381" class="line"><a href="#L381">381</a>     height: 54px;</span>
+<span id="L382" class="line"><a href="#L382">382</a>     border-radius: 50%;</span>
+<span id="L383" class="line"><a href="#L383">383</a>     color: var(--alert);</span>
+<span id="L384" class="line"><a href="#L384">384</a>   }</span>
+<span id="L385" class="line"><a href="#L385">385</a> </span>
+<span id="L386" class="line"><a href="#L386">386</a>   .power.lit {</span>
+<span id="L387" class="line"><a href="#L387">387</a>     background: var(--alert);</span>
+<span id="L388" class="line"><a href="#L388">388</a>     color: #fff;</span>
+<span id="L389" class="line"><a href="#L389">389</a>     box-shadow: 0 3px 0 color-mix(in srgb, var(--alert) 60%, #000), 0 8px 22px -6px var(--alert);</span>
+<span id="L390" class="line"><a href="#L390">390</a>   }</span>
+<span id="L391" class="line"><a href="#L391">391</a> </span>
+<span id="L392" class="line"><a href="#L392">392</a>   .middle {</span>
+<span id="L393" class="line"><a href="#L393">393</a>     display: grid;</span>
+<span id="L394" class="line"><a href="#L394">394</a>     grid-template-columns: 1fr 58px;</span>
+<span id="L395" class="line"><a href="#L395">395</a>     gap: 12px;</span>
+<span id="L396" class="line"><a href="#L396">396</a>     align-items: stretch;</span>
+<span id="L397" class="line"><a href="#L397">397</a>   }</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a>   .rail {</span>
+<span id="L400" class="line"><a href="#L400">400</a>     position: relative;</span>
+<span id="L401" class="line"><a href="#L401">401</a>     min-height: 180px;</span>
+<span id="L402" class="line"><a href="#L402">402</a>     margin: 4px 0;</span>
+<span id="L403" class="line"><a href="#L403">403</a>     border-radius: 29px;</span>
+<span id="L404" class="line"><a href="#L404">404</a>     background: var(--surface);</span>
+<span id="L405" class="line"><a href="#L405">405</a>     box-shadow: inset 0 2px 6px color-mix(in srgb, var(--ink) 12%, transparent);</span>
+<span id="L406" class="line"><a href="#L406">406</a>     overflow: hidden;</span>
+<span id="L407" class="line"><a href="#L407">407</a>     touch-action: none;</span>
+<span id="L408" class="line"><a href="#L408">408</a>     user-select: none;</span>
+<span id="L409" class="line"><a href="#L409">409</a>     cursor: ns-resize;</span>
+<span id="L410" class="line"><a href="#L410">410</a>   }</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a>   .rail .level {</span>
+<span id="L413" class="line"><a href="#L413">413</a>     position: absolute;</span>
+<span id="L414" class="line"><a href="#L414">414</a>     left: 0;</span>
+<span id="L415" class="line"><a href="#L415">415</a>     right: 0;</span>
+<span id="L416" class="line"><a href="#L416">416</a>     bottom: 0;</span>
+<span id="L417" class="line"><a href="#L417">417</a>     background: linear-gradient(0deg, var(--cool), color-mix(in srgb, var(--cool) 60%, var(--surface)));</span>
+<span id="L418" class="line"><a href="#L418">418</a>     transition: height 0.15s ease-out;</span>
+<span id="L419" class="line"><a href="#L419">419</a>   }</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a>   .rail.moving .level {</span>
+<span id="L422" class="line"><a href="#L422">422</a>     transition: none;</span>
+<span id="L423" class="line"><a href="#L423">423</a>   }</span>
+<span id="L424" class="line"><a href="#L424">424</a> </span>
+<span id="L425" class="line"><a href="#L425">425</a>   .rail.muted .level {</span>
+<span id="L426" class="line"><a href="#L426">426</a>     background: var(--ink-3);</span>
+<span id="L427" class="line"><a href="#L427">427</a>     opacity: 0.4;</span>
+<span id="L428" class="line"><a href="#L428">428</a>   }</span>
+<span id="L429" class="line"><a href="#L429">429</a> </span>
+<span id="L430" class="line"><a href="#L430">430</a>   .rail .num {</span>
+<span id="L431" class="line"><a href="#L431">431</a>     position: absolute;</span>
+<span id="L432" class="line"><a href="#L432">432</a>     left: 0;</span>
+<span id="L433" class="line"><a href="#L433">433</a>     right: 0;</span>
+<span id="L434" class="line"><a href="#L434">434</a>     text-align: center;</span>
+<span id="L435" class="line"><a href="#L435">435</a>     font-size: 15px;</span>
+<span id="L436" class="line"><a href="#L436">436</a>     font-weight: 750;</span>
+<span id="L437" class="line"><a href="#L437">437</a>     color: var(--ink);</span>
+<span id="L438" class="line"><a href="#L438">438</a>     pointer-events: none;</span>
+<span id="L439" class="line"><a href="#L439">439</a>     padding: 6px 0;</span>
+<span id="L440" class="line"><a href="#L440">440</a>   }</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a>   .rail.off {</span>
+<span id="L443" class="line"><a href="#L443">443</a>     opacity: 0.45;</span>
+<span id="L444" class="line"><a href="#L444">444</a>     cursor: default;</span>
+<span id="L445" class="line"><a href="#L445">445</a>   }</span>
+<span id="L446" class="line"><a href="#L446">446</a> </span>
+<span id="L447" class="line"><a href="#L447">447</a>   .rail:focus-visible {</span>
+<span id="L448" class="line"><a href="#L448">448</a>     outline: 2px solid var(--cool);</span>
+<span id="L449" class="line"><a href="#L449">449</a>     outline-offset: 2px;</span>
+<span id="L450" class="line"><a href="#L450">450</a>   }</span>
+<span id="L451" class="line"><a href="#L451">451</a> </span>
+<span id="L452" class="line"><a href="#L452">452</a>   .typing {</span>
+<span id="L453" class="line"><a href="#L453">453</a>     width: 46px;</span>
+<span id="L454" class="line"><a href="#L454">454</a>     height: 46px;</span>
+<span id="L455" class="line"><a href="#L455">455</a>     border-radius: 50%;</span>
+<span id="L456" class="line"><a href="#L456">456</a>     margin-left: auto;</span>
+<span id="L457" class="line"><a href="#L457">457</a>     margin-right: 10px;</span>
+<span id="L458" class="line"><a href="#L458">458</a>   }</span>
+<span id="L459" class="line"><a href="#L459">459</a> </span>
+<span id="L460" class="line"><a href="#L460">460</a>   .typing.lit {</span>
+<span id="L461" class="line"><a href="#L461">461</a>     background: var(--ink);</span>
+<span id="L462" class="line"><a href="#L462">462</a>     color: var(--bg);</span>
+<span id="L463" class="line"><a href="#L463">463</a>   }</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a>   .write {</span>
+<span id="L466" class="line"><a href="#L466">466</a>     display: grid;</span>
+<span id="L467" class="line"><a href="#L467">467</a>     grid-template-columns: 1fr 50px;</span>
+<span id="L468" class="line"><a href="#L468">468</a>     gap: 8px;</span>
+<span id="L469" class="line"><a href="#L469">469</a>     align-items: center;</span>
+<span id="L470" class="line"><a href="#L470">470</a>   }</span>
+<span id="L471" class="line"><a href="#L471">471</a> </span>
+<span id="L472" class="line"><a href="#L472">472</a>   .write input {</span>
+<span id="L473" class="line"><a href="#L473">473</a>     font: inherit;</span>
+<span id="L474" class="line"><a href="#L474">474</a>     font-size: 16px;</span>
+<span id="L475" class="line"><a href="#L475">475</a>     height: 50px;</span>
+<span id="L476" class="line"><a href="#L476">476</a>     padding: 0 16px;</span>
+<span id="L477" class="line"><a href="#L477">477</a>     border-radius: 16px;</span>
+<span id="L478" class="line"><a href="#L478">478</a>     border: 0;</span>
+<span id="L479" class="line"><a href="#L479">479</a>     background: var(--surface);</span>
+<span id="L480" class="line"><a href="#L480">480</a>     color: var(--ink);</span>
+<span id="L481" class="line"><a href="#L481">481</a>     box-shadow: inset 0 2px 6px color-mix(in srgb, var(--ink) 10%, transparent);</span>
+<span id="L482" class="line"><a href="#L482">482</a>     min-width: 0;</span>
+<span id="L483" class="line"><a href="#L483">483</a>   }</span>
+<span id="L484" class="line"><a href="#L484">484</a> </span>
+<span id="L485" class="line"><a href="#L485">485</a>   .write input:focus-visible {</span>
+<span id="L486" class="line"><a href="#L486">486</a>     outline: 2px solid var(--cool);</span>
+<span id="L487" class="line"><a href="#L487">487</a>   }</span>
+<span id="L488" class="line"><a href="#L488">488</a> </span>
+<span id="L489" class="line"><a href="#L489">489</a>   .write .go {</span>
+<span id="L490" class="line"><a href="#L490">490</a>     height: 50px;</span>
+<span id="L491" class="line"><a href="#L491">491</a>     border-radius: 16px;</span>
+<span id="L492" class="line"><a href="#L492">492</a>   }</span>
+<span id="L493" class="line"><a href="#L493">493</a> </span>
+<span id="L494" class="line"><a href="#L494">494</a>   .write small {</span>
+<span id="L495" class="line"><a href="#L495">495</a>     grid-column: 1 / -1;</span>
+<span id="L496" class="line"><a href="#L496">496</a>     font-size: 12px;</span>
+<span id="L497" class="line"><a href="#L497">497</a>     color: var(--ink-3);</span>
+<span id="L498" class="line"><a href="#L498">498</a>   }</span>
+<span id="L499" class="line"><a href="#L499">499</a> </span>
+<span id="L500" class="line"><a href="#L500">500</a>   .dpad {</span>
+<span id="L501" class="line"><a href="#L501">501</a>     position: relative;</span>
+<span id="L502" class="line"><a href="#L502">502</a>     width: min(250px, 100%);</span>
+<span id="L503" class="line"><a href="#L503">503</a>     aspect-ratio: 1;</span>
+<span id="L504" class="line"><a href="#L504">504</a>     margin: 4px auto;</span>
+<span id="L505" class="line"><a href="#L505">505</a>     border-radius: 50%;</span>
+<span id="L506" class="line"><a href="#L506">506</a>     background: var(--surface);</span>
+<span id="L507" class="line"><a href="#L507">507</a>     box-shadow: var(--key-shadow), inset 0 0 0 10px var(--surface-2);</span>
+<span id="L508" class="line"><a href="#L508">508</a>   }</span>
+<span id="L509" class="line"><a href="#L509">509</a> </span>
+<span id="L510" class="line"><a href="#L510">510</a>   .dpad button {</span>
+<span id="L511" class="line"><a href="#L511">511</a>     position: absolute;</span>
+<span id="L512" class="line"><a href="#L512">512</a>     width: 29.6%;</span>
+<span id="L513" class="line"><a href="#L513">513</a>     height: 29.6%;</span>
+<span id="L514" class="line"><a href="#L514">514</a>     background: none;</span>
+<span id="L515" class="line"><a href="#L515">515</a>     box-shadow: none;</span>
+<span id="L516" class="line"><a href="#L516">516</a>     border-radius: 50%;</span>
+<span id="L517" class="line"><a href="#L517">517</a>   }</span>
+<span id="L518" class="line"><a href="#L518">518</a> </span>
+<span id="L519" class="line"><a href="#L519">519</a>   .dpad button:hover:not(:disabled) {</span>
+<span id="L520" class="line"><a href="#L520">520</a>     background: var(--surface-2);</span>
+<span id="L521" class="line"><a href="#L521">521</a>   }</span>
+<span id="L522" class="line"><a href="#L522">522</a> </span>
+<span id="L523" class="line"><a href="#L523">523</a>   .dpad .up {</span>
+<span id="L524" class="line"><a href="#L524">524</a>     top: 4%;</span>
+<span id="L525" class="line"><a href="#L525">525</a>     left: 35.2%;</span>
+<span id="L526" class="line"><a href="#L526">526</a>   }</span>
+<span id="L527" class="line"><a href="#L527">527</a> </span>
+<span id="L528" class="line"><a href="#L528">528</a>   .dpad .down {</span>
+<span id="L529" class="line"><a href="#L529">529</a>     bottom: 4%;</span>
+<span id="L530" class="line"><a href="#L530">530</a>     left: 35.2%;</span>
+<span id="L531" class="line"><a href="#L531">531</a>   }</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a>   .dpad .left {</span>
+<span id="L534" class="line"><a href="#L534">534</a>     left: 4%;</span>
+<span id="L535" class="line"><a href="#L535">535</a>     top: 35.2%;</span>
+<span id="L536" class="line"><a href="#L536">536</a>   }</span>
+<span id="L537" class="line"><a href="#L537">537</a> </span>
+<span id="L538" class="line"><a href="#L538">538</a>   .dpad .right {</span>
+<span id="L539" class="line"><a href="#L539">539</a>     right: 4%;</span>
+<span id="L540" class="line"><a href="#L540">540</a>     top: 35.2%;</span>
+<span id="L541" class="line"><a href="#L541">541</a>   }</span>
+<span id="L542" class="line"><a href="#L542">542</a> </span>
+<span id="L543" class="line"><a href="#L543">543</a>   .dpad .ok {</span>
+<span id="L544" class="line"><a href="#L544">544</a>     left: 28%;</span>
+<span id="L545" class="line"><a href="#L545">545</a>     top: 28%;</span>
+<span id="L546" class="line"><a href="#L546">546</a>     width: 44%;</span>
+<span id="L547" class="line"><a href="#L547">547</a>     height: 44%;</span>
+<span id="L548" class="line"><a href="#L548">548</a>     background: var(--surface-2);</span>
+<span id="L549" class="line"><a href="#L549">549</a>     box-shadow: var(--key-shadow);</span>
+<span id="L550" class="line"><a href="#L550">550</a>     font-weight: 750;</span>
+<span id="L551" class="line"><a href="#L551">551</a>     font-size: 20px;</span>
+<span id="L552" class="line"><a href="#L552">552</a>     color: var(--ink);</span>
+<span id="L553" class="line"><a href="#L553">553</a>   }</span>
+<span id="L554" class="line"><a href="#L554">554</a> </span>
+<span id="L555" class="line"><a href="#L555">555</a>   .pad {</span>
+<span id="L556" class="line"><a href="#L556">556</a>     position: relative;</span>
+<span id="L557" class="line"><a href="#L557">557</a>     height: 250px;</span>
+<span id="L558" class="line"><a href="#L558">558</a>     border-radius: 34px;</span>
+<span id="L559" class="line"><a href="#L559">559</a>     background: radial-gradient(circle at 50% 40%, var(--surface), var(--surface-2));</span>
+<span id="L560" class="line"><a href="#L560">560</a>     box-shadow: inset 0 2px 6px color-mix(in srgb, var(--ink) 10%, transparent);</span>
+<span id="L561" class="line"><a href="#L561">561</a>     display: grid;</span>
+<span id="L562" class="line"><a href="#L562">562</a>     place-items: center;</span>
+<span id="L563" class="line"><a href="#L563">563</a>     touch-action: none;</span>
+<span id="L564" class="line"><a href="#L564">564</a>     user-select: none;</span>
+<span id="L565" class="line"><a href="#L565">565</a>     overflow: hidden;</span>
+<span id="L566" class="line"><a href="#L566">566</a>   }</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a>   .pad.disabled {</span>
+<span id="L569" class="line"><a href="#L569">569</a>     opacity: 0.45;</span>
+<span id="L570" class="line"><a href="#L570">570</a>     pointer-events: none;</span>
+<span id="L571" class="line"><a href="#L571">571</a>   }</span>
+<span id="L572" class="line"><a href="#L572">572</a> </span>
+<span id="L573" class="line"><a href="#L573">573</a>   .pad-hint {</span>
+<span id="L574" class="line"><a href="#L574">574</a>     display: grid;</span>
+<span id="L575" class="line"><a href="#L575">575</a>     text-align: center;</span>
+<span id="L576" class="line"><a href="#L576">576</a>     gap: 6px;</span>
+<span id="L577" class="line"><a href="#L577">577</a>     color: var(--ink-3);</span>
+<span id="L578" class="line"><a href="#L578">578</a>     pointer-events: none;</span>
+<span id="L579" class="line"><a href="#L579">579</a>   }</span>
+<span id="L580" class="line"><a href="#L580">580</a> </span>
+<span id="L581" class="line"><a href="#L581">581</a>   .pad-hint b {</span>
+<span id="L582" class="line"><a href="#L582">582</a>     font-size: 22px;</span>
+<span id="L583" class="line"><a href="#L583">583</a>     color: var(--ink-2);</span>
+<span id="L584" class="line"><a href="#L584">584</a>   }</span>
+<span id="L585" class="line"><a href="#L585">585</a> </span>
+<span id="L586" class="line"><a href="#L586">586</a>   .pad-hint small {</span>
+<span id="L587" class="line"><a href="#L587">587</a>     font-size: 12px;</span>
+<span id="L588" class="line"><a href="#L588">588</a>   }</span>
+<span id="L589" class="line"><a href="#L589">589</a> </span>
+<span id="L590" class="line"><a href="#L590">590</a>   .ripple {</span>
+<span id="L591" class="line"><a href="#L591">591</a>     position: absolute;</span>
+<span id="L592" class="line"><a href="#L592">592</a>     inset: 30%;</span>
+<span id="L593" class="line"><a href="#L593">593</a>     border-radius: 50%;</span>
+<span id="L594" class="line"><a href="#L594">594</a>     background: var(--cool);</span>
+<span id="L595" class="line"><a href="#L595">595</a>     opacity: 0.15;</span>
+<span id="L596" class="line"><a href="#L596">596</a>     animation: ripple 0.3s ease-out;</span>
+<span id="L597" class="line"><a href="#L597">597</a>   }</span>
+<span id="L598" class="line"><a href="#L598">598</a> </span>
+<span id="L599" class="line"><a href="#L599">599</a>   @keyframes ripple {</span>
+<span id="L600" class="line"><a href="#L600">600</a>     from {</span>
+<span id="L601" class="line"><a href="#L601">601</a>       transform: scale(0.4);</span>
+<span id="L602" class="line"><a href="#L602">602</a>       opacity: 0.35;</span>
+<span id="L603" class="line"><a href="#L603">603</a>     }</span>
+<span id="L604" class="line"><a href="#L604">604</a>   }</span>
+<span id="L605" class="line"><a href="#L605">605</a> </span>
+<span id="L606" class="line"><a href="#L606">606</a>   .row {</span>
+<span id="L607" class="line"><a href="#L607">607</a>     display: grid;</span>
+<span id="L608" class="line"><a href="#L608">608</a>     gap: 14px;</span>
+<span id="L609" class="line"><a href="#L609">609</a>   }</span>
+<span id="L610" class="line"><a href="#L610">610</a> </span>
+<span id="L611" class="line"><a href="#L611">611</a>   .row.three {</span>
+<span id="L612" class="line"><a href="#L612">612</a>     grid-template-columns: repeat(3, 1fr);</span>
+<span id="L613" class="line"><a href="#L613">613</a>   }</span>
+<span id="L614" class="line"><a href="#L614">614</a> </span>
+<span id="L615" class="line"><a href="#L615">615</a>   .row button {</span>
+<span id="L616" class="line"><a href="#L616">616</a>     height: 58px;</span>
+<span id="L617" class="line"><a href="#L617">617</a>   }</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a>   .row .primary {</span>
+<span id="L620" class="line"><a href="#L620">620</a>     background: var(--ink);</span>
+<span id="L621" class="line"><a href="#L621">621</a>     color: var(--bg);</span>
+<span id="L622" class="line"><a href="#L622">622</a>   }</span>
+<span id="L623" class="line"><a href="#L623">623</a> </span>
+<span id="L624" class="line"><a href="#L624">624</a>   .volume {</span>
+<span id="L625" class="line"><a href="#L625">625</a>     display: grid;</span>
+<span id="L626" class="line"><a href="#L626">626</a>     grid-template-columns: 58px 1fr 58px 50px;</span>
+<span id="L627" class="line"><a href="#L627">627</a>     gap: 10px;</span>
+<span id="L628" class="line"><a href="#L628">628</a>     align-items: center;</span>
+<span id="L629" class="line"><a href="#L629">629</a>   }</span>
+<span id="L630" class="line"><a href="#L630">630</a> </span>
+<span id="L631" class="line"><a href="#L631">631</a>   .volume button {</span>
+<span id="L632" class="line"><a href="#L632">632</a>     height: 58px;</span>
+<span id="L633" class="line"><a href="#L633">633</a>   }</span>
+<span id="L634" class="line"><a href="#L634">634</a> </span>
+<span id="L635" class="line"><a href="#L635">635</a>   .volume .mute {</span>
+<span id="L636" class="line"><a href="#L636">636</a>     height: 50px;</span>
+<span id="L637" class="line"><a href="#L637">637</a>     border-radius: 50%;</span>
+<span id="L638" class="line"><a href="#L638">638</a>   }</span>
+<span id="L639" class="line"><a href="#L639">639</a> </span>
+<span id="L640" class="line"><a href="#L640">640</a>   .volume .mute.active {</span>
+<span id="L641" class="line"><a href="#L641">641</a>     color: var(--alert);</span>
+<span id="L642" class="line"><a href="#L642">642</a>   }</span>
+<span id="L643" class="line"><a href="#L643">643</a> </span>
+<span id="L644" class="line"><a href="#L644">644</a>   .readout {</span>
+<span id="L645" class="line"><a href="#L645">645</a>     text-align: center;</span>
+<span id="L646" class="line"><a href="#L646">646</a>     display: grid;</span>
+<span id="L647" class="line"><a href="#L647">647</a>   }</span>
+<span id="L648" class="line"><a href="#L648">648</a> </span>
+<span id="L649" class="line"><a href="#L649">649</a>   .readout small {</span>
+<span id="L650" class="line"><a href="#L650">650</a>     font-size: 10px;</span>
+<span id="L651" class="line"><a href="#L651">651</a>     letter-spacing: 0.12em;</span>
+<span id="L652" class="line"><a href="#L652">652</a>     color: var(--ink-3);</span>
+<span id="L653" class="line"><a href="#L653">653</a>     font-weight: 700;</span>
+<span id="L654" class="line"><a href="#L654">654</a>   }</span>
+<span id="L655" class="line"><a href="#L655">655</a> </span>
+<span id="L656" class="line"><a href="#L656">656</a>   .readout b {</span>
+<span id="L657" class="line"><a href="#L657">657</a>     font-size: 22px;</span>
+<span id="L658" class="line"><a href="#L658">658</a>     font-weight: 650;</span>
+<span id="L659" class="line"><a href="#L659">659</a>   }</span>
+<span id="L660" class="line"><a href="#L660">660</a> </span>
+<span id="L661" class="line"><a href="#L661">661</a>   .status {</span>
+<span id="L662" class="line"><a href="#L662">662</a>     text-align: center;</span>
+<span id="L663" class="line"><a href="#L663">663</a>     font-size: 13px;</span>
+<span id="L664" class="line"><a href="#L664">664</a>     color: var(--ink-3);</span>
+<span id="L665" class="line"><a href="#L665">665</a>     font-weight: 600;</span>
+<span id="L666" class="line"><a href="#L666">666</a>   }</span>
+<span id="L667" class="line"><a href="#L667">667</a> &lt;/style&gt;</span></pre></body></html>

@@ -1,0 +1,249 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/minuteurs.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="minuteurs.md">Code brut</a></p><h1>docs/components/minuteurs.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>c9993a169f62beadc8c938a6752c7f849c62a8d9f12c1c511ba3423663c3cde2</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Aides minuteur (AUTO-H1) — contrat proposé</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Statut : contrat de l&#x27;implémentation proposée à la revue AUTO-H1. Sa présence sur une</span>
+<span id="L4" class="line"><a href="#L4">4</a> branche ne vaut pas publication ou activation. Socle AUTO-H2 approuvé (`18cff34`), avec le</span>
+<span id="L5" class="line"><a href="#L5">5</a> transport des identités de requête, la garde et le fichier métier atomique d&#x27;AUTO-H4.</span>
+<span id="L6" class="line"><a href="#L6">6</a> La publication du présent document ne change aucune règle d&#x27;exécution.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> ## But</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> Démarrer ou remplacer un minuteur, l&#x27;annuler, lire son état et le temps restant.</span>
+<span id="L11" class="line"><a href="#L11">11</a> Restaurer une échéance après arrêt, puis livrer sa terminaison au moteur sans</span>
+<span id="L12" class="line"><a href="#L12">12</a> déclencher deux fois la même génération. Les actions restent celles des seuls</span>
+<span id="L13" class="line"><a href="#L13">13</a> graphes validés et actifs ; aucun LLM dans l&#x27;exécution, aucun appareil physique</span>
+<span id="L14" class="line"><a href="#L14">14</a> nécessaire aux tests. La capture privée et les autres primitives restent hors périmètre.</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> ## Modèle et limites proposés</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> - Aide `timer`, durée initiale configurable en secondes entières exactes, 300 par</span>
+<span id="L19" class="line"><a href="#L19">19</a>   défaut. Une commande `start` porte une durée entière de 1 à 604 800 secondes ;</span>
+<span id="L20" class="line"><a href="#L20">20</a>   `cancel` porte `null`. Aucun flottant, expression ou dépassement implicite.</span>
+<span id="L21" class="line"><a href="#L21">21</a> - Points en lecture seule : `state` (`idle`, `running`, `cancelled`, `finished`),</span>
+<span id="L22" class="line"><a href="#L22">22</a>   `remaining` (secondes entières, jamais négatives), `generation` et échéance UTC.</span>
+<span id="L23" class="line"><a href="#L23">23</a>   Point d&#x27;occurrence en lecture seule `finished`, distinct des commandes.</span>
+<span id="L24" class="line"><a href="#L24">24</a> - `start` alloue une nouvelle génération, remplace la précédente et son échéance.</span>
+<span id="L25" class="line"><a href="#L25">25</a>   `cancel` invalide la génération courante et ses livraisons non admises. Les</span>
+<span id="L26" class="line"><a href="#L26">26</a>   effets déjà confirmés d&#x27;un graphe ne sont pas annulés rétroactivement.</span>
+<span id="L27" class="line"><a href="#L27">27</a> - Générations monotones de 1 à `MAX_OCCURRENCE_SEQUENCE`, sans retour à zéro.</span>
+<span id="L28" class="line"><a href="#L28">28</a>   À épuisement, un nouveau démarrage est refusé ; l&#x27;annulation reste possible.</span>
+<span id="L29" class="line"><a href="#L29">29</a> - Un propriétaire commun au hub pour toutes les instances ; au plus 128 minuteurs,</span>
+<span id="L30" class="line"><a href="#L30">30</a>   un événement de terminaison en attente par minuteur, 64 clients de requêtes et</span>
+<span id="L31" class="line"><a href="#L31">31</a>   32 reçus par client, fichier métier de 1 Mio. Aucun client ou minuteur persistant</span>
+<span id="L32" class="line"><a href="#L32">32</a>   n&#x27;est évincé automatiquement. Refus visible à une limite atteinte.</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> Chaque minuteur dispose d&#x27;une source d&#x27;occurrence aléatoire stable, persistée avec</span>
+<span id="L35" class="line"><a href="#L35">35</a> son état. L&#x27;identité d&#x27;expiration est `(source, génération)`, sans dépendre du nom,</span>
+<span id="L36" class="line"><a href="#L36">36</a> de l&#x27;heure murale, d&#x27;un redémarrage ou d&#x27;une valeur de point dédupliquée.</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> La frontière d&#x27;éligibilité est le démarrage : les destinataires validés et actifs et</span>
+<span id="L39" class="line"><a href="#L39">39</a> leurs lignées sont capturés à l&#x27;admission, après la garde, et persistés avec la</span>
+<span id="L40" class="line"><a href="#L40">40</a> génération. Une validation ou réactivation ultérieure n&#x27;hérite pas de cette génération,</span>
+<span id="L41" class="line"><a href="#L41">41</a> même si sa toute première livraison est tardive. Pour inclure un nouvel automatisme,</span>
+<span id="L42" class="line"><a href="#L42">42</a> redémarrer explicitement le minuteur après sa validation.</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> ## Temps et transitions</span>
+<span id="L45" class="line"><a href="#L45">45</a> </span>
+<span id="L46" class="line"><a href="#L46">46</a> L&#x27;exécution utilise une échéance monotone ; les sauts de l&#x27;horloge murale ne changent</span>
+<span id="L47" class="line"><a href="#L47">47</a> pas la durée déjà engagée. L&#x27;état durable conserve aussi la durée et une échéance</span>
+<span id="L48" class="line"><a href="#L48">48</a> UTC en millisecondes, calculée sans débordement lors du démarrage.</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> Le restant visible arrondit la durée positive à la seconde supérieure et vaut zéro</span>
+<span id="L51" class="line"><a href="#L51">51</a> à échéance. Il est une projection, pas une écriture du fichier métier chaque seconde.</span>
+<span id="L52" class="line"><a href="#L52">52</a> Les mutations, annulations et expirations sont sérialisées par le propriétaire.</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> Au redémarrage, une échéance future reconstruit l&#x27;attente monotone depuis UTC ; une</span>
+<span id="L55" class="line"><a href="#L55">55</a> échéance passée termine une seule fois sa génération. Il n&#x27;y a ni nouvelle génération</span>
+<span id="L56" class="line"><a href="#L56">56</a> ni rattrapage de chaque seconde manquée. Si l&#x27;horloge restaurée ferait dépasser la</span>
+<span id="L57" class="line"><a href="#L57">57</a> durée initiale, signaler une horloge incohérente, sans rallonger silencieusement le</span>
+<span id="L58" class="line"><a href="#L58">58</a> minuteur. L&#x27;état n&#x27;est pas présenté comme confirmé tant que la reprise est incertaine ;</span>
+<span id="L59" class="line"><a href="#L59">59</a> un nouveau démarrage ou une annulation explicite permet de résoudre cette situation.</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> Une expiration n&#x27;est confirmée qu&#x27;après commit `running → finished` et de son événement</span>
+<span id="L62" class="line"><a href="#L62">62</a> en attente dans le même état métier. Une annulation ou un remplacement qui gagne la</span>
+<span id="L63" class="line"><a href="#L63">63</a> course avant admission invalide l&#x27;ancienne livraison ; son identité ne peut pas être</span>
+<span id="L64" class="line"><a href="#L64">64</a> réallouée. Une tâche d&#x27;une génération ancienne ne termine jamais la nouvelle.</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> ## Persistance, reçus et arrêt</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> Un seul rédacteur possède `helper-timers.json` au niveau du hub. Format versionné,</span>
+<span id="L69" class="line"><a href="#L69">69</a> validation intégrale et bornée à la lecture. Écriture entière en temporaire, `fsync`,</span>
+<span id="L70" class="line"><a href="#L70">70</a> renommage atomique et synchronisation du répertoire avant acquittement/publication.</span>
+<span id="L71" class="line"><a href="#L71">71</a> Aucun SQLite, `moli.db` ou stockage historique dans ce contrat.</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> Valeur, génération, échéance, événement en attente et reçu d&#x27;opération appartiennent</span>
+<span id="L74" class="line"><a href="#L74">74</a> au même commit. Les états dérivés du hub ne sont jamais l&#x27;autorité à la reprise.</span>
+<span id="L75" class="line"><a href="#L75">75</a> Sauvegarde et restauration emportent le fichier complet ; une sauvegarde ancienne</span>
+<span id="L76" class="line"><a href="#L76">76</a> restaure aussi son horizon de déduplication, sans promettre de connaître le futur.</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> Une identité de requête est celle d&#x27;AUTO-H2. Le reçu associe compteur de séquence,</span>
+<span id="L79" class="line"><a href="#L79">79</a> point et charge normalisée : réutiliser une identité avec une autre durée, opération</span>
+<span id="L80" class="line"><a href="#L80">80</a> ou cible est un conflit. Un retry retrouve l&#x27;issue initiale sans redémarrer, annuler,</span>
+<span id="L81" class="line"><a href="#L81">81</a> allonger ni republier quoi que ce soit. Les refus métier identifiés restent des refus</span>
+<span id="L82" class="line"><a href="#L82">82</a> après modification de l&#x27;état. Les reçus trop anciens sont refusés, jamais réacceptés.</span>
+<span id="L83" class="line"><a href="#L83">83</a> L&#x27;espace des reçus minuteur est distinct de celui du compteur et des boutons.</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> Avant engagement, revérifier abandon, échéance de commande et arrêt après attente du</span>
+<span id="L86" class="line"><a href="#L86">86</a> propriétaire. Une fois l&#x27;écriture engagée, sa tâche suit le commit malgré la perte du</span>
+<span id="L87" class="line"><a href="#L87">87</a> demandeur ou l&#x27;arrêt du pilote. Après renommage d&#x27;issue incertaine, clôturer mutations</span>
+<span id="L88" class="line"><a href="#L88">88</a> et livraisons, rendre l&#x27;erreur visible et reprendre depuis le fichier validé après</span>
+<span id="L89" class="line"><a href="#L89">89</a> redémarrage. Un fichier abîmé n&#x27;est ni réinitialisé ni remplacé silencieusement.</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> ## Livraison durable au moteur</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> AUTO-H4 reste inchangé : appuis en direct, admission au plus une fois, pas de rejeu</span>
+<span id="L94" class="line"><a href="#L94">94</a> automatique. Le minuteur ajoute explicitement une livraison avec rattrapage ; utiliser</span>
+<span id="L95" class="line"><a href="#L95">95</a> seulement `press_button` ou `set_state` ne satisfait pas ce contrat.</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> 1. Le propriétaire persiste la terminaison et son identité stable en attente.</span>
+<span id="L98" class="line"><a href="#L98">98</a> 2. Le moteur s&#x27;abonne et annonce sa disponibilité avant le premier drainage. Les</span>
+<span id="L99" class="line"><a href="#L99">99</a>    expirations restaurées ne sont pas envoyées avant cette disponibilité. Sans moteur,</span>
+<span id="L100" class="line"><a href="#L100">100</a>    l&#x27;état `finished` est lisible et l&#x27;événement reste en attente, sans boucle de diffusion.</span>
+<span id="L101" class="line"><a href="#L101">101</a> 3. La première diffusion dans un démarrage du hub attribue une seule enveloppe de bus</span>
+<span id="L102" class="line"><a href="#L102">102</a>    (`stream`, `position`). Un retry dans le même démarrage réutilise cette enveloppe :</span>
+<span id="L103" class="line"><a href="#L103">103</a>    il ne devient pas un événement postérieur à une nouvelle validation ou réactivation.</span>
+<span id="L104" class="line"><a href="#L104">104</a>    Après redémarrage, l&#x27;enveloppe est nouvelle, l&#x27;identité métier reste la même.</span>
+<span id="L105" class="line"><a href="#L105">105</a> 4. Le moteur sélectionne les cibles depuis son index d&#x27;activations validées, en ne</span>
+<span id="L106" class="line"><a href="#L106">106</a>    conservant que les lignées capturées au démarrage et encore actives. Une nouvelle</span>
+<span id="L107" class="line"><a href="#L107">107</a>    enveloppe après crash n&#x27;élargit pas ce groupe. L&#x27;admission</span>
+<span id="L108" class="line"><a href="#L108">108</a>    persistée conserve les destinataires, l&#x27;identité et la fenêtre de déduplication avant</span>
+<span id="L109" class="line"><a href="#L109">109</a>    tout lancement. Une admission retrouvée ne relance aucune action. Les séquences sont</span>
+<span id="L110" class="line"><a href="#L110">110</a>    ordonnées par source ; une ancienne génération invalidée ne bloque pas la suivante.</span>
+<span id="L111" class="line"><a href="#L111">111</a> 5. Après admission durable, le moteur acquitte l&#x27;événement au propriétaire. Sans cible</span>
+<span id="L112" class="line"><a href="#L112">112</a>    admissible, il persiste d&#x27;abord un reçu de consommation sans effet, puis acquitte :</span>
+<span id="L113" class="line"><a href="#L113">113</a>    valider ultérieurement un brouillon ne doit</span>
+<span id="L114" class="line"><a href="#L114">114</a>    pas provoquer un historique d&#x27;expirations. Un échec de persistance ou une capacité</span>
+<span id="L115" class="line"><a href="#L115">115</a>    atteinte laisse l&#x27;événement en attente et rend l&#x27;erreur visible.</span>
+<span id="L116" class="line"><a href="#L116">116</a> 6. L&#x27;acquittement est persisté avant de retirer l&#x27;événement. S&#x27;il est perdu, le retry</span>
+<span id="L117" class="line"><a href="#L117">117</a>    retrouve l&#x27;admission côté moteur et ne crée pas une seconde exécution. Une perte du</span>
+<span id="L118" class="line"><a href="#L118">118</a>    bus est réparée par lecture des événements en attente, pas par lecture de `remaining`.</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> L&#x27;annulation ou le remplacement invalide aussi le jeton de génération en mémoire.</span>
+<span id="L121" class="line"><a href="#L121">121</a> Le commit est publié par le propriétaire sous son verrou, avec révocation de l&#x27;ancien</span>
+<span id="L122" class="line"><a href="#L122">122</a> jeton avant projection ou réponse. Un échec avant renommage garde l&#x27;ancien état et</span>
+<span id="L123" class="line"><a href="#L123">123</a> son jeton ; une issue incertaine après renommage clôture la source. Après admission</span>
+<span id="L124" class="line"><a href="#L124">124</a> consommateur persistée, le lancement reprend le verrou producteur et vérifie la</span>
+<span id="L125" class="line"><a href="#L125">125</a> génération. Aucun verrou consommateur n&#x27;est gardé pendant cette reprise : pas d&#x27;ordre</span>
+<span id="L126" class="line"><a href="#L126">126</a> de verrous inversé, ni de fenêtre de lancement entre commit et révocation.</span>
+<span id="L127" class="line"><a href="#L127">127</a> Le moteur vérifie ce jeton après son attente de persistance et avant lancement ; les</span>
+<span id="L128" class="line"><a href="#L128">128</a> exécutions déjà admises portent à la fois cette annulation et celle de leur activation.</span>
+<span id="L129" class="line"><a href="#L129">129</a> Une vieille diffusion ne commande donc pas la nouvelle génération. Un envoi de transport</span>
+<span id="L130" class="line"><a href="#L130">130</a> déjà engagé ne devient pas réversible par ce mécanisme.</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> Le jeton de génération et celui de l&#x27;activation restent aussi attachés aux ordres</span>
+<span id="L133" class="line"><a href="#L133">133</a> adressés aux pilotes par `CommandPermit`. `CommandRequest::abandoned()` réévalue</span>
+<span id="L134" class="line"><a href="#L134">134</a> ce permis au contrôle précédant l&#x27;émission : prendre un ordre dans une file ne</span>
+<span id="L135" class="line"><a href="#L135">135</a> vaut pas encore émission. Les actions Set/Toggle et notifications interrompent</span>
+<span id="L136" class="line"><a href="#L136">136</a> leur attente sur révocation ; le journal suit néanmoins l&#x27;issue d&#x27;un ordre pris.</span>
+<span id="L137" class="line"><a href="#L137">137</a> Les luminaires composites transmettent le permis à leurs seuls membres en</span>
+<span id="L138" class="line"><a href="#L138">138</a> réévaluant le parent, y compris pour leur continuation bornée après remise sous</span>
+<span id="L139" class="line"><a href="#L139">139</a> tension. Origine, acteur et corrélation des actions autorisées sont conservés.</span>
+<span id="L140" class="line"><a href="#L140">140</a> Une commande sans permis conserve son chemin existant. Aucun observateur asynchrone</span>
+<span id="L141" class="line"><a href="#L141">141</a> n&#x27;est requis pour rendre la révocation visible au pilote.</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> Une interruption après admission mais avant ou pendant un effet reste ambiguë. Les</span>
+<span id="L144" class="line"><a href="#L144">144</a> exécutions interrompues sont signalées et ne sont pas rejouées aveuglément. La promesse</span>
+<span id="L145" class="line"><a href="#L145">145</a> porte sur la livraison récupérable jusqu&#x27;à admission et sur l&#x27;absence de double lancement,</span>
+<span id="L146" class="line"><a href="#L146">146</a> pas sur une transaction entre le disque et les appareils de la maison.</span>
+<span id="L147" class="line"><a href="#L147">147</a> </span>
+<span id="L148" class="line"><a href="#L148">148</a> Les plafonds de sources, fenêtres et exécutions du moteur restent partagés avec AUTO-H4.</span>
+<span id="L149" class="line"><a href="#L149">149</a> Leur saturation est explicite ; elle n&#x27;autorise ni perte silencieuse ni allocation</span>
+<span id="L150" class="line"><a href="#L150">150</a> illimitée. Le rattrapage ne concerne que la génération courante de chaque minuteur.</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> ## Lignées d&#x27;activation et restauration</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> `automations.json` conserve une identité serveur par activation, hors de l&#x27;empreinte</span>
+<span id="L155" class="line"><a href="#L155">155</a> de logique. Une extinction suivie d&#x27;un allumage, une nouvelle validation après changement</span>
+<span id="L156" class="line"><a href="#L156">156</a> de logique ou une restauration invalide l&#x27;ancienne lignée. Réapprouver la même version</span>
+<span id="L157" class="line"><a href="#L157">157</a> active est idempotent. Une sauvegarde envoyée par un agent ne choisit jamais cette identité.</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a> Les graphes validés antérieurs sans identité reçoivent une lignée persistée avant</span>
+<span id="L160" class="line"><a href="#L160">160</a> admission du moteur. Un repli sur le fichier d&#x27;automatismes de secours crée de nouvelles</span>
+<span id="L161" class="line"><a href="#L161">161</a> lignées : ce secours ne prouve pas quelles activations ultérieures ont été révoquées.</span>
+<span id="L162" class="line"><a href="#L162">162</a> Les anciennes expirations ne sont donc pas confiées à ses activations restaurées.</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a> La sauvegarde emporte `helper-timers.json`, `automation-occurrences.json` et</span>
+<span id="L165" class="line"><a href="#L165">165</a> `automations.json` : horizons du producteur et du consommateur. Une ancienne sauvegarde</span>
+<span id="L166" class="line"><a href="#L166">166</a> ne prouve pas les effets accomplis après sa date. Une restauration partielle de ces</span>
+<span id="L167" class="line"><a href="#L167">167</a> fichiers n&#x27;offre pas de nouvelle garantie d&#x27;exécution exactement une fois.</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> ## Surfaces et journal</span>
+<span id="L170" class="line"><a href="#L170">170</a> </span>
+<span id="L171" class="line"><a href="#L171">171</a> REST `/api/command`, MCP `command` et CLI transportent les mêmes opérations, valeurs</span>
+<span id="L172" class="line"><a href="#L172">172</a> et identités. Le tableau de bord expose durée de démarrage, état, restant, annulation,</span>
+<span id="L173" class="line"><a href="#L173">173</a> demande retenue et retry de même identité. Le schéma OpenAPI décrit les valeurs et erreurs ;</span>
+<span id="L174" class="line"><a href="#L174">174</a> tous les messages visibles sont en français et en anglais dès l&#x27;écriture.</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> Les commandes passent par validation et garde, conservent origine, acteur et corrélation</span>
+<span id="L177" class="line"><a href="#L177">177</a> et ne se font pas passer pour `Origin::Automation` ou `System`. L&#x27;expiration est un</span>
+<span id="L178" class="line"><a href="#L178">178</a> événement interne ; elle n&#x27;accorde aucun droit d&#x27;exécuter un graphe non validé. Les</span>
+<span id="L179" class="line"><a href="#L179">179</a> transitions métier et erreurs sont journalisées avec génération et identité ; les</span>
+<span id="L180" class="line"><a href="#L180">180</a> reprises et interruptions sont distinguées des nouvelles commandes.</span>
+<span id="L181" class="line"><a href="#L181">181</a> </span>
+<span id="L182" class="line"><a href="#L182">182</a> La configuration initiale reste déclarative. Ce lot n&#x27;ajoute pas d&#x27;éditeur de définitions</span>
+<span id="L183" class="line"><a href="#L183">183</a> exécutables ni de registre de versions ; les règles actuelles de validation des graphes,</span>
+<span id="L184" class="line"><a href="#L184">184</a> de session, de PIN et de garde restent inchangées. Aucun déploiement ou test physique.</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> ## Coût et points de réalisation</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> État et index initialisés uniquement si un minuteur est configuré. Un seul ordonnanceur</span>
+<span id="L189" class="line"><a href="#L189">189</a> pour les échéances actives ; aucun poll ni minuterie périodique sans échéance ou livraison</span>
+<span id="L190" class="line"><a href="#L190">190</a> en attente. Index borné avec remplacement de l&#x27;entrée d&#x27;une génération, sans accumulation</span>
+<span id="L191" class="line"><a href="#L191">191</a> de vieilles tâches. Le restant peut être rafraîchi à la seconde quand un minuteur tourne,</span>
+<span id="L192" class="line"><a href="#L192">192</a> sans réécrire l&#x27;état métier. Une livraison attend un signal de disponibilité ou un retry</span>
+<span id="L193" class="line"><a href="#L193">193</a> borné ; une erreur ne produit pas une boucle active.</span>
+<span id="L194" class="line"><a href="#L194">194</a> Seules les variations sont publiées : au plus une valeur `remaining` par seconde et</span>
+<span id="L195" class="line"><a href="#L195">195</a> par minuteur actif, donc 128 par seconde au plafond, hors transitions. Elles sont</span>
+<span id="L196" class="line"><a href="#L196">196</a> visibles en SSE et à l&#x27;historique selon B1 ; aucune rétention ne change implicitement.</span>
+<span id="L197" class="line"><a href="#L197">197</a> Ce plafond représente jusqu&#x27;à 11 059 200 variations par jour si tous restent actifs.</span>
+<span id="L198" class="line"><a href="#L198">198</a> Les projections métier n&#x27;entrent pas dans le cache périodique ; leur affichage ne</span>
+<span id="L199" class="line"><a href="#L199">199</a> force donc pas un `fsync` de ce cache ou du fichier métier chaque seconde. Ce budget</span>
+<span id="L200" class="line"><a href="#L200">200</a> borné n&#x27;est pas une mesure réalisée sur une installation réelle.</span>
+<span id="L201" class="line"><a href="#L201">201</a> </span>
+<span id="L202" class="line"><a href="#L202">202</a> Le code purement métier et l&#x27;horloge simulée sont séparés de l&#x27;ordonnanceur et du hub.</span>
+<span id="L203" class="line"><a href="#L203">203</a> `moli-runtime` possède stockage, projections et livraison ; `moli-helpers` déclare l&#x27;aide</span>
+<span id="L204" class="line"><a href="#L204">204</a> et route ses opérations ; `moli-automation` admet et acquitte ; `moli-api`, la CLI et le</span>
+<span id="L205" class="line"><a href="#L205">205</a> dashboard utilisent ces opérations communes. Sauvegarde et catalogues évoluent avec ce lot.</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> ## Preuves attendues</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a> - Durées minimale/maximale, entier exact, durée nulle/négative/flottante/hors plage,</span>
+<span id="L210" class="line"><a href="#L210">210</a>   débordement d&#x27;échéance et épuisement de génération.</span>
+<span id="L211" class="line"><a href="#L211">211</a> - Deux démarrages concurrents, remplacement et annulation à l&#x27;échéance ; callback</span>
+<span id="L212" class="line"><a href="#L212">212</a>   ancien reçu après un nouveau démarrage ou une annulation, sans effet.</span>
+<span id="L213" class="line"><a href="#L213">213</a> - Restant positif puis nul avec horloge simulée ; saut mural avant/arrière en cours</span>
+<span id="L214" class="line"><a href="#L214">214</a>   d&#x27;exécution ; reprise future/passée et horloge de reprise incohérente.</span>
+<span id="L215" class="line"><a href="#L215">215</a> - Coupures avant écriture, avant renommage, après renommage ; perte du demandeur</span>
+<span id="L216" class="line"><a href="#L216">216</a>   pendant commit ; aucune publication ou réussite avant durabilité.</span>
+<span id="L217" class="line"><a href="#L217">217</a> - Reprises répétées après échéance, conservation de l&#x27;identité, aucun doublon.</span>
+<span id="L218" class="line"><a href="#L218">218</a> - Coupure après admission moteur et avant acquittement producteur ; effet interrompu</span>
+<span id="L219" class="line"><a href="#L219">219</a>   signalé, jamais rejoué. Retard du bus, moteur démarré après les aides, moteur absent.</span>
+<span id="L220" class="line"><a href="#L220">220</a> - Aucun graphe en brouillon ; extinction/réactivation et changement de version pendant</span>
+<span id="L221" class="line"><a href="#L221">221</a>   admission ; aucune ancienne enveloppe admise dans une nouvelle activation.</span>
+<span id="L222" class="line"><a href="#L222">222</a> - Deux instances sur le même propriétaire, deux intentions retenues plus retry ;</span>
+<span id="L223" class="line"><a href="#L223">223</a>   conflit d&#x27;identité avec durée/opération/cible différentes ; fenêtre et capacité.</span>
+<span id="L224" class="line"><a href="#L224">224</a> - Configuration/fichier incompatibles sans reset, sauvegarde/restauration emportant</span>
+<span id="L225" class="line"><a href="#L225">225</a>   échéance, génération, reçus et événement en attente.</span>
+<span id="L226" class="line"><a href="#L226">226</a> - Régressions AUTO-H2, AUTO-H4 et aides historiques ; REST/MCP/CLI/UI, traductions.</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a> Validation native Rust 1.99.1, deux tâches de compilation, suites ciblées puis format et</span>
+<span id="L229" class="line"><a href="#L229">229</a> Clippy workspace ; `npm ci`, tests/build web, contrôle i18n et fuites. La soumission se fait</span>
+<span id="L230" class="line"><a href="#L230">230</a> sur ces preuves ; le garde-fou complet reste réservé au tour de fusion après approbation.</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> ## Exemple et commandes</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> ```toml</span>
+<span id="L236" class="line"><a href="#L236">236</a> [[driver.options.helper]]</span>
+<span id="L237" class="line"><a href="#L237">237</a> id = &quot;pause&quot;</span>
+<span id="L238" class="line"><a href="#L238">238</a> name = &quot;Pause&quot;</span>
+<span id="L239" class="line"><a href="#L239">239</a> kind = &quot;timer&quot;</span>
+<span id="L240" class="line"><a href="#L240">240</a> duration_s = 300</span>
+<span id="L241" class="line"><a href="#L241">241</a> ```</span>
+<span id="L242" class="line"><a href="#L242">242</a> </span>
+<span id="L243" class="line"><a href="#L243">243</a> - REST : `POST /api/command` avec `{&quot;point&quot;:&quot;aides:pause/start&quot;,&quot;value&quot;:30,&quot;request_id&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1&quot;}` ; annuler sur `aides:pause/cancel` avec `value: null` et une nouvelle identité.</span>
+<span id="L244" class="line"><a href="#L244">244</a> - MCP : outil `command`, mêmes champs, garde et reçus.</span>
+<span id="L245" class="line"><a href="#L245">245</a> - CLI : `moli-os timer aides:pause start 30 --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1` ; annulation : `moli-os timer aides:pause cancel --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2`.</span>
+<span id="L246" class="line"><a href="#L246">246</a> - Graphe : `set` sur `start` avec une durée entière ; `when_occurrence` sur `finished`.</span>
+<span id="L247" class="line"><a href="#L247">247</a>   Créer ou modifier un graphe par agent reste un brouillon jusqu&#x27;à validation humaine.</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a> Le [schéma OpenAPI](../api/timer-command.openapi.yaml) décrit les valeurs et erreurs.</span></pre></body></html>

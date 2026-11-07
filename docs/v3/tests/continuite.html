@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Continuité : ce que les pannes ont réellement démontré · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="continuite.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#le-mécanisme-étudié">Le mécanisme étudié</a><a class="h2" href="#campagne-locale-du-pont-27-octobre">Campagne locale du pont, 27 octobre</a><a class="h2" href="#la-tentative-wan-reste-non-qualifiée">La tentative WAN reste non qualifiée</a><a class="h2" href="#autres-limites">Autres limites</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="continuité--ce-que-les-pannes-ont-réellement-démontré">Continuité : ce que les pannes ont réellement démontré</h1>
+<p>La haute disponibilité de conception, le POC de processus, les coupures TCP locales et un déploiement sur deux sites sont quatre périmètres distincts. Les campagnes restent rattachées à leurs sources.</p>
+<h2 id="le-mécanisme-étudié">Le mécanisme étudié</h2>
+<p>Le porteur de l’époque est seul autorisé à agir. Un secours recopie les sorties de l’actif et leurs instants, conserve un suffixe contigu et demande soit les sorties manquantes, soit un état complet. Le distant peut rester actif pour sa propre maison sans prendre spontanément le rôle de l’autre. Les radios et les intégrations cloud ont des portées de reprise différentes.</p>
+<p>Le <a href="../architecture/replication.html">contrat de réplication</a> détaille les classes de données, les tampons, les battements et les instantanés. Le <a href="../architecture/reprise.html">contrat de reprise</a> distingue un redémarrage de processus d’un changement d’hôte ou d’image.</p>
+<h2 id="campagne-locale-du-pont-27-octobre">Campagne locale du pont, 27 octobre</h2>
+<p>Deux processus Rust autonomes et deux courtiers tournent sur le même Mac. Les primaires continuent pendant le rattrapage ; aucune commande physique n’est envoyée.</p>
+<table>
+<thead>
+<tr>
+<th>Cas</th>
+<th>Durée observée</th>
+<th>Reprise observée</th>
+<th>Portée</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fermeture bilatérale</td>
+<td>8 051 ms</td>
+<td>1 393 ms</td>
+<td>Défaut injecté localement</td>
+</tr>
+<tr>
+<td>Silence bilatéral, mêmes connexions</td>
+<td>3 009 ms</td>
+<td>706 ms</td>
+<td>Aucun octet utile pendant le silence établi</td>
+</tr>
+<tr>
+<td>Coupure dans un sens</td>
+<td>8 009 ms</td>
+<td>1 331 ms</td>
+<td>Flux B→A bloqué dans le banc</td>
+</tr>
+<tr>
+<td>Silence prolongé</td>
+<td>120 012 ms</td>
+<td>1 198 ms</td>
+<td>Reprise par état complet pour chaque maison</td>
+</tr>
+</tbody>
+</table>
+<p>Ces temps sont des observations de campagne, pas des engagements de RTO. Le reçu annonce 67 tests Rust, dont des tests de broker réutilisés. Le runner exécuté et le runner courant ont deux empreintes distinctes : le second ajoute un refus de reçu natif absent, contrôlé séparément.</p>
+<ul>
+<li><a href="../preuves/documents/proposition/analyse/v6/ha-multimaison-pont-local-protocole.md.html">Protocole exécuté</a>.</li>
+<li><a href="../preuves/documents/proposition/analyse/v6/ha-multimaison-pont-local-preuves.json">Reçu et empreintes</a>.</li>
+<li><a href="../preuves/documents/proposition/analyse/v6/ha-multimaison-pont-local.json">Résultats bruts</a>.</li>
+<li><a href="../preuves/documents/proposition/analyse/v6/bancs/pont-local-runner-execute.py">Runner effectivement utilisé</a>.</li>
+<li><a href="../../../tests/experiments/ha-multihome-poc/run-link-faults.py">Runner maintenu</a>.</li>
+</ul>
+<h2 id="la-tentative-wan-reste-non-qualifiée">La tentative WAN reste non qualifiée</h2>
+<p>Le reçu WAN porte <code>BLOCKED_NOT_PROVEN</code>. Le runtime distant n’a pas été démarré, la campagne d’injection n’a pas été exécutée et aucune liaison directe de référence n’a été établie. Les tests natifs et le smoke local ne changent pas ce statut.</p>
+<p>Le <a href="../preuves/documents/proposition/analyse/v6/ha-multimaison-wan-preuves.json">reçu WAN</a> conserve les obstacles de transfert et de liaison. Les essais locaux précédents restent identifiés comme locaux. La V3 ne transforme pas un abandon de qualification WAN en réussite implicite.</p>
+<h2 id="autres-limites">Autres limites</h2>
+<p>Les reçus du POC sont bornés à 256 par session ; un refus de saturation n’est pas une preuve d’exploitation continue au-delà de cette capacité. Les témoins de banc et la simulation d’effets ne qualifient pas les mécanismes de quorum, les radios ou les fournisseurs cloud en production.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="continuite.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

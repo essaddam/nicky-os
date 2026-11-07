@@ -1,0 +1,126 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : agent/windows/install-sensors.ps1</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="install-sensors.ps1">Code brut</a></p><h1>agent/windows/install-sensors.ps1</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>17cd1216b97e374148d3fd74bf3df5046a731ff0d316956ebb0fa5912834d5b6</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> ﻿#requires -RunAsAdministrator</span>
+<span id="L2" class="line"><a href="#L2">2</a> &lt;#</span>
+<span id="L3" class="line"><a href="#L3">3</a> .SYNOPSIS</span>
+<span id="L4" class="line"><a href="#L4">4</a>     Gives the Moli agent the processor temperature: installs LibreHardwareMonitor and its web</span>
+<span id="L5" class="line"><a href="#L5">5</a>     server. To run once, as administrator.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> .DESCRIPTION</span>
+<span id="L8" class="line"><a href="#L8">8</a>     Windows only lets a program holding a kernel driver read the processor&#x27;s temperature sensor,</span>
+<span id="L9" class="line"><a href="#L9">9</a>     so this step is separate from the agent (which never needs administrator rights). It:</span>
+<span id="L10" class="line"><a href="#L10">10</a>       1. installs LibreHardwareMonitor with winget, machine-wide (Program Files: the task below runs</span>
+<span id="L11" class="line"><a href="#L11">11</a>          it elevated, so its exe must not be writable without administrator rights); winget also</span>
+<span id="L12" class="line"><a href="#L12">12</a>          installs PawnIO, the driver LibreHardwareMonitor depends on;</span>
+<span id="L13" class="line"><a href="#L13">13</a>       2. turns its web server on, port 8085 (the agent reads http://127.0.0.1:8085/data.json),</span>
+<span id="L14" class="line"><a href="#L14">14</a>          starts it minimised in the notification area, and closing its window keeps it running;</span>
+<span id="L15" class="line"><a href="#L15">15</a>       3. creates the scheduled task &quot;LibreHardwareMonitor&quot; (at logon, highest privileges) and</span>
+<span id="L16" class="line"><a href="#L16">16</a>          starts it;</span>
+<span id="L17" class="line"><a href="#L17">17</a>       4. checks that the processor temperature can be read.</span>
+<span id="L18" class="line"><a href="#L18">18</a>     Works from Windows PowerShell 5.1 as well as PowerShell 7. Running it again is safe.</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> .PARAMETER User</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Account whose logon starts LibreHardwareMonitor (default: the current account).</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> .EXAMPLE</span>
+<span id="L24" class="line"><a href="#L24">24</a>     # From a terminal opened &quot;as administrator&quot;:</span>
+<span id="L25" class="line"><a href="#L25">25</a>     powershell -ExecutionPolicy Bypass -File .\agent\windows\install-sensors.ps1</span>
+<span id="L26" class="line"><a href="#L26">26</a> #&gt;</span>
+<span id="L27" class="line"><a href="#L27">27</a> param([string]$User = [Security.Principal.WindowsIdentity]::GetCurrent().Name)</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> Set-StrictMode -Version 2.0</span>
+<span id="L30" class="line"><a href="#L30">30</a> $ErrorActionPreference = &#x27;Stop&#x27;</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> $PackageId = &#x27;LibreHardwareMonitor.LibreHardwareMonitor&#x27;</span>
+<span id="L33" class="line"><a href="#L33">33</a> $TaskName = &#x27;LibreHardwareMonitor&#x27;</span>
+<span id="L34" class="line"><a href="#L34">34</a> $Port = 8085   # fixed: the agent reads this port</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> function Find-Lhm([string]$Root) {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     if (-not (Test-Path -LiteralPath $Root)) { return $null }</span>
+<span id="L38" class="line"><a href="#L38">38</a>     Get-ChildItem -LiteralPath $Root -Directory -Filter &quot;$PackageId*&quot; -ErrorAction SilentlyContinue |</span>
+<span id="L39" class="line"><a href="#L39">39</a>         ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter &#x27;LibreHardwareMonitor.exe&#x27; -File -Recurse -ErrorAction SilentlyContinue } |</span>
+<span id="L40" class="line"><a href="#L40">40</a>         Sort-Object LastWriteTime -Descending | Select-Object -First 1</span>
+<span id="L41" class="line"><a href="#L41">41</a> }</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> # --- 1. Install ------------------------------------------------------------------------------</span>
+<span id="L44" class="line"><a href="#L44">44</a> $machineRoot = Join-Path $env:ProgramFiles &#x27;WinGet\Packages&#x27;</span>
+<span id="L45" class="line"><a href="#L45">45</a> $exe = Find-Lhm $machineRoot</span>
+<span id="L46" class="line"><a href="#L46">46</a> if ($exe) {</span>
+<span id="L47" class="line"><a href="#L47">47</a>     Write-Host &quot;LibreHardwareMonitor déjà installé : $($exe.FullName)&quot;</span>
+<span id="L48" class="line"><a href="#L48">48</a> } else {</span>
+<span id="L49" class="line"><a href="#L49">49</a>     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { throw &#x27;winget introuvable (App Installer) : installer LibreHardwareMonitor à la main.&#x27; }</span>
+<span id="L50" class="line"><a href="#L50">50</a>     if (Find-Lhm (Join-Path $env:LOCALAPPDATA &#x27;Microsoft\WinGet\Packages&#x27;)) {</span>
+<span id="L51" class="line"><a href="#L51">51</a>         Write-Warning &#x27;Une copie de LibreHardwareMonitor existe pour ce seul compte ; installation pour toute la machine (la tâche élevée ne lance qu&#x27;&#x27;un exe protégé).&#x27;</span>
+<span id="L52" class="line"><a href="#L52">52</a>     }</span>
+<span id="L53" class="line"><a href="#L53">53</a>     Write-Host &#x27;Installation de LibreHardwareMonitor (et du pilote PawnIO) par winget…&#x27;</span>
+<span id="L54" class="line"><a href="#L54">54</a>     &amp; winget.exe install --id $PackageId -e --scope machine --silent --accept-package-agreements --accept-source-agreements</span>
+<span id="L55" class="line"><a href="#L55">55</a>     $exe = Find-Lhm $machineRoot</span>
+<span id="L56" class="line"><a href="#L56">56</a>     if (-not $exe) { throw &quot;winget n&#x27;a pas installé LibreHardwareMonitor (code $LASTEXITCODE).&quot; }</span>
+<span id="L57" class="line"><a href="#L57">57</a>     Write-Host &quot;Installé : $($exe.FullName)&quot;</span>
+<span id="L58" class="line"><a href="#L58">58</a> }</span>
+<span id="L59" class="line"><a href="#L59">59</a> $exePath = $exe.FullName</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> # --- 2. Configuration ------------------------------------------------------------------------</span>
+<span id="L62" class="line"><a href="#L62">62</a> # LibreHardwareMonitor writes its settings when it exits: stop it before editing them.</span>
+<span id="L63" class="line"><a href="#L63">63</a> Get-Process -Name LibreHardwareMonitor -ErrorAction SilentlyContinue | Stop-Process -Force</span>
+<span id="L64" class="line"><a href="#L64">64</a> Start-Sleep -Milliseconds 500</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> $configPath = [IO.Path]::ChangeExtension($exePath, &#x27;.config&#x27;)</span>
+<span id="L67" class="line"><a href="#L67">67</a> if (Test-Path -LiteralPath $configPath) {</span>
+<span id="L68" class="line"><a href="#L68">68</a>     Copy-Item -LiteralPath $configPath -Destination &quot;$configPath.bak-$(Get-Date -Format yyyyMMdd)&quot; -Force</span>
+<span id="L69" class="line"><a href="#L69">69</a>     $xml = New-Object Xml.XmlDocument</span>
+<span id="L70" class="line"><a href="#L70">70</a>     $xml.Load($configPath)</span>
+<span id="L71" class="line"><a href="#L71">71</a> } else {</span>
+<span id="L72" class="line"><a href="#L72">72</a>     $xml = New-Object Xml.XmlDocument</span>
+<span id="L73" class="line"><a href="#L73">73</a>     $xml.LoadXml(&#x27;&lt;?xml version=&quot;1.0&quot; encoding=&quot;utf-8&quot;?&gt;&lt;configuration&gt;&lt;appSettings /&gt;&lt;/configuration&gt;&#x27;)</span>
+<span id="L74" class="line"><a href="#L74">74</a> }</span>
+<span id="L75" class="line"><a href="#L75">75</a> $settings = $xml.SelectSingleNode(&#x27;/configuration/appSettings&#x27;)</span>
+<span id="L76" class="line"><a href="#L76">76</a> if ($null -eq $settings) {</span>
+<span id="L77" class="line"><a href="#L77">77</a>     $root = $xml.SelectSingleNode(&#x27;/configuration&#x27;)</span>
+<span id="L78" class="line"><a href="#L78">78</a>     if ($null -eq $root) { $root = $xml.AppendChild($xml.CreateElement(&#x27;configuration&#x27;)) }</span>
+<span id="L79" class="line"><a href="#L79">79</a>     $settings = $root.AppendChild($xml.CreateElement(&#x27;appSettings&#x27;))</span>
+<span id="L80" class="line"><a href="#L80">80</a> }</span>
+<span id="L81" class="line"><a href="#L81">81</a> $wanted = [ordered]@{</span>
+<span id="L82" class="line"><a href="#L82">82</a>     runWebServerMenuItem = &#x27;true&#x27;    # web server on</span>
+<span id="L83" class="line"><a href="#L83">83</a>     listenerPort         = &quot;$Port&quot;</span>
+<span id="L84" class="line"><a href="#L84">84</a>     startMinMenuItem     = &#x27;true&#x27;    # start minimised</span>
+<span id="L85" class="line"><a href="#L85">85</a>     minTrayMenuItem      = &#x27;true&#x27;    # minimise to the notification area</span>
+<span id="L86" class="line"><a href="#L86">86</a>     minCloseMenuItem     = &#x27;true&#x27;    # closing the window keeps it running</span>
+<span id="L87" class="line"><a href="#L87">87</a> }</span>
+<span id="L88" class="line"><a href="#L88">88</a> foreach ($key in $wanted.Keys) {</span>
+<span id="L89" class="line"><a href="#L89">89</a>     $node = $settings.SelectSingleNode(&quot;add[@key=&#x27;$key&#x27;]&quot;)</span>
+<span id="L90" class="line"><a href="#L90">90</a>     if ($null -eq $node) {</span>
+<span id="L91" class="line"><a href="#L91">91</a>         $node = $xml.CreateElement(&#x27;add&#x27;)</span>
+<span id="L92" class="line"><a href="#L92">92</a>         $node.SetAttribute(&#x27;key&#x27;, $key)</span>
+<span id="L93" class="line"><a href="#L93">93</a>         $null = $settings.AppendChild($node)</span>
+<span id="L94" class="line"><a href="#L94">94</a>     }</span>
+<span id="L95" class="line"><a href="#L95">95</a>     $node.SetAttribute(&#x27;value&#x27;, $wanted[$key])</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> $xml.Save($configPath)</span>
+<span id="L98" class="line"><a href="#L98">98</a> Write-Host &quot;Serveur web activé sur le port $Port ($configPath).&quot;</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> # --- 3. Scheduled task -----------------------------------------------------------------------</span>
+<span id="L101" class="line"><a href="#L101">101</a> $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory (Split-Path -Parent $exePath)</span>
+<span id="L102" class="line"><a href="#L102">102</a> $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User</span>
+<span id="L103" class="line"><a href="#L103">103</a> $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest</span>
+<span id="L104" class="line"><a href="#L104">104</a> $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `</span>
+<span id="L105" class="line"><a href="#L105">105</a>     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew</span>
+<span id="L106" class="line"><a href="#L106">106</a> $null = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $taskSettings `</span>
+<span id="L107" class="line"><a href="#L107">107</a>     -Description &#x27;Capteurs du PC (température du processeur) pour l&#x27;&#x27;agent Moli, http://127.0.0.1:8085/data.json&#x27; -Force</span>
+<span id="L108" class="line"><a href="#L108">108</a> Write-Host &quot;Tâche « $TaskName » enregistrée (ouverture de session de $User, privilèges les plus élevés).&quot;</span>
+<span id="L109" class="line"><a href="#L109">109</a> Start-ScheduledTask -TaskName $TaskName</span>
+<span id="L110" class="line"><a href="#L110">110</a> </span>
+<span id="L111" class="line"><a href="#L111">111</a> # --- 4. Check --------------------------------------------------------------------------------</span>
+<span id="L112" class="line"><a href="#L112">112</a> $deadline = (Get-Date).AddSeconds(40)</span>
+<span id="L113" class="line"><a href="#L113">113</a> $temperature = $null</span>
+<span id="L114" class="line"><a href="#L114">114</a> while (-not $temperature -and (Get-Date) -lt $deadline) {</span>
+<span id="L115" class="line"><a href="#L115">115</a>     Start-Sleep -Seconds 2</span>
+<span id="L116" class="line"><a href="#L116">116</a>     try {</span>
+<span id="L117" class="line"><a href="#L117">117</a>         $json = (Invoke-WebRequest -Uri &quot;http://127.0.0.1:$Port/data.json&quot; -UseBasicParsing -TimeoutSec 3).Content</span>
+<span id="L118" class="line"><a href="#L118">118</a>         $match = [regex]::Match($json, &#x27;&quot;Text&quot;\s*:\s*&quot;[^&quot;]*(?:Tctl/Tdie|CPU Package)[^&quot;]*&quot;[^{}]*?&quot;Value&quot;\s*:\s*&quot;([^&quot;]*)&quot;&#x27;)</span>
+<span id="L119" class="line"><a href="#L119">119</a>         if ($match.Success) { $temperature = $match.Groups[1].Value }</span>
+<span id="L120" class="line"><a href="#L120">120</a>     } catch { }</span>
+<span id="L121" class="line"><a href="#L121">121</a> }</span>
+<span id="L122" class="line"><a href="#L122">122</a> if ($temperature) {</span>
+<span id="L123" class="line"><a href="#L123">123</a>     Write-Host &quot;Température du processeur lue : $temperature. L&#x27;agent Moli l&#x27;enverra dans ses relevés.&quot;</span>
+<span id="L124" class="line"><a href="#L124">124</a> } else {</span>
+<span id="L125" class="line"><a href="#L125">125</a>     Write-Warning &quot;Pas de température lue sur http://127.0.0.1:$Port/data.json au bout de 40 s : ouvrir LibreHardwareMonitor (zone de notification) et vérifier Options &gt; Remote Web Server.&quot;</span>
+<span id="L126" class="line"><a href="#L126">126</a> }</span></pre></body></html>

@@ -1,0 +1,753 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-tapo/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-tapo/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>d0deabaef6b336f8a83b75b8925b443cc46d1f6b34a7f682573da7fad492813b</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! TP-Link Tapo bulbs and plugs, 100 % local, through the KLAP protocol</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! (v2 handshake): power, brightness, colour temperature, colour.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! The secret is the account&#x27;s *auth hash* — `sha256(sha1(user) +</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! sha1(password))` — never the password itself; it lives in the encrypted</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! store as base64 (`auth_hash`), exactly as Home Assistant keeps it.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::net::Ipv4Addr;</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::sync::{Mutex, PoisonError};</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::time::Duration;</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> use aes::Aes128;</span>
+<span id="L13" class="line"><a href="#L13">13</a> use aes::cipher::generic_array::GenericArray;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use aes::cipher::{BlockDecrypt as _, BlockEncrypt as _, KeyInit as _};</span>
+<span id="L15" class="line"><a href="#L15">15</a> use anyhow::{Context as _, bail};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use http::Method;</span>
+<span id="L17" class="line"><a href="#L17">17</a> use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use moli_net::lan::{self, Looked, Pace};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, KnownAddress};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use ring::digest::{SHA256, digest};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use ring::rand::{SecureRandom as _, SystemRandom};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde::Deserialize;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use serde_json::{Value as Json, json};</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> const AUTH_HASH: &amp;str = &quot;auth_hash&quot;;</span>
+<span id="L26" class="line"><a href="#L26">26</a> const POLL: Duration = Duration::from_secs(5);</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> #[serde(deny_unknown_fields)]</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub struct Config {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub host: String,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub port: u16,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     /// Its MAC address: where to find it if the box gives it another address</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// before Moli learned it (Moli learns it once the bulb answered).</span>
+<span id="L36" class="line"><a href="#L36">36</a>     #[serde(default)]</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub mac: Option&lt;String&gt;,</span>
+<span id="L38" class="line"><a href="#L38">38</a> }</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> fn default_port() -&gt; u16 {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     80</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> #[derive(Debug)]</span>
+<span id="L45" class="line"><a href="#L45">45</a> pub struct Tapo {</span>
+<span id="L46" class="line"><a href="#L46">46</a>     config: Config,</span>
+<span id="L47" class="line"><a href="#L47">47</a>     /// When the bulb may next be looked for elsewhere (kept across restarts).</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pace: Mutex&lt;Pace&gt;,</span>
+<span id="L49" class="line"><a href="#L49">49</a> }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> impl Tapo {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     #[must_use]</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L54" class="line"><a href="#L54">54</a>         Self {</span>
+<span id="L55" class="line"><a href="#L55">55</a>             config,</span>
+<span id="L56" class="line"><a href="#L56">56</a>             pace: Mutex::new(Pace::default()),</span>
+<span id="L57" class="line"><a href="#L57">57</a>         }</span>
+<span id="L58" class="line"><a href="#L58">58</a>     }</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> impl Driver for Tapo {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L63" class="line"><a href="#L63">63</a>         &quot;tapo&quot;</span>
+<span id="L64" class="line"><a href="#L64">64</a>     }</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L67" class="line"><a href="#L67">67</a>         Box::pin(run(self, ctx))</span>
+<span id="L68" class="line"><a href="#L68">68</a>     }</span>
+<span id="L69" class="line"><a href="#L69">69</a> }</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> fn sha256(parts: &amp;[&amp;[u8]]) -&gt; [u8; 32] {</span>
+<span id="L72" class="line"><a href="#L72">72</a>     let joined: Vec&lt;u8&gt; = parts.concat();</span>
+<span id="L73" class="line"><a href="#L73">73</a>     let mut out = [0u8; 32];</span>
+<span id="L74" class="line"><a href="#L74">74</a>     out.copy_from_slice(digest(&amp;SHA256, &amp;joined).as_ref());</span>
+<span id="L75" class="line"><a href="#L75">75</a>     out</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> /// A KLAP session: key, IV base, signature key and request counter.</span>
+<span id="L79" class="line"><a href="#L79">79</a> struct Session {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     key: [u8; 16],</span>
+<span id="L81" class="line"><a href="#L81">81</a>     iv: [u8; 12],</span>
+<span id="L82" class="line"><a href="#L82">82</a>     sig: [u8; 28],</span>
+<span id="L83" class="line"><a href="#L83">83</a>     seq: i32,</span>
+<span id="L84" class="line"><a href="#L84">84</a>     cookie: String,</span>
+<span id="L85" class="line"><a href="#L85">85</a> }</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> impl std::fmt::Debug for Session {</span>
+<span id="L88" class="line"><a href="#L88">88</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L89" class="line"><a href="#L89">89</a>         f.debug_struct(&quot;Session&quot;)</span>
+<span id="L90" class="line"><a href="#L90">90</a>             .field(&quot;seq&quot;, &amp;self.seq)</span>
+<span id="L91" class="line"><a href="#L91">91</a>             .finish_non_exhaustive()</span>
+<span id="L92" class="line"><a href="#L92">92</a>     }</span>
+<span id="L93" class="line"><a href="#L93">93</a> }</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> impl Session {</span>
+<span id="L96" class="line"><a href="#L96">96</a>     fn derive(local: &amp;[u8; 16], remote: &amp;[u8; 16], auth: &amp;[u8; 32], cookie: String) -&gt; Self {</span>
+<span id="L97" class="line"><a href="#L97">97</a>         let mut key = [0u8; 16];</span>
+<span id="L98" class="line"><a href="#L98">98</a>         key.copy_from_slice(&amp;sha256(&amp;[b&quot;lsk&quot;, local, remote, auth])[..16]);</span>
+<span id="L99" class="line"><a href="#L99">99</a>         let full_iv = sha256(&amp;[b&quot;iv&quot;, local, remote, auth]);</span>
+<span id="L100" class="line"><a href="#L100">100</a>         let mut iv = [0u8; 12];</span>
+<span id="L101" class="line"><a href="#L101">101</a>         iv.copy_from_slice(&amp;full_iv[..12]);</span>
+<span id="L102" class="line"><a href="#L102">102</a>         let seq = i32::from_be_bytes([full_iv[28], full_iv[29], full_iv[30], full_iv[31]]);</span>
+<span id="L103" class="line"><a href="#L103">103</a>         let mut sig = [0u8; 28];</span>
+<span id="L104" class="line"><a href="#L104">104</a>         sig.copy_from_slice(&amp;sha256(&amp;[b&quot;ldk&quot;, local, remote, auth])[..28]);</span>
+<span id="L105" class="line"><a href="#L105">105</a>         Self {</span>
+<span id="L106" class="line"><a href="#L106">106</a>             key,</span>
+<span id="L107" class="line"><a href="#L107">107</a>             iv,</span>
+<span id="L108" class="line"><a href="#L108">108</a>             sig,</span>
+<span id="L109" class="line"><a href="#L109">109</a>             seq,</span>
+<span id="L110" class="line"><a href="#L110">110</a>             cookie,</span>
+<span id="L111" class="line"><a href="#L111">111</a>         }</span>
+<span id="L112" class="line"><a href="#L112">112</a>     }</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a>     fn cbc_iv(&amp;self) -&gt; [u8; 16] {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         let mut iv = [0u8; 16];</span>
+<span id="L116" class="line"><a href="#L116">116</a>         iv[..12].copy_from_slice(&amp;self.iv);</span>
+<span id="L117" class="line"><a href="#L117">117</a>         iv[12..].copy_from_slice(&amp;self.seq.to_be_bytes());</span>
+<span id="L118" class="line"><a href="#L118">118</a>         iv</span>
+<span id="L119" class="line"><a href="#L119">119</a>     }</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a>     /// Signature + ciphertext, and the sequence number it carries.</span>
+<span id="L122" class="line"><a href="#L122">122</a>     fn encrypt(&amp;mut self, plain: &amp;[u8]) -&gt; (Vec&lt;u8&gt;, i32) {</span>
+<span id="L123" class="line"><a href="#L123">123</a>         self.seq = self.seq.wrapping_add(1);</span>
+<span id="L124" class="line"><a href="#L124">124</a>         let cipher = Aes128::new(GenericArray::from_slice(&amp;self.key));</span>
+<span id="L125" class="line"><a href="#L125">125</a>         let mut data = plain.to_vec();</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let pad = 16 - data.len() % 16;</span>
+<span id="L127" class="line"><a href="#L127">127</a>         data.extend(std::iter::repeat_n(u8::try_from(pad).unwrap_or(16), pad));</span>
+<span id="L128" class="line"><a href="#L128">128</a>         let mut previous = self.cbc_iv();</span>
+<span id="L129" class="line"><a href="#L129">129</a>         for block in data.as_chunks_mut::&lt;16&gt;().0 {</span>
+<span id="L130" class="line"><a href="#L130">130</a>             for (b, p) in block.iter_mut().zip(previous) {</span>
+<span id="L131" class="line"><a href="#L131">131</a>                 *b ^= p;</span>
+<span id="L132" class="line"><a href="#L132">132</a>             }</span>
+<span id="L133" class="line"><a href="#L133">133</a>             cipher.encrypt_block(GenericArray::from_mut_slice(block));</span>
+<span id="L134" class="line"><a href="#L134">134</a>             previous = *block;</span>
+<span id="L135" class="line"><a href="#L135">135</a>         }</span>
+<span id="L136" class="line"><a href="#L136">136</a>         let signature = sha256(&amp;[&amp;self.sig, &amp;self.seq.to_be_bytes(), &amp;data]);</span>
+<span id="L137" class="line"><a href="#L137">137</a>         ([&amp;signature[..], &amp;data].concat(), self.seq)</span>
+<span id="L138" class="line"><a href="#L138">138</a>     }</span>
+<span id="L139" class="line"><a href="#L139">139</a> </span>
+<span id="L140" class="line"><a href="#L140">140</a>     fn decrypt(&amp;self, message: &amp;[u8]) -&gt; anyhow::Result&lt;Vec&lt;u8&gt;&gt; {</span>
+<span id="L141" class="line"><a href="#L141">141</a>         let data = message.get(32..).context(&quot;short answer&quot;)?;</span>
+<span id="L142" class="line"><a href="#L142">142</a>         if data.is_empty() || !data.len().is_multiple_of(16) {</span>
+<span id="L143" class="line"><a href="#L143">143</a>             bail!(&quot;answer is not whole blocks&quot;);</span>
+<span id="L144" class="line"><a href="#L144">144</a>         }</span>
+<span id="L145" class="line"><a href="#L145">145</a>         let cipher = Aes128::new(GenericArray::from_slice(&amp;self.key));</span>
+<span id="L146" class="line"><a href="#L146">146</a>         let mut out = data.to_vec();</span>
+<span id="L147" class="line"><a href="#L147">147</a>         let mut previous = self.cbc_iv();</span>
+<span id="L148" class="line"><a href="#L148">148</a>         for block in out.as_chunks_mut::&lt;16&gt;().0 {</span>
+<span id="L149" class="line"><a href="#L149">149</a>             let encrypted = *block;</span>
+<span id="L150" class="line"><a href="#L150">150</a>             cipher.decrypt_block(GenericArray::from_mut_slice(block));</span>
+<span id="L151" class="line"><a href="#L151">151</a>             for (b, p) in block.iter_mut().zip(previous) {</span>
+<span id="L152" class="line"><a href="#L152">152</a>                 *b ^= p;</span>
+<span id="L153" class="line"><a href="#L153">153</a>             }</span>
+<span id="L154" class="line"><a href="#L154">154</a>             previous = encrypted;</span>
+<span id="L155" class="line"><a href="#L155">155</a>         }</span>
+<span id="L156" class="line"><a href="#L156">156</a>         let pad = usize::from(*out.last().context(&quot;empty&quot;)?);</span>
+<span id="L157" class="line"><a href="#L157">157</a>         if pad == 0 || pad &gt; 16 || pad &gt; out.len() {</span>
+<span id="L158" class="line"><a href="#L158">158</a>             bail!(moli_i18n::tr!(&quot;pilotes.tapo.mauvais_bourrage&quot;));</span>
+<span id="L159" class="line"><a href="#L159">159</a>         }</span>
+<span id="L160" class="line"><a href="#L160">160</a>         out.truncate(out.len() - pad);</span>
+<span id="L161" class="line"><a href="#L161">161</a>         Ok(out)</span>
+<span id="L162" class="line"><a href="#L162">162</a>     }</span>
+<span id="L163" class="line"><a href="#L163">163</a> }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> async fn post(</span>
+<span id="L166" class="line"><a href="#L166">166</a>     host: &amp;str,</span>
+<span id="L167" class="line"><a href="#L167">167</a>     port: u16,</span>
+<span id="L168" class="line"><a href="#L168">168</a>     path: &amp;str,</span>
+<span id="L169" class="line"><a href="#L169">169</a>     cookie: Option&lt;&amp;str&gt;,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     body: Vec&lt;u8&gt;,</span>
+<span id="L171" class="line"><a href="#L171">171</a> ) -&gt; anyhow::Result&lt;(http::StatusCode, http::HeaderMap, moli_net::Body)&gt; {</span>
+<span id="L172" class="line"><a href="#L172">172</a>     let mut builder = http::Request::builder()</span>
+<span id="L173" class="line"><a href="#L173">173</a>         .method(Method::POST)</span>
+<span id="L174" class="line"><a href="#L174">174</a>         .uri(path)</span>
+<span id="L175" class="line"><a href="#L175">175</a>         .header(</span>
+<span id="L176" class="line"><a href="#L176">176</a>             &quot;host&quot;,</span>
+<span id="L177" class="line"><a href="#L177">177</a>             if port == 80 {</span>
+<span id="L178" class="line"><a href="#L178">178</a>                 host.to_owned()</span>
+<span id="L179" class="line"><a href="#L179">179</a>             } else {</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 format!(&quot;{host}:{port}&quot;)</span>
+<span id="L181" class="line"><a href="#L181">181</a>             },</span>
+<span id="L182" class="line"><a href="#L182">182</a>         )</span>
+<span id="L183" class="line"><a href="#L183">183</a>         .header(&quot;content-type&quot;, &quot;application/octet-stream&quot;);</span>
+<span id="L184" class="line"><a href="#L184">184</a>     if let Some(cookie) = cookie {</span>
+<span id="L185" class="line"><a href="#L185">185</a>         builder = builder.header(&quot;cookie&quot;, cookie);</span>
+<span id="L186" class="line"><a href="#L186">186</a>     }</span>
+<span id="L187" class="line"><a href="#L187">187</a>     let request = builder.body(http_body_util::Full::new(moli_net::Body::from(body)))?;</span>
+<span id="L188" class="line"><a href="#L188">188</a>     moli_net::plain_with_headers(host, port, request).await</span>
+<span id="L189" class="line"><a href="#L189">189</a> }</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> async fn handshake(host: &amp;str, port: u16, auth: &amp;[u8; 32]) -&gt; anyhow::Result&lt;Session&gt; {</span>
+<span id="L192" class="line"><a href="#L192">192</a>     let mut local = [0u8; 16];</span>
+<span id="L193" class="line"><a href="#L193">193</a>     SystemRandom::new()</span>
+<span id="L194" class="line"><a href="#L194">194</a>         .fill(&amp;mut local)</span>
+<span id="L195" class="line"><a href="#L195">195</a>         .map_err(|_| anyhow::anyhow!(&quot;no randomness&quot;))?;</span>
+<span id="L196" class="line"><a href="#L196">196</a>     let (status, headers, body) = post(host, port, &quot;/app/handshake1&quot;, None, local.to_vec()).await?;</span>
+<span id="L197" class="line"><a href="#L197">197</a>     if !status.is_success() || body.len() &lt; 48 {</span>
+<span id="L198" class="line"><a href="#L198">198</a>         bail!(moli_i18n::tr!(&quot;pilotes.tapo.handshake1&quot;, status = status));</span>
+<span id="L199" class="line"><a href="#L199">199</a>     }</span>
+<span id="L200" class="line"><a href="#L200">200</a>     let mut remote = [0u8; 16];</span>
+<span id="L201" class="line"><a href="#L201">201</a>     remote.copy_from_slice(&amp;body[..16]);</span>
+<span id="L202" class="line"><a href="#L202">202</a>     if sha256(&amp;[&amp;local, &amp;remote, auth]) != body[16..48] {</span>
+<span id="L203" class="line"><a href="#L203">203</a>         bail!(moli_i18n::tr!(&quot;pilotes.tapo.identifiants_refuses&quot;));</span>
+<span id="L204" class="line"><a href="#L204">204</a>     }</span>
+<span id="L205" class="line"><a href="#L205">205</a>     let cookie = headers</span>
+<span id="L206" class="line"><a href="#L206">206</a>         .get_all(http::header::SET_COOKIE)</span>
+<span id="L207" class="line"><a href="#L207">207</a>         .iter()</span>
+<span id="L208" class="line"><a href="#L208">208</a>         .filter_map(|v| v.to_str().ok())</span>
+<span id="L209" class="line"><a href="#L209">209</a>         .filter_map(|v| v.split(&#x27;;&#x27;).next())</span>
+<span id="L210" class="line"><a href="#L210">210</a>         .find(|c| c.starts_with(&quot;TP_SESSIONID=&quot;))</span>
+<span id="L211" class="line"><a href="#L211">211</a>         .context(&quot;no session cookie&quot;)?</span>
+<span id="L212" class="line"><a href="#L212">212</a>         .to_owned();</span>
+<span id="L213" class="line"><a href="#L213">213</a>     let (status, _, _) = post(</span>
+<span id="L214" class="line"><a href="#L214">214</a>         host,</span>
+<span id="L215" class="line"><a href="#L215">215</a>         port,</span>
+<span id="L216" class="line"><a href="#L216">216</a>         &quot;/app/handshake2&quot;,</span>
+<span id="L217" class="line"><a href="#L217">217</a>         Some(&amp;cookie),</span>
+<span id="L218" class="line"><a href="#L218">218</a>         sha256(&amp;[&amp;remote, &amp;local, auth]).to_vec(),</span>
+<span id="L219" class="line"><a href="#L219">219</a>     )</span>
+<span id="L220" class="line"><a href="#L220">220</a>     .await?;</span>
+<span id="L221" class="line"><a href="#L221">221</a>     if !status.is_success() {</span>
+<span id="L222" class="line"><a href="#L222">222</a>         bail!(moli_i18n::tr!(&quot;pilotes.tapo.handshake2&quot;, status = status));</span>
+<span id="L223" class="line"><a href="#L223">223</a>     }</span>
+<span id="L224" class="line"><a href="#L224">224</a>     Ok(Session::derive(&amp;local, &amp;remote, auth, cookie))</span>
+<span id="L225" class="line"><a href="#L225">225</a> }</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> struct Bulb {</span>
+<span id="L228" class="line"><a href="#L228">228</a>     host: String,</span>
+<span id="L229" class="line"><a href="#L229">229</a>     port: u16,</span>
+<span id="L230" class="line"><a href="#L230">230</a>     auth: [u8; 32],</span>
+<span id="L231" class="line"><a href="#L231">231</a>     session: Option&lt;Session&gt;,</span>
+<span id="L232" class="line"><a href="#L232">232</a> }</span>
+<span id="L233" class="line"><a href="#L233">233</a> </span>
+<span id="L234" class="line"><a href="#L234">234</a> impl Bulb {</span>
+<span id="L235" class="line"><a href="#L235">235</a>     async fn call(&amp;mut self, request: &amp;Json) -&gt; anyhow::Result&lt;Json&gt; {</span>
+<span id="L236" class="line"><a href="#L236">236</a>         let mut last = None;</span>
+<span id="L237" class="line"><a href="#L237">237</a>         for _ in 0..2 {</span>
+<span id="L238" class="line"><a href="#L238">238</a>             match self.attempt(request).await {</span>
+<span id="L239" class="line"><a href="#L239">239</a>                 Ok(result) =&gt; return Ok(result),</span>
+<span id="L240" class="line"><a href="#L240">240</a>                 Err(e) =&gt; {</span>
+<span id="L241" class="line"><a href="#L241">241</a>                     // Expired or invalidated session, bulb restarted…: a</span>
+<span id="L242" class="line"><a href="#L242">242</a>                     // fresh handshake, once.</span>
+<span id="L243" class="line"><a href="#L243">243</a>                     self.session = None;</span>
+<span id="L244" class="line"><a href="#L244">244</a>                     last = Some(e);</span>
+<span id="L245" class="line"><a href="#L245">245</a>                 }</span>
+<span id="L246" class="line"><a href="#L246">246</a>             }</span>
+<span id="L247" class="line"><a href="#L247">247</a>         }</span>
+<span id="L248" class="line"><a href="#L248">248</a>         Err(last.expect(&quot;two attempts&quot;))</span>
+<span id="L249" class="line"><a href="#L249">249</a>     }</span>
+<span id="L250" class="line"><a href="#L250">250</a> </span>
+<span id="L251" class="line"><a href="#L251">251</a>     async fn attempt(&amp;mut self, request: &amp;Json) -&gt; anyhow::Result&lt;Json&gt; {</span>
+<span id="L252" class="line"><a href="#L252">252</a>         if self.session.is_none() {</span>
+<span id="L253" class="line"><a href="#L253">253</a>             self.session = Some(handshake(&amp;self.host, self.port, &amp;self.auth).await?);</span>
+<span id="L254" class="line"><a href="#L254">254</a>         }</span>
+<span id="L255" class="line"><a href="#L255">255</a>         let session = self.session.as_mut().expect(&quot;just ensured&quot;);</span>
+<span id="L256" class="line"><a href="#L256">256</a>         let (body, seq) = session.encrypt(request.to_string().as_bytes());</span>
+<span id="L257" class="line"><a href="#L257">257</a>         let cookie = session.cookie.clone();</span>
+<span id="L258" class="line"><a href="#L258">258</a>         let (status, _, bytes) = post(</span>
+<span id="L259" class="line"><a href="#L259">259</a>             &amp;self.host,</span>
+<span id="L260" class="line"><a href="#L260">260</a>             self.port,</span>
+<span id="L261" class="line"><a href="#L261">261</a>             &amp;format!(&quot;/app/request?seq={seq}&quot;),</span>
+<span id="L262" class="line"><a href="#L262">262</a>             Some(&amp;cookie),</span>
+<span id="L263" class="line"><a href="#L263">263</a>             body,</span>
+<span id="L264" class="line"><a href="#L264">264</a>         )</span>
+<span id="L265" class="line"><a href="#L265">265</a>         .await?;</span>
+<span id="L266" class="line"><a href="#L266">266</a>         if !status.is_success() {</span>
+<span id="L267" class="line"><a href="#L267">267</a>             bail!(moli_i18n::tr!(</span>
+<span id="L268" class="line"><a href="#L268">268</a>                 &quot;pilotes.tapo.ampoule_repond&quot;,</span>
+<span id="L269" class="line"><a href="#L269">269</a>                 status = status</span>
+<span id="L270" class="line"><a href="#L270">270</a>             ));</span>
+<span id="L271" class="line"><a href="#L271">271</a>         }</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let session = self.session.as_ref().expect(&quot;just ensured&quot;);</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let reply: Json = serde_json::from_slice(&amp;session.decrypt(&amp;bytes)?)?;</span>
+<span id="L274" class="line"><a href="#L274">274</a>         let code = reply[&quot;error_code&quot;].as_i64().unwrap_or(0);</span>
+<span id="L275" class="line"><a href="#L275">275</a>         if code != 0 {</span>
+<span id="L276" class="line"><a href="#L276">276</a>             bail!(moli_i18n::tr!(&quot;pilotes.tapo.ampoule_refuse&quot;, code = code));</span>
+<span id="L277" class="line"><a href="#L277">277</a>         }</span>
+<span id="L278" class="line"><a href="#L278">278</a>         Ok(reply[&quot;result&quot;].clone())</span>
+<span id="L279" class="line"><a href="#L279">279</a>     }</span>
+<span id="L280" class="line"><a href="#L280">280</a> }</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> fn spec(key: &amp;str, label: &amp;str, kind: Kind, unit: Option&lt;Unit&gt;, semantic: Semantic) -&gt; PointSpec {</span>
+<span id="L283" class="line"><a href="#L283">283</a>     PointSpec {</span>
+<span id="L284" class="line"><a href="#L284">284</a>         key: key.into(),</span>
+<span id="L285" class="line"><a href="#L285">285</a>         label: label.into(),</span>
+<span id="L286" class="line"><a href="#L286">286</a>         kind,</span>
+<span id="L287" class="line"><a href="#L287">287</a>         access: Access {</span>
+<span id="L288" class="line"><a href="#L288">288</a>             read: true,</span>
+<span id="L289" class="line"><a href="#L289">289</a>             write: true,</span>
+<span id="L290" class="line"><a href="#L290">290</a>         },</span>
+<span id="L291" class="line"><a href="#L291">291</a>         unit,</span>
+<span id="L292" class="line"><a href="#L292">292</a>         semantic,</span>
+<span id="L293" class="line"><a href="#L293">293</a>     }</span>
+<span id="L294" class="line"><a href="#L294">294</a> }</span>
+<span id="L295" class="line"><a href="#L295">295</a> </span>
+<span id="L296" class="line"><a href="#L296">296</a> fn range(min: f64, max: f64) -&gt; Kind {</span>
+<span id="L297" class="line"><a href="#L297">297</a>     Kind::Numeric {</span>
+<span id="L298" class="line"><a href="#L298">298</a>         min: Some(min),</span>
+<span id="L299" class="line"><a href="#L299">299</a>         max: Some(max),</span>
+<span id="L300" class="line"><a href="#L300">300</a>         step: Some(1.0),</span>
+<span id="L301" class="line"><a href="#L301">301</a>     }</span>
+<span id="L302" class="line"><a href="#L302">302</a> }</span>
+<span id="L303" class="line"><a href="#L303">303</a> </span>
+<span id="L304" class="line"><a href="#L304">304</a> fn device(ctx: &amp;DriverCtx, id: &amp;DeviceId, info: &amp;Json) -&gt; Device {</span>
+<span id="L305" class="line"><a href="#L305">305</a>     let name = info[&quot;nickname&quot;]</span>
+<span id="L306" class="line"><a href="#L306">306</a>         .as_str()</span>
+<span id="L307" class="line"><a href="#L307">307</a>         .and_then(base64_decode)</span>
+<span id="L308" class="line"><a href="#L308">308</a>         .and_then(|b| String::from_utf8(b).ok())</span>
+<span id="L309" class="line"><a href="#L309">309</a>         .unwrap_or_else(|| moli_i18n::tr!(&quot;pilotes.tapo.ampoule&quot;));</span>
+<span id="L310" class="line"><a href="#L310">310</a>     let mut points = vec![spec(</span>
+<span id="L311" class="line"><a href="#L311">311</a>         &quot;on&quot;,</span>
+<span id="L312" class="line"><a href="#L312">312</a>         &amp;moli_i18n::tr!(&quot;pilotes.tapo.allumee&quot;),</span>
+<span id="L313" class="line"><a href="#L313">313</a>         Kind::Binary,</span>
+<span id="L314" class="line"><a href="#L314">314</a>         None,</span>
+<span id="L315" class="line"><a href="#L315">315</a>         Semantic::OnOff,</span>
+<span id="L316" class="line"><a href="#L316">316</a>     )];</span>
+<span id="L317" class="line"><a href="#L317">317</a>     if info.get(&quot;brightness&quot;).is_some() {</span>
+<span id="L318" class="line"><a href="#L318">318</a>         points.push(spec(</span>
+<span id="L319" class="line"><a href="#L319">319</a>             &quot;brightness&quot;,</span>
+<span id="L320" class="line"><a href="#L320">320</a>             &amp;moli_i18n::tr!(&quot;pilotes.tapo.luminosite&quot;),</span>
+<span id="L321" class="line"><a href="#L321">321</a>             range(1.0, 100.0),</span>
+<span id="L322" class="line"><a href="#L322">322</a>             Some(Unit::Percent),</span>
+<span id="L323" class="line"><a href="#L323">323</a>             Semantic::Brightness,</span>
+<span id="L324" class="line"><a href="#L324">324</a>         ));</span>
+<span id="L325" class="line"><a href="#L325">325</a>     }</span>
+<span id="L326" class="line"><a href="#L326">326</a>     if info.get(&quot;color_temp&quot;).is_some() {</span>
+<span id="L327" class="line"><a href="#L327">327</a>         points.push(spec(</span>
+<span id="L328" class="line"><a href="#L328">328</a>             &quot;color_temp&quot;,</span>
+<span id="L329" class="line"><a href="#L329">329</a>             &amp;moli_i18n::tr!(&quot;pilotes.tapo.temperature_couleur&quot;),</span>
+<span id="L330" class="line"><a href="#L330">330</a>             range(2500.0, 6500.0),</span>
+<span id="L331" class="line"><a href="#L331">331</a>             Unit::parse(&quot;K&quot;),</span>
+<span id="L332" class="line"><a href="#L332">332</a>             Semantic::infer(&quot;color_temp&quot;, None),</span>
+<span id="L333" class="line"><a href="#L333">333</a>         ));</span>
+<span id="L334" class="line"><a href="#L334">334</a>     }</span>
+<span id="L335" class="line"><a href="#L335">335</a>     if info.get(&quot;hue&quot;).is_some() {</span>
+<span id="L336" class="line"><a href="#L336">336</a>         points.push(spec(</span>
+<span id="L337" class="line"><a href="#L337">337</a>             &quot;hue&quot;,</span>
+<span id="L338" class="line"><a href="#L338">338</a>             &amp;moli_i18n::tr!(&quot;pilotes.tapo.teinte&quot;),</span>
+<span id="L339" class="line"><a href="#L339">339</a>             range(0.0, 360.0),</span>
+<span id="L340" class="line"><a href="#L340">340</a>             None,</span>
+<span id="L341" class="line"><a href="#L341">341</a>             Semantic::infer(&quot;hue&quot;, None),</span>
+<span id="L342" class="line"><a href="#L342">342</a>         ));</span>
+<span id="L343" class="line"><a href="#L343">343</a>         points.push(spec(</span>
+<span id="L344" class="line"><a href="#L344">344</a>             &quot;saturation&quot;,</span>
+<span id="L345" class="line"><a href="#L345">345</a>             &amp;moli_i18n::tr!(&quot;pilotes.tapo.saturation&quot;),</span>
+<span id="L346" class="line"><a href="#L346">346</a>             range(0.0, 100.0),</span>
+<span id="L347" class="line"><a href="#L347">347</a>             Some(Unit::Percent),</span>
+<span id="L348" class="line"><a href="#L348">348</a>             Semantic::infer(&quot;saturation&quot;, None),</span>
+<span id="L349" class="line"><a href="#L349">349</a>         ));</span>
+<span id="L350" class="line"><a href="#L350">350</a>     }</span>
+<span id="L351" class="line"><a href="#L351">351</a>     Device {</span>
+<span id="L352" class="line"><a href="#L352">352</a>         id: id.clone(),</span>
+<span id="L353" class="line"><a href="#L353">353</a>         instance: ctx.instance().clone(),</span>
+<span id="L354" class="line"><a href="#L354">354</a>         native_name: name.into(),</span>
+<span id="L355" class="line"><a href="#L355">355</a>         manufacturer: Some(&quot;TP-Link&quot;.into()),</span>
+<span id="L356" class="line"><a href="#L356">356</a>         model: info[&quot;model&quot;].as_str().map(Into::into),</span>
+<span id="L357" class="line"><a href="#L357">357</a>         description: None,</span>
+<span id="L358" class="line"><a href="#L358">358</a>         native_room: None,</span>
+<span id="L359" class="line"><a href="#L359">359</a>         members: Vec::new(),</span>
+<span id="L360" class="line"><a href="#L360">360</a>         points,</span>
+<span id="L361" class="line"><a href="#L361">361</a>     }</span>
+<span id="L362" class="line"><a href="#L362">362</a> }</span>
+<span id="L363" class="line"><a href="#L363">363</a> </span>
+<span id="L364" class="line"><a href="#L364">364</a> fn base64_decode(text: &amp;str) -&gt; Option&lt;Vec&lt;u8&gt;&gt; {</span>
+<span id="L365" class="line"><a href="#L365">365</a>     let table = b&quot;ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/&quot;;</span>
+<span id="L366" class="line"><a href="#L366">366</a>     let mut out = Vec::new();</span>
+<span id="L367" class="line"><a href="#L367">367</a>     let (mut buf, mut bits) = (0u32, 0);</span>
+<span id="L368" class="line"><a href="#L368">368</a>     for c in text</span>
+<span id="L369" class="line"><a href="#L369">369</a>         .bytes()</span>
+<span id="L370" class="line"><a href="#L370">370</a>         .filter(|&amp;c| c != b&#x27;=&#x27; &amp;&amp; !c.is_ascii_whitespace())</span>
+<span id="L371" class="line"><a href="#L371">371</a>     {</span>
+<span id="L372" class="line"><a href="#L372">372</a>         buf = (buf &lt;&lt; 6) | u32::try_from(table.iter().position(|&amp;t| t == c)?).ok()?;</span>
+<span id="L373" class="line"><a href="#L373">373</a>         bits += 6;</span>
+<span id="L374" class="line"><a href="#L374">374</a>         if bits &gt;= 8 {</span>
+<span id="L375" class="line"><a href="#L375">375</a>             bits -= 8;</span>
+<span id="L376" class="line"><a href="#L376">376</a>             out.push(u8::try_from((buf &gt;&gt; bits) &amp; 0xFF).ok()?);</span>
+<span id="L377" class="line"><a href="#L377">377</a>         }</span>
+<span id="L378" class="line"><a href="#L378">378</a>     }</span>
+<span id="L379" class="line"><a href="#L379">379</a>     Some(out)</span>
+<span id="L380" class="line"><a href="#L380">380</a> }</span>
+<span id="L381" class="line"><a href="#L381">381</a> </span>
+<span id="L382" class="line"><a href="#L382">382</a> fn values(info: &amp;Json) -&gt; Vec&lt;(&amp;&#x27;static str, Value)&gt; {</span>
+<span id="L383" class="line"><a href="#L383">383</a>     let mut out = Vec::new();</span>
+<span id="L384" class="line"><a href="#L384">384</a>     if let Some(on) = info[&quot;device_on&quot;].as_bool() {</span>
+<span id="L385" class="line"><a href="#L385">385</a>         out.push((&quot;on&quot;, Value::Bool(on)));</span>
+<span id="L386" class="line"><a href="#L386">386</a>     }</span>
+<span id="L387" class="line"><a href="#L387">387</a>     for key in [&quot;brightness&quot;, &quot;color_temp&quot;, &quot;hue&quot;, &quot;saturation&quot;] {</span>
+<span id="L388" class="line"><a href="#L388">388</a>         if let Some(v) = info[key].as_i64() {</span>
+<span id="L389" class="line"><a href="#L389">389</a>             out.push((key, Value::Int(v)));</span>
+<span id="L390" class="line"><a href="#L390">390</a>         }</span>
+<span id="L391" class="line"><a href="#L391">391</a>     }</span>
+<span id="L392" class="line"><a href="#L392">392</a>     out</span>
+<span id="L393" class="line"><a href="#L393">393</a> }</span>
+<span id="L394" class="line"><a href="#L394">394</a> </span>
+<span id="L395" class="line"><a href="#L395">395</a> async fn apply(bulb: &amp;mut Bulb, command: &amp;CommandRequest) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L396" class="line"><a href="#L396">396</a>     let params = match (&amp;*command.key, &amp;command.value) {</span>
+<span id="L397" class="line"><a href="#L397">397</a>         (&quot;on&quot;, Value::Bool(on)) =&gt; json!({ &quot;device_on&quot;: on }),</span>
+<span id="L398" class="line"><a href="#L398">398</a>         (key @ (&quot;brightness&quot; | &quot;color_temp&quot; | &quot;hue&quot; | &quot;saturation&quot;), v) =&gt; {</span>
+<span id="L399" class="line"><a href="#L399">399</a>             #[allow(clippy::cast_possible_truncation)]</span>
+<span id="L400" class="line"><a href="#L400">400</a>             let n = v.as_f64().context(&quot;number&quot;)?.round() as i64;</span>
+<span id="L401" class="line"><a href="#L401">401</a>             let mut params = json!({ key: n });</span>
+<span id="L402" class="line"><a href="#L402">402</a>             // A colour change cancels the colour temperature, and the</span>
+<span id="L403" class="line"><a href="#L403">403</a>             // reverse.</span>
+<span id="L404" class="line"><a href="#L404">404</a>             if key == &quot;hue&quot; || key == &quot;saturation&quot; {</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 params[&quot;color_temp&quot;] = json!(0);</span>
+<span id="L406" class="line"><a href="#L406">406</a>             }</span>
+<span id="L407" class="line"><a href="#L407">407</a>             params</span>
+<span id="L408" class="line"><a href="#L408">408</a>         }</span>
+<span id="L409" class="line"><a href="#L409">409</a>         (key, _) =&gt; bail!(moli_i18n::tr!(&quot;pilotes.tapo.ne_se_regle_pas&quot;, point = key)),</span>
+<span id="L410" class="line"><a href="#L410">410</a>     };</span>
+<span id="L411" class="line"><a href="#L411">411</a>     bulb.call(&amp;json!({ &quot;method&quot;: &quot;set_device_info&quot;, &quot;params&quot;: params }))</span>
+<span id="L412" class="line"><a href="#L412">412</a>         .await?;</span>
+<span id="L413" class="line"><a href="#L413">413</a>     Ok(())</span>
+<span id="L414" class="line"><a href="#L414">414</a> }</span>
+<span id="L415" class="line"><a href="#L415">415</a> </span>
+<span id="L416" class="line"><a href="#L416">416</a> /// What a bulb says it is.</span>
+<span id="L417" class="line"><a href="#L417">417</a> fn device_id(info: &amp;Json) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L418" class="line"><a href="#L418">418</a>     info[&quot;device_id&quot;].as_str()</span>
+<span id="L419" class="line"><a href="#L419">419</a> }</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a> /// Consecutive failed polls before the bulb is looked for elsewhere.</span>
+<span id="L422" class="line"><a href="#L422">422</a> const LOOK_AFTER: u32 = 3;</span>
+<span id="L423" class="line"><a href="#L423">423</a> </span>
+<span id="L424" class="line"><a href="#L424">424</a> impl Tapo {</span>
+<span id="L425" class="line"><a href="#L425">425</a>     /// Looks for the bulb elsewhere on the home network (by its MAC); one</span>
+<span id="L426" class="line"><a href="#L426">426</a>     /// is taken only if it completes the handshake with the account&#x27;s key</span>
+<span id="L427" class="line"><a href="#L427">427</a>     /// and says it is `expected`. Found: journaled, remembered, and `bulb`</span>
+<span id="L428" class="line"><a href="#L428">428</a>     /// talks to it there.</span>
+<span id="L429" class="line"><a href="#L429">429</a>     async fn look(</span>
+<span id="L430" class="line"><a href="#L430">430</a>         &amp;self,</span>
+<span id="L431" class="line"><a href="#L431">431</a>         ctx: &amp;DriverCtx,</span>
+<span id="L432" class="line"><a href="#L432">432</a>         bulb: &amp;mut Bulb,</span>
+<span id="L433" class="line"><a href="#L433">433</a>         configured: &amp;str,</span>
+<span id="L434" class="line"><a href="#L434">434</a>         (expected, mac): (Option&lt;&amp;str&gt;, Option&lt;&amp;str&gt;),</span>
+<span id="L435" class="line"><a href="#L435">435</a>     ) -&gt; Looked {</span>
+<span id="L436" class="line"><a href="#L436">436</a>         let (Ok(old), Some(expected), Some(mac)) = (bulb.host.parse::&lt;Ipv4Addr&gt;(), expected, mac)</span>
+<span id="L437" class="line"><a href="#L437">437</a>         else {</span>
+<span id="L438" class="line"><a href="#L438">438</a>             return Looked::Nowhere;</span>
+<span id="L439" class="line"><a href="#L439">439</a>         };</span>
+<span id="L440" class="line"><a href="#L440">440</a>         let (port, auth) = (bulb.port, bulb.auth);</span>
+<span id="L441" class="line"><a href="#L441">441</a>         let looked = lan::relocate(&amp;self.pace, mac, old, |ip| async move {</span>
+<span id="L442" class="line"><a href="#L442">442</a>             let mut there = Bulb {</span>
+<span id="L443" class="line"><a href="#L443">443</a>                 host: ip.to_string(),</span>
+<span id="L444" class="line"><a href="#L444">444</a>                 port,</span>
+<span id="L445" class="line"><a href="#L445">445</a>                 auth,</span>
+<span id="L446" class="line"><a href="#L446">446</a>                 session: None,</span>
+<span id="L447" class="line"><a href="#L447">447</a>             };</span>
+<span id="L448" class="line"><a href="#L448">448</a>             there</span>
+<span id="L449" class="line"><a href="#L449">449</a>                 .call(&amp;json!({ &quot;method&quot;: &quot;get_device_info&quot; }))</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 .await</span>
+<span id="L451" class="line"><a href="#L451">451</a>                 .ok()</span>
+<span id="L452" class="line"><a href="#L452">452</a>                 .as_ref()</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 .and_then(device_id)</span>
+<span id="L454" class="line"><a href="#L454">454</a>                 .is_some_and(|found| found == expected)</span>
+<span id="L455" class="line"><a href="#L455">455</a>         })</span>
+<span id="L456" class="line"><a href="#L456">456</a>         .await;</span>
+<span id="L457" class="line"><a href="#L457">457</a>         if let Looked::Found(ip) = looked {</span>
+<span id="L458" class="line"><a href="#L458">458</a>             let host = ip.to_string();</span>
+<span id="L459" class="line"><a href="#L459">459</a>             let address = KnownAddress {</span>
+<span id="L460" class="line"><a href="#L460">460</a>                 configured: configured.to_owned(),</span>
+<span id="L461" class="line"><a href="#L461">461</a>                 host: host.clone(),</span>
+<span id="L462" class="line"><a href="#L462">462</a>                 mac: Some(mac.to_owned()),</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 identity: Some(expected.to_owned()),</span>
+<span id="L464" class="line"><a href="#L464">464</a>             };</span>
+<span id="L465" class="line"><a href="#L465">465</a>             let known = ctx</span>
+<span id="L466" class="line"><a href="#L466">466</a>                 .known_address()</span>
+<span id="L467" class="line"><a href="#L467">467</a>                 .is_some_and(|k| k.configured == configured &amp;&amp; k.host == host);</span>
+<span id="L468" class="line"><a href="#L468">468</a>             if known {</span>
+<span id="L469" class="line"><a href="#L469">469</a>                 ctx.remember_address(address).await;</span>
+<span id="L470" class="line"><a href="#L470">470</a>             } else {</span>
+<span id="L471" class="line"><a href="#L471">471</a>                 tracing::info!(instance = %ctx.instance(), old = %bulb.host, new = %host, &quot;tapo found at a new address&quot;);</span>
+<span id="L472" class="line"><a href="#L472">472</a>                 ctx.moved(Some(ctx.device_id(expected)), &amp;bulb.host, address)</span>
+<span id="L473" class="line"><a href="#L473">473</a>                     .await;</span>
+<span id="L474" class="line"><a href="#L474">474</a>             }</span>
+<span id="L475" class="line"><a href="#L475">475</a>             bulb.host = host;</span>
+<span id="L476" class="line"><a href="#L476">476</a>             bulb.session = None;</span>
+<span id="L477" class="line"><a href="#L477">477</a>         }</span>
+<span id="L478" class="line"><a href="#L478">478</a>         looked</span>
+<span id="L479" class="line"><a href="#L479">479</a>     }</span>
+<span id="L480" class="line"><a href="#L480">480</a> }</span>
+<span id="L481" class="line"><a href="#L481">481</a> </span>
+<span id="L482" class="line"><a href="#L482">482</a> /// Remembers where the bulb answered, with its MAC (the one the network</span>
+<span id="L483" class="line"><a href="#L483">483</a> /// sees there, else the one it gives, else the one known before).</span>
+<span id="L484" class="line"><a href="#L484">484</a> async fn learn(</span>
+<span id="L485" class="line"><a href="#L485">485</a>     ctx: &amp;DriverCtx,</span>
+<span id="L486" class="line"><a href="#L486">486</a>     configured: &amp;str,</span>
+<span id="L487" class="line"><a href="#L487">487</a>     bulb: &amp;Bulb,</span>
+<span id="L488" class="line"><a href="#L488">488</a>     info: &amp;Json,</span>
+<span id="L489" class="line"><a href="#L489">489</a>     before: Option&lt;String&gt;,</span>
+<span id="L490" class="line"><a href="#L490">490</a> ) -&gt; Option&lt;String&gt; {</span>
+<span id="L491" class="line"><a href="#L491">491</a>     let seen = match bulb.host.parse::&lt;Ipv4Addr&gt;() {</span>
+<span id="L492" class="line"><a href="#L492">492</a>         Ok(ip) =&gt; lan::mac_of(ip).await,</span>
+<span id="L493" class="line"><a href="#L493">493</a>         Err(_) =&gt; None,</span>
+<span id="L494" class="line"><a href="#L494">494</a>     };</span>
+<span id="L495" class="line"><a href="#L495">495</a>     let given = info[&quot;mac&quot;].as_str().and_then(lan::mac_hex);</span>
+<span id="L496" class="line"><a href="#L496">496</a>     let mac = seen.or(given).or(before);</span>
+<span id="L497" class="line"><a href="#L497">497</a>     ctx.remember_address(KnownAddress {</span>
+<span id="L498" class="line"><a href="#L498">498</a>         configured: configured.to_owned(),</span>
+<span id="L499" class="line"><a href="#L499">499</a>         host: bulb.host.clone(),</span>
+<span id="L500" class="line"><a href="#L500">500</a>         mac: mac.clone(),</span>
+<span id="L501" class="line"><a href="#L501">501</a>         identity: device_id(info).map(str::to_owned),</span>
+<span id="L502" class="line"><a href="#L502">502</a>     })</span>
+<span id="L503" class="line"><a href="#L503">503</a>     .await;</span>
+<span id="L504" class="line"><a href="#L504">504</a>     mac</span>
+<span id="L505" class="line"><a href="#L505">505</a> }</span>
+<span id="L506" class="line"><a href="#L506">506</a> </span>
+<span id="L507" class="line"><a href="#L507">507</a> /// Waits a minute for a bulb switched off at the wall, refusing orders.</span>
+<span id="L508" class="line"><a href="#L508">508</a> /// `false`: the driver is stopping.</span>
+<span id="L509" class="line"><a href="#L509">509</a> async fn wait_a_minute(ctx: &amp;mut DriverCtx, error: &amp;str) -&gt; bool {</span>
+<span id="L510" class="line"><a href="#L510">510</a>     ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L511" class="line"><a href="#L511">511</a>         &quot;pilotes.tapo.injoignable_nouvel_essai&quot;,</span>
+<span id="L512" class="line"><a href="#L512">512</a>         error = error</span>
+<span id="L513" class="line"><a href="#L513">513</a>     ));</span>
+<span id="L514" class="line"><a href="#L514">514</a>     let wake = tokio::time::sleep(Duration::from_secs(60));</span>
+<span id="L515" class="line"><a href="#L515">515</a>     tokio::pin!(wake);</span>
+<span id="L516" class="line"><a href="#L516">516</a>     loop {</span>
+<span id="L517" class="line"><a href="#L517">517</a>         tokio::select! {</span>
+<span id="L518" class="line"><a href="#L518">518</a>             () = &amp;mut wake =&gt; return true,</span>
+<span id="L519" class="line"><a href="#L519">519</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L520" class="line"><a href="#L520">520</a>                 Some(command) =&gt; command.reply(Err(moli_i18n::tr!(&quot;pilotes.tapo.injoignable&quot;))),</span>
+<span id="L521" class="line"><a href="#L521">521</a>                 None =&gt; return false,</span>
+<span id="L522" class="line"><a href="#L522">522</a>             },</span>
+<span id="L523" class="line"><a href="#L523">523</a>         }</span>
+<span id="L524" class="line"><a href="#L524">524</a>     }</span>
+<span id="L525" class="line"><a href="#L525">525</a> }</span>
+<span id="L526" class="line"><a href="#L526">526</a> </span>
+<span id="L527" class="line"><a href="#L527">527</a> impl Tapo {</span>
+<span id="L528" class="line"><a href="#L528">528</a>     /// The bulb&#x27;s first answer: waits for it (refusing orders) while it cannot</span>
+<span id="L529" class="line"><a href="#L529">529</a>     /// be reached, and follows it if the box gave it another address. `None`:</span>
+<span id="L530" class="line"><a href="#L530">530</a>     /// the driver is stopping.</span>
+<span id="L531" class="line"><a href="#L531">531</a>     async fn reach(</span>
+<span id="L532" class="line"><a href="#L532">532</a>         &amp;self,</span>
+<span id="L533" class="line"><a href="#L533">533</a>         ctx: &amp;mut DriverCtx,</span>
+<span id="L534" class="line"><a href="#L534">534</a>         bulb: &amp;mut Bulb,</span>
+<span id="L535" class="line"><a href="#L535">535</a>         (configured, first): (&amp;str, &amp;str),</span>
+<span id="L536" class="line"><a href="#L536">536</a>         follow: bool,</span>
+<span id="L537" class="line"><a href="#L537">537</a>         (expected, mac): (Option&lt;&amp;str&gt;, Option&lt;&amp;str&gt;),</span>
+<span id="L538" class="line"><a href="#L538">538</a>     ) -&gt; Option&lt;Json&gt; {</span>
+<span id="L539" class="line"><a href="#L539">539</a>         loop {</span>
+<span id="L540" class="line"><a href="#L540">540</a>             let answer = bulb.call(&amp;json!({ &quot;method&quot;: &quot;get_device_info&quot; })).await;</span>
+<span id="L541" class="line"><a href="#L541">541</a>             let another = answer</span>
+<span id="L542" class="line"><a href="#L542">542</a>                 .as_ref()</span>
+<span id="L543" class="line"><a href="#L543">543</a>                 .ok()</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 .and_then(device_id)</span>
+<span id="L545" class="line"><a href="#L545">545</a>                 .zip(expected)</span>
+<span id="L546" class="line"><a href="#L546">546</a>                 .is_some_and(|(found, wanted)| found != wanted);</span>
+<span id="L547" class="line"><a href="#L547">547</a>             let (other, error) = match answer {</span>
+<span id="L548" class="line"><a href="#L548">548</a>                 Ok(info) if !another =&gt; return Some(info),</span>
+<span id="L549" class="line"><a href="#L549">549</a>                 Ok(info) =&gt; (Some(info), moli_i18n::tr!(&quot;pilotes.tapo.une_autre&quot;)),</span>
+<span id="L550" class="line"><a href="#L550">550</a>                 Err(e) =&gt; (None, format!(&quot;{e:#}&quot;)),</span>
+<span id="L551" class="line"><a href="#L551">551</a>             };</span>
+<span id="L552" class="line"><a href="#L552">552</a>             if follow {</span>
+<span id="L553" class="line"><a href="#L553">553</a>                 if bulb.host != configured {</span>
+<span id="L554" class="line"><a href="#L554">554</a>                     // Not (or no longer) there: the configured address first.</span>
+<span id="L555" class="line"><a href="#L555">555</a>                     configured.clone_into(&amp;mut bulb.host);</span>
+<span id="L556" class="line"><a href="#L556">556</a>                     bulb.session = None;</span>
+<span id="L557" class="line"><a href="#L557">557</a>                     continue;</span>
+<span id="L558" class="line"><a href="#L558">558</a>                 }</span>
+<span id="L559" class="line"><a href="#L559">559</a>                 let looked = self.look(ctx, bulb, configured, (expected, mac)).await;</span>
+<span id="L560" class="line"><a href="#L560">560</a>                 if let Looked::Found(_) = looked {</span>
+<span id="L561" class="line"><a href="#L561">561</a>                     continue;</span>
+<span id="L562" class="line"><a href="#L562">562</a>                 }</span>
+<span id="L563" class="line"><a href="#L563">563</a>                 if let Some(info) = other</span>
+<span id="L564" class="line"><a href="#L564">564</a>                     &amp;&amp; mac.is_none()</span>
+<span id="L565" class="line"><a href="#L565">565</a>                 {</span>
+<span id="L566" class="line"><a href="#L566">566</a>                     // Another bulb at the configured address, and ours cannot</span>
+<span id="L567" class="line"><a href="#L567">567</a>                     // be looked for: a person replaced it. (With its MAC</span>
+<span id="L568" class="line"><a href="#L568">568</a>                     // known, never alone: a bulb off at the wall for hours is</span>
+<span id="L569" class="line"><a href="#L569">569</a>                     // normal, and every bulb of the account shakes hands; a</span>
+<span id="L570" class="line"><a href="#L570">570</a>                     // person who replaces one gives its MAC in `mac`.)</span>
+<span id="L571" class="line"><a href="#L571">571</a>                     return Some(info);</span>
+<span id="L572" class="line"><a href="#L572">572</a>                 }</span>
+<span id="L573" class="line"><a href="#L573">573</a>                 // Next round: where it answered last, then the configured address.</span>
+<span id="L574" class="line"><a href="#L574">574</a>                 if first != configured {</span>
+<span id="L575" class="line"><a href="#L575">575</a>                     first.clone_into(&amp;mut bulb.host);</span>
+<span id="L576" class="line"><a href="#L576">576</a>                     bulb.session = None;</span>
+<span id="L577" class="line"><a href="#L577">577</a>                 }</span>
+<span id="L578" class="line"><a href="#L578">578</a>             } else if let Some(info) = other {</span>
+<span id="L579" class="line"><a href="#L579">579</a>                 // Nothing to follow: whatever answers at the configured address.</span>
+<span id="L580" class="line"><a href="#L580">580</a>                 return Some(info);</span>
+<span id="L581" class="line"><a href="#L581">581</a>             }</span>
+<span id="L582" class="line"><a href="#L582">582</a>             if !wait_a_minute(ctx, &amp;error).await {</span>
+<span id="L583" class="line"><a href="#L583">583</a>                 return None;</span>
+<span id="L584" class="line"><a href="#L584">584</a>             }</span>
+<span id="L585" class="line"><a href="#L585">585</a>         }</span>
+<span id="L586" class="line"><a href="#L586">586</a>     }</span>
+<span id="L587" class="line"><a href="#L587">587</a> }</span>
+<span id="L588" class="line"><a href="#L588">588</a> </span>
+<span id="L589" class="line"><a href="#L589">589</a> /// A bulb of the home network is followed if the box gives it another</span>
+<span id="L590" class="line"><a href="#L590">590</a> /// address: where to reach it first (where it answered last), who it is</span>
+<span id="L591" class="line"><a href="#L591">591</a> /// (remembered, or the one bulb this instance published before) and its MAC</span>
+<span id="L592" class="line"><a href="#L592">592</a> /// (remembered, or configured). A person who gives another address, or</span>
+<span id="L593" class="line"><a href="#L593">593</a> /// another bulb&#x27;s MAC, is obeyed: whatever answers there is taken.</span>
+<span id="L594" class="line"><a href="#L594">594</a> fn whereabouts(</span>
+<span id="L595" class="line"><a href="#L595">595</a>     ctx: &amp;DriverCtx,</span>
+<span id="L596" class="line"><a href="#L596">596</a>     config: &amp;Config,</span>
+<span id="L597" class="line"><a href="#L597">597</a>     follow: bool,</span>
+<span id="L598" class="line"><a href="#L598">598</a> ) -&gt; (String, Option&lt;String&gt;, Option&lt;String&gt;) {</span>
+<span id="L599" class="line"><a href="#L599">599</a>     let given = config.mac.as_deref().and_then(lan::mac_hex);</span>
+<span id="L600" class="line"><a href="#L600">600</a>     let only = || match ctx.known_devices().as_slice() {</span>
+<span id="L601" class="line"><a href="#L601">601</a>         [only] =&gt; only.as_str().split_once(&#x27;:&#x27;).map(|(_, n)| n.to_owned()),</span>
+<span id="L602" class="line"><a href="#L602">602</a>         _ =&gt; None,</span>
+<span id="L603" class="line"><a href="#L603">603</a>     };</span>
+<span id="L604" class="line"><a href="#L604">604</a>     match ctx.known_address().filter(|_| follow) {</span>
+<span id="L605" class="line"><a href="#L605">605</a>         Some(k)</span>
+<span id="L606" class="line"><a href="#L606">606</a>             if k.configured != config.host</span>
+<span id="L607" class="line"><a href="#L607">607</a>                 || given.as_ref().is_some_and(|g| k.mac.as_ref() != Some(g)) =&gt;</span>
+<span id="L608" class="line"><a href="#L608">608</a>         {</span>
+<span id="L609" class="line"><a href="#L609">609</a>             (config.host.clone(), None, given)</span>
+<span id="L610" class="line"><a href="#L610">610</a>         }</span>
+<span id="L611" class="line"><a href="#L611">611</a>         Some(k) =&gt; (k.host, k.identity.or_else(only), k.mac.or(given)),</span>
+<span id="L612" class="line"><a href="#L612">612</a>         None =&gt; (config.host.clone(), only(), given),</span>
+<span id="L613" class="line"><a href="#L613">613</a>     }</span>
+<span id="L614" class="line"><a href="#L614">614</a> }</span>
+<span id="L615" class="line"><a href="#L615">615</a> </span>
+<span id="L616" class="line"><a href="#L616">616</a> async fn run(tapo: &amp;Tapo, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L617" class="line"><a href="#L617">617</a>     let config = &amp;tapo.config;</span>
+<span id="L618" class="line"><a href="#L618">618</a>     let Some(auth) = ctx</span>
+<span id="L619" class="line"><a href="#L619">619</a>         .secret(AUTH_HASH)</span>
+<span id="L620" class="line"><a href="#L620">620</a>         .as_deref()</span>
+<span id="L621" class="line"><a href="#L621">621</a>         .and_then(base64_decode)</span>
+<span id="L622" class="line"><a href="#L622">622</a>         .and_then(|b| &lt;[u8; 32]&gt;::try_from(b).ok())</span>
+<span id="L623" class="line"><a href="#L623">623</a>     else {</span>
+<span id="L624" class="line"><a href="#L624">624</a>         ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L625" class="line"><a href="#L625">625</a>             &quot;pilotes.tapo.hash_manquant&quot;,</span>
+<span id="L626" class="line"><a href="#L626">626</a>             instance = ctx.instance(),</span>
+<span id="L627" class="line"><a href="#L627">627</a>             key = AUTH_HASH</span>
+<span id="L628" class="line"><a href="#L628">628</a>         ));</span>
+<span id="L629" class="line"><a href="#L629">629</a>         ctx.cancelled().await;</span>
+<span id="L630" class="line"><a href="#L630">630</a>         return Ok(());</span>
+<span id="L631" class="line"><a href="#L631">631</a>     };</span>
+<span id="L632" class="line"><a href="#L632">632</a>     let configured = config.host.clone();</span>
+<span id="L633" class="line"><a href="#L633">633</a>     let follow = configured</span>
+<span id="L634" class="line"><a href="#L634">634</a>         .parse::&lt;Ipv4Addr&gt;()</span>
+<span id="L635" class="line"><a href="#L635">635</a>         .is_ok_and(|ip| ip.is_private());</span>
+<span id="L636" class="line"><a href="#L636">636</a>     let (first, expected, mut mac) = whereabouts(ctx, config, follow);</span>
+<span id="L637" class="line"><a href="#L637">637</a>     let mut bulb = Bulb {</span>
+<span id="L638" class="line"><a href="#L638">638</a>         host: first.clone(),</span>
+<span id="L639" class="line"><a href="#L639">639</a>         port: config.port,</span>
+<span id="L640" class="line"><a href="#L640">640</a>         auth,</span>
+<span id="L641" class="line"><a href="#L641">641</a>         session: None,</span>
+<span id="L642" class="line"><a href="#L642">642</a>     };</span>
+<span id="L643" class="line"><a href="#L643">643</a>     let Some(info) = tapo</span>
+<span id="L644" class="line"><a href="#L644">644</a>         .reach(</span>
+<span id="L645" class="line"><a href="#L645">645</a>             ctx,</span>
+<span id="L646" class="line"><a href="#L646">646</a>             &amp;mut bulb,</span>
+<span id="L647" class="line"><a href="#L647">647</a>             (&amp;configured, &amp;first),</span>
+<span id="L648" class="line"><a href="#L648">648</a>             follow,</span>
+<span id="L649" class="line"><a href="#L649">649</a>             (expected.as_deref(), mac.as_deref()),</span>
+<span id="L650" class="line"><a href="#L650">650</a>         )</span>
+<span id="L651" class="line"><a href="#L651">651</a>         .await</span>
+<span id="L652" class="line"><a href="#L652">652</a>     else {</span>
+<span id="L653" class="line"><a href="#L653">653</a>         return Ok(());</span>
+<span id="L654" class="line"><a href="#L654">654</a>     };</span>
+<span id="L655" class="line"><a href="#L655">655</a>     let native = device_id(&amp;info).unwrap_or(&amp;config.host).to_owned();</span>
+<span id="L656" class="line"><a href="#L656">656</a>     let id = ctx.device_id(&amp;native);</span>
+<span id="L657" class="line"><a href="#L657">657</a>     ctx.upsert_device(device(ctx, &amp;id, &amp;info));</span>
+<span id="L658" class="line"><a href="#L658">658</a>     ctx.ready();</span>
+<span id="L659" class="line"><a href="#L659">659</a>     if follow {</span>
+<span id="L660" class="line"><a href="#L660">660</a>         mac = learn(ctx, &amp;configured, &amp;bulb, &amp;info, mac).await;</span>
+<span id="L661" class="line"><a href="#L661">661</a>     }</span>
+<span id="L662" class="line"><a href="#L662">662</a>     tapo.pace</span>
+<span id="L663" class="line"><a href="#L663">663</a>         .lock()</span>
+<span id="L664" class="line"><a href="#L664">664</a>         .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L665" class="line"><a href="#L665">665</a>         .reset();</span>
+<span id="L666" class="line"><a href="#L666">666</a>     let mut tick = tokio::time::interval(POLL);</span>
+<span id="L667" class="line"><a href="#L667">667</a>     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L668" class="line"><a href="#L668">668</a>     let mut online = None;</span>
+<span id="L669" class="line"><a href="#L669">669</a>     let mut failures = 0u32;</span>
+<span id="L670" class="line"><a href="#L670">670</a>     loop {</span>
+<span id="L671" class="line"><a href="#L671">671</a>         tokio::select! {</span>
+<span id="L672" class="line"><a href="#L672">672</a>             command = ctx.next_command() =&gt; {</span>
+<span id="L673" class="line"><a href="#L673">673</a>                 let Some(command) = command else { return Ok(()) };</span>
+<span id="L674" class="line"><a href="#L674">674</a>                 let result = apply(&amp;mut bulb, &amp;command).await.map_err(|e| format!(&quot;{e:#}&quot;));</span>
+<span id="L675" class="line"><a href="#L675">675</a>                 if result.is_ok() {</span>
+<span id="L676" class="line"><a href="#L676">676</a>                     ctx.set_state(&amp;id, &amp;command.key, command.value.clone());</span>
+<span id="L677" class="line"><a href="#L677">677</a>                 }</span>
+<span id="L678" class="line"><a href="#L678">678</a>                 command.reply(result);</span>
+<span id="L679" class="line"><a href="#L679">679</a>             }</span>
+<span id="L680" class="line"><a href="#L680">680</a>             _ = tick.tick() =&gt; match bulb.call(&amp;json!({ &quot;method&quot;: &quot;get_device_info&quot; })).await {</span>
+<span id="L681" class="line"><a href="#L681">681</a>                 Ok(info) =&gt; {</span>
+<span id="L682" class="line"><a href="#L682">682</a>                     if device_id(&amp;info).is_some_and(|found| found != native) {</span>
+<span id="L683" class="line"><a href="#L683">683</a>                         // Another bulb answers at this address now.</span>
+<span id="L684" class="line"><a href="#L684">684</a>                         anyhow::bail!(moli_i18n::tr!(&quot;pilotes.tapo.une_autre&quot;));</span>
+<span id="L685" class="line"><a href="#L685">685</a>                     }</span>
+<span id="L686" class="line"><a href="#L686">686</a>                     if failures &gt; 0 {</span>
+<span id="L687" class="line"><a href="#L687">687</a>                         failures = 0;</span>
+<span id="L688" class="line"><a href="#L688">688</a>                         tapo.pace.lock().unwrap_or_else(PoisonError::into_inner).reset();</span>
+<span id="L689" class="line"><a href="#L689">689</a>                     }</span>
+<span id="L690" class="line"><a href="#L690">690</a>                     if online != Some(true) {</span>
+<span id="L691" class="line"><a href="#L691">691</a>                         online = Some(true);</span>
+<span id="L692" class="line"><a href="#L692">692</a>                         ctx.set_availability(&amp;id, true);</span>
+<span id="L693" class="line"><a href="#L693">693</a>                     }</span>
+<span id="L694" class="line"><a href="#L694">694</a>                     for (key, value) in values(&amp;info) {</span>
+<span id="L695" class="line"><a href="#L695">695</a>                         ctx.set_state(&amp;id, key, value);</span>
+<span id="L696" class="line"><a href="#L696">696</a>                     }</span>
+<span id="L697" class="line"><a href="#L697">697</a>                 }</span>
+<span id="L698" class="line"><a href="#L698">698</a>                 Err(e) =&gt; {</span>
+<span id="L699" class="line"><a href="#L699">699</a>                     failures += 1;</span>
+<span id="L700" class="line"><a href="#L700">700</a>                     if online != Some(false) {</span>
+<span id="L701" class="line"><a href="#L701">701</a>                         online = Some(false);</span>
+<span id="L702" class="line"><a href="#L702">702</a>                         ctx.set_availability(&amp;id, false);</span>
+<span id="L703" class="line"><a href="#L703">703</a>                         tracing::warn!(instance = %ctx.instance(), error = %format!(&quot;{e:#}&quot;), &quot;tapo unreachable&quot;);</span>
+<span id="L704" class="line"><a href="#L704">704</a>                     }</span>
+<span id="L705" class="line"><a href="#L705">705</a>                     if follow &amp;&amp; failures &gt;= LOOK_AFTER {</span>
+<span id="L706" class="line"><a href="#L706">706</a>                         let wanted = (Some(native.as_str()), mac.as_deref());</span>
+<span id="L707" class="line"><a href="#L707">707</a>                         tapo.look(ctx, &amp;mut bulb, &amp;configured, wanted).await;</span>
+<span id="L708" class="line"><a href="#L708">708</a>                     }</span>
+<span id="L709" class="line"><a href="#L709">709</a>                 }</span>
+<span id="L710" class="line"><a href="#L710">710</a>             },</span>
+<span id="L711" class="line"><a href="#L711">711</a>         }</span>
+<span id="L712" class="line"><a href="#L712">712</a>     }</span>
+<span id="L713" class="line"><a href="#L713">713</a> }</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a> #[cfg(test)]</span>
+<span id="L716" class="line"><a href="#L716">716</a> mod tests {</span>
+<span id="L717" class="line"><a href="#L717">717</a>     use super::*;</span>
+<span id="L718" class="line"><a href="#L718">718</a> </span>
+<span id="L719" class="line"><a href="#L719">719</a>     #[test]</span>
+<span id="L720" class="line"><a href="#L720">720</a>     fn session_matches_python_kasa_byte_for_byte() {</span>
+<span id="L721" class="line"><a href="#L721">721</a>         // Generated with python-kasa&#x27;s KlapEncryptionSession (the library</span>
+<span id="L722" class="line"><a href="#L722">722</a>         // Home Assistant runs) and a dummy auth hash.</span>
+<span id="L723" class="line"><a href="#L723">723</a>         let local: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).unwrap());</span>
+<span id="L724" class="line"><a href="#L724">724</a>         let remote: [u8; 16] = std::array::from_fn(|i| u8::try_from(i + 16).unwrap());</span>
+<span id="L725" class="line"><a href="#L725">725</a>         let auth = sha256(&amp;[b&quot;test-auth&quot;]);</span>
+<span id="L726" class="line"><a href="#L726">726</a>         let mut session = Session::derive(&amp;local, &amp;remote, &amp;auth, String::new());</span>
+<span id="L727" class="line"><a href="#L727">727</a>         let (payload, seq) = session.encrypt(br#&quot;{&quot;method&quot;:&quot;get_device_info&quot;}&quot;#);</span>
+<span id="L728" class="line"><a href="#L728">728</a>         assert_eq!(seq, 1_857_442_340);</span>
+<span id="L729" class="line"><a href="#L729">729</a>         let hex = payload.iter().fold(String::new(), |mut out, b| {</span>
+<span id="L730" class="line"><a href="#L730">730</a>             use std::fmt::Write as _;</span>
+<span id="L731" class="line"><a href="#L731">731</a>             let _ = write!(out, &quot;{b:02x}&quot;);</span>
+<span id="L732" class="line"><a href="#L732">732</a>             out</span>
+<span id="L733" class="line"><a href="#L733">733</a>         });</span>
+<span id="L734" class="line"><a href="#L734">734</a>         assert_eq!(</span>
+<span id="L735" class="line"><a href="#L735">735</a>             hex,</span>
+<span id="L736" class="line"><a href="#L736">736</a>             &quot;40fdc393ec66a8c5b8054c87de40de802f781b51d0e7aeaa203c67ad8b7530017fa34caad325815b6bb902108eaa6929dd0420d99100acbedfe385b2ac0242b1&quot;</span>
+<span id="L737" class="line"><a href="#L737">737</a>         );</span>
+<span id="L738" class="line"><a href="#L738">738</a>         assert_eq!(</span>
+<span id="L739" class="line"><a href="#L739">739</a>             session.decrypt(&amp;payload).unwrap(),</span>
+<span id="L740" class="line"><a href="#L740">740</a>             br#&quot;{&quot;method&quot;:&quot;get_device_info&quot;}&quot;#</span>
+<span id="L741" class="line"><a href="#L741">741</a>         );</span>
+<span id="L742" class="line"><a href="#L742">742</a>     }</span>
+<span id="L743" class="line"><a href="#L743">743</a> </span>
+<span id="L744" class="line"><a href="#L744">744</a>     #[test]</span>
+<span id="L745" class="line"><a href="#L745">745</a>     fn device_info_reads_as_points() {</span>
+<span id="L746" class="line"><a href="#L746">746</a>         let info = json!({&quot;device_on&quot;: true, &quot;brightness&quot;: 40, &quot;color_temp&quot;: 2700, &quot;hue&quot;: 0, &quot;saturation&quot;: 100,</span>
+<span id="L747" class="line"><a href="#L747">747</a>                           &quot;nickname&quot;: &quot;VG9pbGV0dGVz&quot;, &quot;model&quot;: &quot;L530&quot;, &quot;device_id&quot;: &quot;80221&quot;});</span>
+<span id="L748" class="line"><a href="#L748">748</a>         let v: std::collections::HashMap&lt;_, _&gt; = values(&amp;info).into_iter().collect();</span>
+<span id="L749" class="line"><a href="#L749">749</a>         assert_eq!(v[&quot;on&quot;], Value::Bool(true));</span>
+<span id="L750" class="line"><a href="#L750">750</a>         assert_eq!(v[&quot;brightness&quot;], Value::Int(40));</span>
+<span id="L751" class="line"><a href="#L751">751</a>         assert_eq!(base64_decode(&quot;VG9pbGV0dGVz&quot;).unwrap(), b&quot;Toilettes&quot;);</span>
+<span id="L752" class="line"><a href="#L752">752</a>     }</span>
+<span id="L753" class="line"><a href="#L753">753</a> }</span></pre></body></html>

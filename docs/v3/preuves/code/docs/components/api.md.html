@@ -1,0 +1,1098 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/api.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="api.md">Code brut</a></p><h1>docs/components/api.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>8dc28c10cfef1cead4e730e19462f0401e33974615e85b9a1db06f2f2ba192bc</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Surfaces externes : REST, SSE, MCP, CLI (`crates/moli-api`, `crates/moli-os`)</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Référence de tout ce qu&#x27;un humain, un script ou un agent peut appeler de l&#x27;extérieur.</span>
+<span id="L4" class="line"><a href="#L4">4</a> Sources : `crates/moli-api/src/*.rs`, `crates/moli-core/src/event.rs`,</span>
+<span id="L5" class="line"><a href="#L5">5</a> `crates/moli-runtime/src/{hub.rs,guard.rs}`, `crates/moli-os/src/{main.rs,config.rs}`.</span>
+<span id="L6" class="line"><a href="#L6">6</a> Les autres composants sont décrits à côté : [automatismes.md](automatismes.md),</span>
+<span id="L7" class="line"><a href="#L7">7</a> [moli.md](moli.md), [historique-energie.md](historique-energie.md), [dashboard.md](dashboard.md).</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> Conventions de ce document : tous les horodatages sont en **millisecondes depuis l&#x27;epoch**</span>
+<span id="L10" class="line"><a href="#L10">10</a> (UTC) ; un « point » s&#x27;écrit `&lt;device_id&gt;/&lt;clé&gt;` (ex. `z2m:0x00124b0000000001/state`) ; un</span>
+<span id="L11" class="line"><a href="#L11">11</a> `device_id` s&#x27;écrit `&lt;instance&gt;:&lt;id natif&gt;` (le `/` y est interdit, remplacé par `_`).</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ---</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> ## 1. Principes</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> ### 1.1 Un seul routeur, un seul port</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> `crates/moli-api/src/lib.rs` (`router()`) sert **toutes** les surfaces sur le même port</span>
+<span id="L20" class="line"><a href="#L20">20</a> (`[server] listen`, défaut `0.0.0.0:8790`) :</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> | Préfixe | Surface |</span>
+<span id="L23" class="line"><a href="#L23">23</a> |---|---|</span>
+<span id="L24" class="line"><a href="#L24">24</a> | `/api/*` | REST (JSON) |</span>
+<span id="L25" class="line"><a href="#L25">25</a> | `/api/events`, `/api/automations/live` | flux SSE (server-sent events) |</span>
+<span id="L26" class="line"><a href="#L26">26</a> | `/mcp` | Model Context Protocol, transport « streamable HTTP » (rmcp) |</span>
+<span id="L27" class="line"><a href="#L27">27</a> | tout le reste | dashboard Svelte embarqué dans le binaire (`web/dist`, repli SPA sur `index.html`) ; un chemin `/api/...` inconnu répond `404` sans corps |</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> Détails transverses :</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> - HTTP/1.1 uniquement (axum compilé avec la seule fonctionnalité `http1`), compression</span>
+<span id="L32" class="line"><a href="#L32">32</a>   gzip/brotli sur les réponses.</span>
+<span id="L33" class="line"><a href="#L33">33</a> - Pas d&#x27;en-têtes CORS. Les routes JSON exigent `content-type: application/json` (sinon</span>
+<span id="L34" class="line"><a href="#L34">34</a>   `415`, rejet natif d&#x27;axum) : avec le cookie `SameSite=Strict`, c&#x27;est ce qui empêche une</span>
+<span id="L35" class="line"><a href="#L35">35</a>   page web étrangère d&#x27;écrire dans la maison (CSRF).</span>
+<span id="L36" class="line"><a href="#L36">36</a> - Taille de corps : **256 Ko** pour tout le JSON ; 4 Mo pour `/api/assistant/listen`</span>
+<span id="L37" class="line"><a href="#L37">37</a>   (voix) et `/api/automations/import` (export HA). Au-delà : `413`.</span>
+<span id="L38" class="line"><a href="#L38">38</a> - Bornes : un point fait au plus 256 caractères, un acteur déclaré 64 (au journal, sans</span>
+<span id="L39" class="line"><a href="#L39">39</a>   caractère de contrôle), un texte de valeur 4 000 (`MAX_TEXT`) ; une commande hors bornes</span>
+<span id="L40" class="line"><a href="#L40">40</a>   est refusée et journalisée sans son contenu.</span>
+<span id="L41" class="line"><a href="#L41">41</a> - **Débit** (`limit.rs`), par appelant et par tranche de 10 s, sur ce qui écrit seulement :</span>
+<span id="L42" class="line"><a href="#L42">42</a>   `POST /api/command` et `PUT /api/labels/*` 30 (100 depuis le dashboard, un curseur envoie</span>
+<span id="L43" class="line"><a href="#L43">43</a>   beaucoup de valeurs), `POST /api/approvals/*` 30, `POST /mcp` 120. Au-delà : `429`.</span>
+<span id="L44" class="line"><a href="#L44">44</a> - Demandes d&#x27;autorisation : 50 en attente au plus ; une nouvelle demande pour le même point</span>
+<span id="L45" class="line"><a href="#L45">45</a>   et la même origine remplace l&#x27;ancienne (la carte affichée est toujours la dernière).</span>
+<span id="L46" class="line"><a href="#L46">46</a> - À l&#x27;arrêt (SIGTERM / Ctrl-C), les flux SSE se ferment : l&#x27;arrêt n&#x27;attend jamais un</span>
+<span id="L47" class="line"><a href="#L47">47</a>   tableau de bord ouvert.</span>
+<span id="L48" class="line"><a href="#L48">48</a> - Il n&#x27;y a **pas d&#x27;authentification en lecture** : tout client qui passe la garde `Host`</span>
+<span id="L49" class="line"><a href="#L49">49</a>   lit l&#x27;état, le journal, l&#x27;historique, l&#x27;énergie. Seules certaines écritures exigent un</span>
+<span id="L50" class="line"><a href="#L50">50</a>   humain (voir 1.3). Exception : le statut d&#x27;autorisation Netatmo exige aussi une session PIN</span>
+<span id="L51" class="line"><a href="#L51">51</a>   (`GET /api/integrations/netatmo`, § 2.1 ter).</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> ### 1.2 Garde `Host` (anti DNS-rebinding)</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> `crates/moli-api/src/guard.rs`, middleware posé sur **chaque** route (REST, SSE, MCP,</span>
+<span id="L56" class="line"><a href="#L56">56</a> dashboard). Une page web peut faire envoyer des requêtes à ce serveur par un navigateur du</span>
+<span id="L57" class="line"><a href="#L57">57</a> réseau local, mais ne peut pas forger l&#x27;en-tête `Host`.</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> - Acceptés : `localhost`, `127.0.0.1`, `::1`, toute adresse IP écrite telle quelle (le</span>
+<span id="L60" class="line"><a href="#L60">60</a>   rebinding DNS passe par un **nom** que l&#x27;attaquant contrôle, jamais par une IP), plus chaque</span>
+<span id="L61" class="line"><a href="#L61">61</a>   entrée de `[server] allowed_hosts` dans `moli.toml`.</span>
+<span id="L62" class="line"><a href="#L62">62</a> - Comparaison insensible à la casse, port retiré des deux côtés (`maison.lan:8790`,</span>
+<span id="L63" class="line"><a href="#L63">63</a>   `[fe80::1]:8790` et `maison.lan` sont équivalents).</span>
+<span id="L64" class="line"><a href="#L64">64</a> - `Host` absent ou inconnu : `403` texte brut `host not allowed (add it to</span>
+<span id="L65" class="line"><a href="#L65">65</a>   server.allowed_hosts)`.</span>
+<span id="L66" class="line"><a href="#L66">66</a> - La validation d&#x27;hôte propre à rmcp est désactivée (`disable_allowed_hosts()`) : c&#x27;est</span>
+<span id="L67" class="line"><a href="#L67">67</a>   cette garde unique qui protège aussi `/mcp`.</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> Ce n&#x27;est pas une authentification : c&#x27;est une protection contre les sites tiers.</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> ### 1.2 bis Qui appelle (`crates/moli-api/src/caller.rs`, `access.rs`)</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> Juste derrière la garde `Host`, le middleware `identify` établit **une fois par requête**</span>
+<span id="L74" class="line"><a href="#L74">74</a> qui est au bout du fil (`Caller`) :</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> | `via` | Quand | Clé de session (`Caller::key`) |</span>
+<span id="L77" class="line"><a href="#L77">77</a> |---|---|---|</span>
+<span id="L78" class="line"><a href="#L78">78</a> | `local` | client en boucle locale, **sans** en-tête Cloudflare | l&#x27;adresse |</span>
+<span id="L79" class="line"><a href="#L79">79</a> | `lan` | adresse privée, lien local ou ULA (IPv4 mappée ramenée en IPv4) | l&#x27;adresse |</span>
+<span id="L80" class="line"><a href="#L80">80</a> | `access` | requête venue par le tunnel (en-têtes `cf-ray` / `cf-connecting-ip` **depuis la machine elle-même**) **et** assertion `Cf-Access-Jwt-Assertion` valide : signature RS256 vérifiée contre les clés publiques de l&#x27;équipe (`https://&lt;team&gt;.cloudflareaccess.com/cdn-cgi/access/certs`, rafraîchies au plus une fois par minute, gardées si Cloudflare est injoignable), audience = l&#x27;application, émetteur = l&#x27;équipe, non expirée (60 s de tolérance), e-mail présent | `access:&lt;e-mail&gt;` |</span>
+<span id="L81" class="line"><a href="#L81">81</a> | `outside` | tout le reste : tunnel sans assertion valide, adresse publique, appareil du réseau qui imite Cloudflare. **Refusé (403) sur toutes les routes.** | `cf:&lt;ip&gt;` ou l&#x27;adresse réelle |</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> Le tunnel se termine sur la machine elle-même : sans assertion valide, une requête venue</span>
+<span id="L84" class="line"><a href="#L84">84</a> par Cloudflare est une **inconnue**, jamais `local` ni `cli`. Sans `[server.access]`</span>
+<span id="L85" class="line"><a href="#L85">85</a> dans `moli.toml`, personne n&#x27;est reconnu par Cloudflare. Les en-têtes de Cloudflare ne</span>
+<span id="L86" class="line"><a href="#L86">86</a> comptent que venus de la machine elle-même (le tunnel) : un appareil du réseau local qui</span>
+<span id="L87" class="line"><a href="#L87">87</a> en ajoute est une inconnue, refusée, et sa clé reste son adresse réelle (il ne peut pas</span>
+<span id="L88" class="line"><a href="#L88">88</a> s&#x27;en choisir une pour échapper au blocage du PIN). Exemple : `maison.example.org`, une</span>
+<span id="L89" class="line"><a href="#L89">89</a> application Access dont la politique n&#x27;admet que les e-mails du foyer.</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> ### 1.3 Origine d&#x27;une action</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> Chaque écriture porte une `Origin` (`crates/moli-core/src/event.rs`), décidée **par le</span>
+<span id="L94" class="line"><a href="#L94">94</a> serveur**, jamais déclarée librement :</span>
+<span id="L95" class="line"><a href="#L95">95</a> </span>
+<span id="L96" class="line"><a href="#L96">96</a> | Origine | Attribuée quand | Surface |</span>
+<span id="L97" class="line"><a href="#L97">97</a> |---|---|---|</span>
+<span id="L98" class="line"><a href="#L98">98</a> | `ui` | en-tête `x-moli-origin: ui` **et** une session humaine valide (cookie `moli_session` ouvert par PIN, même `Caller::key`, moins de 30 jours) | dashboard |</span>
+<span id="L99" class="line"><a href="#L99">99</a> | `household` | en-tête `x-moli-origin: ui` **sans** session, depuis le foyer (`lan`, `local`, `access`), si `[guard] dashboard = &quot;trusted&quot;` (défaut). N&#x27;importe quel programme du réseau peut l&#x27;envoyer : la garde le traite comme une personne **sauf** dans une pièce protégée, sur un point `Control` (machine) et pour sortir un appareil d&#x27;une pièce protégée, où l&#x27;ordre attend le code (202). Les heures calmes ne le retiennent pas | dashboard sans code |</span>
+<span id="L100" class="line"><a href="#L100">100</a> | `cli` | en-tête `x-moli-origin: cli` **et** `via = local` (jamais à travers le tunnel) | scripts sur la machine |</span>
+<span id="L101" class="line"><a href="#L101">101</a> | `api` | tout le reste en REST : pas d&#x27;en-tête, valeur inconnue, `ui` sans session, `cli` depuis le réseau, `mcp`… | scripts, applications |</span>
+<span id="L102" class="line"><a href="#L102">102</a> | `mcp` | tout appel d&#x27;outil MCP | agents |</span>
+<span id="L103" class="line"><a href="#L103">103</a> | `assistant` | ordres donnés par Moli pendant `POST /api/assistant`, **quel que soit** l&#x27;interlocuteur (acteur `Moli`) | conversation du dashboard |</span>
+<span id="L104" class="line"><a href="#L104">104</a> | `automation` | actions d&#x27;un automatisme dont un humain a validé cette version exacte (acteur = nom de l&#x27;automatisme) | moteur d&#x27;automatismes |</span>
+<span id="L105" class="line"><a href="#L105">105</a> | `system` | expiration d&#x27;un ordre retenu, opérations internes | cœur |</span>
+<span id="L106" class="line"><a href="#L106">106</a> </span>
+<span id="L107" class="line"><a href="#L107">107</a> La fonction `origin()` de `crates/moli-api/src/rest.rs` s&#x27;applique à</span>
+<span id="L108" class="line"><a href="#L108">108</a> `POST /api/command`, `POST /api/ambiance`, `PUT /api/labels/{id}`, à l&#x27;impression et au</span>
+<span id="L109" class="line"><a href="#L109">109</a> lancement d&#x27;un automatisme (acteur au journal, pour `ui` et `household` : `tableau de bord</span>
+<span id="L110" class="line"><a href="#L110">110</a> (&lt;e-mail ou adresse&gt;)`, établi par le serveur ; un `actor` envoyé par le client n&#x27;est</span>
+<span id="L111" class="line"><a href="#L111">111</a> gardé que pour les autres origines). **Ce qui engage** exige une session humaine (PIN),</span>
+<span id="L112" class="line"><a href="#L112">112</a> même depuis un dashboard de confiance : `POST /api/approvals/{id}` (libérer ce qu&#x27;un agent</span>
+<span id="L113" class="line"><a href="#L113">113</a> a demandé), valider / allumer / restaurer / supprimer un automatisme, l&#x27;image d&#x27;une caméra</span>
+<span id="L114" class="line"><a href="#L114">114</a> de pièce protégée, une pièce protégée ou une machine. Lancer un automatisme validé sans</span>
+<span id="L115" class="line"><a href="#L115">115</a> code n&#x27;est permis que si aucune de ses actions n&#x27;atteint une pièce protégée ou une</span>
+<span id="L116" class="line"><a href="#L116">116</a> machine. Décision D0 du 3 oct., resserrée le 12 oct. : la famille commande sans code hors</span>
+<span id="L117" class="line"><a href="#L117">117</a> des pièces protégées ; le PIN sert à valider, à autoriser, et pour les chambres. Sur le</span>
+<span id="L118" class="line"><a href="#L118">118</a> tableau de bord Maison, un ordre retenu ouvre la feuille du code ; une fois le code tapé</span>
+<span id="L119" class="line"><a href="#L119">119</a> (session de 30 jours sur ce navigateur), tout passe directement.</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a> **Navigateurs** (`crates/moli-api/src/guard.rs`) : une écriture (`POST`, `PUT`, `DELETE`…)</span>
+<span id="L122" class="line"><a href="#L122">122</a> dont l&#x27;en-tête `Origin` désigne un autre hôte, ou que le navigateur marque `Sec-Fetch-Site:</span>
+<span id="L123" class="line"><a href="#L123">123</a> cross-site`/`same-site`, est refusée (403). Chaque réponse porte `X-Frame-Options: DENY`,</span>
+<span id="L124" class="line"><a href="#L124">124</a> `Content-Security-Policy: frame-ancestors &#x27;none&#x27;`, `X-Content-Type-Options: nosniff` et,</span>
+<span id="L125" class="line"><a href="#L125">125</a> sous `/api/`, `Cache-Control: no-store` quand la route n&#x27;en dit pas d&#x27;autre.</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> `GET /api/session` renvoie `human`, `pin_configured`, `locked`, et aussi `trusted` (ce</span>
+<span id="L128" class="line"><a href="#L128">128</a> dashboard commande sans code), `via` et `who` (l&#x27;e-mail reconnu par Access).</span>
+<span id="L129" class="line"><a href="#L129">129</a> </span>
+<span id="L130" class="line"><a href="#L130">130</a> **Sessions humaines** (`crates/moli-api/src/session.rs`) :</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> - Le code : celui choisi dans le tableau de bord (gardé chiffré, il l&#x27;emporte), sinon</span>
+<span id="L133" class="line"><a href="#L133">133</a>   `MOLI_UI_PIN` ou `MOLI_UI_PIN_FILE`, jamais dans un fichier de config. Moins de 4 caractères :</span>
+<span id="L134" class="line"><a href="#L134">134</a>   sessions humaines désactivées (personne n&#x27;est humain, les ordres retenus ne peuvent</span>
+<span id="L135" class="line"><a href="#L135">135</a>   qu&#x27;expirer).</span>
+<span id="L136" class="line"><a href="#L136">136</a> - Une maison **qui n&#x27;a jamais eu de code** (aucun choisi, rien dans l&#x27;environnement, aucune</span>
+<span id="L137" class="line"><a href="#L137">137</a>   session jamais gardée), avec un coffre : un code d&#x27;installation à usage unique, valable une</span>
+<span id="L138" class="line"><a href="#L138">138</a>   heure, écrit dans les journaux ; `POST /api/session/setup {code, pin}` choisit le code de la</span>
+<span id="L139" class="line"><a href="#L139">139</a>   maison (6 chiffres au moins sans propriétaire Access, 4 sinon) et ouvre la session ; la</span>
+<span id="L140" class="line"><a href="#L140">140</a>   maison en est avertie. Une maison qui a perdu son code ne se rouvre jamais ainsi.</span>
+<span id="L141" class="line"><a href="#L141">141</a> - Changer le code (`PUT /api/session/pin {pin, current?}`) : le propriétaire Access librement ;</span>
+<span id="L142" class="line"><a href="#L142">142</a>   dans une maison sans propriétaire, quiconque prouve le code actuel (mêmes verrous). La</span>
+<span id="L143" class="line"><a href="#L143">143</a>   maison en est avertie, toutes les sessions se ferment.</span>
+<span id="L144" class="line"><a href="#L144">144</a> - Cookie `moli_session` : `HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` (30 jours),</span>
+<span id="L145" class="line"><a href="#L145">145</a>   lié à la clé de l&#x27;appelant qui l&#x27;a ouvert : son adresse sur le réseau local, son e-mail</span>
+<span id="L146" class="line"><a href="#L146">146</a>   à travers Access (l&#x27;adresse publique d&#x27;un téléphone change sans arrêt). Un cookie volé</span>
+<span id="L147" class="line"><a href="#L147">147</a>   est inutile ailleurs.</span>
+<span id="L148" class="line"><a href="#L148">148</a> - Seul le SHA-256 du jeton est conservé, dans le coffre chiffré (`core/ui_sessions`), avec</span>
+<span id="L149" class="line"><a href="#L149">149</a>   une empreinte du PIN : changer le PIN ferme toutes les sessions. 20 sessions au plus</span>
+<span id="L150" class="line"><a href="#L150">150</a>   (la plus ancienne est évincée).</span>
+<span id="L151" class="line"><a href="#L151">151</a> - 5 échecs depuis un même appelant : blocage 15 min, doublé à chaque récidive jusqu&#x27;à</span>
+<span id="L152" class="line"><a href="#L152">152</a>   24 h. Le blocage est **par appelant** : un agent ne peut pas deviner le PIN.</span>
+<span id="L153" class="line"><a href="#L153">153</a> - En plus, **20 codes faux en une heure depuis le foyer** (réseau de la maison, cette</span>
+<span id="L154" class="line"><a href="#L154">154</a>   machine, Access) suspendent une heure la connexion par code du foyer, avec un avis (les</span>
+<span id="L155" class="line"><a href="#L155">155</a>   commandes du foyer, elles, marchent toujours) : personne ne devine le code en changeant</span>
+<span id="L156" class="line"><a href="#L156">156</a>   d&#x27;adresse. Internet (mots de passe, invitations, personnes connectées de là) a son propre</span>
+<span id="L157" class="line"><a href="#L157">157</a>   budget de 20, avec son avis, et ne suspend jamais le code du foyer. Une session déjà</span>
+<span id="L158" class="line"><a href="#L158">158</a>   ouverte n&#x27;est jamais touchée.</span>
+<span id="L159" class="line"><a href="#L159">159</a> - Débits : `/api/session` 10 essais / 10 s par appelant ; Moli (`/api/assistant`) et les</span>
+<span id="L160" class="line"><a href="#L160">160</a>   images de plan 20 / 10 s. Le budget large du tableau de bord (100 commandes / 10 s) ne</span>
+<span id="L161" class="line"><a href="#L161">161</a>   vaut que pour le foyer, pas pour un simple en-tête.</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a> ### 1.4 Qui la garde croit</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> `crates/moli-runtime/src/guard.rs` (`GuardPolicy::check`). La politique vit dans</span>
+<span id="L166" class="line"><a href="#L166">166</a> `[guard]` de `moli.toml`, éditée par des humains seulement : aucune surface ne la modifie.</span>
+<span id="L167" class="line"><a href="#L167">167</a> </span>
+<span id="L168" class="line"><a href="#L168">168</a> | Origine | Verdict |</span>
+<span id="L169" class="line"><a href="#L169">169</a> |---|---|</span>
+<span id="L170" class="line"><a href="#L170">170</a> | `ui`, `system`, `automation` | toujours obéi |</span>
+<span id="L171" class="line"><a href="#L171">171</a> | `api`, `mcp`, `cli`, `assistant` | **retenu** (approbation humaine) si l&#x27;une des règles ci-dessous s&#x27;applique, sinon exécuté |</span>
+<span id="L172" class="line"><a href="#L172">172</a> </span>
+<span id="L173" class="line"><a href="#L173">173</a> Règles, dans l&#x27;ordre :</span>
+<span id="L174" class="line"><a href="#L174">174</a> </span>
+<span id="L175" class="line"><a href="#L175">175</a> 1. **Pièce protégée** (`protected_rooms`) : l&#x27;appareil, ou un membre s&#x27;il s&#x27;agit d&#x27;un</span>
+<span id="L176" class="line"><a href="#L176">176</a>    groupe, est dans une pièce protégée. Toutes ses pièces comptent : l&#x27;étiquette de</span>
+<span id="L177" class="line"><a href="#L177">177</a>    l&#x27;utilisateur **et** la pièce native (Hue…). Comparaison insensible à la casse, aux</span>
+<span id="L178" class="line"><a href="#L178">178</a>    espaces multiples et aux accents (« chambre bebe » = « Chambre bébé »).</span>
+<span id="L179" class="line"><a href="#L179">179</a>    Raison affichée : `pièce protégée (&lt;pièce&gt;)`.</span>
+<span id="L180" class="line"><a href="#L180">180</a> 2. **Appareil sans pièce** (`protect_unassigned = true`) : raison `appareil sans pièce</span>
+<span id="L181" class="line"><a href="#L181">181</a>    connue`.</span>
+<span id="L182" class="line"><a href="#L182">182</a> 3. **Heures calmes** (`quiet_hours` : `from`, `to` en `HH:MM`, `timezone` IANA, `rooms`</span>
+<span id="L183" class="line"><a href="#L183">183</a>    facultatif ; liste vide = toute la maison) : la fenêtre peut passer minuit, `from == to`</span>
+<span id="L184" class="line"><a href="#L184">184</a>    = toute la journée, l&#x27;heure d&#x27;été est suivie. Raison `heures calmes (21:00 → 07:30)`.</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> Règles annexes :</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> - **Étiquettes** : une origine autre que `ui`/`system` ne peut pas changer la **pièce**</span>
+<span id="L189" class="line"><a href="#L189">189</a>   d&#x27;un appareil situé dans une pièce protégée, sans pièce (si `protect_unassigned`), ou</span>
+<span id="L190" class="line"><a href="#L190">190</a>   dans une pièce visée par des heures calmes ciblées (sinon un agent renommerait la pièce</span>
+<span id="L191" class="line"><a href="#L191">191</a>   d&#x27;une lampe de chambre, puis la commanderait). **Nom** : un agent peut nommer un appareil</span>
+<span id="L192" class="line"><a href="#L192">192</a>   qui n&#x27;en a pas encore (onboarding), jamais **renommer** un appareil déjà nommé (la phrase</span>
+<span id="L193" class="line"><a href="#L193">193</a>   qu&#x27;un humain valide parle de ce nom). Refus : `403`. Nom et pièce sont nettoyés (pas de</span>
+<span id="L194" class="line"><a href="#L194">194</a>   caractère de contrôle, espaces simples) et bornés à 60 caractères (`MAX_LABEL`).</span>
+<span id="L195" class="line"><a href="#L195">195</a> - **Images** : caméra dans une pièce protégée = image réservée à une session humaine</span>
+<span id="L196" class="line"><a href="#L196">196</a>   (REST) et toujours refusée en MCP. Les heures calmes et `protect_unassigned` ne</span>
+<span id="L197" class="line"><a href="#L197">197</a>   s&#x27;appliquent pas aux images (voir § 7).</span>
+<span id="L198" class="line"><a href="#L198">198</a> - **Pièces protégées orphelines** : une pièce protégée qui ne correspond à aucun appareil</span>
+<span id="L199" class="line"><a href="#L199">199</a>   est signalée dans `guard.unmatched_protected_rooms` et dans les logs (protection qui ne</span>
+<span id="L200" class="line"><a href="#L200">200</a>   s&#x27;applique plus, après un renommage côté Hue par exemple).</span>
+<span id="L201" class="line"><a href="#L201">201</a> </span>
+<span id="L202" class="line"><a href="#L202">202</a> ### 1.5 Ordres retenus et approbation humaine</span>
+<span id="L203" class="line"><a href="#L203">203</a> </span>
+<span id="L204" class="line"><a href="#L204">204</a> Chemin d&#x27;une commande (`Hub::command`, `crates/moli-runtime/src/hub.rs`) :</span>
+<span id="L205" class="line"><a href="#L205">205</a> </span>
+<span id="L206" class="line"><a href="#L206">206</a> 1. **Validation d&#x27;abord** : le point existe, il est inscriptible, la valeur respecte sa</span>
+<span id="L207" class="line"><a href="#L207">207</a>    spécification (type, bornes, valeurs d&#x27;énumération ; les nombres sont normalisés en</span>
+<span id="L208" class="line"><a href="#L208">208</a>    flottant). Une valeur invalide est refusée même dans une pièce protégée.</span>
+<span id="L209" class="line"><a href="#L209">209</a> 2. **Garde** : si la commande doit être retenue, une demande est créée :</span>
+<span id="L210" class="line"><a href="#L210">210</a>    - `id` unique, jamais réutilisé d&#x27;un redémarrage à l&#x27;autre (≥ horodatage ms courant) ;</span>
+<span id="L211" class="line"><a href="#L211">211</a>    - `expires` = +10 minutes ;</span>
+<span id="L212" class="line"><a href="#L212">212</a>    - nom de l&#x27;appareil, nom natif et pièces **figés au moment de la demande** (renommer</span>
+<span id="L213" class="line"><a href="#L213">213</a>      l&#x27;appareil ensuite ne déguise pas ce que l&#x27;humain approuve) ;</span>
+<span id="L214" class="line"><a href="#L214">214</a>    - événement `approval_requested`, entrée de journal au résultat `pending`.</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a>    Réponse REST : **`202 Accepted`** `{&quot;ok&quot;: false, &quot;pending&quot;: &lt;id&gt;, &quot;reason&quot;: &quot;...&quot;}`.</span>
+<span id="L217" class="line"><a href="#L217">217</a>    Réponse MCP : succès avec `status: &quot;awaiting_human_approval&quot;` (voir § 4).</span>
+<span id="L218" class="line"><a href="#L218">218</a> 3. **Sinon** : envoi au pilote propriétaire, attente de sa réponse (5 s), entrée de</span>
+<span id="L219" class="line"><a href="#L219">219</a>    journal. Le pilote confirme l&#x27;**envoi** ; la confirmation d&#x27;état arrive par l&#x27;événement</span>
+<span id="L220" class="line"><a href="#L220">220</a>    `state` suivant.</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a> Décision humaine : `POST /api/approvals/{id}` avec `x-moli-origin: ui`, le cookie de</span>
+<span id="L223" class="line"><a href="#L223">223</a> session, et le corps `{&quot;approve&quot;: true|false, &quot;point&quot;: &quot;&lt;point affiché sur la carte&gt;&quot;}`.</span>
+<span id="L224" class="line"><a href="#L224">224</a> </span>
+<span id="L225" class="line"><a href="#L225">225</a> | Contrôle | Échec |</span>
+<span id="L226" class="line"><a href="#L226">226</a> |---|---|</span>
+<span id="L227" class="line"><a href="#L227">227</a> | origine `ui` (session valide, même IP) | `403` `only a human, from the dashboard, can decide` |</span>
+<span id="L228" class="line"><a href="#L228">228</a> | la demande existe encore | `410` `unknown or already decided request` |</span>
+<span id="L229" class="line"><a href="#L229">229</a> | le point envoyé est celui de la demande | `409` `this request is about another point than the one shown` |</span>
+<span id="L230" class="line"><a href="#L230">230</a> | la demande n&#x27;a pas expiré | `410` `request expired` |</span>
+<span id="L231" class="line"><a href="#L231">231</a> | (approuvée) l&#x27;ordre part maintenant | erreurs de commande (`422`, `503`, `504`, `502`…), demande consommée quand même |</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> Puis événement `approval_resolved` et entrée de journal `approval` (origine `ui`, acteur</span>
+<span id="L234" class="line"><a href="#L234">234</a> `tableau de bord`). Toutes les 15 s, la maintenance expire les demandes échues</span>
+<span id="L235" class="line"><a href="#L235">235</a> (`decision: &quot;expired&quot;`, origine `system`). Les demandes en attente vivent **en mémoire** :</span>
+<span id="L236" class="line"><a href="#L236">236</a> un redémarrage les efface.</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a> ### 1.6 Journal</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a> Toute écriture est journalisée, réussie ou non (`JournalEntry`, `crates/moli-core/src/event.rs`) :</span>
+<span id="L241" class="line"><a href="#L241">241</a> **qui** (`origin` + `actor`), **par quelle surface** (`origin`), **quoi** (`action`),</span>
+<span id="L242" class="line"><a href="#L242">242</a> **résultat** (`outcome`), durée.</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a> | Champ | Type | Sens |</span>
+<span id="L245" class="line"><a href="#L245">245</a> |---|---|---|</span>
+<span id="L246" class="line"><a href="#L246">246</a> | `id` | entier | croissant, continu après redémarrage |</span>
+<span id="L247" class="line"><a href="#L247">247</a> | `ts` | ms | fin de l&#x27;opération |</span>
+<span id="L248" class="line"><a href="#L248">248</a> | `origin` | `ui` `api` `mcp` `cli` `system` `assistant` `automation` | surface |</span>
+<span id="L249" class="line"><a href="#L249">249</a> | `actor` | texte, facultatif | nom déclaré (corps REST `actor`, paramètre MCP `actor`, `Moli`, nom d&#x27;automatisme, `tableau de bord`) |</span>
+<span id="L250" class="line"><a href="#L250">250</a> | `action` | objet, voir ci-dessous | quoi |</span>
+<span id="L251" class="line"><a href="#L251">251</a> | `outcome` | `{&quot;result&quot;:&quot;ok&quot;}`, `{&quot;result&quot;:&quot;err&quot;,&quot;error&quot;:&quot;…&quot;}`, `{&quot;result&quot;:&quot;pending&quot;,&quot;error&quot;:&quot;en attente d&#x27;autorisation humaine #&lt;id&gt; : &lt;raison&gt;&quot;}` | résultat |</span>
+<span id="L252" class="line"><a href="#L252">252</a> | `duration_ms` | entier | durée |</span>
+<span id="L253" class="line"><a href="#L253">253</a> | `correlation` | texte, facultatif | identité de la requête ou occurrence source, propagée aux actions du graphe |</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a> `action` (étiqueté par `kind`) :</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a> - `{&quot;kind&quot;:&quot;command&quot;,&quot;point&quot;:&quot;…&quot;,&quot;value&quot;:…}`</span>
+<span id="L258" class="line"><a href="#L258">258</a> - `{&quot;kind&quot;:&quot;occurrence&quot;,&quot;point&quot;:&quot;…&quot;,&quot;occurrence&quot;:{&quot;source&quot;:&quot;&lt;hex32&gt;&quot;,&quot;sequence&quot;:1},&quot;status&quot;:&quot;published|replayed|ambiguous&quot;}` : publication, réessai déjà transmis ou résultat non confirmé ; aucun rejeu implicite</span>
+<span id="L259" class="line"><a href="#L259">259</a> - `{&quot;kind&quot;:&quot;label&quot;,&quot;device&quot;:&quot;…&quot;,&quot;label&quot;:{&quot;name&quot;:&quot;…&quot;,&quot;room&quot;:&quot;…&quot;}}` (label vide si refus)</span>
+<span id="L260" class="line"><a href="#L260">260</a> - `{&quot;kind&quot;:&quot;approval&quot;,&quot;request&quot;:&lt;id&gt;,&quot;point&quot;:&quot;…&quot;,&quot;value&quot;:…,&quot;decision&quot;:&quot;approved|denied|expired&quot;}`</span>
+<span id="L261" class="line"><a href="#L261">261</a> </span>
+<span id="L262" class="line"><a href="#L262">262</a> Stockage : `data/journal.jsonl` (ajout seul) + les 500 dernières entrées en mémoire.</span>
+<span id="L263" class="line"><a href="#L263">263</a> Lecture : `GET /api/journal`, outil MCP `get_journal`, événements SSE `journal`.</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> ---</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a> ## 2. REST</span>
+<span id="L268" class="line"><a href="#L268">268</a> </span>
+<span id="L269" class="line"><a href="#L269">269</a> Base : `http://&lt;hôte&gt;:8790`. Corps et réponses en JSON. Les erreurs émises par les</span>
+<span id="L270" class="line"><a href="#L270">270</a> handlers ont la forme `{&quot;error&quot;: &quot;&lt;message&gt;&quot;}` ; les rejets d&#x27;extracteurs axum (JSON mal</span>
+<span id="L271" class="line"><a href="#L271">271</a> formé, champ manquant, requête invalide) répondent en **texte brut** (`400`, `415`,</span>
+<span id="L272" class="line"><a href="#L272">272</a> `422`).</span>
+<span id="L273" class="line"><a href="#L273">273</a> </span>
+<span id="L274" class="line"><a href="#L274">274</a> Légende « Accès » : **libre** = aucune condition au-delà de la garde `Host` ;</span>
+<span id="L275" class="line"><a href="#L275">275</a> **humain** = session humaine valide (cookie `moli_session` depuis la même IP).</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> ### 2.1 Tableau de toutes les routes</span>
+<span id="L278" class="line"><a href="#L278">278</a> </span>
+<span id="L279" class="line"><a href="#L279">279</a> **État, appareils, système**</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L282" class="line"><a href="#L282">282</a> |---|---|---|---|---|---|</span>
+<span id="L283" class="line"><a href="#L283">283</a> | GET | `/api/health` | libre | aucune | `{name:&quot;moli-os&quot;, version, stats, guard, drivers}` | aucune |</span>
+<span id="L284" class="line"><a href="#L284">284</a> | GET | `/api/devices` | libre ; un invité : ses pièces seulement (§ 3.1) | aucune | `Snapshot` : `{devices:[DeviceView], drivers:[DriverView], approvals:[ApprovalRequest], guard}` | aucune |</span>
+<span id="L285" class="line"><a href="#L285">285</a> | GET | `/api/devices/{id}` | libre ; un invité : ses pièces seulement | `id` = device_id | `DeviceView` | `404` unknown device ; `403` invité, hors de ses pièces |</span>
+<span id="L286" class="line"><a href="#L286">286</a> | GET | `/api/devices/{id}/snapshot` | libre ; **humain** si la caméra est dans une pièce protégée | aucune | image brute, `content-type` de la caméra, `cache-control: no-store` | `403` pièce protégée ; `404` appareil inconnu / pas une caméra ; `502` pas d&#x27;image en 20 s ou échec |</span>
+<span id="L287" class="line"><a href="#L287">287</a> | GET | `/api/home` | libre | aucune | contenu de `data/home.json` (disposition du dashboard famille), `{}` si absent | `500` JSON invalide |</span>
+<span id="L288" class="line"><a href="#L288">288</a> | GET | `/api/system` | libre | aucune | `{version, stats, drivers, bricks, surfaces, perf, coverage}` (carte du système, § 2.3) | aucune |</span>
+<span id="L289" class="line"><a href="#L289">289</a> | GET | `/api/bench` | libre | aucune | `data/bench.json` tel quel (comparaison avec Home Assistant, écrite par un script côté hôte, hors de ce dépôt) | `404` no comparison available yet |</span>
+<span id="L290" class="line"><a href="#L290">290</a> </span>
+<span id="L291" class="line"><a href="#L291">291</a> **Commandes, étiquettes, approbations, journal**</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L294" class="line"><a href="#L294">294</a> |---|---|---|---|---|---|</span>
+<span id="L295" class="line"><a href="#L295">295</a> | GET | `/api/integrations/netatmo` | **session PIN** | aucune | `{instances:[{instance,status}]}` sans identifiant d&#x27;application ni jeton | `403` |</span>
+<span id="L296" class="line"><a href="#L296">296</a> | POST | `/api/integrations/netatmo/{instance}/authorize` | **session PIN**, origine configurée | `{}` (≤ 8 Kio) | `{url,expires_in:600}`, URL de consentement éphémère | `403`, `404`, `409`, `410`, `413`, `422`, `503` |</span>
+<span id="L297" class="line"><a href="#L297">297</a> | GET, HEAD | `/api/integrations/netatmo/{instance}/callback` | retour public statique, garde `Host` conservée | requête ≤ 8192 caractères, jamais reflétée | HTML traduit, `no-store`, `no-referrer`, CSP stricte | `414`, `422` |</span>
+<span id="L298" class="line"><a href="#L298">298</a> | POST | `/api/integrations/netatmo/{instance}/callback` | **même session PIN** que l&#x27;autorisation, même origine | `{code,state}` (≤ 8 Kio) | `{connected:true}` après sauvegarde durable du couple de jetons | `403`, `404`, `409`, `410`, `413`, `422`, `429`, `502`, `503` |</span>
+<span id="L299" class="line"><a href="#L299">299</a> | GET, HEAD | `/api/integrations/netatmo/callback.css`, `/api/integrations/netatmo/callback.js` | ressources publiques statiques, garde `Host` conservée | aucune | CSS / JS statiques, `no-store` | aucune |</span>
+<span id="L300" class="line"><a href="#L300">300</a> | GET | `/api/integrations/tuya-cloud` | libre | aucune | `{instances:[{instance, configured}]}` (jamais les clés) | aucune |</span>
+<span id="L301" class="line"><a href="#L301">301</a> | PUT | `/api/integrations/tuya-cloud` | **humain** | `{access_id, access_secret, instance?}` (lettres et chiffres) | `{stored, instance}` ; le pilote redémarre avec elles en moins d&#x27;une minute | `403` ; `404` pas de pilote tuya ; `422` pas des clés Tuya ; `500` coffre |</span>
+<span id="L302" class="line"><a href="#L302">302</a> | GET | `/api/ambiances` | libre | aucune | `[{id, name, icon, colors:[&quot;#rrggbb&quot;], white (K), brightness (%), effect?}]` (`crates/moli-ambiance`) | aucune |</span>
+<span id="L303" class="line"><a href="#L303">303</a> | POST | `/api/ambiance` | libre ; chaque ordre passe par la garde comme `/api/command` | `{lights:[id…] (1 → 32, un groupe vaut ses membres), ambiance? \| color? (&quot;#rrggbb&quot;) \| white? (1500 → 10000 K), actor?}` | `{done:[id], held:[{device, point, approval, reason}], failed:[{device, error}], skipped:[id]}` | `400` ; `404` ambiance inconnue |</span>
+<span id="L304" class="line"><a href="#L304">304</a> | POST | `/api/command` | libre ; origine via `x-moli-origin` (§ 1.3) | `{point, value, actor?, request_id?}` ; bouton : `value:null` | `200 {ok:true}` ; **`202 {ok:false, pending:&lt;id&gt;, reason}`** si retenu | `404` point inconnu ; `403` lecture seule ; `422` valeur/identité invalide ; `409` identité conflictuelle/ancienne ou appui non confirmé ; `503` pilote/file/capacité ; `500` état d&#x27;occurrence illisible/non inscriptible ; `504` délai ; `502` pilote |</span>
+<span id="L305" class="line"><a href="#L305">305</a> | PUT | `/api/labels/{id}` | libre ; changer la pièce d&#x27;un appareil gardé exige `ui` | `{name?, room?}` : absent = inchangé, `&quot;&quot;` = effacé | `Label` `{name?, room?}` | `404` unknown device ; `403` changement de pièce gardé ; `500` écriture de `labels.toml` |</span>
+<span id="L306" class="line"><a href="#L306">306</a> | GET | `/api/journal` | libre | `?limit=` (défaut 100) | `[JournalEntry]`, plus récent d&#x27;abord (500 au plus en mémoire) | `400` requête invalide |</span>
+<span id="L307" class="line"><a href="#L307">307</a> | GET | `/api/approvals` | libre ; un invité : ses pièces seulement | aucune | `[ApprovalRequest]`, plus ancien d&#x27;abord | aucune |</span>
+<span id="L308" class="line"><a href="#L308">308</a> | POST | `/api/approvals/{id}` | **humain** + `x-moli-origin: ui` | `{approve: bool, point}` | `{ok:true}` | `403` ; `409` mauvais point ; `410` inconnue / expirée ; erreurs de commande si l&#x27;ordre approuvé échoue ; `400` id non numérique |</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a> **Session humaine**</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L313" class="line"><a href="#L313">313</a> |---|---|---|---|---|---|</span>
+<span id="L314" class="line"><a href="#L314">314</a> | GET | `/api/session` | libre | cookie éventuel | `{human, pin_configured, locked}` (`locked` = cette IP est bloquée) | aucune |</span>
+<span id="L315" class="line"><a href="#L315">315</a> | POST | `/api/session` | libre | `{pin}` | `{human:true}` + `Set-Cookie: moli_session=…` | `401` code incorrect ; `429` trop d&#x27;essais depuis cet appareil ; `503` aucun PIN configuré |</span>
+<span id="L316" class="line"><a href="#L316">316</a> | DELETE | `/api/session` | libre | cookie | `{human:false}` + cookie effacé (`Max-Age=0`) | aucune |</span>
+<span id="L317" class="line"><a href="#L317">317</a> </span>
+<span id="L318" class="line"><a href="#L318">318</a> **Historique et énergie**</span>
+<span id="L319" class="line"><a href="#L319">319</a> </span>
+<span id="L320" class="line"><a href="#L320">320</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L321" class="line"><a href="#L321">321</a> |---|---|---|---|---|---|</span>
+<span id="L322" class="line"><a href="#L322">322</a> | GET | `/api/history` | libre ; un invité : les points de ses pièces | `?point=` (obligatoire), `hours` (défaut 24, borné 1 min → 366 j), `points` (défaut 300, borné 10 → 2 000) | `Series` (§ 2.3) | `404` history is disabled ; `400` requête ; `403` invité, hors de ses pièces ; `500` |</span>
+<span id="L323" class="line"><a href="#L323">323</a> | GET | `/api/history/retention` | foyer (pas les invités) | — | `{filter, configured, last_validation, reduction}` : la politique configurée, la dernière réduction validée (quand, qui, points, lignes) et celle qui attend une personne (`rows`, `points`, `from`, `to`, `top`), comptée maintenant (`resume` signale une reprise après suspension, notamment après arrêt brutal) : ce plan est le seul qu&#x27;une validation applique | `404` history is disabled ; `500` |</span>
+<span id="L324" class="line"><a href="#L324">324</a> | POST | `/api/history/retention/validate` | **session PIN** (même tableau de confiance) ; refusé aux invités | `{at, fingerprint}` de la réduction affichée | `{ok, removed}` : le plan affiché est appliqué, rien de plus | `403` sans code ; `409` aucune réduction, décompte remplacé, plancher ou génération de suspension changés ; `410` décompte de plus de 15 min ; `404` history is disabled |</span>
+<span id="L325" class="line"><a href="#L325">325</a> | GET | `/api/energy` | libre | aucune | `Summary` : puissance instantanée, aujourd&#x27;hui, hier, mois, projection, mois dernier, par compteur | `404` no [energy] meters configured ; `500` |</span>
+<span id="L326" class="line"><a href="#L326">326</a> | GET | `/api/energy/series` | libre | `?step=hour\|day\|month` (obligatoire), `count` (défaut 24 / 30 / 12 ; borné 1 → 8 784 / 3 660 / 600) | `Report` `{step, from, to, currency, timezone, meters, buckets:[{start, meters:{&lt;id&gt;:{kwh, cost?}}}]}` | `400` pas invalide ; `404` ; `500` |</span>
+<span id="L327" class="line"><a href="#L327">327</a> | GET | `/api/weather/forecast` | libre | aucune | Prévisions Open-Meteo (gardées 15 min) : `{timezone, utc_offset_seconds, hourly:{time, temperature_2m, weather_code, precipitation_probability, precipitation, cloud_cover, wind_speed_10m, is_day}, daily:{time, weather_code, temperature_2m_max/min, precipitation_sum, precipitation_probability_max, wind_speed_10m_max, sunrise, sunset}}` : 25 heures, 7 jours | `404` maison sans position ; `502` |</span>
+<span id="L328" class="line"><a href="#L328">328</a> | GET | `/api/weather/map` | libre | aucune | Carte météo, 400 × 300 km autour de la maison (centre arrondi au dixième de degré) : `{area:{south, west, north, east}, house:[x, y] (0..1), km:[400, 300], weather:{grid:[12, 9], hours, utc_offset_seconds, u, v, cloud, rain}, land:{z, x0, y0, x1, y1}\|null}`. Vent (km/h, est/nord), nuages (%), pluie (mm) en tableaux plats `[heure × points + point]` sur 24 h (Open-Meteo, une requête, gardée 1 h) ; `land` = tuiles d&#x27;altitude à lire (null tant qu&#x27;elles ne sont pas là) | `404` maison sans position ; `502` |</span>
+<span id="L329" class="line"><a href="#L329">329</a> | GET | `/api/weather/land/{z}/{x}/{y}.png` | libre | aucune | Une tuile d&#x27;altitude (Terrain Tiles, Terrarium : altitude = R·256 + G + B/256 − 32768), seulement celles de la maison, demandées une fois et gardées dans `data/weather-land/` | `404` |</span>
+<span id="L330" class="line"><a href="#L330">330</a> </span>
+<span id="L331" class="line"><a href="#L331">331</a> **Assistant (Moli)**</span>
+<span id="L332" class="line"><a href="#L332">332</a> </span>
+<span id="L333" class="line"><a href="#L333">333</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L334" class="line"><a href="#L334">334</a> |---|---|---|---|---|---|</span>
+<span id="L335" class="line"><a href="#L335">335</a> | GET | `/api/assistant` | libre | aucune | `{ready, model, listen}` ; non configuré : `{ready:false, listen:false, configured:false}` | aucune |</span>
+<span id="L336" class="line"><a href="#L336">336</a> | POST | `/api/assistant` | libre ; Moli agit en origine `assistant` | `Turn` : `{messages:[{role:&quot;user&quot;\|&quot;assistant&quot;, content}], surface?: &quot;bubble&quot;\|&quot;page&quot;}`, dernier message = utilisateur | `Reply` : `{reply, cards:[…], actions:[{point, device, value, status:&quot;done&quot;\|&quot;held&quot;\|&quot;failed&quot;, request?, reason?, error?}], model, usage:{prompt_tokens, completion_tokens, steps}}` | `400` ; `429` occupé (2 tours simultanés, 60 tours / 10 min tous clients confondus) ; `502` fournisseur du modèle ; `503` non configuré / pas de clé |</span>
+<span id="L337" class="line"><a href="#L337">337</a> | POST | `/api/assistant/listen` | libre | corps = audio brut, `content-type: audio/*`, ≥ 200 octets | `{text}` (transcription) | `400` pas de l&#x27;audio / trop court ; `429` ; `502` ; `503` voix désactivée |</span>
+<span id="L338" class="line"><a href="#L338">338</a> | PUT | `/api/assistant/recording` | **humain** | `{days}` (7 au plus, 0 = arrêt) | `{recording_until}` : ce qu&#x27;entendent les boîtiers est gardé jusque-là | `403` ; `503` |</span>
+<span id="L339" class="line"><a href="#L339">339</a> | GET | `/api/assistant/recordings/{name}` | **humain** | aucune | le WAV d&#x27;un boîtier (gardé 7 jours) | `403` ; `404` |</span>
+<span id="L340" class="line"><a href="#L340">340</a> </span>
+<span id="L341" class="line"><a href="#L341">341</a> Limites de `Turn` : 14 derniers messages renvoyés au modèle, 2 000 caractères chacun,</span>
+<span id="L342" class="line"><a href="#L342">342</a> 6 allers-retours modèle par tour, 8 cartes au plus (types `device`, `room`, `energy`,</span>
+<span id="L343" class="line"><a href="#L343">343</a> `weather`, `remote`, `cameras`, `history`). Détails : [moli.md](moli.md).</span>
+<span id="L344" class="line"><a href="#L344">344</a> </span>
+<span id="L345" class="line"><a href="#L345">345</a> **Automatismes** (règles complètes : [automatismes.md](automatismes.md))</span>
+<span id="L346" class="line"><a href="#L346">346</a> </span>
+<span id="L347" class="line"><a href="#L347">347</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L348" class="line"><a href="#L348">348</a> |---|---|---|---|---|---|</span>
+<span id="L349" class="line"><a href="#L349">349</a> | GET | `/api/automations` | libre | aucune | `{automations:[Vue], abilities:{telegram, writer}}`, plus récemment modifié d&#x27;abord | `503` |</span>
+<span id="L350" class="line"><a href="#L350">350</a> | POST | `/api/automations` | libre ; sans session = brouillon d&#x27;auteur `agent` | `Automation` : `name`, `graph`, `mode?` ; `id` facultatif (donné par Moli depuis le nom) | `Vue` (jamais validé, jamais allumé) | `422` nom vide, &gt; 60 nœuds, &gt; 120 liens, &gt; 400 automatismes, JSON invalide ; `500` écriture ; `503` |</span>
+<span id="L351" class="line"><a href="#L351">351</a> | GET | `/api/automations/{id}` | libre | aucune | `Vue` + `runs` (20 dernières exécutions) | `404` |</span>
+<span id="L352" class="line"><a href="#L352">352</a> | PUT | `/api/automations/{id}` | libre ; sans session, ne peut pas allumer | `Automation` (`id` du corps ignoré) | `Vue` ; un changement de logique fait perdre la validation | `404` ; `422` ; `500` |</span>
+<span id="L353" class="line"><a href="#L353">353</a> | DELETE | `/api/automations/{id}` | **humain** | aucune | `{ok:true}` | `403` ; `404` |</span>
+<span id="L354" class="line"><a href="#L354">354</a> | POST | `/api/automations/{id}/approve` | **humain** | `{fingerprint}` = empreinte de la version affichée | `Vue` (validée et allumée) | `403` ; `404` ; **`409`** empreinte différente (relire) ; `422` problèmes à corriger |</span>
+<span id="L355" class="line"><a href="#L355">355</a> | POST | `/api/automations/{id}/enabled` | éteindre : libre ; allumer : **humain** | `{on, fingerprint?}` (empreinte obligatoire pour `on:true`, qui équivaut à `approve`) | `Vue` | `403` ; `404` ; `409` ; `422` |</span>
+<span id="L356" class="line"><a href="#L356">356</a> | POST | `/api/automations/{id}/restore` | **humain** | aucune | `Vue` revenue à la dernière version validée | `403` ; `404` ; `422` pas de version validée |</span>
+<span id="L357" class="line"><a href="#L357">357</a> | POST | `/api/automations/{id}/run` | **humain**, ou le tableau de bord de la maison sans code (`household`, même règle qu&#x27;une commande : une routine validée se lance sans code si aucune de ses actions n&#x27;atteint une pièce protégée ou une machine) | `{fingerprint}` | `Run` démarrée (`status:&quot;running&quot;`, `steps:[]`) ; suivi par `/api/automations/live` | `403` ; `404` ; `409` ; `422` non validée / problèmes / pas de déclencheur |</span>
+<span id="L358" class="line"><a href="#L358">358</a> | POST | `/api/automations/{id}/test` | libre | aucune | `Run` à blanc, terminée (`dry:true`) : conditions lues pour de vrai, aucune action, aucune attente | `404` ; `422` pas de déclencheur |</span>
+<span id="L359" class="line"><a href="#L359">359</a> | POST | `/api/automations/check` | libre | `{graph}` | `Check` : `{summary (phrase française), problems:[{node?, level:&quot;error&quot;\|&quot;warning&quot;, message}], protected:[pièces protégées touchées]}` | `422` ; `503` |</span>
+<span id="L360" class="line"><a href="#L360">360</a> | POST | `/api/automations/draft` | libre | `{request, current?: Automation}` (`request` coupée à 2 000 caractères ; `current` borné comme à l&#x27;enregistrement) | `{name, mode, graph, check, note}` ; **rien n&#x27;est enregistré** | `400` (dont `current` &gt; 60 nœuds ou &gt; 120 liens) ; `429` ; `502` ; `503` Moli non configuré |</span>
+<span id="L361" class="line"><a href="#L361">361</a> | POST | `/api/automations/import` | **humain** (vérifié avant le corps) | `{automations:[{alias, description?, mode?, yaml, entities?, ha_id?}]}` (150 au plus) | **`202 {started:&lt;n&gt;}`** : traduction en tâche de fond, chaque traduction par le sas de Moli, brouillons d&#x27;auteur `import` dont la note cite l&#x27;automatisation HA (`ha_id`) à désactiver ; déjà importés (par nom enregistré ou SHA-256 du YAML) ignorés | `403` sans session ; `400` &gt; 150, ou existants + à traduire &gt; 400 ; `429` import déjà en cours ; `503` |</span>
+<span id="L362" class="line"><a href="#L362">362</a> | GET | `/api/automations/runs` | libre | `?automation=&lt;id&gt;&amp;limit=` (défaut 50, max 500) | `[Run]`, plus récente d&#x27;abord | `503` |</span>
+<span id="L363" class="line"><a href="#L363">363</a> | GET | `/api/automations/live` | libre | aucune | flux SSE (§ 3.2) | `503` (dont trop de flux ouverts, § 3.1) |</span>
+<span id="L364" class="line"><a href="#L364">364</a> </span>
+<span id="L365" class="line"><a href="#L365">365</a> **Flux et MCP**</span>
+<span id="L366" class="line"><a href="#L366">366</a> </span>
+<span id="L367" class="line"><a href="#L367">367</a> | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |</span>
+<span id="L368" class="line"><a href="#L368">368</a> |---|---|---|---|---|---|</span>
+<span id="L369" class="line"><a href="#L369">369</a> | GET | `/api/events` | libre ; un invité : ses pièces seulement | aucune | flux SSE : `snapshot` puis `event` (§ 3.1) | `503` trop de flux ouverts |</span>
+<span id="L370" class="line"><a href="#L370">370</a> | POST (GET, DELETE selon le client) | `/mcp` | libre ; origine `mcp` | JSON-RPC 2.0 | voir § 4 | `403` hôte |</span>
+<span id="L371" class="line"><a href="#L371">371</a> </span>
+<span id="L372" class="line"><a href="#L372">372</a> `503` sur les routes d&#x27;automatismes = `automations are not running` ; en pratique</span>
+<span id="L373" class="line"><a href="#L373">373</a> `moli-os serve` démarre toujours le moteur.</span>
+<span id="L374" class="line"><a href="#L374">374</a> </span>
+<span id="L375" class="line"><a href="#L375">375</a> ### 2.1 bis Le plan vivant (`crates/moli-api/src/plan.rs`)</span>
+<span id="L376" class="line"><a href="#L376">376</a> </span>
+<span id="L377" class="line"><a href="#L377">377</a> | Méthode | Route | Accès | Détail |</span>
+<span id="L378" class="line"><a href="#L378">378</a> |---|---|---|---|</span>
+<span id="L379" class="line"><a href="#L379">379</a> | GET | `/api/plan` | libre | `{ skin?, floors: [...] }`. Étage **image** : `{ id, name, image, devices: [{ id, x, y }] }`, coordonnées 0–1 sur l&#x27;image. Étage **dessiné** : `{ id, name, size: [l, h], elevation?, offset?: [x, y], height?, roof?: { ridge: &quot;x&quot;|&quot;y&quot;, rise }, walls: [{ x, y, w, h, r?, height? }], rooms: [{ id, name, kind, room?, poly: [[x, y]…] }], openings: [{ kind, x, y, w, h }], items: [{ kind, x, y, w, h, r?, height?, label? }], devices: [{ id, x, y }] }`, tout en **cm** (`room` = la pièce Moli, pour le halo des lumières et « poser par pièce » ; `height` d&#x27;étage = ses murs en 3D, 250 par défaut ; `height` d&#x27;un mur ou d&#x27;un élément = sa hauteur (muret, garde-corps) ; `r` = rotation en degrés autour du centre, un mur peut être de biais ; `roof` = toit à deux pans au-dessus des murs de l&#x27;étage, faîtage le long de x ou y, `rise` cm au-dessus des égouts : regarder cet étage en 3D montre la maison de dehors ; un élément a son dos (tête de lit, dossier, écran) sur son bord haut) |</span>
+<span id="L380" class="line"><a href="#L380">380</a> | PUT | `/api/plan` | **session humaine** | même forme ; 8 étages, 400 appareils, 400 murs/ouvertures/éléments, 100 pièces (3 à 64 points) par étage au plus ; tout dans l&#x27;étage (100 cm de marge), 100 m de côté au plus ; types connus (`skin` : plan, blueprint, nuit, aquarelle ; `kind` de pièce, d&#x27;ouverture, d&#x27;élément : listes de `plan.rs`) ; ids `[a-z0-9-]`, noms ≤ 60 ; image connue ; écriture atomique (nom temporaire unique) de `data/plan.json` |</span>
+<span id="L381" class="line"><a href="#L381">381</a> | POST | `/api/mobile/register` | **le foyer** (LAN, ou Cloudflare Access : la vue web de l&#x27;appli), jamais un invité | appairage d&#x27;un téléphone (`{ name, platform: ios|android, model, push_token? }`) → `{ id, token, home }` ; le jeton n&#x27;est montré qu&#x27;ici, Moli n&#x27;en garde que le SHA-256 (`data/phones.json`) ; 20 téléphones au plus |</span>
+<span id="L382" class="line"><a href="#L382">382</a> | POST | `/api/phones/{id}/report` | **jeton du téléphone** (`Authorization: Bearer`) ; seule route joignable sans réseau de la maison ni Access (`Via::Phone`, application Access « bypass » sur `/api/phones`) | `{ battery?, charging?, latitude?, longitude?, accuracy?, wifi?, app?, reason?, push_token? }` bornés → `{ home }` (la maison, apprise sur son Wi-Fi) ; 401 = jeton refusé, l&#x27;appli se réappaire ; 403 = sa personne n&#x27;est plus de la maison (retirée, séjour d&#x27;invité terminé), qui ne lui envoie plus de notification non plus. Retirer une personne oublie ses téléphones |</span>
+<span id="L383" class="line"><a href="#L383">383</a> | DELETE | `/api/phones/{id}` | **session humaine** | oublie un téléphone (perdu, vendu) : son jeton cesse de marcher |</span>
+<span id="L384" class="line"><a href="#L384">384</a> | POST | `/api/plan/images` | **session humaine** | corps = l&#x27;image (PNG, JPEG, WebP, SVG ; 8 Mo au plus) ; réponse `{ image: &quot;&lt;16 hex&gt;.&lt;ext&gt;&quot; }` (nom tiré du contenu) |</span>
+<span id="L385" class="line"><a href="#L385">385</a> | GET | `/api/plan/images/{name}` | libre | l&#x27;image, `immutable`, avec une CSP `sandbox` (un SVG ouvert seul ne peut rien exécuter) |</span>
+<span id="L386" class="line"><a href="#L386">386</a> </span>
+<span id="L387" class="line"><a href="#L387">387</a> Notifier un téléphone : `POST /api/command` sur `telephones:&lt;id&gt;/push` (texte : une ligne de titre, puis le message), ou le canal « telephone » d&#x27;un automatisme. Envoi par le service push d&#x27;Expo (jeton de l&#x27;appli), qui relaie vers Apple ou Google.</span>
+<span id="L388" class="line"><a href="#L388">388</a> </span>
+<span id="L389" class="line"><a href="#L389">389</a> ### 2.1 ter Netatmo météo</span>
+<span id="L390" class="line"><a href="#L390">390</a> </span>
+<span id="L391" class="line"><a href="#L391">391</a> Les instances activées par le binaire fournissent leur passerelle au routeur. Le statut</span>
+<span id="L392" class="line"><a href="#L392">392</a> ne révèle que leurs identifiants Moli et l&#x27;un des états `needs_credentials`,</span>
+<span id="L393" class="line"><a href="#L393">393</a> `needs_authorization`, `authorizing`, `connected`, `unavailable`. La carte de connexion</span>
+<span id="L394" class="line"><a href="#L394">394</a> ne s&#x27;affiche que pour ces instances ; elle ne reçoit aucun secret d&#x27;application.</span>
+<span id="L395" class="line"><a href="#L395">395</a> </span>
+<span id="L396" class="line"><a href="#L396">396</a> Le POST d&#x27;autorisation construit l&#x27;URL du fournisseur fixe sans contacter Netatmo.</span>
+<span id="L397" class="line"><a href="#L397">397</a> Le navigateur vérifie fournisseur, chemin, périmètre `read_station` et retour exact</span>
+<span id="L398" class="line"><a href="#L398">398</a> sur son origine actuelle. Une autre origine, même admise dans `allowed_hosts`, est refusée.</span>
+<span id="L399" class="line"><a href="#L399">399</a> Une nouvelle tentative remplace la précédente. L&#x27;état aléatoire à usage unique expire</span>
+<span id="L400" class="line"><a href="#L400">400</a> après dix minutes et est lié au cookie PIN validé, pas uniquement à l&#x27;adresse du client.</span>
+<span id="L401" class="line"><a href="#L401">401</a> </span>
+<span id="L402" class="line"><a href="#L402">402</a> Le GET de retour est une exception publique explicite de `caller::public`, pour que le</span>
+<span id="L403" class="line"><a href="#L403">403</a> cookie `SameSite=Strict` conserve sa protection lors du retour externe. Il ne recherche</span>
+<span id="L404" class="line"><a href="#L404">404</a> pas l&#x27;instance et n&#x27;embarque aucune valeur de requête. Son script enlève les paramètres</span>
+<span id="L405" class="line"><a href="#L405">405</a> de l&#x27;adresse affichée, puis POSTe code et état de même origine. Le POST reste privé,</span>
+<span id="L406" class="line"><a href="#L406">406</a> limité à 8 Kio après preuve humaine ; le code fait au plus 2048 caractères ASCII visibles,</span>
+<span id="L407" class="line"><a href="#L407">407</a> l&#x27;état 64 chiffres hexadécimaux. Déconnexion, changement de PIN et expiration invalident</span>
+<span id="L408" class="line"><a href="#L408">408</a> le lien à la session. Aucun cookie ni contrôle intersite existant n&#x27;est affaibli.</span>
+<span id="L409" class="line"><a href="#L409">409</a> </span>
+<span id="L410" class="line"><a href="#L410">410</a> Les jetons ne figurent dans aucune réponse. Les erreurs sont des textes traduits sûrs,</span>
+<span id="L411" class="line"><a href="#L411">411</a> sans contenu fournisseur. La file de contrôle fait quatre entrées, attente vingt secondes ;</span>
+<span id="L412" class="line"><a href="#L412">412</a> `409` signale l&#x27;occupation et `429` impose `Retry-After` borné à 60–900 secondes.</span>
+<span id="L413" class="line"><a href="#L413">413</a> Le renouvellement ambigu ou le refus de stockage impose de reconnecter le service.</span>
+<span id="L414" class="line"><a href="#L414">414</a> Une réponse `{connected:true}` confirme la conservation durable de l&#x27;autorisation ;</span>
+<span id="L415" class="line"><a href="#L415">415</a> la fraîcheur des mesures est qualifiée séparément par le pilote.</span>
+<span id="L416" class="line"><a href="#L416">416</a> </span>
+<span id="L417" class="line"><a href="#L417">417</a> Contrat complet : [OpenAPI Netatmo](../../integrations/netatmo/openapi.yaml).</span>
+<span id="L418" class="line"><a href="#L418">418</a> Installation et limites : [paquet Netatmo](../../integrations/netatmo/README.md).</span>
+<span id="L419" class="line"><a href="#L419">419</a> </span>
+<span id="L420" class="line"><a href="#L420">420</a> ### 2.2 Formes JSON principales</span>
+<span id="L421" class="line"><a href="#L421">421</a> </span>
+<span id="L422" class="line"><a href="#L422">422</a> **`DeviceView`** (`GET /api/devices/{id}`, éléments de `Snapshot.devices`) : l&#x27;appareil</span>
+<span id="L423" class="line"><a href="#L423">423</a> « aplati » plus son état.</span>
+<span id="L424" class="line"><a href="#L424">424</a> </span>
+<span id="L425" class="line"><a href="#L425">425</a> | Champ | Type | Sens |</span>
+<span id="L426" class="line"><a href="#L426">426</a> |---|---|---|</span>
+<span id="L427" class="line"><a href="#L427">427</a> | `id` | texte | `device_id`, stable, jamais dérivé d&#x27;un nom |</span>
+<span id="L428" class="line"><a href="#L428">428</a> | `instance` | texte | instance de pilote propriétaire |</span>
+<span id="L429" class="line"><a href="#L429">429</a> | `native_name` | texte | nom dans le système source (peut changer) |</span>
+<span id="L430" class="line"><a href="#L430">430</a> | `manufacturer`, `model`, `description`, `native_room` | texte, facultatifs | |</span>
+<span id="L431" class="line"><a href="#L431">431</a> | `members` | `[device_id]`, facultatif | pour un groupe : appareils atteints (la garde vérifie leurs pièces) |</span>
+<span id="L432" class="line"><a href="#L432">432</a> | `points` | `[PointSpec]` | |</span>
+<span id="L433" class="line"><a href="#L433">433</a> | `label` | `{name?, room?}` | étiquettes de l&#x27;utilisateur (priment sur le natif) |</span>
+<span id="L434" class="line"><a href="#L434">434</a> | `online` | booléen ou `null` | `null` = disponibilité inconnue |</span>
+<span id="L435" class="line"><a href="#L435">435</a> | `state` | `{&lt;clé&gt;: {value, ts}}` | dernière valeur par point |</span>
+<span id="L436" class="line"><a href="#L436">436</a> | `camera` | `true`, présent seulement pour une caméra | image via `/snapshot` |</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a> **`PointSpec`** : `{key, label, kind, access:{read, write}, unit?, semantic}`.</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> - `kind` : `{&quot;type&quot;:&quot;binary&quot;}`, `{&quot;type&quot;:&quot;numeric&quot;,&quot;min&quot;?,&quot;max&quot;?,&quot;step&quot;?}`,</span>
+<span id="L441" class="line"><a href="#L441">441</a>   `{&quot;type&quot;:&quot;enum&quot;,&quot;values&quot;:[…]}`, `{&quot;type&quot;:&quot;enum_code&quot;,&quot;catalogue&quot;:1,&quot;version&quot;:1,&quot;codes&quot;:[0,2]}`, `{&quot;type&quot;:&quot;text&quot;}`.</span>
+<span id="L442" class="line"><a href="#L442">442</a>   Pour `enum_code`, la valeur JSON est un entier de 0 à 255 présent dans `codes`.</span>
+<span id="L443" class="line"><a href="#L443">443</a>   Son interprétation vient du catalogue versionné de la description initiale,</span>
+<span id="L444" class="line"><a href="#L444">444</a>   jamais de sa position dans une liste ni d’une conversion de texte en nombre.</span>
+<span id="L445" class="line"><a href="#L445">445</a> - `unit` : symbole (`W`, `kWh`, `Wh`, `VA`, `V`, `mV`, `A`, `°C`, `%`, `lx`, `hPa`, `dB`,</span>
+<span id="L446" class="line"><a href="#L446">446</a>   `ppm`, `s`, `min`, `h`, ou tout autre texte).</span>
+<span id="L447" class="line"><a href="#L447">447</a> - `semantic` : `on_off`, `brightness`, `color_temp`, `color`, `power`, `apparent_power`,</span>
+<span id="L448" class="line"><a href="#L448">448</a>   `energy`, `voltage`, `current`, `temperature`, `humidity`, `pressure`, `illuminance`,</span>
+<span id="L449" class="line"><a href="#L449">449</a>   `battery`, `battery_low`, `signal_strength`, `contact`, `occupancy`, `water_leak`,</span>
+<span id="L450" class="line"><a href="#L450">450</a>   `smoke`, `tamper`, `config`, `other`.</span>
+<span id="L451" class="line"><a href="#L451">451</a> - `value` : scalaire JSON (`true`, `42`, `21.5`, `&quot;auto&quot;`, `null`). Binaire → booléen,</span>
+<span id="L452" class="line"><a href="#L452">452</a>   numérique → nombre, énumération → texte exact.</span>
+<span id="L453" class="line"><a href="#L453">453</a> </span>
+<span id="L454" class="line"><a href="#L454">454</a> **`DriverView`** : `{instance, kind, integration, status}` (`integration` : voir § 2.3) avec `status` = `{&quot;state&quot;:&quot;starting&quot;}`,</span>
+<span id="L455" class="line"><a href="#L455">455</a> `{&quot;state&quot;:&quot;running&quot;}`, `{&quot;state&quot;:&quot;backoff&quot;,&quot;error&quot;,&quot;retry_in_ms&quot;}`,</span>
+<span id="L456" class="line"><a href="#L456">456</a> `{&quot;state&quot;:&quot;waiting&quot;,&quot;reason&quot;}` (attend un geste humain, ex. bouton d&#x27;appairage),</span>
+<span id="L457" class="line"><a href="#L457">457</a> `{&quot;state&quot;:&quot;stopped&quot;}`.</span>
+<span id="L458" class="line"><a href="#L458">458</a> </span>
+<span id="L459" class="line"><a href="#L459">459</a> **`guard`** (`GuardStatus`) : `{protected_rooms:[…], unmatched_protected_rooms?:[…],</span>
+<span id="L460" class="line"><a href="#L460">460</a> protect_unassigned, quiet_hours?:{from, to, timezone, rooms, active}}`.</span>
+<span id="L461" class="line"><a href="#L461">461</a> </span>
+<span id="L462" class="line"><a href="#L462">462</a> **`stats`** : `{uptime_ms, devices, points, drivers, drivers_running, rss_bytes}`</span>
+<span id="L463" class="line"><a href="#L463">463</a> (`rss_bytes` : Linux seulement, sinon `null`).</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a> **`ApprovalRequest`** : `{id, ts, expires, point, value, origin, actor?, reason,</span>
+<span id="L466" class="line"><a href="#L466">466</a> device_name, native_name, rooms}`.</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a> **`Series`** (`/api/history`) : `{point, from, to, total (changements dans la fenêtre),</span>
+<span id="L469" class="line"><a href="#L469">469</a> before:[ts, valeur]|null, first:[ts, valeur]|null, last:[ts, valeur]|null,</span>
+<span id="L470" class="line"><a href="#L470">470</a> raw:[[ts, valeur]…], buckets:[{ts, avg, min, max, count}], truncated}`. `raw` si les</span>
+<span id="L471" class="line"><a href="#L471">471</a> changements tiennent dans `points`, sinon `buckets` pour un point numérique (ou les</span>
+<span id="L472" class="line"><a href="#L472">472</a> changements les plus récents et `truncated:true` pour un point non numérique).</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> **`Summary`** (`/api/energy`) : `{currency, timezone, since?, period?, price_now?, period_point?,</span>
+<span id="L475" class="line"><a href="#L475">475</a> meters:[{id, name, role:&quot;grid&quot;|&quot;total&quot;|&quot;circuit&quot;, point, power?, power_w?, power_ts?}],</span>
+<span id="L476" class="line"><a href="#L476">476</a> live?:{point, max, warn, unit?, value?, ts?}, today, yesterday, month, last_month, month_projection?, monthly_fee?, budget_point?}` ; chaque période =</span>
+<span id="L477" class="line"><a href="#L477">477</a> `{from, to, total:{kwh, cost?}, meters:{&lt;id&gt;:{kwh, cost?}}, unmeasured?}`.</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a> **Vue d&#x27;automatisme** (réponses de `/api/automations*`) :</span>
+<span id="L480" class="line"><a href="#L480">480</a> </span>
+<span id="L481" class="line"><a href="#L481">481</a> | Champ | Sens |</span>
+<span id="L482" class="line"><a href="#L482">482</a> |---|---|</span>
+<span id="L483" class="line"><a href="#L483">483</a> | `automation` | l&#x27;objet `Automation` : `{id, name, enabled, mode:&quot;restart&quot;\|&quot;single&quot;\|&quot;queued&quot;, graph:{nodes, edges}, author:&quot;human&quot;\|&quot;assistant&quot;\|&quot;agent&quot;\|&quot;import&quot;, approved?, approved_version?, note?, created, updated}` |</span>
+<span id="L484" class="line"><a href="#L484">484</a> | `summary`, `problems`, `protected` | verdict du vérificateur (`Check`) |</span>
+<span id="L485" class="line"><a href="#L485">485</a> | `approved` | la version actuelle est celle qu&#x27;un humain a validée |</span>
+<span id="L486" class="line"><a href="#L486">486</a> | `live` | `enabled` **et** `approved` : tournera au prochain déclenchement |</span>
+<span id="L487" class="line"><a href="#L487">487</a> | `fingerprint` | SHA-256 (hex complet) du mode, des nœuds (id + étape) et des liens ; ni le nom ni la position sur le canevas n&#x27;en font partie |</span>
+<span id="L488" class="line"><a href="#L488">488</a> | `can_restore` | une version validée existe et diffère de l&#x27;actuelle |</span>
+<span id="L489" class="line"><a href="#L489">489</a> | `last_run` | `{id, status, started, why, dry}` ou `null` |</span>
+<span id="L490" class="line"><a href="#L490">490</a> </span>
+<span id="L491" class="line"><a href="#L491">491</a> Nœuds du graphe (`type` + paramètres, `x`/`y` pour le canevas) : déclencheurs</span>
+<span id="L492" class="line"><a href="#L492">492</a> `when_occurrence` (`point`, `value?` : filtre facultatif, aucune valeur d&#x27;état pour un bouton), `when_state`</span>
+<span id="L493" class="line"><a href="#L493">493</a> (`point`, `to?`, `from?`, `for_s`), `when_threshold` (`point`, `above?`, `below?`,</span>
+<span id="L494" class="line"><a href="#L494">494</a> `for_s`), `at_time` (`at` « HH:MM », `days` 1 = lundi … 7), `at_sun` (`event`</span>
+<span id="L495" class="line"><a href="#L495">495</a> `rise|set`, `offset_min`, `days`), `every` (`minutes`), `on_start`, `manual` ; logique</span>
+<span id="L496" class="line"><a href="#L496">496</a> `if` (`rules`, `all`, ports `yes`/`no`) ; actions `set` (`point`, `value`), `toggle`</span>
+<span id="L497" class="line"><a href="#L497">497</a> (`point`), `wait` (`seconds`), `wait_for` (`rule`, `timeout_s`, ports `ok`/`timeout`),</span>
+<span id="L498" class="line"><a href="#L498">498</a> `notify` (`title?`, `message`, `channels` `maison|telegram`), `write` (`prompt`). Règles :</span>
+<span id="L499" class="line"><a href="#L499">499</a> `{kind:&quot;state&quot;, point, op:&quot;eq|ne|gt|ge|lt|le&quot;, value}`, `{kind:&quot;time&quot;, after?, before?,</span>
+<span id="L500" class="line"><a href="#L500">500</a> days}`, `{kind:&quot;sun&quot;, is:&quot;day|night&quot;}`. Liens : `{from, port (défaut &quot;out&quot;), to}`.</span>
+<span id="L501" class="line"><a href="#L501">501</a> </span>
+<span id="L502" class="line"><a href="#L502">502</a> **`Run`** : `{id, automation, name, trigger, why, started, ended?, occurrence?, correlation?,</span>
+<span id="L503" class="line"><a href="#L503">503</a> status:&quot;running&quot;|&quot;done&quot;|&quot;failed&quot;|&quot;cancelled&quot;, dry, steps:[{node, at,</span>
+<span id="L504" class="line"><a href="#L504">504</a> status:&quot;done&quot;|&quot;failed&quot;|&quot;simulated&quot;|&quot;yes&quot;|&quot;no&quot;|&quot;timeout&quot;|&quot;waiting&quot;, detail?}]}`.</span>
+<span id="L505" class="line"><a href="#L505">505</a> </span>
+<span id="L506" class="line"><a href="#L506">506</a> ### 2.2 bis Appuyer sur un bouton (AUTO-H4)</span>
+<span id="L507" class="line"><a href="#L507">507</a> </span>
+<span id="L508" class="line"><a href="#L508">508</a> REST et MCP utilisent la commande existante, par exemple</span>
+<span id="L509" class="line"><a href="#L509">509</a> `{&quot;point&quot;:&quot;aides:depart/press&quot;,&quot;value&quot;:null,&quot;request_id&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1&quot;}`.</span>
+<span id="L510" class="line"><a href="#L510">510</a> L&#x27;identité facultative est un espace client aléatoire de 32 hexadécimaux et un</span>
+<span id="L511" class="line"><a href="#L511">511</a> entier positif `u64` en texte. Une nouvelle intention incrémente la séquence ; un</span>
+<span id="L512" class="line"><a href="#L512">512</a> réessai conserve exactement la même identité et le même point. Un reçu publié</span>
+<span id="L513" class="line"><a href="#L513">513</a> répond `200` sans nouvelle occurrence. Une réservation dont la publication n&#x27;est</span>
+<span id="L514" class="line"><a href="#L514">514</a> pas confirmée répond `409` ; elle ne doit pas être remplacée automatiquement par</span>
+<span id="L515" class="line"><a href="#L515">515</a> une identité neuve. Une demande retenue répond `202` et attend l&#x27;humain habituel.</span>
+<span id="L516" class="line"><a href="#L516">516</a> Une réponse de publication ne confirme pas les effets physiques d&#x27;un graphe.</span>
+<span id="L517" class="line"><a href="#L517">517</a> </span>
+<span id="L518" class="line"><a href="#L518">518</a> CLI : `moli-os press aides:depart/press --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1`</span>
+<span id="L519" class="line"><a href="#L519">519</a> contacte l&#x27;API de l&#x27;instance locale configurée, sans lancer les pilotes ni</span>
+<span id="L520" class="line"><a href="#L520">520</a> revendiquer une origine humaine. La réponse JSON et les demandes retenues restent</span>
+<span id="L521" class="line"><a href="#L521">521</a> visibles. Le bouton de l&#x27;Atelier et la carte Maison envoient `null`, mettent les</span>
+<span id="L522" class="line"><a href="#L522">522</a> clics rapides en file et proposent de réessayer la même requête si la réponse manque.</span>
+<span id="L523" class="line"><a href="#L523">523</a> </span>
+<span id="L524" class="line"><a href="#L524">524</a> Fragment OpenAPI 3.1 de la commande (les règles d&#x27;accès des sections 1.2 à 1.5</span>
+<span id="L525" class="line"><a href="#L525">525</a> s&#x27;appliquent aussi à l&#x27;appui) :</span>
+<span id="L526" class="line"><a href="#L526">526</a> </span>
+<span id="L527" class="line"><a href="#L527">527</a> ```yaml</span>
+<span id="L528" class="line"><a href="#L528">528</a> openapi: 3.1.0</span>
+<span id="L529" class="line"><a href="#L529">529</a> info: {title: Moli command, version: 1.0.0}</span>
+<span id="L530" class="line"><a href="#L530">530</a> paths:</span>
+<span id="L531" class="line"><a href="#L531">531</a>   /api/command:</span>
+<span id="L532" class="line"><a href="#L532">532</a>     post:</span>
+<span id="L533" class="line"><a href="#L533">533</a>       operationId: sendCommand</span>
+<span id="L534" class="line"><a href="#L534">534</a>       requestBody:</span>
+<span id="L535" class="line"><a href="#L535">535</a>         required: true</span>
+<span id="L536" class="line"><a href="#L536">536</a>         content:</span>
+<span id="L537" class="line"><a href="#L537">537</a>           application/json:</span>
+<span id="L538" class="line"><a href="#L538">538</a>             schema:</span>
+<span id="L539" class="line"><a href="#L539">539</a>               type: object</span>
+<span id="L540" class="line"><a href="#L540">540</a>               required: [point, value]</span>
+<span id="L541" class="line"><a href="#L541">541</a>               properties:</span>
+<span id="L542" class="line"><a href="#L542">542</a>                 point: {type: string, maxLength: 256}</span>
+<span id="L543" class="line"><a href="#L543">543</a>                 value: {description: &quot;Pour un bouton, uniquement null.&quot;}</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 actor: {type: [string, &#x27;null&#x27;]}</span>
+<span id="L545" class="line"><a href="#L545">545</a>                 request_id:</span>
+<span id="L546" class="line"><a href="#L546">546</a>                   type: [string, &#x27;null&#x27;]</span>
+<span id="L547" class="line"><a href="#L547">547</a>                   maxLength: 53</span>
+<span id="L548" class="line"><a href="#L548">548</a>                   pattern: &#x27;^[0-9a-fA-F]{32}:[1-9][0-9]{0,19}$&#x27;</span>
+<span id="L549" class="line"><a href="#L549">549</a>                   description: &quot;Bouton uniquement ; séquence positive au plus u64::MAX.&quot;</span>
+<span id="L550" class="line"><a href="#L550">550</a>       responses:</span>
+<span id="L551" class="line"><a href="#L551">551</a>         &#x27;200&#x27;: {description: &quot;Commande transmise ; un réessai publié n&#x27;émet rien de nouveau.&quot;}</span>
+<span id="L552" class="line"><a href="#L552">552</a>         &#x27;202&#x27;: {description: &quot;Retenue par la garde ; décision humaine nécessaire.&quot;}</span>
+<span id="L553" class="line"><a href="#L553">553</a>         &#x27;403&#x27;: {description: &quot;Accès ou écriture refusés.&quot;}</span>
+<span id="L554" class="line"><a href="#L554">554</a>         &#x27;404&#x27;: {description: &quot;Point inconnu.&quot;}</span>
+<span id="L555" class="line"><a href="#L555">555</a>         &#x27;409&#x27;: {description: &quot;Identité conflictuelle, trop ancienne ou résultat non confirmé.&quot;}</span>
+<span id="L556" class="line"><a href="#L556">556</a>         &#x27;422&#x27;: {description: &quot;Valeur, identité ou source invalide.&quot;}</span>
+<span id="L557" class="line"><a href="#L557">557</a>         &#x27;500&#x27;: {description: &quot;État métier illisible ou non inscriptible.&quot;}</span>
+<span id="L558" class="line"><a href="#L558">558</a>         &#x27;502&#x27;: {description: &quot;Erreur du pilote.&quot;}</span>
+<span id="L559" class="line"><a href="#L559">559</a>         &#x27;503&#x27;: {description: &quot;Pilote, file, compteur ou capacité indisponible.&quot;}</span>
+<span id="L560" class="line"><a href="#L560">560</a>         &#x27;504&#x27;: {description: &quot;Le pilote n&#x27;a pas répondu à temps ; ne pas créer une nouvelle identité.&quot;}</span>
+<span id="L561" class="line"><a href="#L561">561</a> ```</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a> ### 2.3 `/api/system`</span>
+<span id="L564" class="line"><a href="#L564">564</a> </span>
+<span id="L565" class="line"><a href="#L565">565</a> Description du système tel qu&#x27;il tourne (rien n&#x27;est écrit à la main) :</span>
+<span id="L566" class="line"><a href="#L566">566</a> </span>
+<span id="L567" class="line"><a href="#L567">567</a> - `drivers` : `[{instance, kind, integration, status, devices, points, offline, cameras}]` ;</span>
+<span id="L568" class="line"><a href="#L568">568</a>   `integration` = le paquet du catalogue qu&#x27;il exécute (`integrations/&lt;id&gt;/`) : le `kind`</span>
+<span id="L569" class="line"><a href="#L569">569</a>   d&#x27;un pilote natif, l&#x27;id du profil intégré, `profile` pour un profil fichier ;</span>
+<span id="L570" class="line"><a href="#L570">570</a> - `bricks` : `guard` (pièces protégées, heures calmes, demandes en attente), `history`</span>
+<span id="L571" class="line"><a href="#L571">571</a>   (taille de `history.db`), `energy` (compteurs, kWh du jour, taille de `energy.db`),</span>
+<span id="L572" class="line"><a href="#L572">572</a>   `automations` (`live`, `drafts`, `total`, `runs_24h`), `assistant` (statut de Moli),</span>
+<span id="L573" class="line"><a href="#L573">573</a>   `cameras` ; chacune `{id, name, active, facts}` ;</span>
+<span id="L574" class="line"><a href="#L574">574</a> - `surfaces` : liste fixe (`maison`, `atelier`, `mcp`, `rest`) ;</span>
+<span id="L575" class="line"><a href="#L575">575</a> - `perf` : 20 dernières lignes de `data/perf.jsonl` ; `coverage` : couverture lue dans</span>
+<span id="L576" class="line"><a href="#L576">576</a>   `bench.json` ou `null`.</span>
+<span id="L577" class="line"><a href="#L577">577</a> </span>
+<span id="L578" class="line"><a href="#L578">578</a> ### 2.4 Exemples `curl`</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a> L&#x27;en-tête `Host` est celui de l&#x27;URL : utiliser un nom présent dans `allowed_hosts` (ou</span>
+<span id="L581" class="line"><a href="#L581">581</a> `localhost` sur la machine).</span>
+<span id="L582" class="line"><a href="#L582">582</a> </span>
+<span id="L583" class="line"><a href="#L583">583</a> **1. Lire toute la maison**</span>
+<span id="L584" class="line"><a href="#L584">584</a> </span>
+<span id="L585" class="line"><a href="#L585">585</a> ```sh</span>
+<span id="L586" class="line"><a href="#L586">586</a> curl -s http://localhost:8790/api/devices | jq &#x27;.devices[] | {id, name: (.label.name // .native_name), online}&#x27;</span>
+<span id="L587" class="line"><a href="#L587">587</a> ```</span>
+<span id="L588" class="line"><a href="#L588">588</a> </span>
+<span id="L589" class="line"><a href="#L589">589</a> **2. Donner un ordre (script, origine `api`)**</span>
+<span id="L590" class="line"><a href="#L590">590</a> </span>
+<span id="L591" class="line"><a href="#L591">591</a> ```sh</span>
+<span id="L592" class="line"><a href="#L592">592</a> curl -s -X POST http://localhost:8790/api/command \</span>
+<span id="L593" class="line"><a href="#L593">593</a>   -H &#x27;content-type: application/json&#x27; \</span>
+<span id="L594" class="line"><a href="#L594">594</a>   -d &#x27;{&quot;point&quot;: &quot;z2m:0x00124b0000000001/state&quot;, &quot;value&quot;: true, &quot;actor&quot;: &quot;script-arrosage&quot;}&#x27;</span>
+<span id="L595" class="line"><a href="#L595">595</a> # 200 {&quot;ok&quot;:true}</span>
+<span id="L596" class="line"><a href="#L596">596</a> # 202 {&quot;ok&quot;:false,&quot;pending&quot;:1759500000123,&quot;reason&quot;:&quot;pièce protégée (Chambre des enfants)&quot;}</span>
+<span id="L597" class="line"><a href="#L597">597</a> ```</span>
+<span id="L598" class="line"><a href="#L598">598</a> </span>
+<span id="L599" class="line"><a href="#L599">599</a> **3. Approuver un ordre retenu (humain, depuis la machine qui a ouvert la session)**</span>
+<span id="L600" class="line"><a href="#L600">600</a> </span>
+<span id="L601" class="line"><a href="#L601">601</a> ```sh</span>
+<span id="L602" class="line"><a href="#L602">602</a> read -rs PIN                                   # saisi sans écho, hors historique</span>
+<span id="L603" class="line"><a href="#L603">603</a> printf &#x27;{&quot;pin&quot;:&quot;%s&quot;}&#x27; &quot;$PIN&quot; | curl -s -c /tmp/moli.cookies \</span>
+<span id="L604" class="line"><a href="#L604">604</a>   -H &#x27;content-type: application/json&#x27; --data @- http://localhost:8790/api/session</span>
+<span id="L605" class="line"><a href="#L605">605</a> unset PIN</span>
+<span id="L606" class="line"><a href="#L606">606</a> curl -s -b /tmp/moli.cookies -X POST http://localhost:8790/api/approvals/1759500000123 \</span>
+<span id="L607" class="line"><a href="#L607">607</a>   -H &#x27;x-moli-origin: ui&#x27; -H &#x27;content-type: application/json&#x27; \</span>
+<span id="L608" class="line"><a href="#L608">608</a>   -d &#x27;{&quot;approve&quot;: true, &quot;point&quot;: &quot;z2m:0x00124b0000000001/state&quot;}&#x27;</span>
+<span id="L609" class="line"><a href="#L609">609</a> curl -s -b /tmp/moli.cookies -X DELETE http://localhost:8790/api/session; rm /tmp/moli.cookies</span>
+<span id="L610" class="line"><a href="#L610">610</a> ```</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a> **4. Historique d&#x27;un point sur 48 h**</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> ```sh</span>
+<span id="L615" class="line"><a href="#L615">615</a> curl -s &#x27;http://localhost:8790/api/history?point=z2m:0x00124b0000000002/temperature&amp;hours=48&amp;points=200&#x27; \</span>
+<span id="L616" class="line"><a href="#L616">616</a>   | jq &#x27;{total, last, n: (.raw | length), buckets: (.buckets | length)}&#x27;</span>
+<span id="L617" class="line"><a href="#L617">617</a> ```</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a> **5. Suivre la maison en direct**</span>
+<span id="L620" class="line"><a href="#L620">620</a> </span>
+<span id="L621" class="line"><a href="#L621">621</a> ```sh</span>
+<span id="L622" class="line"><a href="#L622">622</a> curl -sN http://localhost:8790/api/events</span>
+<span id="L623" class="line"><a href="#L623">623</a> # event: snapshot</span>
+<span id="L624" class="line"><a href="#L624">624</a> # data: {&quot;devices&quot;:[…],&quot;drivers&quot;:[…],&quot;approvals&quot;:[],&quot;guard&quot;:{…}}</span>
+<span id="L625" class="line"><a href="#L625">625</a> # event: event</span>
+<span id="L626" class="line"><a href="#L626">626</a> # data: {&quot;type&quot;:&quot;state&quot;,&quot;point&quot;:&quot;z2m:0x00124b0000000001/state&quot;,&quot;value&quot;:true,&quot;ts&quot;:1759500001234}</span>
+<span id="L627" class="line"><a href="#L627">627</a> ```</span>
+<span id="L628" class="line"><a href="#L628">628</a> </span>
+<span id="L629" class="line"><a href="#L629">629</a> ---</span>
+<span id="L630" class="line"><a href="#L630">630</a> </span>
+<span id="L631" class="line"><a href="#L631">631</a> ## 3. SSE</span>
+<span id="L632" class="line"><a href="#L632">632</a> </span>
+<span id="L633" class="line"><a href="#L633">633</a> ### 3.1 `GET /api/events`</span>
+<span id="L634" class="line"><a href="#L634">634</a> </span>
+<span id="L635" class="line"><a href="#L635">635</a> `crates/moli-api/src/sse.rs`. Abonnement au bus **avant** la photo : rien ne tombe entre</span>
+<span id="L636" class="line"><a href="#L636">636</a> les deux.</span>
+<span id="L637" class="line"><a href="#L637">637</a> </span>
+<span id="L638" class="line"><a href="#L638">638</a> | Nom d&#x27;événement SSE | `data` | Quand |</span>
+<span id="L639" class="line"><a href="#L639">639</a> |---|---|---|</span>
+<span id="L640" class="line"><a href="#L640">640</a> | `snapshot` | `Snapshot` complet (comme `GET /api/devices`) | à la connexion ; de nouveau si l&#x27;abonné a pris trop de retard (bus de 1 024 événements) : il reçoit une photo fraîche au lieu des événements perdus |</span>
+<span id="L641" class="line"><a href="#L641">641</a> | `event` | un `Event` (ci-dessous) | à chaque changement |</span>
+<span id="L642" class="line"><a href="#L642">642</a> | `error` | aucun | la photo n&#x27;a pas pu être sérialisée (ne devrait pas arriver) |</span>
+<span id="L643" class="line"><a href="#L643">643</a> </span>
+<span id="L644" class="line"><a href="#L644">644</a> Commentaires keep-alive périodiques (valeur par défaut d&#x27;axum). Le flux se ferme à l&#x27;arrêt</span>
+<span id="L645" class="line"><a href="#L645">645</a> du serveur. Depuis un navigateur : `new EventSource(&#x27;/api/events&#x27;)` avec</span>
+<span id="L646" class="line"><a href="#L646">646</a> `addEventListener(&#x27;snapshot&#x27; | &#x27;event&#x27;, …)`.</span>
+<span id="L647" class="line"><a href="#L647">647</a> </span>
+<span id="L648" class="line"><a href="#L648">648</a> Un **invité** ne suit que ses pièces : la photo ne garde que les appareils dont toutes les</span>
+<span id="L649" class="line"><a href="#L649">649</a> pièces sont les siennes (jamais un téléphone, une personne ni une présence) et les demandes</span>
+<span id="L650" class="line"><a href="#L650">650</a> qui les concernent ; les événements de ces appareils seulement, jamais `journal` ni</span>
+<span id="L651" class="line"><a href="#L651">651</a> `notice`. Un appareil qui entre dans ses pièces ou en sort lui vaut une photo fraîche.</span>
+<span id="L652" class="line"><a href="#L652">652</a> </span>
+<span id="L653" class="line"><a href="#L653">653</a> Flux comptés (celui-ci et `/api/automations/live` ensemble) : 8 ouverts au plus par</span>
+<span id="L654" class="line"><a href="#L654">654</a> appelant (`Caller::key`), 64 en tout ; au-delà, `503` avec un message. Un flux qui se ferme</span>
+<span id="L655" class="line"><a href="#L655">655</a> rend sa place.</span>
+<span id="L656" class="line"><a href="#L656">656</a> </span>
+<span id="L657" class="line"><a href="#L657">657</a> `Event` est étiqueté par `type` (snake_case) :</span>
+<span id="L658" class="line"><a href="#L658">658</a> </span>
+<span id="L659" class="line"><a href="#L659">659</a> | `type` | Champs | Sens |</span>
+<span id="L660" class="line"><a href="#L660">660</a> |---|---|---|</span>
+<span id="L661" class="line"><a href="#L661">661</a> | `device_upserted` | `device` : l&#x27;appareil (`id`, `instance`, `native_name`, `manufacturer?`, `model?`, `description?`, `native_room?`, `members?`, `points`) | appareil publié ou redéfini par son pilote |</span>
+<span id="L662" class="line"><a href="#L662">662</a> | `device_removed` | `device` : device_id | appareil retiré |</span>
+<span id="L663" class="line"><a href="#L663">663</a> | `state` | `point`, `value`, `ts` | nouvelle valeur ; aussi à la restauration du cache. Les anciens points à impulsion gardent cet événement pour compatibilité. Un point de type `button` n&#x27;en émet pas. |</span>
+<span id="L664" class="line"><a href="#L664">664</a> | `occurrence` | `occurrence:{id:{source,sequence},stream,position,point,value,ts,durable,correlation?}` | événement en direct, identité indépendante de `ts` ; jamais dans un instantané ou restauré depuis le cache. `durable` concerne l&#x27;identité/reçu, pas une garantie de livraison après panne. |</span>
+<span id="L665" class="line"><a href="#L665">665</a> | `availability` | `device`, `online` (booléen) | joignable / injoignable |</span>
+<span id="L666" class="line"><a href="#L666">666</a> | `driver_status` | `instance`, `status` (`DriverStatus`, § 2.2) | état d&#x27;un pilote |</span>
+<span id="L667" class="line"><a href="#L667">667</a> | `label_changed` | `device`, `label` `{name?, room?}` | étiquette modifiée (label complet après fusion) |</span>
+<span id="L668" class="line"><a href="#L668">668</a> | `journal` | `entry` : `JournalEntry` (§ 1.6) | toute écriture journalisée |</span>
+<span id="L669" class="line"><a href="#L669">669</a> | `approval_requested` | `request` : `ApprovalRequest` (`id`, `ts`, `expires`, `point`, `value`, `origin`, `actor?`, `reason`, `device_name`, `native_name`, `rooms`, `request_id?`, `correlation?`) | un ordre attend un humain ; deux appuis distincts gardent deux demandes, un réessai explicite garde sa demande |</span>
+<span id="L670" class="line"><a href="#L670">670</a> | `approval_resolved` | `id`, `decision` : `approved` \| `denied` \| `expired` | décision ou expiration |</span>
+<span id="L671" class="line"><a href="#L671">671</a> | `notice` | `notice` : `{title?, message, from?, ts}` (`from` = nom de l&#x27;automatisme) | message pour la maison (nœud `notify`, canal `maison`) |</span>
+<span id="L672" class="line"><a href="#L672">672</a> </span>
+<span id="L673" class="line"><a href="#L673">673</a> Exemple :</span>
+<span id="L674" class="line"><a href="#L674">674</a> </span>
+<span id="L675" class="line"><a href="#L675">675</a> ```json</span>
+<span id="L676" class="line"><a href="#L676">676</a> {&quot;type&quot;:&quot;approval_requested&quot;,&quot;request&quot;:{&quot;id&quot;:1759500000123,&quot;ts&quot;:1759500000122,&quot;expires&quot;:1759500600122,&quot;point&quot;:&quot;hue:12/on&quot;,&quot;value&quot;:true,&quot;origin&quot;:&quot;mcp&quot;,&quot;actor&quot;:&quot;claude-code&quot;,&quot;reason&quot;:&quot;pièce protégée (Chambre des enfants)&quot;,&quot;device_name&quot;:&quot;Veilleuse&quot;,&quot;native_name&quot;:&quot;Hue go 1&quot;,&quot;rooms&quot;:[&quot;Chambre des enfants&quot;]}}</span>
+<span id="L677" class="line"><a href="#L677">677</a> ```</span>
+<span id="L678" class="line"><a href="#L678">678</a> </span>
+<span id="L679" class="line"><a href="#L679">679</a> ### 3.2 `GET /api/automations/live`</span>
+<span id="L680" class="line"><a href="#L680">680</a> </span>
+<span id="L681" class="line"><a href="#L681">681</a> `crates/moli-api/src/automations.rs` (`live`). Aucune photo initiale : relire</span>
+<span id="L682" class="line"><a href="#L682">682</a> `GET /api/automations` à la connexion. Nom d&#x27;événement SSE : `live`. `data` étiqueté</span>
+<span id="L683" class="line"><a href="#L683">683</a> par `type` :</span>
+<span id="L684" class="line"><a href="#L684">684</a> </span>
+<span id="L685" class="line"><a href="#L685">685</a> | `type` | Champs | Sens |</span>
+<span id="L686" class="line"><a href="#L686">686</a> |---|---|---|</span>
+<span id="L687" class="line"><a href="#L687">687</a> | `run_started` | `run` : `Run` | une exécution démarre (réelle ou à blanc) |</span>
+<span id="L688" class="line"><a href="#L688">688</a> | `step` | `run` (id), `automation` (id), `step` : `{node, at, status, detail?}` | une étape (l&#x27;éditeur allume le nœud) |</span>
+<span id="L689" class="line"><a href="#L689">689</a> | `run_ended` | `run` : `Run` complet | fin (`done`, `failed`, `cancelled`) |</span>
+<span id="L690" class="line"><a href="#L690">690</a> | `changed` | `automation` (id) | automatisme enregistré, validé, allumé/éteint, restauré ou supprimé : relire |</span>
+<span id="L691" class="line"><a href="#L691">691</a> </span>
+<span id="L692" class="line"><a href="#L692">692</a> Canal de 256 messages ; un abonné en retard **perd silencieusement** les messages manqués</span>
+<span id="L693" class="line"><a href="#L693">693</a> (pas de resynchronisation, contrairement à `/api/events`).</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> ---</span>
+<span id="L696" class="line"><a href="#L696">696</a> </span>
+<span id="L697" class="line"><a href="#L697">697</a> ## 4. MCP</span>
+<span id="L698" class="line"><a href="#L698">698</a> </span>
+<span id="L699" class="line"><a href="#L699">699</a> ### 4.1 Point d&#x27;entrée</span>
+<span id="L700" class="line"><a href="#L700">700</a> </span>
+<span id="L701" class="line"><a href="#L701">701</a> `http://&lt;hôte&gt;:8790/mcp`, transport « streamable HTTP » (`rmcp` 3.5,</span>
+<span id="L702" class="line"><a href="#L702">702</a> `crates/moli-api/src/mcp.rs`) :</span>
+<span id="L703" class="line"><a href="#L703">703</a> </span>
+<span id="L704" class="line"><a href="#L704">704</a> - `StreamableHttpService` avec `LocalSessionManager` (sessions en mémoire),</span>
+<span id="L705" class="line"><a href="#L705">705</a>   `json_response(true)` : les réponses arrivent en `application/json` plutôt qu&#x27;en flux ;</span>
+<span id="L706" class="line"><a href="#L706">706</a>   `with_legacy_session_mode(false)` (sens exact à vérifier dans rmcp). Les tests</span>
+<span id="L707" class="line"><a href="#L707">707</a>   (`crates/moli-api/tests/http.rs`) appellent `tools/list` et `tools/call` en POST isolés,</span>
+<span id="L708" class="line"><a href="#L708">708</a>   sans `initialize` préalable ni en-tête de session : ça fonctionne.</span>
+<span id="L709" class="line"><a href="#L709">709</a> - Le client envoie `content-type: application/json` et</span>
+<span id="L710" class="line"><a href="#L710">710</a>   `accept: application/json, text/event-stream`.</span>
+<span id="L711" class="line"><a href="#L711">711</a> - Garde `Host` comme partout, aucune authentification. Toute écriture a l&#x27;origine `mcp`</span>
+<span id="L712" class="line"><a href="#L712">712</a>   et passe par la garde (§ 1.4).</span>
+<span id="L713" class="line"><a href="#L713">713</a> - Nom du serveur : `moli-os`. Instructions envoyées au client, telles quelles :</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a> &gt; Moli OS controls a real home. Point ids look like `&lt;device_id&gt;/&lt;key&gt;`. Call</span>
+<span id="L716" class="line"><a href="#L716">716</a> &gt; list_devices first; only points marked writable accept send_command. Every write is</span>
+<span id="L717" class="line"><a href="#L717">717</a> &gt; journaled with your actor name. Prefer harmless points when testing and restore the</span>
+<span id="L718" class="line"><a href="#L718">718</a> &gt; previous value.</span>
+<span id="L719" class="line"><a href="#L719">719</a> </span>
+<span id="L720" class="line"><a href="#L720">720</a> Résultats : un succès est **un bloc texte contenant du JSON compact** ; un échec métier</span>
+<span id="L721" class="line"><a href="#L721">721</a> est un résultat `isError: true` avec un message texte (pas une erreur JSON-RPC). Seule</span>
+<span id="L722" class="line"><a href="#L722">722</a> exception : `camera_snapshot` renvoie un bloc image (base64 + type MIME).</span>
+<span id="L723" class="line"><a href="#L723">723</a> </span>
+<span id="L724" class="line"><a href="#L724">724</a> Brancher un client : `claude mcp add --transport http moli http://&lt;hôte&gt;:8790/mcp`</span>
+<span id="L725" class="line"><a href="#L725">725</a> (Claude Code), ou l&#x27;équivalent « serveur MCP HTTP » de tout autre agent.</span>
+<span id="L726" class="line"><a href="#L726">726</a> </span>
+<span id="L727" class="line"><a href="#L727">727</a> ### 4.2 Les 14 outils</span>
+<span id="L728" class="line"><a href="#L728">728</a> </span>
+<span id="L729" class="line"><a href="#L729">729</a> | Outil | Paramètres | Renvoie | Notes |</span>
+<span id="L730" class="line"><a href="#L730">730</a> |---|---|---|---|</span>
+<span id="L731" class="line"><a href="#L731">731</a> | `system_status` | aucun | `{stats, drivers, guard, pending_approvals, comparison_with_home_assistant:{coverage, ha_memory_bytes, moli_memory_bytes, measured_at}\|null}` | dit d&#x27;avance à l&#x27;agent où et quand il lui faudra un humain |</span>
+<span id="L732" class="line"><a href="#L732">732</a> | `list_devices` | `room?` (insensible à la casse ; pièce de l&#x27;étiquette, sinon native), `search?` (sous-chaîne de l&#x27;id, du nom natif, du nom d&#x27;étiquette ou du modèle) | `{count, devices:[{id, name, room, model, description, online, points:[{key, value, unit?, writable?}]}]}` | `writable: true` seulement sur les points inscriptibles |</span>
+<span id="L733" class="line"><a href="#L733">733</a> | `get_device` | `device` (device_id) | `DeviceView` complet (spécifications, bornes, valeurs permises, état) | `unknown device` |</span>
+<span id="L734" class="line"><a href="#L734">734</a> | `camera_snapshot` | `device` | bloc image (base64, type MIME de la caméra) | **refusé** pour une pièce protégée : `protected room « … »: images are for humans in the dashboard only` ; délai 20 s |</span>
+<span id="L735" class="line"><a href="#L735">735</a> | `send_command` | `point`, `value` (bouton : `null` ; sinon booléen, nombre ou texte d&#x27;énumération ; objet/tableau → texte JSON), `actor?`, `request_id?` | `{ok:true, point}` ; retenu : `{ok:false, status:&quot;awaiting_human_approval&quot;, request:&lt;id&gt;, reason, message:&quot;Not executed. A human must approve this request from the Moli OS dashboard (it expires in 10 minutes). Do not retry; tell the user.&quot;}` | Une identité de requête n&#x27;est acceptée que pour un bouton. L&#x27;ordre retenu doit être relayé à l&#x27;humain. Un réessai de transport conserve exactement `request_id`. |</span>
+<span id="L736" class="line"><a href="#L736">736</a> | `set_label` | `device`, `name?`, `room?` (`&quot;&quot;` efface), `actor?` | `{ok:true, device, label}` | changer la pièce d&#x27;un appareil gardé est refusé (`seul un humain peut changer la pièce de cet appareil (…)`) |</span>
+<span id="L737" class="line"><a href="#L737">737</a> | `get_journal` | `limit?` (défaut 20) | `[JournalEntry]`, plus récent d&#x27;abord | |</span>
+<span id="L738" class="line"><a href="#L738">738</a> | `history` | `point`, `hours?` (défaut 24, borné 1 min → 366 j) | `{point, from, to, changes, value_before_window, stats:{min, max, avg}\|null, first, last, series (≤ 60 points, brut ou seaux), truncated}` | moyenne pondérée (seaux pesés par leur nombre d&#x27;échantillons, valeur d&#x27;avant la fenêtre incluse) ; `history is disabled on this instance` |</span>
+<span id="L739" class="line"><a href="#L739">739</a> | `energy` | `step?` (`hour`/`day`/`month`), `count?` (défaut 24 / 30 / 12) | sans `step` : `Summary` ; avec : `Report` | jours et mois en heure locale ; `no energy meters are configured on this instance` |</span>
+<span id="L740" class="line"><a href="#L740">740</a> | `history_sql` | `sql` : **une** requête SQLite en lecture seule | `{columns, rows, truncated}` | voir 4.3 |</span>
+<span id="L741" class="line"><a href="#L741">741</a> | `list_automations` | aucun | `{automations:[{id, name, summary, enabled, approved, live, author}]}` | `live` = allumé **et** validé par une personne |</span>
+<span id="L742" class="line"><a href="#L742">742</a> | `get_automation` | `id` | `{automation, check, runs (5 dernières, étape par étape)}` | `unknown automation` |</span>
+<span id="L743" class="line"><a href="#L743">743</a> | `save_automation_draft` | `automation` : objet comme `get_automation` le renvoie (`name`, `mode`, `graph` ; `id` pour retravailler un existant ; `id` et `enabled` complétés par défaut) | `{id, status:&quot;draft: a person must approve it in the dashboard&quot;, check}` | toujours un **brouillon** d&#x27;auteur `agent` ; modifier la logique d&#x27;un automatisme validé lui fait perdre sa validation ; ne peut pas allumer |</span>
+<span id="L744" class="line"><a href="#L744">744</a> | `test_automation` | `id` | `Run` à blanc (chemin suivi, étape par étape) | conditions lues pour de vrai, rien n&#x27;agit, rien n&#x27;attend |</span>
+<span id="L745" class="line"><a href="#L745">745</a> </span>
+<span id="L746" class="line"><a href="#L746">746</a> Il n&#x27;existe volontairement **aucun** outil MCP pour approuver un ordre, valider, allumer,</span>
+<span id="L747" class="line"><a href="#L747">747</a> lancer pour de vrai, restaurer ou supprimer un automatisme : c&#x27;est réservé à l&#x27;humain du</span>
+<span id="L748" class="line"><a href="#L748">748</a> dashboard.</span>
+<span id="L749" class="line"><a href="#L749">749</a> </span>
+<span id="L750" class="line"><a href="#L750">750</a> ### 4.3 Règles de `history_sql`</span>
+<span id="L751" class="line"><a href="#L751">751</a> </span>
+<span id="L752" class="line"><a href="#L752">752</a> Vue interrogeable : `history(point TEXT, ts INTEGER /* ms */, kind TEXT /* b i f t z */,</span>
+<span id="L753" class="line"><a href="#L753">753</a> num REAL /* booléen 0/1, entier, flottant */, txt TEXT)`.</span>
+<span id="L754" class="line"><a href="#L754">754</a> </span>
+<span id="L755" class="line"><a href="#L755">755</a> - Connexion SQLite dédiée, ouverte en **lecture seule** + `PRAGMA query_only`.</span>
+<span id="L756" class="line"><a href="#L756">756</a> - Une seule instruction ; elle doit être en lecture seule (`stmt.readonly()`), sinon</span>
+<span id="L757" class="line"><a href="#L757">757</a>   `only a single read-only statement is accepted`.</span>
+<span id="L758" class="line"><a href="#L758">758</a> - Un « authorizer » refuse `ATTACH`, `DETACH`, `PRAGMA`, transactions et savepoints.</span>
+<span id="L759" class="line"><a href="#L759">759</a> - Budget : 2 s par requête (`query took longer than 2s`), 200 lignes, environ 1 Mo de</span>
+<span id="L760" class="line"><a href="#L760">760</a>   réponse (`truncated: true` au-delà), 64 Kio maximum pour toute chaîne ou blob construit.</span>
+<span id="L761" class="line"><a href="#L761">761</a> - Les blobs sont rendus `&quot;&lt;N bytes&gt;&quot;`.</span>
+<span id="L762" class="line"><a href="#L762">762</a> </span>
+<span id="L763" class="line"><a href="#L763">763</a> Exemple de la description de l&#x27;outil : `SELECT COUNT(*) FROM history WHERE point LIKE</span>
+<span id="L764" class="line"><a href="#L764">764</a> &#x27;%/contact&#x27; AND num = 0 AND ts &gt; strftime(&#x27;%s&#x27;,&#x27;now&#x27;,&#x27;-7 days&#x27;) * 1000`.</span>
+<span id="L765" class="line"><a href="#L765">765</a> </span>
+<span id="L766" class="line"><a href="#L766">766</a> ### 4.4 Exemple `curl`</span>
+<span id="L767" class="line"><a href="#L767">767</a> </span>
+<span id="L768" class="line"><a href="#L768">768</a> ```sh</span>
+<span id="L769" class="line"><a href="#L769">769</a> curl -s http://localhost:8790/mcp \</span>
+<span id="L770" class="line"><a href="#L770">770</a>   -H &#x27;content-type: application/json&#x27; -H &#x27;accept: application/json, text/event-stream&#x27; \</span>
+<span id="L771" class="line"><a href="#L771">771</a>   -d &#x27;{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;tools/call&quot;,&quot;params&quot;:{&quot;name&quot;:&quot;send_command&quot;,&quot;arguments&quot;:{&quot;point&quot;:&quot;z2m:0x00124b0000000001/state&quot;,&quot;value&quot;:true,&quot;actor&quot;:&quot;mon-agent&quot;}}}&#x27;</span>
+<span id="L772" class="line"><a href="#L772">772</a> ```</span>
+<span id="L773" class="line"><a href="#L773">773</a> </span>
+<span id="L774" class="line"><a href="#L774">774</a> ---</span>
+<span id="L775" class="line"><a href="#L775">775</a> </span>
+<span id="L776" class="line"><a href="#L776">776</a> ## 5. CLI `moli-os`</span>
+<span id="L777" class="line"><a href="#L777">777</a> </span>
+<span id="L778" class="line"><a href="#L778">778</a> Définition : `crates/moli-os/src/main.rs` (clap ; les sous-commandes s&#x27;écrivent en</span>
+<span id="L779" class="line"><a href="#L779">779</a> kebab-case).</span>
+<span id="L780" class="line"><a href="#L780">780</a> </span>
+<span id="L781" class="line"><a href="#L781">781</a> ```</span>
+<span id="L782" class="line"><a href="#L782">782</a> moli-os [-c|--config &lt;fichier&gt;] [COMMANDE]</span>
+<span id="L783" class="line"><a href="#L783">783</a> ```</span>
+<span id="L784" class="line"><a href="#L784">784</a> </span>
+<span id="L785" class="line"><a href="#L785">785</a> | Option / variable | Rôle |</span>
+<span id="L786" class="line"><a href="#L786">786</a> |---|---|</span>
+<span id="L787" class="line"><a href="#L787">787</a> | `-c`, `--config` (env `MOLI_CONFIG`, défaut `moli.toml`) | fichier de configuration, global à toutes les sous-commandes |</span>
+<span id="L788" class="line"><a href="#L788">788</a> | `--version`, `--help` | standard clap |</span>
+<span id="L789" class="line"><a href="#L789">789</a> | `MOLI_MASTER_KEY_FILE` (préféré : fichier tmpfs) ou `MOLI_MASTER_KEY` | clé maître du coffre `data/secrets.enc` (64 chiffres hexadécimaux) |</span>
+<span id="L790" class="line"><a href="#L790">790</a> | `MOLI_UI_PIN_FILE` ou `MOLI_UI_PIN` | PIN du dashboard (≥ 4 caractères) |</span>
+<span id="L791" class="line"><a href="#L791">791</a> | `RUST_LOG` | filtre de logs (défaut `info,rumqttc=warn,rmcp=warn`) |</span>
+<span id="L792" class="line"><a href="#L792">792</a> </span>
+<span id="L793" class="line"><a href="#L793">793</a> La configuration est chargée et validée pour toutes les commandes **sauf** `profile` :</span>
+<span id="L794" class="line"><a href="#L794">794</a> `moli.toml` doit exister et être valide même pour `secrets` ou `energy import`.</span>
+<span id="L795" class="line"><a href="#L795">795</a> </span>
+<span id="L796" class="line"><a href="#L796">796</a> | Commande | Arguments | Effet |</span>
+<span id="L797" class="line"><a href="#L797">797</a> |---|---|---|</span>
+<span id="L798" class="line"><a href="#L798">798</a> | *(aucune)* ou `serve` | aucun | lance le hub, les pilotes, l&#x27;historique, l&#x27;énergie, les automatismes, Moli et toutes les surfaces |</span>
+<span id="L799" class="line"><a href="#L799">799</a> | `check-config` | aucun | valide la configuration et chaque pilote, affiche `configuration OK (N driver(s))` |</span>
+<span id="L800" class="line"><a href="#L800">800</a> | `secrets set &lt;instance&gt; &lt;name&gt;` | instance de pilote (ou `assistant`, `automations`), nom du secret | lit la valeur sur **l&#x27;entrée standard**, refuse un terminal interactif et une valeur vide, chiffre dans `data/secrets.enc`, n&#x27;affiche que la longueur |</span>
+<span id="L801" class="line"><a href="#L801">801</a> | `secrets forget &lt;instance&gt; &lt;name&gt;` | idem | supprime le secret, affiche `forgotten` ou `not found` ; redémarrer ensuite |</span>
+<span id="L802" class="line"><a href="#L802">802</a> | `profile check &lt;profile&gt;` | fichier de profil ou id intégré | valide un profil déclaratif et affiche variables, requêtes et points (la porte que tout profil écrit par un agent doit passer) ; sans configuration |</span>
+<span id="L803" class="line"><a href="#L803">803</a> | `profile list` | aucun | liste les profils intégrés ; sans configuration |</span>
+<span id="L804" class="line"><a href="#L804">804</a> | `energy import` | aucun | importe un historique horaire depuis l&#x27;entrée standard (lignes JSON `{&quot;meter&quot;, &quot;hour&quot; (ms, début d&#x27;heure UTC), &quot;kwh&quot;}`) ; seules les heures antérieures à l&#x27;enregistrement de Moli sont prises ; rejouable, possible pendant que `serve` tourne ; exige `[energy]` |</span>
+<span id="L805" class="line"><a href="#L805">805</a> | `tuya import` | `--instance &lt;id&gt;` (défaut `tuya`), `--devices-file &lt;chemin&gt;` (défaut `data/tuya.json`) | lit l&#x27;export JSON de `tools/home-assistant/tuya-export.py` sur l&#x27;entrée standard (refuse un terminal) : clés locales dans le coffre chiffré, le reste dans le fichier d&#x27;appareils ; redémarrer ensuite |</span>
+<span id="L806" class="line"><a href="#L806">806</a> </span>
+<span id="L807" class="line"><a href="#L807">807</a> **Les secrets passent toujours par un tube, jamais par la ligne de commande ni le</span>
+<span id="L808" class="line"><a href="#L808">808</a> clavier** (sinon ils restent à l&#x27;écran, dans l&#x27;historique du shell ou la liste des</span>
+<span id="L809" class="line"><a href="#L809">809</a> processus). Secrets nommés connus : `assistant/api_key` (clé du modèle de Moli),</span>
+<span id="L810" class="line"><a href="#L810">810</a> `automations/telegram_webhook` (canal Telegram), `core/ui_sessions` (interne, ne pas</span>
+<span id="L811" class="line"><a href="#L811">811</a> toucher). Les identifiants de pilote `core`, `assistant` et `automations` sont réservés.</span>
+<span id="L812" class="line"><a href="#L812">812</a> </span>
+<span id="L813" class="line"><a href="#L813">813</a> Exemples :</span>
+<span id="L814" class="line"><a href="#L814">814</a> </span>
+<span id="L815" class="line"><a href="#L815">815</a> ```sh</span>
+<span id="L816" class="line"><a href="#L816">816</a> # Clé de l&#x27;assistant : saisie sans écho, puis passée par un tube</span>
+<span id="L817" class="line"><a href="#L817">817</a> read -rs V; printf %s &quot;$V&quot; | moli-os secrets set assistant api_key; unset V</span>
+<span id="L818" class="line"><a href="#L818">818</a> </span>
+<span id="L819" class="line"><a href="#L819">819</a> # Oublier la clé d&#x27;application d&#x27;un pont Hue remplacé (secrets du pilote Hue :</span>
+<span id="L820" class="line"><a href="#L820">820</a> # app_key, client_key, cert_sha256), puis redémarrer</span>
+<span id="L821" class="line"><a href="#L821">821</a> moli-os secrets forget hue app_key</span>
+<span id="L822" class="line"><a href="#L822">822</a> </span>
+<span id="L823" class="line"><a href="#L823">823</a> # Valider la configuration d&#x27;une autre instance</span>
+<span id="L824" class="line"><a href="#L824">824</a> moli-os -c /data/moli.toml check-config</span>
+<span id="L825" class="line"><a href="#L825">825</a> </span>
+<span id="L826" class="line"><a href="#L826">826</a> # Vérifier un profil (fichier ou id intégré) avant de l&#x27;utiliser</span>
+<span id="L827" class="line"><a href="#L827">827</a> moli-os profile check integrations/daikin-brp069/profile.toml</span>
+<span id="L828" class="line"><a href="#L828">828</a> moli-os profile list</span>
+<span id="L829" class="line"><a href="#L829">829</a> </span>
+<span id="L830" class="line"><a href="#L830">830</a> # Vérifier tout le catalogue (manifestes, profils, fixtures rejouées)</span>
+<span id="L831" class="line"><a href="#L831">831</a> moli-os catalogue check integrations</span>
+<span id="L832" class="line"><a href="#L832">832</a> </span>
+<span id="L833" class="line"><a href="#L833">833</a> # Importer l&#x27;historique d&#x27;énergie de Home Assistant</span>
+<span id="L834" class="line"><a href="#L834">834</a> # (usage du script : ha-energy-export.py &lt;meter id&gt;=&lt;statistic id&gt; ...)</span>
+<span id="L835" class="line"><a href="#L835">835</a> python3 tools/home-assistant/ha-energy-export.py &lt;compteur&gt;=&lt;statistique HA&gt; &gt; rows.jsonl</span>
+<span id="L836" class="line"><a href="#L836">836</a> moli-os energy import &lt; rows.jsonl</span>
+<span id="L837" class="line"><a href="#L837">837</a> </span>
+<span id="L838" class="line"><a href="#L838">838</a> # Importer les appareils Tuya (clés locales comprises, jamais affichées) :</span>
+<span id="L839" class="line"><a href="#L839">839</a> # l&#x27;export tourne dans le conteneur Home Assistant, l&#x27;import dans celui de moli-os</span>
+<span id="L840" class="line"><a href="#L840">840</a> docker exec -i homeassistant python3 - &lt; tools/home-assistant/tuya-export.py \</span>
+<span id="L841" class="line"><a href="#L841">841</a>   | docker exec -i moli-os /moli-os tuya import</span>
+<span id="L842" class="line"><a href="#L842">842</a> ```</span>
+<span id="L843" class="line"><a href="#L843">843</a> </span>
+<span id="L844" class="line"><a href="#L844">844</a> Le mode d&#x27;emploi exact de chaque script est dans son en-tête : `ha-energy-export.py` lit</span>
+<span id="L845" class="line"><a href="#L845">845</a> la base de Home Assistant en lecture seule, `tuya-export.py` passe par le compte Tuya déjà</span>
+<span id="L846" class="line"><a href="#L846">846</a> lié à Home Assistant.</span>
+<span id="L847" class="line"><a href="#L847">847</a> </span>
+<span id="L848" class="line"><a href="#L848">848</a> ---</span>
+<span id="L849" class="line"><a href="#L849">849</a> </span>
+<span id="L850" class="line"><a href="#L850">850</a> ## 6. Codes d&#x27;erreur</span>
+<span id="L851" class="line"><a href="#L851">851</a> </span>
+<span id="L852" class="line"><a href="#L852">852</a> | Code | Sens dans Moli OS | Où |</span>
+<span id="L853" class="line"><a href="#L853">853</a> |---|---|---|</span>
+<span id="L854" class="line"><a href="#L854">854</a> | `200` | succès | partout |</span>
+<span id="L855" class="line"><a href="#L855">855</a> | `202` | accepté mais **pas exécuté** : ordre retenu par la garde (`pending`), ou import d&#x27;automatismes lancé en tâche de fond | `/api/command`, `/api/automations/import` |</span>
+<span id="L856" class="line"><a href="#L856">856</a> | `400` | requête mal formée : JSON syntaxiquement invalide, paramètre de requête manquant ou invalide (`point`, `step`…), id d&#x27;approbation non numérique, demande refusée par Moli (dernier message non utilisateur, audio absent ou trop court, demande vide, plus de 150 imports), plage d&#x27;énergie invalide | rejets axum, `/api/assistant*`, `/api/automations/draft` et `/import`, `/api/energy/series` |</span>
+<span id="L857" class="line"><a href="#L857">857</a> | `401` | PIN incorrect | `POST /api/session` |</span>
+<span id="L858" class="line"><a href="#L858">858</a> | `403` | refusé : hôte non autorisé (garde `Host`, texte brut) ; point en lecture seule ; décision d&#x27;approbation sans origine `ui` ; changement de pièce gardé ; image d&#x27;une pièce protégée sans session ; action d&#x27;automatisme réservée à une personne | partout |</span>
+<span id="L859" class="line"><a href="#L859">859</a> | `404` | inconnu : appareil, point, caméra, automatisme ; brique non activée (historique désactivé, pas de `[energy]`, pas de `bench.json`) ; chemin `/api/...` inexistant | |</span>
+<span id="L860" class="line"><a href="#L860">860</a> | `405` | méthode non prise en charge sur un chemin existant (axum) | |</span>
+<span id="L861" class="line"><a href="#L861">861</a> | `409` | conflit : **empreinte d&#x27;automatisme différente** de la version actuelle (quelqu&#x27;un l&#x27;a modifiée depuis : relire), ou point d&#x27;une décision d&#x27;approbation différent de celui de la demande | `/api/automations/{id}/approve`, `/enabled`, `/run`, `/api/approvals/{id}` |</span>
+<span id="L862" class="line"><a href="#L862">862</a> | `410` | demande d&#x27;approbation inconnue, déjà décidée ou expirée | `/api/approvals/{id}` |</span>
+<span id="L863" class="line"><a href="#L863">863</a> | `413` | corps au-delà de la limite par défaut d&#x27;axum (2 Mo) (à vérifier) | `/api/assistant/listen` surtout |</span>
+<span id="L864" class="line"><a href="#L864">864</a> | `415` | `content-type: application/json` manquant sur une route JSON | rejet axum |</span>
+<span id="L865" class="line"><a href="#L865">865</a> | `422` | contenu invalide : valeur hors spécification d&#x27;un point (type, bornes, énumération), JSON bien formé mais de mauvaise forme (champ manquant…), automatisme invalide (nom vide, trop de nœuds ou de liens, problèmes à corriger, pas de version validée, pas de déclencheur) | `/api/command`, `/api/automations*`, rejets axum |</span>
+<span id="L866" class="line"><a href="#L866">866</a> | `429` | trop de requêtes : PIN bloqué pour cette IP, Moli occupé (2 tours simultanés, 60 tours / 10 min), import déjà en cours | `/api/session`, `/api/assistant*`, `/api/automations/draft` et `/import` |</span>
+<span id="L867" class="line"><a href="#L867">867</a> | `500` | erreur interne : écriture des étiquettes ou des automatismes, base d&#x27;historique ou d&#x27;énergie, `home.json` illisible | |</span>
+<span id="L868" class="line"><a href="#L868">868</a> | `502` | amont en échec : erreur rapportée par le pilote, caméra sans image (échec ou 20 s), fournisseur du modèle de Moli | `/api/command`, `/api/approvals/{id}`, `/snapshot`, `/api/assistant*` |</span>
+<span id="L869" class="line"><a href="#L869">869</a> | `503` | indisponible : pilote absent ou arrêté, file de commandes du pilote pleine (64), Moli non configuré (pas de `[assistant]`, pas de clé, voix désactivée), automatismes arrêtés, aucun PIN configuré | |</span>
+<span id="L870" class="line"><a href="#L870">870</a> | `504` | le pilote n&#x27;a pas répondu dans les 5 s | `/api/command`, `/api/approvals/{id}` |</span>
+<span id="L871" class="line"><a href="#L871">871</a> </span>
+<span id="L872" class="line"><a href="#L872">872</a> Côté MCP, ces cas ne sont pas des codes HTTP : l&#x27;appel répond `200` et l&#x27;outil renvoie un</span>
+<span id="L873" class="line"><a href="#L873">873</a> résultat `isError: true` avec le message (ordre retenu = succès avec</span>
+<span id="L874" class="line"><a href="#L874">874</a> `awaiting_human_approval`).</span>
+<span id="L875" class="line"><a href="#L875">875</a> </span>
+<span id="L876" class="line"><a href="#L876">876</a> ---</span>
+<span id="L877" class="line"><a href="#L877">877</a> </span>
+<span id="L878" class="line"><a href="#L878">878</a> ## 7. Points relevés en écrivant cette référence</span>
+<span id="L879" class="line"><a href="#L879">879</a> </span>
+<span id="L880" class="line"><a href="#L880">880</a> Corrigés le 3 octobre (même jour) :</span>
+<span id="L881" class="line"><a href="#L881">881</a> - le commentaire de module de `automations.rs` disait qu&#x27;enregistrer validait (faux) ;</span>
+<span id="L882" class="line"><a href="#L882">882</a> - `POST /api/automations/{id}/run` sur un automatisme validé mais **éteint** répondait</span>
+<span id="L883" class="line"><a href="#L883">883</a>   « running » sans rien lancer : refusé désormais (`422`, « switch it on first ») ;</span>
+<span id="L884" class="line"><a href="#L884">884</a> - avec `protect_unassigned = true`, l&#x27;image d&#x27;une caméra **sans pièce** était servie aux</span>
+<span id="L885" class="line"><a href="#L885">885</a>   agents : `Hub::protected_room` la protège maintenant comme la garde le fait pour les</span>
+<span id="L886" class="line"><a href="#L886">886</a>   commandes ;</span>
+<span id="L887" class="line"><a href="#L887">887</a> - les ids `check`, `draft`, `import`, `runs`, `live` sont réservés (un automatisme nommé</span>
+<span id="L888" class="line"><a href="#L888">888</a>   « Live » reçoit `live-2`) ;</span>
+<span id="L889" class="line"><a href="#L889">889</a> - `POST /api/automations` n&#x27;exige plus de champ `id` ;</span>
+<span id="L890" class="line"><a href="#L890">890</a> - l&#x27;aide de `moli-os secrets set` ne demande plus d&#x27;arrêter Moli (il faut seulement</span>
+<span id="L891" class="line"><a href="#L891">891</a>   redémarrer **après**) ;</span>
+<span id="L892" class="line"><a href="#L892">892</a> - `AGENTS.md` renvoie à cette doc pour la liste des outils MCP.</span>
+<span id="L893" class="line"><a href="#L893">893</a> </span>
+<span id="L894" class="line"><a href="#L894">894</a> Restent ouverts (non urgents) :</span>
+<span id="L895" class="line"><a href="#L895">895</a> - `/api/automations/live` perd silencieusement les messages en retard (pas de</span>
+<span id="L896" class="line"><a href="#L896">896</a>   resynchronisation) ;</span>
+<span id="L897" class="line"><a href="#L897">897</a> - `GET /api/assistant` : `configured` n&#x27;apparaît que lorsqu&#x27;il vaut `false` ;</span>
+<span id="L898" class="line"><a href="#L898">898</a> - l&#x27;origine `cli` repose sur l&#x27;IP de boucle locale et les sessions sont liées à l&#x27;IP :</span>
+<span id="L899" class="line"><a href="#L899">899</a>   derrière un proxy inverse local, tous les clients deviendraient `127.0.0.1` (`cli`</span>
+<span id="L900" class="line"><a href="#L900">900</a>   revendicable par tous, blocage PIN partagé). Sans effet sur la garde (`cli` n&#x27;y est pas</span>
+<span id="L901" class="line"><a href="#L901">901</a>   de confiance) et sans objet avec le déploiement actuel en `--network host` ;</span>
+<span id="L902" class="line"><a href="#L902">902</a> - lectures et coûts ouverts sans session, par conception (réseau local + garde `Host`) :</span>
+<span id="L903" class="line"><a href="#L903">903</a>   état, journal, historique, énergie, images des pièces non protégées, et les routes qui</span>
+<span id="L904" class="line"><a href="#L904">904</a>   consomment le modèle de Moli (`/api/assistant`, `/draft`, `/import`), bornées par les</span>
+<span id="L905" class="line"><a href="#L905">905</a>   limites de débit. À revoir avant toute exposition hors du réseau local ;</span>
+<span id="L906" class="line"><a href="#L906">906</a> - le commentaire de `crates/moli-api/src/lib.rs` ne liste ni `/api/system`, ni</span>
+<span id="L907" class="line"><a href="#L907">907</a>   `/api/home`, `/api/bench`, `/api/history`, `/api/devices/{id}/snapshot` ; la plupart des</span>
+<span id="L908" class="line"><a href="#L908">908</a>   handlers de `rest.rs` et `automations.rs` n&#x27;ont pas de commentaire de documentation.</span>
+<span id="L909" class="line"><a href="#L909">909</a> </span>
+<span id="L910" class="line"><a href="#L910">910</a> ## Appairage Android TV</span>
+<span id="L911" class="line"><a href="#L911">911</a> </span>
+<span id="L912" class="line"><a href="#L912">912</a> Le contrat versionné est dans</span>
+<span id="L913" class="line"><a href="#L913">913</a> [`integrations/androidtv/openapi.json`](../../integrations/androidtv/openapi.json).</span>
+<span id="L914" class="line"><a href="#L914">914</a> Les seules passerelles accessibles appartiennent aux instances `androidtv`</span>
+<span id="L915" class="line"><a href="#L915">915</a> activées. Le constructeur et GET ne lancent aucun échange d’appairage.</span>
+<span id="L916" class="line"><a href="#L916">916</a> </span>
+<span id="L917" class="line"><a href="#L917">917</a> | Route | Fonction |</span>
+<span id="L918" class="line"><a href="#L918">918</a> |---|---|</span>
+<span id="L919" class="line"><a href="#L919">919</a> | `GET /api/integrations/androidtv/{instance}/pairing` | État public : phase, génération, échéance Unix en ms, code d’erreur et message traduit ; aucune identité ni saisie. |</span>
+<span id="L920" class="line"><a href="#L920">920</a> | `POST …/pairing`, corps `{}` | Geste humain : préparer l’identité et demander le code sur la télévision ; 202. Tentative active ou identité déjà enregistrée : 409. |</span>
+<span id="L921" class="line"><a href="#L921">921</a> | `PUT …/pairing`, corps `{generation, code}` | Soumettre les six caractères hexadécimaux. 200 après accusé de la télévision et enregistrement durable au coffre. |</span>
+<span id="L922" class="line"><a href="#L922">922</a> | `DELETE …/pairing`, corps `{generation}` | Annuler la tentative active ; 204. Une identité durable n’est jamais effacée par cette route. |</span>
+<span id="L923" class="line"><a href="#L923">923</a> </span>
+<span id="L924" class="line"><a href="#L924">924</a> Les écritures exigent une session humaine PIN et refusent invités et démos.</span>
+<span id="L925" class="line"><a href="#L925">925</a> Les gardes Host, origine et foyer restent communes au routeur. Le corps JSON</span>
+<span id="L926" class="line"><a href="#L926">926</a> est limité à 1024 octets ; les champs inconnus sont refusés, sans réafficher</span>
+<span id="L927" class="line"><a href="#L927">927</a> leur valeur. Instance absente ou désactivée : 404 ; tentative périmée ou</span>
+<span id="L928" class="line"><a href="#L928">928</a> occupée : 409 ; code invalide ou refus : 422 ; erreur de protocole/connexion :</span>
+<span id="L929" class="line"><a href="#L929">929</a> 502 ; coffre ou pilote indisponible : 503 ; délai dépassé : 504. Les erreurs</span>
+<span id="L930" class="line"><a href="#L930">930</a> portent un message traduit contrôlé, jamais le code entré ou une erreur TLS</span>
+<span id="L931" class="line"><a href="#L931">931</a> brute. L’audit structuré identifie l’acteur, l’instance, l’opération, son identifiant</span>
+<span id="L932" class="line"><a href="#L932">932</a> de corrélation et le résultat sans sérialiser le corps, les certificats, la clé ou la preuve.</span>
+<span id="L933" class="line"><a href="#L933">933</a> </span>
+<span id="L934" class="line"><a href="#L934">934</a> Une annulation acceptée invalide la génération et ferme la session possédée.</span>
+<span id="L935" class="line"><a href="#L935">935</a> Après le début de l’enregistrement atomique, la passerelle refuse l’annulation</span>
+<span id="L936" class="line"><a href="#L936">936</a> avec 409 : elle n’annonce jamais une annulation suivie d’un enregistrement</span>
+<span id="L937" class="line"><a href="#L937">937</a> caché. Échec de persistance : aucune nouvelle identité utilisable et ancienne</span>
+<span id="L938" class="line"><a href="#L938">938</a> entrée durable conservée. Le code de télévision et le PIN Moli sont distincts.</span>
+<span id="L939" class="line"><a href="#L939">939</a> </span>
+<span id="L940" class="line"><a href="#L940">940</a> Les contenus passent par `POST /api/command` et le point texte</span>
+<span id="L941" class="line"><a href="#L941">941</a> `&lt;instance&gt;:tv/play_media`, donc par la garde habituelle. La valeur est le</span>
+<span id="L942" class="line"><a href="#L942">942</a> JSON `{service,kind,target}` du contrat `moli-media-target` : 4096 octets au</span>
+<span id="L943" class="line"><a href="#L943">943</a> maximum, cible de 2048 octets. Aucun lancement direct depuis ces routes</span>
+<span id="L944" class="line"><a href="#L944">944</a> HTTP d’appairage. Une transmission réussie ne confirme pas le programme en</span>
+<span id="L945" class="line"><a href="#L945">945</a> lecture ; seules les observations reçues alimentent les métadonnées.</span>
+<span id="L946" class="line"><a href="#L946">946</a> </span>
+<span id="L947" class="line"><a href="#L947">947</a> ## Compteurs AUTO-H2</span>
+<span id="L948" class="line"><a href="#L948">948</a> </span>
+<span id="L949" class="line"><a href="#L949">949</a> Le [contrat des compteurs](compteurs.md) détaille les valeurs, commandes, identités,</span>
+<span id="L950" class="line"><a href="#L950">950</a> limites et garanties de reprise. Le schéma [OpenAPI des commandes](../api/counter-command.openapi.yaml)</span>
+<span id="L951" class="line"><a href="#L951">951</a> complète `POST /api/command` : `value` en lecture seule, `increment` et `reset` à `null`,</span>
+<span id="L952" class="line"><a href="#L952">952</a> `request_id` conservé lors d’un retry. MCP `command` porte les mêmes champs.</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a> ## Invités liés à une réservation</span>
+<span id="L955" class="line"><a href="#L955">955</a> </span>
+<span id="L956" class="line"><a href="#L956">956</a> La création et modification humaines des personnes acceptent le champ optionnel</span>
+<span id="L957" class="line"><a href="#L957">957</a> `reservation: { &quot;instance&quot;: &quot;sejours&quot;, &quot;id&quot;: &quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&quot; }`.</span>
+<span id="L958" class="line"><a href="#L958">958</a> À la création, le champ absent signifie sans liaison. À la modification, un champ absent</span>
+<span id="L959" class="line"><a href="#L959">959</a> préserve la liaison existante ; seul `null` la retire explicitement. Une liaison</span>
+<span id="L960" class="line"><a href="#L960">960</a> valide ferme l’accès hors de sa fenêtre, si la source est hors ligne/annulée/expirée,</span>
+<span id="L961" class="line"><a href="#L961">961</a> y compris pour une session et un SSE déjà ouverts. Les commandes gardent le contrôle</span>
+<span id="L962" class="line"><a href="#L962">962</a> jusqu’à leur émission. Les comptes membre/propriétaire ne conservent pas cette liaison.</span>
+<span id="L963" class="line"><a href="#L963">963</a> Voir le [contrat des réservations](reservations.md), notamment la fraîcheur et les limites.</span>
+<span id="L964" class="line"><a href="#L964">964</a> </span>
+<span id="L965" class="line"><a href="#L965">965</a> ## Commandes de minuteur (AUTO-H1)</span>
+<span id="L966" class="line"><a href="#L966">966</a> </span>
+<span id="L967" class="line"><a href="#L967">967</a> Le transport `/api/command` et l&#x27;outil MCP `command` acceptent `start` (secondes</span>
+<span id="L968" class="line"><a href="#L968">968</a> entières de 1 à 604800) et `cancel` (null), avec le `request_id` commun. Le démarrage</span>
+<span id="L969" class="line"><a href="#L969">969</a> capture les activations validées à cet instant ; les retries ne réarment pas le minuteur.</span>
+<span id="L970" class="line"><a href="#L970">970</a> `state`, `remaining`, `generation`, `deadline` sont en lecture seule et `finished` est</span>
+<span id="L971" class="line"><a href="#L971">971</a> une occurrence interne, jamais une commande client. Une retenue 202 n&#x27;est pas un succès</span>
+<span id="L972" class="line"><a href="#L972">972</a> d&#x27;exécution. Schémas et erreurs : [OpenAPI](../api/timer-command.openapi.yaml) ;</span>
+<span id="L973" class="line"><a href="#L973">973</a> persistance et reprise : [minuteurs](minuteurs.md).</span>
+<span id="L974" class="line"><a href="#L974">974</a> </span>
+<span id="L975" class="line"><a href="#L975">975</a> </span>
+<span id="L976" class="line"><a href="#L976">976</a> ## Invitations datées et vue invitée</span>
+<span id="L977" class="line"><a href="#L977">977</a> </span>
+<span id="L978" class="line"><a href="#L978">978</a> Un propriétaire (ou le code de la maison tant qu&#x27;aucun propriétaire n&#x27;existe) gère</span>
+<span id="L979" class="line"><a href="#L979">979</a> les personnes. Les limites de compte sont indépendantes d&#x27;une éventuelle réservation.</span>
+<span id="L980" class="line"><a href="#L980">980</a> Toutes les dates sont des millisecondes Unix UTC ; le compte invité est actif dans</span>
+<span id="L981" class="line"><a href="#L981">981</a> `[starts, expires)` (une borne absente laisse ce côté ouvert). `starts &lt; expires`</span>
+<span id="L982" class="line"><a href="#L982">982</a> est exigé quand les deux sont renseignés. Le serveur refuse les dates non représentables.</span>
+<span id="L983" class="line"><a href="#L983">983</a> Un membre/propriétaire ne conserve ni ces bornes ni les restrictions de réservation.</span>
+<span id="L984" class="line"><a href="#L984">984</a> </span>
+<span id="L985" class="line"><a href="#L985">985</a> | Méthode | Route | Entrée / résultat |</span>
+<span id="L986" class="line"><a href="#L986">986</a> |---|---|---|</span>
+<span id="L987" class="line"><a href="#L987">987</a> | GET | `/api/people` | Propriétaire : personnes avec `starts`, `expires`, `reservation`, `has_password` ; jamais de mot de passe ni de code d&#x27;invitation. Invité : sa propre référence seulement, pas les allées et venues du foyer. |</span>
+<span id="L988" class="line"><a href="#L988">988</a> | POST | `/api/people` | Corps humain : `name`, `role`, `rooms?`, `starts?`, `expires?`, `reservation?` ; `201`, ou `422` si invalide. |</span>
+<span id="L989" class="line"><a href="#L989">989</a> | PUT | `/api/people/{id}` | Même corps ; pour `starts`, `expires`, `reservation`, champ absent = conserver, `null` = retirer explicitement. Une période invalide ne modifie pas la personne. |</span>
+<span id="L990" class="line"><a href="#L990">990</a> | POST | `/api/people/{id}/invite` | Propriétaire : nouveau code existant à usage unique et son expiration (sept jours). Remplace l&#x27;invitation précédente. |</span>
+<span id="L991" class="line"><a href="#L991">991</a> | POST | `/api/invitation` | `{code, password}` : choisit le mot de passe et ouvre le cookie personnel ; `401` avant `starts`, après `expires`, code consommé/invalide. Un refus avant le début ne consomme pas l&#x27;invitation. |</span>
+<span id="L992" class="line"><a href="#L992">992</a> | POST | `/api/session` | `{login, password}` : `401` si le compte n&#x27;est pas encore ou plus actif ; le code PIN du foyer reste un mécanisme distinct. |</span>
+<span id="L993" class="line"><a href="#L993">993</a> </span>
+<span id="L994" class="line"><a href="#L994">994</a> Le lien `https://moli.example.org/#invite=ABCDEFGH` porte seulement le code existant.</span>
+<span id="L995" class="line"><a href="#L995">995</a> Son QR est calculé localement dans le navigateur (module chargé à la demande, aucun</span>
+<span id="L996" class="line"><a href="#L996">996</a> service tiers). Le fragment n&#x27;entre pas dans la requête HTTP et est retiré de l&#x27;entrée</span>
+<span id="L997" class="line"><a href="#L997">997</a> d&#x27;historique avant l&#x27;affichage du formulaire. Aucun code n&#x27;est ajouté à `people.json`,</span>
+<span id="L998" class="line"><a href="#L998">998</a> au stockage web ou aux journaux ; seul le HMAC existant persiste. Le lien reste une</span>
+<span id="L999" class="line"><a href="#L999">999</a> invitation secrète à remettre par le propriétaire ; Moli ne l&#x27;envoie à personne.</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> L&#x27;adresse est celle de l&#x27;origine courante : elle doit être joignable par son destinataire.</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> Une invitation créée plus de sept jours avant le début doit être renouvelée si elle expire.</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> </span>
+<span id="L1003" class="line"><a href="#L1003">1003</a> Le rachat réserve l&#x27;usage sous le verrou d&#x27;écriture du livre et sauvegarde le retrait</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a> du code avant toute mutation asynchrone du mot de passe. Le concurrent est refusé</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a> avant de modifier le coffre ou les sessions. Un échec après cette admission ne</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> réactive pas le code : le propriétaire renouvelle l&#x27;invitation. Un refus avant le</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> début ou un mot de passe invalide ne consomme rien.</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> </span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> Le formulaire Personnes affiche les dates dans le fuseau du navigateur. Une édition</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> sans changement préserve la milliseconde initiale, même pendant le repli d&#x27;heure ; une</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a> nouvelle heure locale ambiguë ou inexistante est refusée. La fin est exclusive.</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> </span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> Les bornes sont recontrôlées sur chaque requête, pendant le SSE et avant l&#x27;émission d&#x27;un</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> ordre déjà pris par un pilote ou retenu en approbation. Un compte hors période perd donc</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a> aussi l&#x27;accès par ses cookies existants. Les limites existantes suffisent : dix sessions</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a> actives au plus par personne, durée de trente jours, toujours interrompue par la période</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a> du compte et, si liée, celle de la réservation. Aucun quota cumulatif de visites ajouté.</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a> </span>
+<span id="L1019" class="line"><a href="#L1019">1019</a> La vue web invitée ne propose que les pièces autorisées, le mot de passe personnel et</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> la déconnexion, y compris si le fragment demande l&#x27;Atelier ou une autre page du foyer.</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> `GET /api/home` renvoie `{}`, `GET /api/plan` un plan vide, les images du plan sont</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a> refusées. Les appareils/états/commandes restent filtrés côté serveur. La serrure garde</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a> la politique existante : un mot de passe d&#x27;invité n&#x27;est pas le PIN humain. Une ouverture</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a> demandée attend `202` ; l&#x27;invité ne peut pas l&#x27;approuver lui-même. La validation humaine</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a> recontrôle ses droits avant toute émission. Aucun appareil réel n&#x27;a servi aux tests.</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a> </span>
+<span id="L1027" class="line"><a href="#L1027">1027</a> ### Affectations temporelles AUTO-H3</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a> </span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> `command` (REST/MCP) accepte les chaînes des points `temporal` : date `YYYY-MM-DD`,</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a> heure `HH:MM:SS`, date-heure avec fuseau déclaré dans `kind.spec.timezone`. La valeur</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a> canonique d&#x27;un instant est UTC avec suffixe Z ; les heures locales sautées ou</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a> ambiguës sans choix sont refusées (422). Succès après durabilité, garde et journal</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a> communs. CLI : `moli-os temporal &lt;appareil&gt; &lt;valeur&gt;`. Formats, refus et limites :</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a> [contrat](dates-heures.md), [OpenAPI](../api/temporal-command.openapi.yaml).</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a> </span>
+<span id="L1036" class="line"><a href="#L1036">1036</a> </span>
+<span id="L1037" class="line"><a href="#L1037">1037</a> ### Dépendances exécutables et plannings</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a> </span>
+<span id="L1039" class="line"><a href="#L1039">1039</a> `/api/dependencies` liste les définitions configurées ;</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a> `/api/dependencies/schedule/{device}` lit les deux versions (GET) ou prépare un brouillon</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a> (PUT avec `expected`, `definition`). `/preview` renvoie l’aperçu des versions et graphes</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a> concernés ; `/approve` le publie seulement avec une session PIN vérifiée. UI sans PIN,</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a> MCP et CLI ne peuvent pas valider. Éditions et validations périmées renvoient 409.</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a> Voir [le contrat](plannings.md) et [OpenAPI](../api/dependencies.openapi.yaml) pour les</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a> schémas, erreurs, bornes et garanties de persistance. MCP : `list_dependencies`,</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a> `get_dependency`, `save_dependency_draft`. CLI : `moli-os dependency list|get|preview|draft`.</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a> </span>
+<span id="L1048" class="line"><a href="#L1048">1048</a> </span>
+<span id="L1049" class="line"><a href="#L1049">1049</a> Pour les points calculés AUTO-K1, les mêmes routes prennent `kind=computed` et une</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a> définition `aggregate`. L’aperçu ajoute `related` (sources courantes liées et calculs</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a> affectés), vérifié à nouveau avant publication. La confirmation est bornée à 512 Kio.</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a> Les événements `state` peuvent porter `source_ts` : `ts` date la publication, tandis</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a> que `source_ts` conserve l’âge de la donnée dérivée ; son absence garde le protocole</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a> habituel. Voir [calculs.md](calculs.md) et le schéma OpenAPI commun.</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a> ### Scènes d’état voulu</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a> </span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> `GET /api/scenes/{id}/preview` lit le courant validé et sa portée réelle ;</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> `POST /api/scenes/{id}/run` accepte cet aperçu exact (202, aucune autorité dans le</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> corps). `GET /api/scene-runs/{id}` expose les résultats par cible ;</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> `POST /api/scene-runs/{id}/cancel` révoque ce qui n’est pas émis. Les résultats</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a> sont éphémères, sans rejeu après redémarrage. L’origine du client est conservée</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a> et chaque commande passe par la garde ; acquittement et confirmation sont distincts.</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> </span>
+<span id="L1064" class="line"><a href="#L1064">1064</a> Publication : les routes communes `/api/dependencies/scene/{id}` manipulent</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> brouillon, CAS, aperçu des graphes/portée et validation humaine PIN. La publication</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a> d’un aperçu est bornée à 512 Kio ; les autres corps JSON restent bornés à 256 Kio.</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a> MCP : `preview_scene`, `run_scene`, `get_scene_run`, `cancel_scene_run` ;</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a> `get_dependency` et `save_dependency_draft` acceptent `kind` (`schedule` par défaut,</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a> `scene` ajouté), sans faculté de publier. CLI : `dependency … --kind scene` et</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a> `scene preview|run|status|cancel`, uniquement vers le serveur lancé.</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a> </span>
+<span id="L1072" class="line"><a href="#L1072">1072</a> [Contrats et limites](scenes.md) ; [OpenAPI des scènes](../api/scenes.openapi.yaml)</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a> et [définitions communes](../api/dependencies.openapi.yaml). Aucun accès invité</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a> ni mutation de démonstration sur ces opérations.</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a> </span>
+<span id="L1076" class="line"><a href="#L1076">1076</a> ## Activation explicite Google Cast</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a> </span>
+<span id="L1078" class="line"><a href="#L1078">1078</a> Contrat : [`integrations/cast/openapi.json`](../../integrations/cast/openapi.json).</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a> Seules les instances `cast` activées dans la configuration ont une passerelle.</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a> </span>
+<span id="L1081" class="line"><a href="#L1081">1081</a> | Route | Effet |</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a> |---|---|</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a> | `GET /api/integrations/cast/{instance}` | Phase, génération, candidats et erreur traduite ; aucun scan, pin ou identifiant de coffre. |</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a> | `POST /api/integrations/cast/{instance}/discovery` | Corps `{}` ; recherche bornée de candidats, aucune activation. |</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> | `PUT /api/integrations/cast/{instance}/activation` | `{generation,candidate,exclusive:true}` ; cible issue de la génération exacte, confirmation de propriété et persistance préalable. |</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a> | `DELETE /api/integrations/cast/{instance}/activation` | `{generation}` ; retrait et invalidation immédiats, succès après persistance. |</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a> </span>
+<span id="L1088" class="line"><a href="#L1088">1088</a> Lecture réservée au foyer, invités refusés ; mutations liées à la session PIN</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a> humaine, démo refusée. Corps JSON fermés de 1 Kio. Aucun hôte, URL, pin ou</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a> certificat n’est accepté comme cible par HTTP. Une ancienne génération donne</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a> 409, une cible invalide 422, un conflit de propriété 409 et un coffre</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a> indisponible 503. Les mutations sont auditées avec instance, acteur, opération</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a> et résultat, sans contenu sensible.</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a> </span>
+<span id="L1095" class="line"><a href="#L1095">1095</a> AUTO-K3 : `GET /api/durations/{id}` expose le dernier bilan durable en millisecondes</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a> (acquis, connu, inconnu, fenêtre, entrée et checkpoint). Définitions `duration` sous</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a> `kind=computed`, même validation humaine. MCP `get_duration` et CLI `dependency duration`.</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a> Voir [durées](durees.md) et [OpenAPI](../api/dependencies.openapi.yaml).</span></pre></body></html>

@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Automatismes (modules/automation/moli-automation) · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="automatismes.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#règles-non-négociables">Règles non négociables</a><a class="h2" href="#performance">Performance</a><a class="h2" href="#modèle">Modèle</a><a class="h2" href="#journal-et-coupure">Journal et coupure</a><a class="h2" href="#moteur">Moteur</a><a class="h2" href="#surfaces">Surfaces</a><a class="h2" href="#éditeur-onglet--automatismes-">Éditeur (onglet « Automatismes »)</a><a class="h2" href="#moli-le-créateur">Moli, le créateur</a><a class="h2" href="#import-de-home-assistant">Import de Home Assistant</a><a class="h2" href="#plus-tard">Plus tard</a><a class="h2" href="#extension-des-primitives-et-reprise-ha--cadrage">Extension des primitives et reprise HA : cadrage</a><a class="h2" href="#bouton-et-occurrences-auto-h4">Bouton et occurrences (AUTO-H4)</a><a class="h2" href="#compteurs-auto-h2">Compteurs (AUTO-H2)</a><a class="h2" href="#minuteurs-auto-h1">Minuteurs (AUTO-H1)</a><a class="h2" href="#dates-et-heures-auto-h3">Dates et heures (AUTO-H3)</a><a class="h2" href="#plannings-hebdomadaires-et-dépendances-validées-auto-h5">Plannings hebdomadaires et dépendances validées (AUTO-H5)</a><a class="h2" href="#points-calculés-auto-k1">Points calculés (AUTO-K1)</a><a class="h2" href="#scènes-versionnées-auto-s1">Scènes versionnées (AUTO-S1)</a><a class="h2" href="#temps-observé-dans-un-état-auto-k3">Temps observé dans un état (AUTO-K3)</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="automatismes-modulesautomationmoli-automation">Automatismes (<code>modules/automation/moli-automation</code>)</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Objectif : des automatisations <strong>plus simples que Home Assistant, plus rapides, une
+expérience agréable, l'IA au cœur</strong>, avec un éditeur visuel « à la n8n de la maison ».
+Livré le 3 oct., durci après une revue adversariale (1 critique, 5 élevés corrigés).</p>
+<h2 id="règles-non-négociables">Règles non négociables</h2>
+<ol>
+<li><strong>Un humain valide, la maison exécute.</strong> Une automatisation ne tourne que si un humain
+(session PIN du dashboard) a validé <em>la version qu'il avait sous les yeux</em> : valider,
+allumer et lancer envoient l'<strong>empreinte</strong> (SHA-256 complet du graphe + mode) de ce qui est
+affiché ; si quelqu'un l'a changée entre-temps → <strong>409</strong>, il faut relire.</li>
+<li><strong>Enregistrer n'approuve jamais et n'allume jamais.</strong> Seule la validation le fait. Créé
+ou modifié par Moli, un agent MCP, l'API sans PIN ou un import : brouillon. Un agent ne
+peut <strong>qu'éteindre</strong>. Un changement de logique d'un automatisme validé le fait cesser de
+tourner (et annule ce que l'ancienne version avait lancé) jusqu'à nouvelle validation ;
+« Revenir à la version validée » restaure la dernière version approuvée. Le nom et la
+note sont hors de l'empreinte, mais le nom titre ses messages (Telegram, notices) : une
+fois qu'une personne l'a validé, seule une personne les change (sinon refusé, <code>422</code>).</li>
+<li>Une automatisation validée agit comme <code>Origin::Automation</code> : la garde la laisse passer
+(c'est l'intention d'un humain). L'éditeur prévient avant validation si elle touche une
+pièce protégée.</li>
+<li><strong>L'IA n'est jamais dans la boucle de contrôle.</strong> Elle <em>crée</em>, <em>explique</em>, <em>corrige</em> et
+<em>écrit des messages</em> (nœud « Moli écrit »), mais aucune décision d'allumer/éteindre
+n'est prise par un LLM à l'exécution. Le moteur est déterministe.</li>
+<li>Lancer pour de vrai : humain seulement, sur la version validée. Les agents ont l'essai à
+blanc (lit les conditions, n'agit jamais, n'attend jamais, n'appelle pas le LLM).</li>
+<li>Pas de boucle folle : plus de 20 exécutions par minute → l'automatisation se coupe et le
+dit. Files d'attente plafonnées à 10. Supprimer : humain seulement.</li>
+<li>Bornes : 60 nœuds, 120 liens (doublons retirés), textes 2 000 caractères, 400
+automatismes ; la phrase française a un budget de calcul (pas d'explosion).</li>
+</ol>
+<h2 id="performance">Performance</h2>
+<p>La liste des automatismes <strong>actifs</strong> est en cache, recalculée seulement quand un
+automatisme change : le moteur ne hache rien à chaque seconde ni à chaque événement (c'était
+la régression attrapée par la mesure : CPU 0,58 % → 0,23 %).</p>
+<h2 id="modèle">Modèle</h2>
+<p>Une automatisation = un <strong>graphe</strong> de nœuds reliés (comme n8n), stocké dans
+<code>data/automations.json</code> (écriture atomique). Ports : <code>out</code> ; <code>yes</code>/<code>no</code> (Si) ;
+<code>ok</code>/<code>timeout</code> (Attendre que).</p>
+<table>
+<thead>
+<tr>
+<th>Famille</th>
+<th>Nœud (<code>type</code>)</th>
+<th>Paramètres</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Déclencheurs</td>
+<td><code>when_state</code></td>
+<td><code>point</code>, <code>to?</code>, <code>from?</code>, <code>for_s</code> (maintenu N s)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>when_threshold</code></td>
+<td><code>point</code>, <code>above?</code>, <code>below?</code>, <code>for_s</code> (franchissement)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>at_time</code></td>
+<td><code>at</code> « HH:MM », <code>days</code> (1 = lundi … 7)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>at_sun</code></td>
+<td><code>event</code> rise/set, <code>offset_min</code>, <code>days</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>every</code></td>
+<td><code>minutes</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>on_start</code>, <code>manual</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td>Logique</td>
+<td><code>if</code></td>
+<td><code>rules[]</code> (état / plage horaire / jour-nuit), <code>all</code> (ET) ou OU</td>
+</tr>
+<tr>
+<td>Actions</td>
+<td><code>set</code></td>
+<td><code>point</code>, <code>value</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>toggle</code></td>
+<td><code>point</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>scene</code></td>
+<td><code>scene</code> : identité du courant validé, affectations et confirmations bornées</td>
+</tr>
+<tr>
+<td></td>
+<td><code>wait</code></td>
+<td><code>seconds</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>wait_for</code></td>
+<td><code>rule</code>, <code>timeout_s</code> → <code>ok</code> / <code>timeout</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>notify</code></td>
+<td><code>title?</code>, <code>message</code>, <code>channels</code> (<code>maison</code>, <code>telegram</code>)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>write</code></td>
+<td><code>prompt</code> → texte <code>{{texte}}</code> pour la suite (IA, jamais de contrôle)</td>
+</tr>
+</tbody>
+</table>
+<p>Messages : <code>{{&lt;appareil&gt;/&lt;clé&gt;}}</code> = valeur actuelle (avec unité), <code>{{texte}}</code> = dernier texte
+de Moli, <code>{{heure}}</code>.</p>
+<p>Modes (comme HA) : <code>restart</code> (défaut : minuteries « mouvement → lumière 5 min »), <code>single</code>,
+<code>queued</code>.</p>
+<h2 id="journal-et-coupure">Journal et coupure</h2>
+<p>Chaque modification d'un automatisme entre au journal du hub (<code>Action::Automation</code> :
+créé, modifié, validé et allumé, coupé, revenu à la version validée, supprimé), avec qui
+l'a faite (une personne, Moli, un agent, l'import) et l'empreinte de la version. Couper
+(par <code>enabled</code> ou par un enregistrement avec <code>enabled: false</code>) <strong>arrête toujours</strong> ses
+exécutions en cours, files d'attente comprises. Quand un non-humain coupe un automatisme ou
+lui fait perdre sa validation, la maison est prévenue (notice dans le dashboard).</p>
+<h2 id="moteur">Moteur</h2>
+<ul>
+<li>Abonné au bus du hub : changements d'état (le hub n'émet qu'en cas de changement),
+valeur précédente gardée pour <code>from</code> et les franchissements de seuil. <code>for_s</code> = minuterie
+annulée si la valeur repart (sans <code>to</code> : chaque nouveau changement relance la minuterie).</li>
+<li>Une métadonnée de dépendance actualise l’index exécutable sans relire les valeurs
+du hub dans la mémoire des transitions consommées : elle ne doit pas avaler un
+<code>State</code> encore en attente. La reprise globale des valeurs reste réservée au démarrage
+et à la récupération explicite d’une perte du bus (<code>Lagged</code>).</li>
+<li>Horloge : un tic par seconde en heure locale (jiff, fuseau de la config) ; chaque
+déclencheur horaire retient la dernière minute où il a tiré (jamais deux fois, y compris
+après un redémarrage dans la même minute). L'heure sautée au passage à l'heure d'été ne
+tire pas (comme HA).</li>
+<li>Soleil : calcul astronomique local (NOAA, ±1 min, vérifié contre un almanach) depuis
+<code>[automations] latitude/longitude</code> ; à défaut, le point <code>daylight</code> de la météo.</li>
+<li>Exécution : parcours du graphe depuis le déclencheur, <strong>branches dans l'ordre des liens</strong>
+(qui fait partie de ce qu'on valide ; la position à l'écran n'y est pour rien), 100 étapes
+maximum. Chaque run a un jeton enfant de celui de l'automatisme : l'éteindre annule tout,
+files d'attente comprises ; un run en file revérifie qu'il est toujours la version validée.</li>
+<li>Chaque étape est journalisée (<code>data/automation-runs.jsonl</code>, 500 gardés, détails tronqués) et
+diffusée en direct (<code>/api/automations/live</code>) : l'éditeur colore les nœuds.</li>
+<li>Notifications : <code>maison</code> = événement <code>notice</code> du hub (toast dans le dashboard) ;
+<code>voix</code> = dit à voix haute par chaque enceinte qui sait annoncer (point <code>announce</code> du
+Sonos, commande d'automatisme au journal) ;
+<code>telegram</code> = une commande (titre, ou nom de l'automatisme, puis le message) sur chaque
+point <code>notify</code> inscriptible, c'est-à-dire l'appareil du pilote Telegram
+(<code>plugins/telegram/</code>), journalisée au nom de l'automatisme ; sans aucun point
+<code>notify</code>, le message part dans la maison.</li>
+<li>Persistance : <code>data/automations.json</code> écrit à part, <code>fsync</code>, puis renommé ; version
+précédente en <code>.bak</code> ; un fichier abîmé est mis de côté et Moli repart sur le <code>.bak</code>.</li>
+</ul>
+<h2 id="surfaces">Surfaces</h2>
+<ul>
+<li>REST (détail dans <a href="api.html">api.md</a>) : <code>GET/POST /api/automations</code>,
+<code>GET/PUT/DELETE /api/automations/{id}</code>, <code>POST …/{id}/approve {fingerprint}</code> (humain),
+<code>…/{id}/enabled {on, fingerprint}</code> (allumer = valider ; éteindre : tout le monde),
+<code>…/{id}/restore</code> (humain), <code>…/{id}/run {fingerprint}</code> (humain), <code>…/{id}/test</code> (à blanc),
+<code>POST /api/automations/check</code> (validation + phrase en français), <code>…/draft</code> (Moli),
+<code>…/import</code> (HA, humain), <code>GET …/runs</code>, <code>GET …/live</code> (SSE).</li>
+<li>MCP : <code>list_automations</code>, <code>get_automation</code>, <code>save_automation_draft</code> (brouillon non
+validé, documentation du format dans la description de l'outil), <code>test_automation</code>.</li>
+<li>Moli (conversation) : « préviens-moi quand… » → brouillon + carte « Valider ».</li>
+</ul>
+<h2 id="éditeur-onglet--automatismes-">Éditeur (onglet « Automatismes »)</h2>
+<ul>
+<li><strong>Liste</strong> : barre « Décris-le à Moli », idées prêtes en un clic, cartes (phrase en
+français, interrupteur, état Actif / À valider / Coupé / À corriger, dernière exécution),
+section repliable « Importés de Home Assistant », fil « Ce qui s'est passé ».</li>
+<li><strong>Éditeur</strong> (<code>clients/web/src/maison/auto/</code>) : canevas façon n8n (glisser, relier depuis un port ;
+lâcher dans le vide = ajouter une étape là ; zoom à la molette ou au pincement ; rangement
+automatique ; Suppr), panneau de réglage (appareil choisi par nom et pièce avec sa valeur
+actuelle, valeur adaptée au type, jours, durées, conditions), phrase écrite par le serveur
+en direct, « noms donnés dans Moli » (nom d'origine et identifiant de chaque appareil
+renommé, à vérifier avant de valider), problèmes signalés sur les nœuds, « Modifier avec Moli », essai à blanc,
+exécutions avec surlignage, nœuds qui s'allument en direct, validation par code PIN.</li>
+</ul>
+<h2 id="moli-le-créateur">Moli, le créateur</h2>
+<p>Voir <a href="moli.html">moli.md</a> : une phrase → un graphe (JSON à schéma strict, vérifié, un tour de
+correction), modèle <code>builder_model</code> (gpt-4.1), 5 à 9 s ; inventaire complet ; outil
+<code>automation</code> dans la conversation.</p>
+<h2 id="import-de-home-assistant">Import de Home Assistant</h2>
+<p><code>plugins/home-assistant/tools/ha-automations-export.py</code> → <code>POST /api/automations/import</code>. Essai sur
+un HA réel : 86 des 90 automatisations traduites en brouillons (61 sans erreur), dans leur
+section repliable, <strong>à relire</strong> (quelques minuteries avaient une attente en double : consigne
+corrigée depuis). Les présences par zone deviennent « à lancer à la main » faute d'appli
+mobile ; les annonces Sonos deviennent « prévenir la maison ».</p>
+<p>Garde-fous de l'import (détail dans <a href="moli.html">moli.md</a>) :</p>
+<ul>
+<li>lancer un import exige une <strong>session humaine</strong> (PIN) du client qui appelle, sinon <code>403</code> ;</li>
+<li>chaque traduction passe par le <strong>même sas que la conversation</strong> (<code>admit()</code>, en laissant
+10 tours de la fenêtre à la famille) ; doublons écartés par nom enregistré et par SHA-256
+du YAML ; le plafond de 400 (existants + à traduire) est vérifié avant toute dépense ;</li>
+<li><strong>lien avec HA</strong> : l'export garde l'identifiant HA (<code>ha_id</code>) ; la note du brouillon dit de
+quelle automatisation HA il vient et qu'il faut <strong>désactiver l'original dans HA en le
+validant</strong>, sinon les deux agissent. L'éditeur affiche ce début de note en avertissement
+(style <code>.warn</code>, comme la pièce protégée) tant que l'import n'a jamais été validé, et le
+rappelle après validation ; la section « Importés de Home Assistant » de la liste le dit
+aussi, et l'interrupteur d'une carte importée le rappelle en validant.</li>
+</ul>
+<h2 id="plus-tard">Plus tard</h2>
+<p>Annonces vocales Sonos (TTS + <code>audioClip</code>), présence
+(appli mobile), suggestions d'automatismes tirées de l'historique, Telegram testé en réel.</p>
+<h2 id="extension-des-primitives-et-reprise-ha--cadrage">Extension des primitives et reprise HA : cadrage</h2>
+<p>Le <a href="automatismes-primitives.html">cadrage des primitives</a> distingue les capacités présentes
+des travaux à réaliser : aides temporelles, compteur, bouton, planning, scènes, points
+calculés et traduction des usages HA. Il décrit les contrats de reprise et les critères
+de test de chaque lot. <strong>Ce document n'annonce pas leur disponibilité</strong> : les aides
+à valeur historiques restent <code>select</code>, <code>switch</code>, <code>number</code> et <code>text</code>. Le bouton
+événementiel AUTO-H4, le compteur AUTO-H2 et le minuteur AUTO-H1 sont décrits ci-dessous ; les autres lots
+restent des propositions.
+Les contrats proposés restent à relire avant implémentation ; leur publication ne
+modifie aucune des règles de validation et d'exécution décrites ci-dessus.</p>
+<h2 id="bouton-et-occurrences-auto-h4">Bouton et occurrences (AUTO-H4)</h2>
+<p>Une aide <code>button</code> expose <code>instance:id/press</code>. Son ordre est JSON <code>null</code>, sans
+changement artificiel d'un booléen ou d'un texte horodaté. L'événement
+<code>occurrence</code> porte une identité <code>{source, sequence}</code> indépendante de son heure
+et de sa valeur. Un pilote appelle <code>DriverCtx::pulse_state</code> pour une occurrence
+réelle ; ses lectures initiales, son cache et ses reconnexions restent des
+<code>set_state</code>. Hue distingue déjà la lecture initiale des événements de sa liaison.</p>
+<p>Un nœud <code>{"id":"appui","type":"when_occurrence","point":"aides:depart/press"}</code>
+déclenche chaque appui. Pour un autre point événementiel, <code>value</code> est un filtre
+facultatif, selon la même comparaison que le moteur. Le mode de l'automatisme
+reste applicable : <code>queued</code> conserve deux appuis successifs, <code>single</code> ignore
+ceux reçus pendant un lancement, <code>restart</code> remplace le lancement précédent.
+La limite de file et le coupe-circuit des boucles sont conservés. Un brouillon
+ne tourne jamais ; une validation humaine porte toujours sur l'empreinte exacte.
+Un événement déjà publié avant validation ou modification ne lance pas la
+nouvelle version lorsqu'il est lu avec retard.
+Une admission capture aussi l'activation courante avant toute attente de
+persistance. Couper puis réactiver le même contenu ne réveille pas cet ancien
+appui : sa lignée d'annulation reste fermée, même si l'empreinte est identique.
+La définition reste verrouillée jusqu'à la publication de son index et de son
+activation. L'arrêt nettoie l'ancienne activation dans cette même transition ;
+une requête d'arrêt qui termine plus tard ne révoque pas une validation plus récente.</p>
+<p>La livraison est <strong>en direct, au plus une fois</strong>, pas une file de commandes à
+rejouer après panne. Le moteur enregistre la consommation avant de programmer
+les actions. Une interruption laisse une trace non confirmée ; elle est signalée
+au redémarrage, sans relancer les effets. Le bus perdu est signalé sans inventer
+les appuis manquants à partir d'un instantané. Les événements d'un ancien
+processus sont refusés. Les actions, lancements, demandes retenues et lignes de
+journal conservent la corrélation de la requête source.</p>
+<p>Deux fichiers métier indépendants de <code>moli.db</code> portent la version 1 :
+<code>button-occurrences.json</code> (identités et reçus des requêtes) et
+<code>automation-occurrences.json</code> (fenêtres de consommation et lancements non
+confirmés). Un seul écrivain par fichier ; écriture bornée à 1 Mio, temporaire,
+<code>fsync</code>, renommage atomique, puis synchronisation du dossier avant acquittement.
+Une erreur ou une version inconnue bloque le chemin concerné, sans effacer les
+preuves ni remettre les séquences à zéro. Après un renommage dont la durabilité
+est incertaine, le chemin est fermé jusqu'à reprise. Aucune transaction physique
+exactement une fois n'est annoncée.
+La sauvegarde officielle inclut ces deux fichiers et la restauration vérifie
+leur présence/taille selon son manifeste avant toute écriture. Un réessai d'une
+requête déjà acquittée avant la sauvegarde garde son reçu après restauration ;
+une sauvegarde antérieure à cette requête ne peut en contenir la preuve.</p>
+<p>Les requêtes explicites ont une identité client de 32 caractères hexadécimaux
+et une séquence entière positive, sous forme de texte <code>client:sequence</code>.
+Une nouvelle intention utilise une nouvelle séquence ; un réessai garde la
+même. Chaque client conserve une fenêtre de 32 reçus, au plus 64 clients ; une
+requête plus ancienne est refusée, jamais acceptée de nouveau après éviction.
+Les clients ne sont pas évincés silencieusement. Une identité réutilisée pour
+un autre point est un conflit. Sans identité de requête, chaque commande est
+un nouvel appui. Le navigateur réserve ses séquences dans une transaction
+IndexedDB persistante, commune aux onglets ; l'indisponibilité de ce stockage
+empêche l'envoi. Le moteur borne à 128 sources et 256 occurrences en cours sa
+fenêtre de 64 identités par source. Une borne atteinte est un refus visible,
+jamais un débordement de compteur ou un rejeu.</p>
+<h2 id="compteurs-auto-h2">Compteurs (AUTO-H2)</h2>
+<p>Les <a href="compteurs.html">compteurs durables</a> exposent <code>value</code> comme état entier ; les
+changements peuvent alimenter <code>when_state</code>, <code>when_threshold</code> et les comparaisons.
+Un nœud <code>set</code> sur <code>increment</code> ou <code>reset</code> envoie <code>null</code> via le hub et sa garde ; il
+ne lit jamais la valeur pour calculer une affectation côté client. Ces opérations
+ne sont ni des états ni des occurrences. Les graphes créés par un agent ou un import
+restent soumis aux mêmes validations humaines. Les quatre aides historiques et
+le bouton AUTO-H4 conservent leur comportement.</p>
+<h2 id="minuteurs-auto-h1">Minuteurs (AUTO-H1)</h2>
+<p>Les <a href="minuteurs.html">minuteurs durables</a> exposent état, restant, génération et échéance.
+<code>set</code> sur <code>start</code> porte une durée entière de 1 à 604800 secondes ; <code>cancel</code> porte null.
+<code>when_occurrence</code> sur <code>finished</code> traite l'expiration de la génération courante. Valeurs,
+reçus et expiration en attente sont persistés avant confirmation ; le moteur consomme
+l'identité avant lancement. Un retry ou un redémarrage n'alloue pas de nouvelle expiration.
+Une interruption après admission est signalée sans rejeu aveugle de commandes physiques.</p>
+<p>Les destinataires et leurs lignées validées sont figés au démarrage. Une activation
+ultérieure ne reçoit pas cette génération ; redémarrer le minuteur après validation
+pour l'inclure. Sans destinataire, le reçu sans effet est durable avant acquittement.
+Le contrat live-only AUTO-H4 reste inchangé.</p>
+<p>Les ordres des actions portent un permis vivant lié à l'activation et, pour une
+expiration, à sa génération. Une annulation rend abandonné un ordre encore retenu
+par le pilote avant émission ; les étapes Set/Toggle et notifications cessent leur
+attente. Les luminaires composites conservent ce permis jusqu'aux membres physiques
+et à leur continuation bornée. Un envoi de transport déjà engagé n'est pas défait.</p>
+<h2 id="dates-et-heures-auto-h3">Dates et heures (AUTO-H3)</h2>
+<p>Les <a href="dates-heures.html">aides temporelles</a> portent une date civile, une heure civile
+ou un instant UTC avec fuseau explicite. <code>set</code> affecte une chaîne validée et durable
+avant confirmation ; les comparaisons et changements explicites résolvent les mêmes
+instants. La saisie n'ajoute aucun réveil à l'heure indiquée. Heures sautées refusées,
+heures répétées refusées sans désambiguïsation. Une définition d'agents/import ne
+contourne ni la garde ni la validation humaine des graphes. Le cache périodique ne
+restaure pas ces valeurs : leur fichier métier est l'autorité à la reprise.</p>
+<h2 id="plannings-hebdomadaires-et-dépendances-validées-auto-h5">Plannings hebdomadaires et dépendances validées (AUTO-H5)</h2>
+<p>L’aide <code>schedule</code> publie un booléen <code>active</code> en lecture seule depuis une définition
+hebdomadaire versionnée : fuseau IANA, jours 1..7, créneaux semi-ouverts et 256 créneaux
+au plus après découpage de minuit. Le brouillon est inerte ; seule une publication
+humaine explicite, avec la session PIN et l’aperçu exact des graphes concernés, remplace
+le courant. Un agent ne peut pas modifier silencieusement un graphe validé par une
+édition de planning. Le graphe conserve son empreinte d’identités stables et résout
+la version validée courante, sans y figer son numéro.</p>
+<p>Le contrat réutilisable, le calendrier DST, les bornes, le journal, la reprise sans
+rejeu et les surfaces sont décrits dans <a href="plannings.html">plannings.md</a>. Le socle pur
+brouillon/courant est isolé dans un commit ; cette première implémentation du contrat
+commun est soumise avec AUTO-H5 à la revue Rust. Elle ne change aucune valeur des aides
+existantes en dépendance versionnée et n’introduit aucun nouveau chemin de confiance.</p>
+<h2 id="points-calculés-auto-k1">Points calculés (AUTO-K1)</h2>
+<p>L’aide <code>computed</code> publie un <code>value</code> numérique en lecture seule : minimum, maximum ou
+moyenne des seules sources utilisables, avec unité et fraîcheur configurées. Absences,
+nuls, non-finis, indisponibilités et péremptions sont exclus ; zéro n’est jamais inventé
+pour un ensemble vide. La propagation indexée, les échéances, les horodatages, les
+bornes et les surfaces sont décrits dans <a href="calculs.html">calculs.md</a>.</p>
+<p>Ce lot étend le propriétaire de versions d’AUTO-H5 et sa validation PIN, avec contrôle
+des sources exécutables et consommateurs transitifs. Un agent édite un brouillon
+inerte ; la version courante validée seule produit des valeurs. Le correctif H5
+préservant la file de State consommés reste repris sans rechargement anticipé.</p>
+<p>Le contrat de provenance des unités des agrégats inclut les mesures reçues avant
+l’activation du premier calcul et les sources pas encore indexées : un changement
+d’unité les rend indisponibles dans le modèle du hub jusqu’à une vraie nouvelle
+mesure, sans renouveler leur âge. Voir <a href="calculs.html">les points calculés</a>.</p>
+<h2 id="scènes-versionnées-auto-s1">Scènes versionnées (AUTO-S1)</h2>
+<p>Une scène applique des valeurs cibles typées et suit leur résultat individuel,
+avec garde, acquittement pilote et confirmation d’état distincts. Elle réutilise
+les versions et la publication PIN d’AUTO-H5 ; les graphes nomment une identité
+stable, jamais un brouillon. Un état récent déjà conforme évite un ordre inutile.
+Les portées communes sont ordonnées, quatre voies au plus sont actives au total,
+les intentions non émises restent révocables jusqu’à leur échéance, y compris
+dans une continuation composée. Aucune transaction physique, aucun rollback ni
+rejeu au redémarrage. Contrats, configuration, bornes et surfaces :
+<a href="scenes.html">scènes</a>, <a href="../preuves/documents/api/scenes.openapi.yaml">OpenAPI</a>.</p>
+<h2 id="temps-observé-dans-un-état-auto-k3">Temps observé dans un état (AUTO-K3)</h2>
+<p>Les aides calculées acceptent une définition <code>duration</code> validée par le mécanisme
+commun. Le bilan sépare temps mesuré, couverture connue et temps inconnu, ferme la
+couverture sur péremption ou interruption et reprend les acquis sans double compte.
+Contrats, limites, fichier durable et surfaces : <a href="durees.html">durées</a>.</p>
+<p>La capture des durées respecte la lisibilité courante de chaque source. Son retrait
+et la fermeture de sa couverture sont atomiques vis-à-vis des producteurs d’état.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="automatismes.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

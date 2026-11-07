@@ -1,0 +1,1001 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-lights/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-lights/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>e968ffa78dc95f8e6233a6b56017498438b86300adf5ab53c9657636027d1edb</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Light fixtures (D12): several smart bulbs and/or the relay that feeds</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! them, seen and commanded as **one** light — the three pendants of the</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! salon behind their wall relay, not five devices.</span>
+<span id="L4" class="line"><a href="#L4">4</a> //!</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! Orders go to the bulbs first; the relay is the last resort: switching</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! off switches the bulbs off and keeps them powered (still reachable),</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! the relay only cuts when no bulb answers; switching on restores the</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! relay if it is cut (the order is answered as soon as the relay obeyed),</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! then lights and sets the bulbs once they are back. A bulb that does not</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! answer has no power (a wall switch): it never counts as lit.</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! Moli runs it as instance [`INSTANCE`] whenever `moli.toml` declares</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! fixtures:</span>
+<span id="L14" class="line"><a href="#L14">14</a> //!</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! ```toml</span>
+<span id="L16" class="line"><a href="#L16">16</a> //! [[fixture]]</span>
+<span id="L17" class="line"><a href="#L17">17</a> //! id = &quot;suspensions&quot;          # the device is lumieres:suspensions</span>
+<span id="L18" class="line"><a href="#L18">18</a> //! name = &quot;Suspensions&quot;</span>
+<span id="L19" class="line"><a href="#L19">19</a> //! room = &quot;Salon&quot;</span>
+<span id="L20" class="line"><a href="#L20">20</a> //! bulbs = [&quot;hue:…&quot;, &quot;hue:…&quot;, &quot;hue:…&quot;]</span>
+<span id="L21" class="line"><a href="#L21">21</a> //! power = &quot;tuya:…/switch_1&quot;   # the relay that feeds them (optional)</span>
+<span id="L22" class="line"><a href="#L22">22</a> //! ```</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> use std::collections::{HashMap, HashSet};</span>
+<span id="L25" class="line"><a href="#L25">25</a> use std::sync::Arc;</span>
+<span id="L26" class="line"><a href="#L26">26</a> use std::time::{Duration, Instant};</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> use moli_core::{</span>
+<span id="L29" class="line"><a href="#L29">29</a>     Access, Device, DeviceId, Event, InstanceId, Kind, Origin, PointId, PointSpec, Semantic, Unit,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     Value,</span>
+<span id="L31" class="line"><a href="#L31">31</a> };</span>
+<span id="L32" class="line"><a href="#L32">32</a> use moli_runtime::{</span>
+<span id="L33" class="line"><a href="#L33">33</a>     BoxFuture, CommandMetadata, CommandPermit, CommandRequest, Driver, DriverCtx, Hub,</span>
+<span id="L34" class="line"><a href="#L34">34</a> };</span>
+<span id="L35" class="line"><a href="#L35">35</a> use serde::Deserialize;</span>
+<span id="L36" class="line"><a href="#L36">36</a> use tokio::sync::broadcast::error::RecvError;</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> /// The instance (and the devices&#x27; prefix: `lumieres:suspensions`).</span>
+<span id="L39" class="line"><a href="#L39">39</a> pub const INSTANCE: &amp;str = &quot;lumieres&quot;;</span>
+<span id="L40" class="line"><a href="#L40">40</a> /// How long bulbs may take to come back once their relay is on again.</span>
+<span id="L41" class="line"><a href="#L41">41</a> const COMEBACK: Duration = Duration::from_secs(15);</span>
+<span id="L42" class="line"><a href="#L42">42</a> const LOOK_AGAIN: Duration = Duration::from_millis(400);</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> /// One fixture, as `moli.toml` declares it.</span>
+<span id="L45" class="line"><a href="#L45">45</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L46" class="line"><a href="#L46">46</a> #[serde(deny_unknown_fields)]</span>
+<span id="L47" class="line"><a href="#L47">47</a> pub struct Fixture {</span>
+<span id="L48" class="line"><a href="#L48">48</a>     /// Stable id: the device is `lumieres:&lt;id&gt;`. Never rename it (labels,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     /// plan, automations point at it).</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub id: String,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub name: String,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     #[serde(default)]</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub room: Option&lt;String&gt;,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     /// The smart bulbs (device ids): orders go to them first.</span>
+<span id="L55" class="line"><a href="#L55">55</a>     #[serde(default)]</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub bulbs: Vec&lt;String&gt;,</span>
+<span id="L57" class="line"><a href="#L57">57</a>     /// The relay that feeds them (its on/off point, `device/key`).</span>
+<span id="L58" class="line"><a href="#L58">58</a>     #[serde(default)]</span>
+<span id="L59" class="line"><a href="#L59">59</a>     pub power: Option&lt;String&gt;,</span>
+<span id="L60" class="line"><a href="#L60">60</a> }</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> impl Fixture {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     fn power_point(&amp;self) -&gt; Option&lt;PointId&gt; {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         self.power.as_ref().map(|p| PointId::from(p.as_str()))</span>
+<span id="L65" class="line"><a href="#L65">65</a>     }</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a>     fn members(&amp;self) -&gt; Vec&lt;DeviceId&gt; {</span>
+<span id="L68" class="line"><a href="#L68">68</a>         let mut out: Vec&lt;DeviceId&gt; = self</span>
+<span id="L69" class="line"><a href="#L69">69</a>             .bulbs</span>
+<span id="L70" class="line"><a href="#L70">70</a>             .iter()</span>
+<span id="L71" class="line"><a href="#L71">71</a>             .map(|b| DeviceId::from(b.as_str()))</span>
+<span id="L72" class="line"><a href="#L72">72</a>             .collect();</span>
+<span id="L73" class="line"><a href="#L73">73</a>         if let Some((device, _)) = self.power_point().as_ref().and_then(PointId::split) {</span>
+<span id="L74" class="line"><a href="#L74">74</a>             out.push(device);</span>
+<span id="L75" class="line"><a href="#L75">75</a>         }</span>
+<span id="L76" class="line"><a href="#L76">76</a>         out</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a> }</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> /// `[[fixture]]` checked: ids, members, nobody in two fixtures.</span>
+<span id="L81" class="line"><a href="#L81">81</a> pub fn check(fixtures: &amp;[Fixture]) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L82" class="line"><a href="#L82">82</a>     let mut ids = HashSet::new();</span>
+<span id="L83" class="line"><a href="#L83">83</a>     let mut taken = HashSet::new();</span>
+<span id="L84" class="line"><a href="#L84">84</a>     for f in fixtures {</span>
+<span id="L85" class="line"><a href="#L85">85</a>         let id_ok = !f.id.is_empty()</span>
+<span id="L86" class="line"><a href="#L86">86</a>             &amp;&amp; f.id.len() &lt;= 32</span>
+<span id="L87" class="line"><a href="#L87">87</a>             &amp;&amp; f.id</span>
+<span id="L88" class="line"><a href="#L88">88</a>                 .bytes()</span>
+<span id="L89" class="line"><a href="#L89">89</a>                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b&#x27;-&#x27;);</span>
+<span id="L90" class="line"><a href="#L90">90</a>         if !id_ok {</span>
+<span id="L91" class="line"><a href="#L91">91</a>             return Err(format!(&quot;fixture id {:?}: a-z, 0-9 or &#x27;-&#x27; only&quot;, f.id));</span>
+<span id="L92" class="line"><a href="#L92">92</a>         }</span>
+<span id="L93" class="line"><a href="#L93">93</a>         if !ids.insert(&amp;f.id) {</span>
+<span id="L94" class="line"><a href="#L94">94</a>             return Err(format!(&quot;duplicate fixture id {:?}&quot;, f.id));</span>
+<span id="L95" class="line"><a href="#L95">95</a>         }</span>
+<span id="L96" class="line"><a href="#L96">96</a>         if f.name.trim().is_empty() {</span>
+<span id="L97" class="line"><a href="#L97">97</a>             return Err(format!(&quot;fixture {:?}: a name&quot;, f.id));</span>
+<span id="L98" class="line"><a href="#L98">98</a>         }</span>
+<span id="L99" class="line"><a href="#L99">99</a>         if f.bulbs.is_empty() &amp;&amp; f.power.is_none() {</span>
+<span id="L100" class="line"><a href="#L100">100</a>             return Err(format!(&quot;fixture {:?}: bulbs, a power relay, or both&quot;, f.id));</span>
+<span id="L101" class="line"><a href="#L101">101</a>         }</span>
+<span id="L102" class="line"><a href="#L102">102</a>         for bulb in &amp;f.bulbs {</span>
+<span id="L103" class="line"><a href="#L103">103</a>             if !bulb.contains(&#x27;:&#x27;) || bulb.contains(&#x27;/&#x27;) {</span>
+<span id="L104" class="line"><a href="#L104">104</a>                 return Err(format!(&quot;fixture {:?}: {bulb:?} is not a device id&quot;, f.id));</span>
+<span id="L105" class="line"><a href="#L105">105</a>             }</span>
+<span id="L106" class="line"><a href="#L106">106</a>             if !taken.insert(bulb.clone()) {</span>
+<span id="L107" class="line"><a href="#L107">107</a>                 return Err(format!(&quot;{bulb:?} is in two fixtures&quot;));</span>
+<span id="L108" class="line"><a href="#L108">108</a>             }</span>
+<span id="L109" class="line"><a href="#L109">109</a>         }</span>
+<span id="L110" class="line"><a href="#L110">110</a>         if let Some(power) = &amp;f.power {</span>
+<span id="L111" class="line"><a href="#L111">111</a>             let device = match PointId::from(power.as_str()).split() {</span>
+<span id="L112" class="line"><a href="#L112">112</a>                 Some((device, _)) if device.as_str().contains(&#x27;:&#x27;) =&gt; device,</span>
+<span id="L113" class="line"><a href="#L113">113</a>                 _ =&gt; {</span>
+<span id="L114" class="line"><a href="#L114">114</a>                     return Err(format!(</span>
+<span id="L115" class="line"><a href="#L115">115</a>                         &quot;fixture {:?}: power {power:?} is not a point id&quot;,</span>
+<span id="L116" class="line"><a href="#L116">116</a>                         f.id</span>
+<span id="L117" class="line"><a href="#L117">117</a>                     ));</span>
+<span id="L118" class="line"><a href="#L118">118</a>                 }</span>
+<span id="L119" class="line"><a href="#L119">119</a>             };</span>
+<span id="L120" class="line"><a href="#L120">120</a>             if f.bulbs.iter().any(|b| b == device.as_str()) {</span>
+<span id="L121" class="line"><a href="#L121">121</a>                 return Err(format!(</span>
+<span id="L122" class="line"><a href="#L122">122</a>                     &quot;fixture {:?}: a bulb cannot be its own power&quot;,</span>
+<span id="L123" class="line"><a href="#L123">123</a>                     f.id</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 ));</span>
+<span id="L125" class="line"><a href="#L125">125</a>             }</span>
+<span id="L126" class="line"><a href="#L126">126</a>             if !taken.insert(power.clone()) {</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 return Err(format!(&quot;{power:?} feeds two fixtures&quot;));</span>
+<span id="L128" class="line"><a href="#L128">128</a>             }</span>
+<span id="L129" class="line"><a href="#L129">129</a>         }</span>
+<span id="L130" class="line"><a href="#L130">130</a>     }</span>
+<span id="L131" class="line"><a href="#L131">131</a>     Ok(())</span>
+<span id="L132" class="line"><a href="#L132">132</a> }</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> // ---- what the members say -------------------------------------------------------------</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> /// A bulb, now.</span>
+<span id="L137" class="line"><a href="#L137">137</a> #[derive(Clone, Debug, Default, PartialEq)]</span>
+<span id="L138" class="line"><a href="#L138">138</a> #[allow(clippy::struct_excessive_bools)]</span>
+<span id="L139" class="line"><a href="#L139">139</a> pub struct Bulb {</span>
+<span id="L140" class="line"><a href="#L140">140</a>     /// It answers (an unpowered bulb does not).</span>
+<span id="L141" class="line"><a href="#L141">141</a>     pub answers: bool,</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub on: Option&lt;bool&gt;,</span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// Percent.</span>
+<span id="L144" class="line"><a href="#L144">144</a>     pub brightness: Option&lt;f64&gt;,</span>
+<span id="L145" class="line"><a href="#L145">145</a>     pub color_temp: Option&lt;f64&gt;,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     pub color: Option&lt;String&gt;,</span>
+<span id="L147" class="line"><a href="#L147">147</a>     pub dims: bool,</span>
+<span id="L148" class="line"><a href="#L148">148</a>     pub warms: bool,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     pub tints: bool,</span>
+<span id="L150" class="line"><a href="#L150">150</a> }</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> /// The relay that feeds the bulbs.</span>
+<span id="L153" class="line"><a href="#L153">153</a> #[derive(Clone, Copy, Debug, PartialEq)]</span>
+<span id="L154" class="line"><a href="#L154">154</a> pub struct Supply {</span>
+<span id="L155" class="line"><a href="#L155">155</a>     pub answers: bool,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     pub on: Option&lt;bool&gt;,</span>
+<span id="L157" class="line"><a href="#L157">157</a> }</span>
+<span id="L158" class="line"><a href="#L158">158</a> </span>
+<span id="L159" class="line"><a href="#L159">159</a> #[derive(Clone, Debug, Default, PartialEq)]</span>
+<span id="L160" class="line"><a href="#L160">160</a> pub struct Reading {</span>
+<span id="L161" class="line"><a href="#L161">161</a>     pub supply: Option&lt;Supply&gt;,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     pub bulbs: Vec&lt;Bulb&gt;,</span>
+<span id="L163" class="line"><a href="#L163">163</a> }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> /// What the fixture shows.</span>
+<span id="L166" class="line"><a href="#L166">166</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L167" class="line"><a href="#L167">167</a> pub struct Shown {</span>
+<span id="L168" class="line"><a href="#L168">168</a>     /// Something can be done with it (its relay answers, or a bulb does).</span>
+<span id="L169" class="line"><a href="#L169">169</a>     pub online: bool,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     pub on: bool,</span>
+<span id="L171" class="line"><a href="#L171">171</a>     /// Its bulbs have power and answer (false: cut at the relay or at a</span>
+<span id="L172" class="line"><a href="#L172">172</a>     /// wall switch).</span>
+<span id="L173" class="line"><a href="#L173">173</a>     pub powered: bool,</span>
+<span id="L174" class="line"><a href="#L174">174</a>     pub brightness: Option&lt;f64&gt;,</span>
+<span id="L175" class="line"><a href="#L175">175</a>     pub color_temp: Option&lt;f64&gt;,</span>
+<span id="L176" class="line"><a href="#L176">176</a>     pub color: Option&lt;String&gt;,</span>
+<span id="L177" class="line"><a href="#L177">177</a> }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> impl Reading {</span>
+<span id="L180" class="line"><a href="#L180">180</a>     fn cut(&amp;self) -&gt; bool {</span>
+<span id="L181" class="line"><a href="#L181">181</a>         self.supply.is_some_and(|s| s.on == Some(false))</span>
+<span id="L182" class="line"><a href="#L182">182</a>     }</span>
+<span id="L183" class="line"><a href="#L183">183</a> </span>
+<span id="L184" class="line"><a href="#L184">184</a>     fn answering(&amp;self) -&gt; impl Iterator&lt;Item = (usize, &amp;Bulb)&gt; {</span>
+<span id="L185" class="line"><a href="#L185">185</a>         self.bulbs.iter().enumerate().filter(|(_, b)| b.answers)</span>
+<span id="L186" class="line"><a href="#L186">186</a>     }</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a>     #[must_use]</span>
+<span id="L189" class="line"><a href="#L189">189</a>     pub fn shown(&amp;self) -&gt; Shown {</span>
+<span id="L190" class="line"><a href="#L190">190</a>         let cut = self.cut();</span>
+<span id="L191" class="line"><a href="#L191">191</a>         let answering: Vec&lt;&amp;Bulb&gt; = self.answering().map(|(_, b)| b).collect();</span>
+<span id="L192" class="line"><a href="#L192">192</a>         let lit: Vec&lt;&amp;Bulb&gt; = answering</span>
+<span id="L193" class="line"><a href="#L193">193</a>             .iter()</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .copied()</span>
+<span id="L195" class="line"><a href="#L195">195</a>             .filter(|b| b.on == Some(true))</span>
+<span id="L196" class="line"><a href="#L196">196</a>             .collect();</span>
+<span id="L197" class="line"><a href="#L197">197</a>         let on = if self.bulbs.is_empty() {</span>
+<span id="L198" class="line"><a href="#L198">198</a>             self.supply.is_some_and(|s| s.answers &amp;&amp; s.on == Some(true))</span>
+<span id="L199" class="line"><a href="#L199">199</a>         } else {</span>
+<span id="L200" class="line"><a href="#L200">200</a>             !cut &amp;&amp; !lit.is_empty()</span>
+<span id="L201" class="line"><a href="#L201">201</a>         };</span>
+<span id="L202" class="line"><a href="#L202">202</a>         // The level it shines at, or comes back at.</span>
+<span id="L203" class="line"><a href="#L203">203</a>         let pool = if lit.is_empty() { &amp;answering } else { &amp;lit };</span>
+<span id="L204" class="line"><a href="#L204">204</a>         let levels: Vec&lt;f64&gt; = pool.iter().filter_map(|b| b.brightness).collect();</span>
+<span id="L205" class="line"><a href="#L205">205</a>         #[allow(clippy::cast_precision_loss)]</span>
+<span id="L206" class="line"><a href="#L206">206</a>         let brightness = (!levels.is_empty())</span>
+<span id="L207" class="line"><a href="#L207">207</a>             .then(|| (levels.iter().sum::&lt;f64&gt;() / levels.len() as f64 * 10.0).round() / 10.0);</span>
+<span id="L208" class="line"><a href="#L208">208</a>         Shown {</span>
+<span id="L209" class="line"><a href="#L209">209</a>             online: self.supply.is_none_or(|s| s.answers) || !answering.is_empty(),</span>
+<span id="L210" class="line"><a href="#L210">210</a>             on,</span>
+<span id="L211" class="line"><a href="#L211">211</a>             powered: !cut &amp;&amp; (self.bulbs.is_empty() || !answering.is_empty()),</span>
+<span id="L212" class="line"><a href="#L212">212</a>             brightness,</span>
+<span id="L213" class="line"><a href="#L213">213</a>             color_temp: pool.iter().find_map(|b| b.color_temp),</span>
+<span id="L214" class="line"><a href="#L214">214</a>             color: pool.iter().find_map(|b| b.color.clone()),</span>
+<span id="L215" class="line"><a href="#L215">215</a>         }</span>
+<span id="L216" class="line"><a href="#L216">216</a>     }</span>
+<span id="L217" class="line"><a href="#L217">217</a> }</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a> // ---- what to do ---------------------------------------------------------------------------</span>
+<span id="L220" class="line"><a href="#L220">220</a> </span>
+<span id="L221" class="line"><a href="#L221">221</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L222" class="line"><a href="#L222">222</a> pub enum Setting {</span>
+<span id="L223" class="line"><a href="#L223">223</a>     On(bool),</span>
+<span id="L224" class="line"><a href="#L224">224</a>     /// Percent.</span>
+<span id="L225" class="line"><a href="#L225">225</a>     Brightness(f64),</span>
+<span id="L226" class="line"><a href="#L226">226</a>     ColorTemp(f64),</span>
+<span id="L227" class="line"><a href="#L227">227</a>     Color(Arc&lt;str&gt;),</span>
+<span id="L228" class="line"><a href="#L228">228</a> }</span>
+<span id="L229" class="line"><a href="#L229">229</a> </span>
+<span id="L230" class="line"><a href="#L230">230</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L231" class="line"><a href="#L231">231</a> pub enum Plan {</span>
+<span id="L232" class="line"><a href="#L232">232</a>     Nothing,</span>
+<span id="L233" class="line"><a href="#L233">233</a>     /// Orders to bulbs (by index), each bulb&#x27;s in turn.</span>
+<span id="L234" class="line"><a href="#L234">234</a>     Bulbs(Vec&lt;(usize, Vec&lt;Setting&gt;)&gt;),</span>
+<span id="L235" class="line"><a href="#L235">235</a>     /// Restore the relay, then give the bulbs that come back these.</span>
+<span id="L236" class="line"><a href="#L236">236</a>     PowerUp(Vec&lt;Setting&gt;),</span>
+<span id="L237" class="line"><a href="#L237">237</a>     /// Cut the relay (no bulb answers to be switched off).</span>
+<span id="L238" class="line"><a href="#L238">238</a>     PowerDown,</span>
+<span id="L239" class="line"><a href="#L239">239</a>     Refuse(String),</span>
+<span id="L240" class="line"><a href="#L240">240</a> }</span>
+<span id="L241" class="line"><a href="#L241">241</a> </span>
+<span id="L242" class="line"><a href="#L242">242</a> /// The bulbs first, the relay as a last resort.</span>
+<span id="L243" class="line"><a href="#L243">243</a> #[must_use]</span>
+<span id="L244" class="line"><a href="#L244">244</a> pub fn plan(r: &amp;Reading, order: &amp;Setting) -&gt; Plan {</span>
+<span id="L245" class="line"><a href="#L245">245</a>     let order = match order {</span>
+<span id="L246" class="line"><a href="#L246">246</a>         Setting::Brightness(b) if *b &lt;= 0.0 =&gt; Setting::On(false),</span>
+<span id="L247" class="line"><a href="#L247">247</a>         o =&gt; o.clone(),</span>
+<span id="L248" class="line"><a href="#L248">248</a>     };</span>
+<span id="L249" class="line"><a href="#L249">249</a>     let answering: Vec&lt;usize&gt; = r.answering().map(|(i, _)| i).collect();</span>
+<span id="L250" class="line"><a href="#L250">250</a>     if order == Setting::On(false) {</span>
+<span id="L251" class="line"><a href="#L251">251</a>         if answering.is_empty() {</span>
+<span id="L252" class="line"><a href="#L252">252</a>             let fed = r.supply.is_some_and(|s| s.on != Some(false));</span>
+<span id="L253" class="line"><a href="#L253">253</a>             return if fed { Plan::PowerDown } else { Plan::Nothing };</span>
+<span id="L254" class="line"><a href="#L254">254</a>         }</span>
+<span id="L255" class="line"><a href="#L255">255</a>         let lit: Vec&lt;(usize, Vec&lt;Setting&gt;)&gt; = answering</span>
+<span id="L256" class="line"><a href="#L256">256</a>             .into_iter()</span>
+<span id="L257" class="line"><a href="#L257">257</a>             .filter(|i| r.bulbs[*i].on != Some(false))</span>
+<span id="L258" class="line"><a href="#L258">258</a>             .map(|i| (i, vec![Setting::On(false)]))</span>
+<span id="L259" class="line"><a href="#L259">259</a>             .collect();</span>
+<span id="L260" class="line"><a href="#L260">260</a>         return if lit.is_empty() {</span>
+<span id="L261" class="line"><a href="#L261">261</a>             Plan::Nothing</span>
+<span id="L262" class="line"><a href="#L262">262</a>         } else {</span>
+<span id="L263" class="line"><a href="#L263">263</a>             Plan::Bulbs(lit)</span>
+<span id="L264" class="line"><a href="#L264">264</a>         };</span>
+<span id="L265" class="line"><a href="#L265">265</a>     }</span>
+<span id="L266" class="line"><a href="#L266">266</a>     if r.bulbs.is_empty() {</span>
+<span id="L267" class="line"><a href="#L267">267</a>         return match r.supply {</span>
+<span id="L268" class="line"><a href="#L268">268</a>             Some(s) if s.on != Some(true) =&gt; Plan::PowerUp(Vec::new()),</span>
+<span id="L269" class="line"><a href="#L269">269</a>             _ =&gt; Plan::Nothing,</span>
+<span id="L270" class="line"><a href="#L270">270</a>         };</span>
+<span id="L271" class="line"><a href="#L271">271</a>     }</span>
+<span id="L272" class="line"><a href="#L272">272</a>     if r.cut() {</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let mut then = vec![Setting::On(true)];</span>
+<span id="L274" class="line"><a href="#L274">274</a>         if order != Setting::On(true) {</span>
+<span id="L275" class="line"><a href="#L275">275</a>             then.push(order);</span>
+<span id="L276" class="line"><a href="#L276">276</a>         }</span>
+<span id="L277" class="line"><a href="#L277">277</a>         return Plan::PowerUp(then);</span>
+<span id="L278" class="line"><a href="#L278">278</a>     }</span>
+<span id="L279" class="line"><a href="#L279">279</a>     if answering.is_empty() {</span>
+<span id="L280" class="line"><a href="#L280">280</a>         return Plan::Refuse(if r.supply.is_some() {</span>
+<span id="L281" class="line"><a href="#L281">281</a>             moli_i18n::tr!(&quot;pilotes.lights.ampoules_muettes&quot;)</span>
+<span id="L282" class="line"><a href="#L282">282</a>         } else {</span>
+<span id="L283" class="line"><a href="#L283">283</a>             moli_i18n::tr!(&quot;pilotes.lights.coupee_interrupteur&quot;)</span>
+<span id="L284" class="line"><a href="#L284">284</a>         });</span>
+<span id="L285" class="line"><a href="#L285">285</a>     }</span>
+<span id="L286" class="line"><a href="#L286">286</a>     let mut orders = Vec::new();</span>
+<span id="L287" class="line"><a href="#L287">287</a>     for i in answering {</span>
+<span id="L288" class="line"><a href="#L288">288</a>         let b = &amp;r.bulbs[i];</span>
+<span id="L289" class="line"><a href="#L289">289</a>         let mut settings = Vec::new();</span>
+<span id="L290" class="line"><a href="#L290">290</a>         if b.on != Some(true) {</span>
+<span id="L291" class="line"><a href="#L291">291</a>             settings.push(Setting::On(true));</span>
+<span id="L292" class="line"><a href="#L292">292</a>         }</span>
+<span id="L293" class="line"><a href="#L293">293</a>         let can = match &amp;order {</span>
+<span id="L294" class="line"><a href="#L294">294</a>             Setting::Brightness(_) =&gt; b.dims,</span>
+<span id="L295" class="line"><a href="#L295">295</a>             Setting::ColorTemp(_) =&gt; b.warms,</span>
+<span id="L296" class="line"><a href="#L296">296</a>             Setting::Color(_) =&gt; b.tints,</span>
+<span id="L297" class="line"><a href="#L297">297</a>             Setting::On(_) =&gt; false,</span>
+<span id="L298" class="line"><a href="#L298">298</a>         };</span>
+<span id="L299" class="line"><a href="#L299">299</a>         if can {</span>
+<span id="L300" class="line"><a href="#L300">300</a>             settings.push(order.clone());</span>
+<span id="L301" class="line"><a href="#L301">301</a>         }</span>
+<span id="L302" class="line"><a href="#L302">302</a>         if !settings.is_empty() {</span>
+<span id="L303" class="line"><a href="#L303">303</a>             orders.push((i, settings));</span>
+<span id="L304" class="line"><a href="#L304">304</a>         }</span>
+<span id="L305" class="line"><a href="#L305">305</a>     }</span>
+<span id="L306" class="line"><a href="#L306">306</a>     if orders.is_empty() {</span>
+<span id="L307" class="line"><a href="#L307">307</a>         Plan::Nothing</span>
+<span id="L308" class="line"><a href="#L308">308</a>     } else {</span>
+<span id="L309" class="line"><a href="#L309">309</a>         Plan::Bulbs(orders)</span>
+<span id="L310" class="line"><a href="#L310">310</a>     }</span>
+<span id="L311" class="line"><a href="#L311">311</a> }</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a> // ---- speaking to the members ------------------------------------------------------------</span>
+<span id="L314" class="line"><a href="#L314">314</a> </span>
+<span id="L315" class="line"><a href="#L315">315</a> /// A member&#x27;s points, by meaning (any brand: Hue&#x27;s `on`, Zigbee2MQTT&#x27;s</span>
+<span id="L316" class="line"><a href="#L316">316</a> /// `state` « ON », a brightness out of 254…).</span>
+<span id="L317" class="line"><a href="#L317">317</a> #[derive(Clone, Debug, Default, PartialEq)]</span>
+<span id="L318" class="line"><a href="#L318">318</a> struct Keys {</span>
+<span id="L319" class="line"><a href="#L319">319</a>     on: Option&lt;Switch&gt;,</span>
+<span id="L320" class="line"><a href="#L320">320</a>     brightness: Option&lt;(Arc&lt;str&gt;, f64)&gt;,</span>
+<span id="L321" class="line"><a href="#L321">321</a>     color_temp: Option&lt;(Arc&lt;str&gt;, Option&lt;f64&gt;, Option&lt;f64&gt;)&gt;,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     color: Option&lt;Arc&lt;str&gt;&gt;,</span>
+<span id="L323" class="line"><a href="#L323">323</a> }</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L326" class="line"><a href="#L326">326</a> struct Switch {</span>
+<span id="L327" class="line"><a href="#L327">327</a>     key: Arc&lt;str&gt;,</span>
+<span id="L328" class="line"><a href="#L328">328</a>     /// Takes « ON » / « OFF » rather than true / false.</span>
+<span id="L329" class="line"><a href="#L329">329</a>     text: bool,</span>
+<span id="L330" class="line"><a href="#L330">330</a> }</span>
+<span id="L331" class="line"><a href="#L331">331</a> </span>
+<span id="L332" class="line"><a href="#L332">332</a> fn switch_of(spec: &amp;PointSpec) -&gt; Option&lt;Switch&gt; {</span>
+<span id="L333" class="line"><a href="#L333">333</a>     let text = match &amp;spec.kind {</span>
+<span id="L334" class="line"><a href="#L334">334</a>         Kind::Binary =&gt; false,</span>
+<span id="L335" class="line"><a href="#L335">335</a>         Kind::Enum { values } if values.iter().any(|v| v.eq_ignore_ascii_case(&quot;on&quot;)) =&gt; true,</span>
+<span id="L336" class="line"><a href="#L336">336</a>         _ =&gt; return None,</span>
+<span id="L337" class="line"><a href="#L337">337</a>     };</span>
+<span id="L338" class="line"><a href="#L338">338</a>     Some(Switch {</span>
+<span id="L339" class="line"><a href="#L339">339</a>         key: spec.key.clone(),</span>
+<span id="L340" class="line"><a href="#L340">340</a>         text,</span>
+<span id="L341" class="line"><a href="#L341">341</a>     })</span>
+<span id="L342" class="line"><a href="#L342">342</a> }</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> fn keys(device: &amp;Device) -&gt; Keys {</span>
+<span id="L345" class="line"><a href="#L345">345</a>     let writable = || device.points.iter().filter(|p| p.access.write);</span>
+<span id="L346" class="line"><a href="#L346">346</a>     let by = |semantic: Semantic| writable().find(|p| p.semantic == semantic);</span>
+<span id="L347" class="line"><a href="#L347">347</a>     Keys {</span>
+<span id="L348" class="line"><a href="#L348">348</a>         on: by(Semantic::OnOff).and_then(switch_of),</span>
+<span id="L349" class="line"><a href="#L349">349</a>         brightness: by(Semantic::Brightness).map(|p| {</span>
+<span id="L350" class="line"><a href="#L350">350</a>             let max = match (&amp;p.kind, &amp;p.unit) {</span>
+<span id="L351" class="line"><a href="#L351">351</a>                 (_, Some(Unit::Percent)) =&gt; 100.0,</span>
+<span id="L352" class="line"><a href="#L352">352</a>                 (Kind::Numeric { max: Some(max), .. }, _) =&gt; *max,</span>
+<span id="L353" class="line"><a href="#L353">353</a>                 _ =&gt; 100.0,</span>
+<span id="L354" class="line"><a href="#L354">354</a>             };</span>
+<span id="L355" class="line"><a href="#L355">355</a>             (p.key.clone(), max)</span>
+<span id="L356" class="line"><a href="#L356">356</a>         }),</span>
+<span id="L357" class="line"><a href="#L357">357</a>         color_temp: by(Semantic::ColorTemp).map(|p| match &amp;p.kind {</span>
+<span id="L358" class="line"><a href="#L358">358</a>             Kind::Numeric { min, max, .. } =&gt; (p.key.clone(), *min, *max),</span>
+<span id="L359" class="line"><a href="#L359">359</a>             _ =&gt; (p.key.clone(), None, None),</span>
+<span id="L360" class="line"><a href="#L360">360</a>         }),</span>
+<span id="L361" class="line"><a href="#L361">361</a>         color: by(Semantic::Color)</span>
+<span id="L362" class="line"><a href="#L362">362</a>             .filter(|p| p.kind == Kind::Text)</span>
+<span id="L363" class="line"><a href="#L363">363</a>             .map(|p| p.key.clone()),</span>
+<span id="L364" class="line"><a href="#L364">364</a>     }</span>
+<span id="L365" class="line"><a href="#L365">365</a> }</span>
+<span id="L366" class="line"><a href="#L366">366</a> </span>
+<span id="L367" class="line"><a href="#L367">367</a> fn truthy(value: &amp;Value) -&gt; Option&lt;bool&gt; {</span>
+<span id="L368" class="line"><a href="#L368">368</a>     match value {</span>
+<span id="L369" class="line"><a href="#L369">369</a>         Value::Bool(b) =&gt; Some(*b),</span>
+<span id="L370" class="line"><a href="#L370">370</a>         Value::Int(i) =&gt; Some(*i != 0),</span>
+<span id="L371" class="line"><a href="#L371">371</a>         Value::Text(t) =&gt; match t.to_ascii_lowercase().as_str() {</span>
+<span id="L372" class="line"><a href="#L372">372</a>             &quot;on&quot; | &quot;true&quot; =&gt; Some(true),</span>
+<span id="L373" class="line"><a href="#L373">373</a>             &quot;off&quot; | &quot;false&quot; =&gt; Some(false),</span>
+<span id="L374" class="line"><a href="#L374">374</a>             _ =&gt; None,</span>
+<span id="L375" class="line"><a href="#L375">375</a>         },</span>
+<span id="L376" class="line"><a href="#L376">376</a>         _ =&gt; None,</span>
+<span id="L377" class="line"><a href="#L377">377</a>     }</span>
+<span id="L378" class="line"><a href="#L378">378</a> }</span>
+<span id="L379" class="line"><a href="#L379">379</a> </span>
+<span id="L380" class="line"><a href="#L380">380</a> fn on_value(text: bool, on: bool) -&gt; Value {</span>
+<span id="L381" class="line"><a href="#L381">381</a>     if text {</span>
+<span id="L382" class="line"><a href="#L382">382</a>         Value::from(if on { &quot;ON&quot; } else { &quot;OFF&quot; })</span>
+<span id="L383" class="line"><a href="#L383">383</a>     } else {</span>
+<span id="L384" class="line"><a href="#L384">384</a>         Value::Bool(on)</span>
+<span id="L385" class="line"><a href="#L385">385</a>     }</span>
+<span id="L386" class="line"><a href="#L386">386</a> }</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> /// The fixture&#x27;s members as the hub knows them now.</span>
+<span id="L389" class="line"><a href="#L389">389</a> fn read(hub: &amp;Hub, fixture: &amp;Fixture) -&gt; (Reading, Vec&lt;Keys&gt;) {</span>
+<span id="L390" class="line"><a href="#L390">390</a>     let mut keyring = Vec::new();</span>
+<span id="L391" class="line"><a href="#L391">391</a>     let bulbs = fixture</span>
+<span id="L392" class="line"><a href="#L392">392</a>         .bulbs</span>
+<span id="L393" class="line"><a href="#L393">393</a>         .iter()</span>
+<span id="L394" class="line"><a href="#L394">394</a>         .map(|id| {</span>
+<span id="L395" class="line"><a href="#L395">395</a>             let Some(view) = hub.device(&amp;DeviceId::from(id.as_str())) else {</span>
+<span id="L396" class="line"><a href="#L396">396</a>                 keyring.push(Keys::default());</span>
+<span id="L397" class="line"><a href="#L397">397</a>                 return Bulb::default();</span>
+<span id="L398" class="line"><a href="#L398">398</a>             };</span>
+<span id="L399" class="line"><a href="#L399">399</a>             let k = keys(&amp;view.device);</span>
+<span id="L400" class="line"><a href="#L400">400</a>             let get = |key: &amp;str| view.state.get(key).map(|s| &amp;s.value);</span>
+<span id="L401" class="line"><a href="#L401">401</a>             let bulb = Bulb {</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 answers: view.online != Some(false),</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 on: k.on.as_ref().and_then(|s| get(&amp;s.key)).and_then(truthy),</span>
+<span id="L404" class="line"><a href="#L404">404</a>                 brightness: k</span>
+<span id="L405" class="line"><a href="#L405">405</a>                     .brightness</span>
+<span id="L406" class="line"><a href="#L406">406</a>                     .as_ref()</span>
+<span id="L407" class="line"><a href="#L407">407</a>                     .and_then(|(key, max)| Some(get(key)?.as_f64()? * 100.0 / max)),</span>
+<span id="L408" class="line"><a href="#L408">408</a>                 color_temp: k</span>
+<span id="L409" class="line"><a href="#L409">409</a>                     .color_temp</span>
+<span id="L410" class="line"><a href="#L410">410</a>                     .as_ref()</span>
+<span id="L411" class="line"><a href="#L411">411</a>                     .and_then(|(key, ..)| get(key)?.as_f64()),</span>
+<span id="L412" class="line"><a href="#L412">412</a>                 color: k.color.as_ref().and_then(|key| match get(key)? {</span>
+<span id="L413" class="line"><a href="#L413">413</a>                     Value::Text(t) =&gt; Some(t.to_string()),</span>
+<span id="L414" class="line"><a href="#L414">414</a>                     _ =&gt; None,</span>
+<span id="L415" class="line"><a href="#L415">415</a>                 }),</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 dims: k.brightness.is_some(),</span>
+<span id="L417" class="line"><a href="#L417">417</a>                 warms: k.color_temp.is_some(),</span>
+<span id="L418" class="line"><a href="#L418">418</a>                 tints: k.color.is_some(),</span>
+<span id="L419" class="line"><a href="#L419">419</a>             };</span>
+<span id="L420" class="line"><a href="#L420">420</a>             keyring.push(k);</span>
+<span id="L421" class="line"><a href="#L421">421</a>             bulb</span>
+<span id="L422" class="line"><a href="#L422">422</a>         })</span>
+<span id="L423" class="line"><a href="#L423">423</a>         .collect();</span>
+<span id="L424" class="line"><a href="#L424">424</a>     let supply = fixture.power_point().map(|point| {</span>
+<span id="L425" class="line"><a href="#L425">425</a>         let view = point.split().and_then(|(device, _)| hub.device(&amp;device));</span>
+<span id="L426" class="line"><a href="#L426">426</a>         Supply {</span>
+<span id="L427" class="line"><a href="#L427">427</a>             answers: view.as_ref().is_some_and(|v| v.online != Some(false)),</span>
+<span id="L428" class="line"><a href="#L428">428</a>             on: hub.state(&amp;point).and_then(|s| truthy(&amp;s.value)),</span>
+<span id="L429" class="line"><a href="#L429">429</a>         }</span>
+<span id="L430" class="line"><a href="#L430">430</a>     });</span>
+<span id="L431" class="line"><a href="#L431">431</a>     (Reading { supply, bulbs }, keyring)</span>
+<span id="L432" class="line"><a href="#L432">432</a> }</span>
+<span id="L433" class="line"><a href="#L433">433</a> </span>
+<span id="L434" class="line"><a href="#L434">434</a> /// One bulb&#x27;s settings as (point, value) orders.</span>
+<span id="L435" class="line"><a href="#L435">435</a> fn orders(bulb: &amp;str, keys: &amp;Keys, settings: &amp;[Setting]) -&gt; Vec&lt;(PointId, Value)&gt; {</span>
+<span id="L436" class="line"><a href="#L436">436</a>     let device = DeviceId::from(bulb);</span>
+<span id="L437" class="line"><a href="#L437">437</a>     settings</span>
+<span id="L438" class="line"><a href="#L438">438</a>         .iter()</span>
+<span id="L439" class="line"><a href="#L439">439</a>         .filter_map(|s| {</span>
+<span id="L440" class="line"><a href="#L440">440</a>             let (key, value) = match s {</span>
+<span id="L441" class="line"><a href="#L441">441</a>                 Setting::On(on) =&gt; {</span>
+<span id="L442" class="line"><a href="#L442">442</a>                     let switch = keys.on.as_ref()?;</span>
+<span id="L443" class="line"><a href="#L443">443</a>                     (switch.key.clone(), on_value(switch.text, *on))</span>
+<span id="L444" class="line"><a href="#L444">444</a>                 }</span>
+<span id="L445" class="line"><a href="#L445">445</a>                 Setting::Brightness(pct) =&gt; {</span>
+<span id="L446" class="line"><a href="#L446">446</a>                     let (key, max) = keys.brightness.as_ref()?;</span>
+<span id="L447" class="line"><a href="#L447">447</a>                     let v = if (*max - 100.0).abs() &lt; f64::EPSILON {</span>
+<span id="L448" class="line"><a href="#L448">448</a>                         *pct</span>
+<span id="L449" class="line"><a href="#L449">449</a>                     } else {</span>
+<span id="L450" class="line"><a href="#L450">450</a>                         (pct * max / 100.0).round().max(1.0)</span>
+<span id="L451" class="line"><a href="#L451">451</a>                     };</span>
+<span id="L452" class="line"><a href="#L452">452</a>                     (key.clone(), Value::Float(v))</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 }</span>
+<span id="L454" class="line"><a href="#L454">454</a>                 Setting::ColorTemp(m) =&gt; {</span>
+<span id="L455" class="line"><a href="#L455">455</a>                     let (key, min, max) = keys.color_temp.as_ref()?;</span>
+<span id="L456" class="line"><a href="#L456">456</a>                     let v = m.max(min.unwrap_or(f64::MIN)).min(max.unwrap_or(f64::MAX));</span>
+<span id="L457" class="line"><a href="#L457">457</a>                     (key.clone(), Value::Float(v))</span>
+<span id="L458" class="line"><a href="#L458">458</a>                 }</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 Setting::Color(c) =&gt; (keys.color.clone()?, Value::Text(c.clone())),</span>
+<span id="L460" class="line"><a href="#L460">460</a>             };</span>
+<span id="L461" class="line"><a href="#L461">461</a>             Some((PointId::new(&amp;device, &amp;key), value))</span>
+<span id="L462" class="line"><a href="#L462">462</a>         })</span>
+<span id="L463" class="line"><a href="#L463">463</a>         .collect()</span>
+<span id="L464" class="line"><a href="#L464">464</a> }</span>
+<span id="L465" class="line"><a href="#L465">465</a> </span>
+<span id="L466" class="line"><a href="#L466">466</a> /// Who the journal says gave the order.</span>
+<span id="L467" class="line"><a href="#L467">467</a> fn actor(fixture: &amp;Fixture) -&gt; String {</span>
+<span id="L468" class="line"><a href="#L468">468</a>     moli_i18n::tr!(&quot;pilotes.lights.acteur&quot;, name = fixture.name)</span>
+<span id="L469" class="line"><a href="#L469">469</a> }</span>
+<span id="L470" class="line"><a href="#L470">470</a> </span>
+<span id="L471" class="line"><a href="#L471">471</a> /// Gives the bulbs their orders, the bulbs side by side. Fine if one bulb</span>
+<span id="L472" class="line"><a href="#L472">472</a> /// obeyed entirely; otherwise the first error.</span>
+<span id="L473" class="line"><a href="#L473">473</a> #[derive(Clone)]</span>
+<span id="L474" class="line"><a href="#L474">474</a> struct ForwardContext {</span>
+<span id="L475" class="line"><a href="#L475">475</a>     permit: Option&lt;CommandPermit&gt;,</span>
+<span id="L476" class="line"><a href="#L476">476</a>     metadata: CommandMetadata,</span>
+<span id="L477" class="line"><a href="#L477">477</a> }</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a> async fn give(</span>
+<span id="L480" class="line"><a href="#L480">480</a>     hub: &amp;Hub,</span>
+<span id="L481" class="line"><a href="#L481">481</a>     fixture: &amp;Fixture,</span>
+<span id="L482" class="line"><a href="#L482">482</a>     keyring: &amp;[Keys],</span>
+<span id="L483" class="line"><a href="#L483">483</a>     plan: Vec&lt;(usize, Vec&lt;Setting&gt;)&gt;,</span>
+<span id="L484" class="line"><a href="#L484">484</a>     context: ForwardContext,</span>
+<span id="L485" class="line"><a href="#L485">485</a> ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L486" class="line"><a href="#L486">486</a>     let actor = actor(fixture);</span>
+<span id="L487" class="line"><a href="#L487">487</a>     let context = &amp;context;</span>
+<span id="L488" class="line"><a href="#L488">488</a>     let runs = plan.into_iter().map(|(i, settings)| {</span>
+<span id="L489" class="line"><a href="#L489">489</a>         let list = orders(&amp;fixture.bulbs[i], &amp;keyring[i], &amp;settings);</span>
+<span id="L490" class="line"><a href="#L490">490</a>         let actor = actor.clone();</span>
+<span id="L491" class="line"><a href="#L491">491</a>         async move {</span>
+<span id="L492" class="line"><a href="#L492">492</a>             for (point, value) in list {</span>
+<span id="L493" class="line"><a href="#L493">493</a>                 forward(hub, &amp;point, value, actor.clone(), context.clone()).await?;</span>
+<span id="L494" class="line"><a href="#L494">494</a>             }</span>
+<span id="L495" class="line"><a href="#L495">495</a>             Ok::&lt;(), String&gt;(())</span>
+<span id="L496" class="line"><a href="#L496">496</a>         }</span>
+<span id="L497" class="line"><a href="#L497">497</a>     });</span>
+<span id="L498" class="line"><a href="#L498">498</a>     let results = futures::future::join_all(runs).await;</span>
+<span id="L499" class="line"><a href="#L499">499</a>     if results.is_empty() || results.iter().any(Result::is_ok) {</span>
+<span id="L500" class="line"><a href="#L500">500</a>         Ok(())</span>
+<span id="L501" class="line"><a href="#L501">501</a>     } else {</span>
+<span id="L502" class="line"><a href="#L502">502</a>         results</span>
+<span id="L503" class="line"><a href="#L503">503</a>             .into_iter()</span>
+<span id="L504" class="line"><a href="#L504">504</a>             .find_map(Result::err)</span>
+<span id="L505" class="line"><a href="#L505">505</a>             .map_or(Ok(()), Err)</span>
+<span id="L506" class="line"><a href="#L506">506</a>     }</span>
+<span id="L507" class="line"><a href="#L507">507</a> }</span>
+<span id="L508" class="line"><a href="#L508">508</a> </span>
+<span id="L509" class="line"><a href="#L509">509</a> async fn power(</span>
+<span id="L510" class="line"><a href="#L510">510</a>     hub: &amp;Hub,</span>
+<span id="L511" class="line"><a href="#L511">511</a>     fixture: &amp;Fixture,</span>
+<span id="L512" class="line"><a href="#L512">512</a>     on: bool,</span>
+<span id="L513" class="line"><a href="#L513">513</a>     context: ForwardContext,</span>
+<span id="L514" class="line"><a href="#L514">514</a> ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L515" class="line"><a href="#L515">515</a>     let Some(point) = fixture.power_point() else {</span>
+<span id="L516" class="line"><a href="#L516">516</a>         return Ok(());</span>
+<span id="L517" class="line"><a href="#L517">517</a>     };</span>
+<span id="L518" class="line"><a href="#L518">518</a>     let text = point</span>
+<span id="L519" class="line"><a href="#L519">519</a>         .split()</span>
+<span id="L520" class="line"><a href="#L520">520</a>         .and_then(|(device, key)| {</span>
+<span id="L521" class="line"><a href="#L521">521</a>             let view = hub.device(&amp;device)?;</span>
+<span id="L522" class="line"><a href="#L522">522</a>             switch_of(view.device.point(key)?)</span>
+<span id="L523" class="line"><a href="#L523">523</a>         })</span>
+<span id="L524" class="line"><a href="#L524">524</a>         .is_some_and(|s| s.text);</span>
+<span id="L525" class="line"><a href="#L525">525</a>     let value = on_value(text, on);</span>
+<span id="L526" class="line"><a href="#L526">526</a>     let actor = actor(fixture);</span>
+<span id="L527" class="line"><a href="#L527">527</a>     forward(hub, &amp;point, value, actor, context).await</span>
+<span id="L528" class="line"><a href="#L528">528</a> }</span>
+<span id="L529" class="line"><a href="#L529">529</a> </span>
+<span id="L530" class="line"><a href="#L530">530</a> async fn forward(</span>
+<span id="L531" class="line"><a href="#L531">531</a>     hub: &amp;Hub,</span>
+<span id="L532" class="line"><a href="#L532">532</a>     point: &amp;PointId,</span>
+<span id="L533" class="line"><a href="#L533">533</a>     value: Value,</span>
+<span id="L534" class="line"><a href="#L534">534</a>     actor: String,</span>
+<span id="L535" class="line"><a href="#L535">535</a>     context: ForwardContext,</span>
+<span id="L536" class="line"><a href="#L536">536</a> ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L537" class="line"><a href="#L537">537</a>     match context.permit {</span>
+<span id="L538" class="line"><a href="#L538">538</a>         Some(permit) =&gt; {</span>
+<span id="L539" class="line"><a href="#L539">539</a>             hub.command_correlated_with_permit(</span>
+<span id="L540" class="line"><a href="#L540">540</a>                 point,</span>
+<span id="L541" class="line"><a href="#L541">541</a>                 value,</span>
+<span id="L542" class="line"><a href="#L542">542</a>                 context.metadata.origin,</span>
+<span id="L543" class="line"><a href="#L543">543</a>                 context.metadata.actor.or(Some(actor)),</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 context.metadata.correlation,</span>
+<span id="L545" class="line"><a href="#L545">545</a>                 permit,</span>
+<span id="L546" class="line"><a href="#L546">546</a>             )</span>
+<span id="L547" class="line"><a href="#L547">547</a>             .await</span>
+<span id="L548" class="line"><a href="#L548">548</a>         }</span>
+<span id="L549" class="line"><a href="#L549">549</a>         None =&gt; hub.command(point, value, Origin::System, Some(actor)).await,</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a>     .map_err(|error| error.to_string())</span>
+<span id="L552" class="line"><a href="#L552">552</a> }</span>
+<span id="L553" class="line"><a href="#L553">553</a> </span>
+<span id="L554" class="line"><a href="#L554">554</a> /// After the relay came back: once the bulbs answer (or time is up),</span>
+<span id="L555" class="line"><a href="#L555">555</a> /// they get what was asked.</span>
+<span id="L556" class="line"><a href="#L556">556</a> async fn after_power_up(</span>
+<span id="L557" class="line"><a href="#L557">557</a>     hub: Hub,</span>
+<span id="L558" class="line"><a href="#L558">558</a>     fixture: Fixture,</span>
+<span id="L559" class="line"><a href="#L559">559</a>     settings: Vec&lt;Setting&gt;,</span>
+<span id="L560" class="line"><a href="#L560">560</a>     context: ForwardContext,</span>
+<span id="L561" class="line"><a href="#L561">561</a> ) {</span>
+<span id="L562" class="line"><a href="#L562">562</a>     let until = Instant::now() + COMEBACK;</span>
+<span id="L563" class="line"><a href="#L563">563</a>     let (reading, keyring) = loop {</span>
+<span id="L564" class="line"><a href="#L564">564</a>         tokio::time::sleep(LOOK_AGAIN).await;</span>
+<span id="L565" class="line"><a href="#L565">565</a>         let (reading, keyring) = read(&amp;hub, &amp;fixture);</span>
+<span id="L566" class="line"><a href="#L566">566</a>         if reading.bulbs.iter().all(|b| b.answers) || Instant::now() &gt;= until {</span>
+<span id="L567" class="line"><a href="#L567">567</a>             break (reading, keyring);</span>
+<span id="L568" class="line"><a href="#L568">568</a>         }</span>
+<span id="L569" class="line"><a href="#L569">569</a>     };</span>
+<span id="L570" class="line"><a href="#L570">570</a>     for setting in settings {</span>
+<span id="L571" class="line"><a href="#L571">571</a>         match plan(&amp;reading, &amp;setting) {</span>
+<span id="L572" class="line"><a href="#L572">572</a>             Plan::Bulbs(orders) =&gt; {</span>
+<span id="L573" class="line"><a href="#L573">573</a>                 if let Err(e) = give(&amp;hub, &amp;fixture, &amp;keyring, orders, context.clone()).await {</span>
+<span id="L574" class="line"><a href="#L574">574</a>                     tracing::warn!(fixture = %fixture.id, error = %e, &quot;bulbs back, not set&quot;);</span>
+<span id="L575" class="line"><a href="#L575">575</a>                 }</span>
+<span id="L576" class="line"><a href="#L576">576</a>             }</span>
+<span id="L577" class="line"><a href="#L577">577</a>             Plan::Refuse(why) =&gt; {</span>
+<span id="L578" class="line"><a href="#L578">578</a>                 tracing::warn!(fixture = %fixture.id, %why, &quot;bulbs did not come back&quot;);</span>
+<span id="L579" class="line"><a href="#L579">579</a>                 return;</span>
+<span id="L580" class="line"><a href="#L580">580</a>             }</span>
+<span id="L581" class="line"><a href="#L581">581</a>             _ =&gt; {}</span>
+<span id="L582" class="line"><a href="#L582">582</a>         }</span>
+<span id="L583" class="line"><a href="#L583">583</a>     }</span>
+<span id="L584" class="line"><a href="#L584">584</a> }</span>
+<span id="L585" class="line"><a href="#L585">585</a> </span>
+<span id="L586" class="line"><a href="#L586">586</a> // ---- the device -----------------------------------------------------------------------------</span>
+<span id="L587" class="line"><a href="#L587">587</a> </span>
+<span id="L588" class="line"><a href="#L588">588</a> fn spec(</span>
+<span id="L589" class="line"><a href="#L589">589</a>     key: &amp;str,</span>
+<span id="L590" class="line"><a href="#L590">590</a>     label: &amp;str,</span>
+<span id="L591" class="line"><a href="#L591">591</a>     kind: Kind,</span>
+<span id="L592" class="line"><a href="#L592">592</a>     write: bool,</span>
+<span id="L593" class="line"><a href="#L593">593</a>     unit: Option&lt;Unit&gt;,</span>
+<span id="L594" class="line"><a href="#L594">594</a>     semantic: Semantic,</span>
+<span id="L595" class="line"><a href="#L595">595</a> ) -&gt; PointSpec {</span>
+<span id="L596" class="line"><a href="#L596">596</a>     PointSpec {</span>
+<span id="L597" class="line"><a href="#L597">597</a>         key: key.into(),</span>
+<span id="L598" class="line"><a href="#L598">598</a>         label: label.into(),</span>
+<span id="L599" class="line"><a href="#L599">599</a>         kind,</span>
+<span id="L600" class="line"><a href="#L600">600</a>         access: Access { read: true, write },</span>
+<span id="L601" class="line"><a href="#L601">601</a>         unit,</span>
+<span id="L602" class="line"><a href="#L602">602</a>         semantic,</span>
+<span id="L603" class="line"><a href="#L603">603</a>     }</span>
+<span id="L604" class="line"><a href="#L604">604</a> }</span>
+<span id="L605" class="line"><a href="#L605">605</a> </span>
+<span id="L606" class="line"><a href="#L606">606</a> fn device(id: DeviceId, instance: &amp;InstanceId, fixture: &amp;Fixture, keyring: &amp;[Keys]) -&gt; Device {</span>
+<span id="L607" class="line"><a href="#L607">607</a>     let mut points = vec![</span>
+<span id="L608" class="line"><a href="#L608">608</a>         spec(</span>
+<span id="L609" class="line"><a href="#L609">609</a>             &quot;on&quot;,</span>
+<span id="L610" class="line"><a href="#L610">610</a>             &amp;moli_i18n::tr!(&quot;pilotes.lights.allume&quot;),</span>
+<span id="L611" class="line"><a href="#L611">611</a>             Kind::Binary,</span>
+<span id="L612" class="line"><a href="#L612">612</a>             true,</span>
+<span id="L613" class="line"><a href="#L613">613</a>             None,</span>
+<span id="L614" class="line"><a href="#L614">614</a>             Semantic::OnOff,</span>
+<span id="L615" class="line"><a href="#L615">615</a>         ),</span>
+<span id="L616" class="line"><a href="#L616">616</a>         spec(</span>
+<span id="L617" class="line"><a href="#L617">617</a>             &quot;powered&quot;,</span>
+<span id="L618" class="line"><a href="#L618">618</a>             &amp;moli_i18n::tr!(&quot;pilotes.lights.sous_tension&quot;),</span>
+<span id="L619" class="line"><a href="#L619">619</a>             Kind::Binary,</span>
+<span id="L620" class="line"><a href="#L620">620</a>             false,</span>
+<span id="L621" class="line"><a href="#L621">621</a>             None,</span>
+<span id="L622" class="line"><a href="#L622">622</a>             Semantic::Other,</span>
+<span id="L623" class="line"><a href="#L623">623</a>         ),</span>
+<span id="L624" class="line"><a href="#L624">624</a>     ];</span>
+<span id="L625" class="line"><a href="#L625">625</a>     if keyring.iter().any(|k| k.brightness.is_some()) {</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let numeric = Kind::Numeric {</span>
+<span id="L627" class="line"><a href="#L627">627</a>             min: Some(0.0),</span>
+<span id="L628" class="line"><a href="#L628">628</a>             max: Some(100.0),</span>
+<span id="L629" class="line"><a href="#L629">629</a>             step: None,</span>
+<span id="L630" class="line"><a href="#L630">630</a>         };</span>
+<span id="L631" class="line"><a href="#L631">631</a>         points.push(spec(</span>
+<span id="L632" class="line"><a href="#L632">632</a>             &quot;brightness&quot;,</span>
+<span id="L633" class="line"><a href="#L633">633</a>             &amp;moli_i18n::tr!(&quot;pilotes.lights.luminosite&quot;),</span>
+<span id="L634" class="line"><a href="#L634">634</a>             numeric,</span>
+<span id="L635" class="line"><a href="#L635">635</a>             true,</span>
+<span id="L636" class="line"><a href="#L636">636</a>             Some(Unit::Percent),</span>
+<span id="L637" class="line"><a href="#L637">637</a>             Semantic::Brightness,</span>
+<span id="L638" class="line"><a href="#L638">638</a>         ));</span>
+<span id="L639" class="line"><a href="#L639">639</a>     }</span>
+<span id="L640" class="line"><a href="#L640">640</a>     let temps: Vec&lt;(Option&lt;f64&gt;, Option&lt;f64&gt;)&gt; = keyring</span>
+<span id="L641" class="line"><a href="#L641">641</a>         .iter()</span>
+<span id="L642" class="line"><a href="#L642">642</a>         .filter_map(|k| k.color_temp.as_ref().map(|(_, min, max)| (*min, *max)))</span>
+<span id="L643" class="line"><a href="#L643">643</a>         .collect();</span>
+<span id="L644" class="line"><a href="#L644">644</a>     if !temps.is_empty() {</span>
+<span id="L645" class="line"><a href="#L645">645</a>         // What every warm bulb can take.</span>
+<span id="L646" class="line"><a href="#L646">646</a>         let min = temps.iter().filter_map(|t| t.0).reduce(f64::max);</span>
+<span id="L647" class="line"><a href="#L647">647</a>         let max = temps.iter().filter_map(|t| t.1).reduce(f64::min);</span>
+<span id="L648" class="line"><a href="#L648">648</a>         let numeric = Kind::Numeric {</span>
+<span id="L649" class="line"><a href="#L649">649</a>             min,</span>
+<span id="L650" class="line"><a href="#L650">650</a>             max,</span>
+<span id="L651" class="line"><a href="#L651">651</a>             step: None,</span>
+<span id="L652" class="line"><a href="#L652">652</a>         };</span>
+<span id="L653" class="line"><a href="#L653">653</a>         points.push(spec(</span>
+<span id="L654" class="line"><a href="#L654">654</a>             &quot;color_temp&quot;,</span>
+<span id="L655" class="line"><a href="#L655">655</a>             &amp;moli_i18n::tr!(&quot;pilotes.lights.temperature_blanc&quot;),</span>
+<span id="L656" class="line"><a href="#L656">656</a>             numeric,</span>
+<span id="L657" class="line"><a href="#L657">657</a>             true,</span>
+<span id="L658" class="line"><a href="#L658">658</a>             Some(Unit::Other(&quot;mired&quot;.into())),</span>
+<span id="L659" class="line"><a href="#L659">659</a>             Semantic::ColorTemp,</span>
+<span id="L660" class="line"><a href="#L660">660</a>         ));</span>
+<span id="L661" class="line"><a href="#L661">661</a>     }</span>
+<span id="L662" class="line"><a href="#L662">662</a>     if keyring.iter().any(|k| k.color.is_some()) {</span>
+<span id="L663" class="line"><a href="#L663">663</a>         points.push(spec(</span>
+<span id="L664" class="line"><a href="#L664">664</a>             &quot;color&quot;,</span>
+<span id="L665" class="line"><a href="#L665">665</a>             &amp;moli_i18n::tr!(&quot;pilotes.lights.couleur&quot;),</span>
+<span id="L666" class="line"><a href="#L666">666</a>             Kind::Text,</span>
+<span id="L667" class="line"><a href="#L667">667</a>             true,</span>
+<span id="L668" class="line"><a href="#L668">668</a>             None,</span>
+<span id="L669" class="line"><a href="#L669">669</a>             Semantic::Color,</span>
+<span id="L670" class="line"><a href="#L670">670</a>         ));</span>
+<span id="L671" class="line"><a href="#L671">671</a>     }</span>
+<span id="L672" class="line"><a href="#L672">672</a>     Device {</span>
+<span id="L673" class="line"><a href="#L673">673</a>         id,</span>
+<span id="L674" class="line"><a href="#L674">674</a>         instance: instance.clone(),</span>
+<span id="L675" class="line"><a href="#L675">675</a>         native_name: fixture.name.as_str().into(),</span>
+<span id="L676" class="line"><a href="#L676">676</a>         manufacturer: Some(&quot;Moli&quot;.into()),</span>
+<span id="L677" class="line"><a href="#L677">677</a>         // An identifier the dashboard, the assistant and the energy estimate</span>
+<span id="L678" class="line"><a href="#L678">678</a>         // recognize a fixture by: never translated.</span>
+<span id="L679" class="line"><a href="#L679">679</a>         model: Some(&quot;Luminaire&quot;.into()),</span>
+<span id="L680" class="line"><a href="#L680">680</a>         description: None,</span>
+<span id="L681" class="line"><a href="#L681">681</a>         native_room: fixture.room.as_deref().map(Into::into),</span>
+<span id="L682" class="line"><a href="#L682">682</a>         members: fixture.members(),</span>
+<span id="L683" class="line"><a href="#L683">683</a>         points,</span>
+<span id="L684" class="line"><a href="#L684">684</a>     }</span>
+<span id="L685" class="line"><a href="#L685">685</a> }</span>
+<span id="L686" class="line"><a href="#L686">686</a> </span>
+<span id="L687" class="line"><a href="#L687">687</a> // ---- the driver ------------------------------------------------------------------------------</span>
+<span id="L688" class="line"><a href="#L688">688</a> </span>
+<span id="L689" class="line"><a href="#L689">689</a> #[derive(Debug)]</span>
+<span id="L690" class="line"><a href="#L690">690</a> pub struct Fixtures {</span>
+<span id="L691" class="line"><a href="#L691">691</a>     hub: Hub,</span>
+<span id="L692" class="line"><a href="#L692">692</a>     fixtures: Vec&lt;Fixture&gt;,</span>
+<span id="L693" class="line"><a href="#L693">693</a> }</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> impl Fixtures {</span>
+<span id="L696" class="line"><a href="#L696">696</a>     #[must_use]</span>
+<span id="L697" class="line"><a href="#L697">697</a>     pub fn new(hub: Hub, fixtures: Vec&lt;Fixture&gt;) -&gt; Self {</span>
+<span id="L698" class="line"><a href="#L698">698</a>         Self { hub, fixtures }</span>
+<span id="L699" class="line"><a href="#L699">699</a>     }</span>
+<span id="L700" class="line"><a href="#L700">700</a> }</span>
+<span id="L701" class="line"><a href="#L701">701</a> </span>
+<span id="L702" class="line"><a href="#L702">702</a> /// A published point and how to read it from what is shown.</span>
+<span id="L703" class="line"><a href="#L703">703</a> type Field = (&amp;&#x27;static str, fn(&amp;Shown) -&gt; Value);</span>
+<span id="L704" class="line"><a href="#L704">704</a> </span>
+<span id="L705" class="line"><a href="#L705">705</a> /// What the driver last published for a fixture.</span>
+<span id="L706" class="line"><a href="#L706">706</a> #[derive(Default)]</span>
+<span id="L707" class="line"><a href="#L707">707</a> struct Published {</span>
+<span id="L708" class="line"><a href="#L708">708</a>     device: Option&lt;Device&gt;,</span>
+<span id="L709" class="line"><a href="#L709">709</a>     shown: Option&lt;Shown&gt;,</span>
+<span id="L710" class="line"><a href="#L710">710</a> }</span>
+<span id="L711" class="line"><a href="#L711">711</a> </span>
+<span id="L712" class="line"><a href="#L712">712</a> enum Next {</span>
+<span id="L713" class="line"><a href="#L713">713</a>     Command(CommandRequest),</span>
+<span id="L714" class="line"><a href="#L714">714</a>     Event(Result&lt;Event, RecvError&gt;),</span>
+<span id="L715" class="line"><a href="#L715">715</a>     Stop,</span>
+<span id="L716" class="line"><a href="#L716">716</a> }</span>
+<span id="L717" class="line"><a href="#L717">717</a> </span>
+<span id="L718" class="line"><a href="#L718">718</a> impl Fixtures {</span>
+<span id="L719" class="line"><a href="#L719">719</a>     fn refresh(&amp;self, ctx: &amp;DriverCtx, i: usize, published: &amp;mut Published) {</span>
+<span id="L720" class="line"><a href="#L720">720</a>         let fixture = &amp;self.fixtures[i];</span>
+<span id="L721" class="line"><a href="#L721">721</a>         let id = ctx.device_id(&amp;fixture.id);</span>
+<span id="L722" class="line"><a href="#L722">722</a>         let (reading, keyring) = read(&amp;self.hub, fixture);</span>
+<span id="L723" class="line"><a href="#L723">723</a>         let device = device(id.clone(), ctx.instance(), fixture, &amp;keyring);</span>
+<span id="L724" class="line"><a href="#L724">724</a>         if published.device.as_ref() != Some(&amp;device) {</span>
+<span id="L725" class="line"><a href="#L725">725</a>             ctx.upsert_device(device.clone());</span>
+<span id="L726" class="line"><a href="#L726">726</a>             published.device = Some(device);</span>
+<span id="L727" class="line"><a href="#L727">727</a>             published.shown = None;</span>
+<span id="L728" class="line"><a href="#L728">728</a>         }</span>
+<span id="L729" class="line"><a href="#L729">729</a>         let shown = reading.shown();</span>
+<span id="L730" class="line"><a href="#L730">730</a>         let before = published.shown.take();</span>
+<span id="L731" class="line"><a href="#L731">731</a>         let changed = |f: fn(&amp;Shown) -&gt; Value| before.as_ref().is_none_or(|b| f(b) != f(&amp;shown));</span>
+<span id="L732" class="line"><a href="#L732">732</a>         let fields: [Field; 5] = [</span>
+<span id="L733" class="line"><a href="#L733">733</a>             (&quot;on&quot;, |s| Value::Bool(s.on)),</span>
+<span id="L734" class="line"><a href="#L734">734</a>             (&quot;powered&quot;, |s| Value::Bool(s.powered)),</span>
+<span id="L735" class="line"><a href="#L735">735</a>             (&quot;brightness&quot;, |s| {</span>
+<span id="L736" class="line"><a href="#L736">736</a>                 s.brightness.map_or(Value::Null, Value::Float)</span>
+<span id="L737" class="line"><a href="#L737">737</a>             }),</span>
+<span id="L738" class="line"><a href="#L738">738</a>             (&quot;color_temp&quot;, |s| {</span>
+<span id="L739" class="line"><a href="#L739">739</a>                 s.color_temp.map_or(Value::Null, Value::Float)</span>
+<span id="L740" class="line"><a href="#L740">740</a>             }),</span>
+<span id="L741" class="line"><a href="#L741">741</a>             (&quot;color&quot;, |s| {</span>
+<span id="L742" class="line"><a href="#L742">742</a>                 s.color.as_deref().map_or(Value::Null, Value::from)</span>
+<span id="L743" class="line"><a href="#L743">743</a>             }),</span>
+<span id="L744" class="line"><a href="#L744">744</a>         ];</span>
+<span id="L745" class="line"><a href="#L745">745</a>         for (key, f) in fields {</span>
+<span id="L746" class="line"><a href="#L746">746</a>             let value = f(&amp;shown);</span>
+<span id="L747" class="line"><a href="#L747">747</a>             let declared = published</span>
+<span id="L748" class="line"><a href="#L748">748</a>                 .device</span>
+<span id="L749" class="line"><a href="#L749">749</a>                 .as_ref()</span>
+<span id="L750" class="line"><a href="#L750">750</a>                 .is_some_and(|d| d.point(key).is_some());</span>
+<span id="L751" class="line"><a href="#L751">751</a>             if declared &amp;&amp; value != Value::Null &amp;&amp; changed(f) {</span>
+<span id="L752" class="line"><a href="#L752">752</a>                 ctx.set_state(&amp;id, key, value);</span>
+<span id="L753" class="line"><a href="#L753">753</a>             }</span>
+<span id="L754" class="line"><a href="#L754">754</a>         }</span>
+<span id="L755" class="line"><a href="#L755">755</a>         if before.as_ref().is_none_or(|b| b.online != shown.online) {</span>
+<span id="L756" class="line"><a href="#L756">756</a>             ctx.set_availability(&amp;id, shown.online);</span>
+<span id="L757" class="line"><a href="#L757">757</a>         }</span>
+<span id="L758" class="line"><a href="#L758">758</a>         published.shown = Some(shown);</span>
+<span id="L759" class="line"><a href="#L759">759</a>     }</span>
+<span id="L760" class="line"><a href="#L760">760</a> </span>
+<span id="L761" class="line"><a href="#L761">761</a>     async fn command(&amp;self, command: CommandRequest) {</span>
+<span id="L762" class="line"><a href="#L762">762</a>         if command.abandoned() {</span>
+<span id="L763" class="line"><a href="#L763">763</a>             return;</span>
+<span id="L764" class="line"><a href="#L764">764</a>         }</span>
+<span id="L765" class="line"><a href="#L765">765</a>         let native = command.device.id.as_str().split_once(&#x27;:&#x27;).map(|(_, n)| n);</span>
+<span id="L766" class="line"><a href="#L766">766</a>         let Some(fixture) = self.fixtures.iter().find(|f| native == Some(f.id.as_str())) else {</span>
+<span id="L767" class="line"><a href="#L767">767</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.lights.luminaire_inconnu&quot;)));</span>
+<span id="L768" class="line"><a href="#L768">768</a>             return;</span>
+<span id="L769" class="line"><a href="#L769">769</a>         };</span>
+<span id="L770" class="line"><a href="#L770">770</a>         let setting = match (&amp;*command.key, &amp;command.value) {</span>
+<span id="L771" class="line"><a href="#L771">771</a>             (&quot;on&quot;, v) =&gt; truthy(v).map(Setting::On),</span>
+<span id="L772" class="line"><a href="#L772">772</a>             (&quot;brightness&quot;, v) =&gt; v.as_f64().map(Setting::Brightness),</span>
+<span id="L773" class="line"><a href="#L773">773</a>             (&quot;color_temp&quot;, v) =&gt; v.as_f64().map(Setting::ColorTemp),</span>
+<span id="L774" class="line"><a href="#L774">774</a>             (&quot;color&quot;, Value::Text(t)) =&gt; Some(Setting::Color(t.clone())),</span>
+<span id="L775" class="line"><a href="#L775">775</a>             _ =&gt; None,</span>
+<span id="L776" class="line"><a href="#L776">776</a>         };</span>
+<span id="L777" class="line"><a href="#L777">777</a>         let Some(setting) = setting else {</span>
+<span id="L778" class="line"><a href="#L778">778</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.lights.ordre_inconnu&quot;)));</span>
+<span id="L779" class="line"><a href="#L779">779</a>             return;</span>
+<span id="L780" class="line"><a href="#L780">780</a>         };</span>
+<span id="L781" class="line"><a href="#L781">781</a>         let (reading, keyring) = read(&amp;self.hub, fixture);</span>
+<span id="L782" class="line"><a href="#L782">782</a>         let context = ForwardContext {</span>
+<span id="L783" class="line"><a href="#L783">783</a>             permit: command.member_permit(),</span>
+<span id="L784" class="line"><a href="#L784">784</a>             metadata: command.metadata.clone(),</span>
+<span id="L785" class="line"><a href="#L785">785</a>         };</span>
+<span id="L786" class="line"><a href="#L786">786</a>         let result = match plan(&amp;reading, &amp;setting) {</span>
+<span id="L787" class="line"><a href="#L787">787</a>             Plan::Nothing =&gt; Ok(()),</span>
+<span id="L788" class="line"><a href="#L788">788</a>             Plan::Bulbs(orders) =&gt; give(&amp;self.hub, fixture, &amp;keyring, orders, context).await,</span>
+<span id="L789" class="line"><a href="#L789">789</a>             Plan::PowerDown =&gt; power(&amp;self.hub, fixture, false, context).await,</span>
+<span id="L790" class="line"><a href="#L790">790</a>             Plan::PowerUp(then) =&gt; {</span>
+<span id="L791" class="line"><a href="#L791">791</a>                 let result = power(&amp;self.hub, fixture, true, context.clone()).await;</span>
+<span id="L792" class="line"><a href="#L792">792</a>                 if result.is_ok() &amp;&amp; !fixture.bulbs.is_empty() {</span>
+<span id="L793" class="line"><a href="#L793">793</a>                     tokio::spawn(after_power_up(</span>
+<span id="L794" class="line"><a href="#L794">794</a>                         self.hub.clone(),</span>
+<span id="L795" class="line"><a href="#L795">795</a>                         fixture.clone(),</span>
+<span id="L796" class="line"><a href="#L796">796</a>                         then,</span>
+<span id="L797" class="line"><a href="#L797">797</a>                         context,</span>
+<span id="L798" class="line"><a href="#L798">798</a>                     ));</span>
+<span id="L799" class="line"><a href="#L799">799</a>                 }</span>
+<span id="L800" class="line"><a href="#L800">800</a>                 result</span>
+<span id="L801" class="line"><a href="#L801">801</a>             }</span>
+<span id="L802" class="line"><a href="#L802">802</a>             Plan::Refuse(why) =&gt; Err(why),</span>
+<span id="L803" class="line"><a href="#L803">803</a>         };</span>
+<span id="L804" class="line"><a href="#L804">804</a>         command.reply(result);</span>
+<span id="L805" class="line"><a href="#L805">805</a>     }</span>
+<span id="L806" class="line"><a href="#L806">806</a> }</span>
+<span id="L807" class="line"><a href="#L807">807</a> </span>
+<span id="L808" class="line"><a href="#L808">808</a> impl Driver for Fixtures {</span>
+<span id="L809" class="line"><a href="#L809">809</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L810" class="line"><a href="#L810">810</a>         &quot;lights&quot;</span>
+<span id="L811" class="line"><a href="#L811">811</a>     }</span>
+<span id="L812" class="line"><a href="#L812">812</a> </span>
+<span id="L813" class="line"><a href="#L813">813</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L814" class="line"><a href="#L814">814</a>         Box::pin(async move {</span>
+<span id="L815" class="line"><a href="#L815">815</a>             // Subscribe before reading: nothing falls in between.</span>
+<span id="L816" class="line"><a href="#L816">816</a>             let mut events = self.hub.subscribe();</span>
+<span id="L817" class="line"><a href="#L817">817</a>             let mut members: HashMap&lt;DeviceId, Vec&lt;usize&gt;&gt; = HashMap::new();</span>
+<span id="L818" class="line"><a href="#L818">818</a>             for (i, f) in self.fixtures.iter().enumerate() {</span>
+<span id="L819" class="line"><a href="#L819">819</a>                 for m in f.members() {</span>
+<span id="L820" class="line"><a href="#L820">820</a>                     members.entry(m).or_default().push(i);</span>
+<span id="L821" class="line"><a href="#L821">821</a>                 }</span>
+<span id="L822" class="line"><a href="#L822">822</a>             }</span>
+<span id="L823" class="line"><a href="#L823">823</a>             let mut published: Vec&lt;Published&gt; =</span>
+<span id="L824" class="line"><a href="#L824">824</a>                 self.fixtures.iter().map(|_| Published::default()).collect();</span>
+<span id="L825" class="line"><a href="#L825">825</a>             for (i, p) in published.iter_mut().enumerate() {</span>
+<span id="L826" class="line"><a href="#L826">826</a>                 self.refresh(ctx, i, p);</span>
+<span id="L827" class="line"><a href="#L827">827</a>             }</span>
+<span id="L828" class="line"><a href="#L828">828</a>             ctx.ready();</span>
+<span id="L829" class="line"><a href="#L829">829</a>             loop {</span>
+<span id="L830" class="line"><a href="#L830">830</a>                 let next = tokio::select! {</span>
+<span id="L831" class="line"><a href="#L831">831</a>                     command = ctx.next_command() =&gt; command.map_or(Next::Stop, Next::Command),</span>
+<span id="L832" class="line"><a href="#L832">832</a>                     event = events.recv() =&gt; Next::Event(event),</span>
+<span id="L833" class="line"><a href="#L833">833</a>                 };</span>
+<span id="L834" class="line"><a href="#L834">834</a>                 let touched: Vec&lt;usize&gt; = match next {</span>
+<span id="L835" class="line"><a href="#L835">835</a>                     Next::Stop | Next::Event(Err(RecvError::Closed)) =&gt; return Ok(()),</span>
+<span id="L836" class="line"><a href="#L836">836</a>                     Next::Command(command) =&gt; {</span>
+<span id="L837" class="line"><a href="#L837">837</a>                         self.command(command).await;</span>
+<span id="L838" class="line"><a href="#L838">838</a>                         Vec::new()</span>
+<span id="L839" class="line"><a href="#L839">839</a>                     }</span>
+<span id="L840" class="line"><a href="#L840">840</a>                     Next::Event(Err(RecvError::Lagged(_))) =&gt; (0..self.fixtures.len()).collect(),</span>
+<span id="L841" class="line"><a href="#L841">841</a>                     Next::Event(Ok(event)) =&gt; {</span>
+<span id="L842" class="line"><a href="#L842">842</a>                         let device = match &amp;event {</span>
+<span id="L843" class="line"><a href="#L843">843</a>                             Event::State { point, .. } =&gt; point.split().map(|(d, _)| d),</span>
+<span id="L844" class="line"><a href="#L844">844</a>                             Event::Availability { device, .. }</span>
+<span id="L845" class="line"><a href="#L845">845</a>                             | Event::DeviceRemoved { device } =&gt; Some(device.clone()),</span>
+<span id="L846" class="line"><a href="#L846">846</a>                             Event::DeviceUpserted { device } =&gt; Some(device.id.clone()),</span>
+<span id="L847" class="line"><a href="#L847">847</a>                             _ =&gt; None,</span>
+<span id="L848" class="line"><a href="#L848">848</a>                         };</span>
+<span id="L849" class="line"><a href="#L849">849</a>                         device</span>
+<span id="L850" class="line"><a href="#L850">850</a>                             .and_then(|d| members.get(&amp;d).cloned())</span>
+<span id="L851" class="line"><a href="#L851">851</a>                             .unwrap_or_default()</span>
+<span id="L852" class="line"><a href="#L852">852</a>                     }</span>
+<span id="L853" class="line"><a href="#L853">853</a>                 };</span>
+<span id="L854" class="line"><a href="#L854">854</a>                 for i in touched {</span>
+<span id="L855" class="line"><a href="#L855">855</a>                     self.refresh(ctx, i, &amp;mut published[i]);</span>
+<span id="L856" class="line"><a href="#L856">856</a>                 }</span>
+<span id="L857" class="line"><a href="#L857">857</a>             }</span>
+<span id="L858" class="line"><a href="#L858">858</a>         })</span>
+<span id="L859" class="line"><a href="#L859">859</a>     }</span>
+<span id="L860" class="line"><a href="#L860">860</a> }</span>
+<span id="L861" class="line"><a href="#L861">861</a> </span>
+<span id="L862" class="line"><a href="#L862">862</a> #[cfg(test)]</span>
+<span id="L863" class="line"><a href="#L863">863</a> mod tests {</span>
+<span id="L864" class="line"><a href="#L864">864</a>     use super::*;</span>
+<span id="L865" class="line"><a href="#L865">865</a> </span>
+<span id="L866" class="line"><a href="#L866">866</a>     fn bulb(answers: bool, on: bool) -&gt; Bulb {</span>
+<span id="L867" class="line"><a href="#L867">867</a>         Bulb {</span>
+<span id="L868" class="line"><a href="#L868">868</a>             answers,</span>
+<span id="L869" class="line"><a href="#L869">869</a>             on: Some(on),</span>
+<span id="L870" class="line"><a href="#L870">870</a>             brightness: Some(80.0),</span>
+<span id="L871" class="line"><a href="#L871">871</a>             dims: true,</span>
+<span id="L872" class="line"><a href="#L872">872</a>             tints: true,</span>
+<span id="L873" class="line"><a href="#L873">873</a>             ..Bulb::default()</span>
+<span id="L874" class="line"><a href="#L874">874</a>         }</span>
+<span id="L875" class="line"><a href="#L875">875</a>     }</span>
+<span id="L876" class="line"><a href="#L876">876</a> </span>
+<span id="L877" class="line"><a href="#L877">877</a>     fn salon(relay: Option&lt;bool&gt;, bulbs: Vec&lt;Bulb&gt;) -&gt; Reading {</span>
+<span id="L878" class="line"><a href="#L878">878</a>         Reading {</span>
+<span id="L879" class="line"><a href="#L879">879</a>             supply: relay.map(|on| Supply {</span>
+<span id="L880" class="line"><a href="#L880">880</a>                 answers: true,</span>
+<span id="L881" class="line"><a href="#L881">881</a>                 on: Some(on),</span>
+<span id="L882" class="line"><a href="#L882">882</a>             }),</span>
+<span id="L883" class="line"><a href="#L883">883</a>             bulbs,</span>
+<span id="L884" class="line"><a href="#L884">884</a>         }</span>
+<span id="L885" class="line"><a href="#L885">885</a>     }</span>
+<span id="L886" class="line"><a href="#L886">886</a> </span>
+<span id="L887" class="line"><a href="#L887">887</a>     #[test]</span>
+<span id="L888" class="line"><a href="#L888">888</a>     fn switching_off_keeps_the_bulbs_powered() {</span>
+<span id="L889" class="line"><a href="#L889">889</a>         let r = salon(</span>
+<span id="L890" class="line"><a href="#L890">890</a>             Some(true),</span>
+<span id="L891" class="line"><a href="#L891">891</a>             vec![bulb(true, true), bulb(true, true), bulb(true, false)],</span>
+<span id="L892" class="line"><a href="#L892">892</a>         );</span>
+<span id="L893" class="line"><a href="#L893">893</a>         assert_eq!(</span>
+<span id="L894" class="line"><a href="#L894">894</a>             plan(&amp;r, &amp;Setting::On(false)),</span>
+<span id="L895" class="line"><a href="#L895">895</a>             Plan::Bulbs(vec![</span>
+<span id="L896" class="line"><a href="#L896">896</a>                 (0, vec![Setting::On(false)]),</span>
+<span id="L897" class="line"><a href="#L897">897</a>                 (1, vec![Setting::On(false)])</span>
+<span id="L898" class="line"><a href="#L898">898</a>             ]),</span>
+<span id="L899" class="line"><a href="#L899">899</a>             &quot;the bulbs, never the relay&quot;</span>
+<span id="L900" class="line"><a href="#L900">900</a>         );</span>
+<span id="L901" class="line"><a href="#L901">901</a>         assert_eq!(</span>
+<span id="L902" class="line"><a href="#L902">902</a>             plan(&amp;r, &amp;Setting::Brightness(0.0)),</span>
+<span id="L903" class="line"><a href="#L903">903</a>             plan(&amp;r, &amp;Setting::On(false))</span>
+<span id="L904" class="line"><a href="#L904">904</a>         );</span>
+<span id="L905" class="line"><a href="#L905">905</a>         // Nobody answers but the relay feeds them: the relay is all that is left.</span>
+<span id="L906" class="line"><a href="#L906">906</a>         let lost = salon(Some(true), vec![bulb(false, true), bulb(false, true)]);</span>
+<span id="L907" class="line"><a href="#L907">907</a>         assert_eq!(plan(&amp;lost, &amp;Setting::On(false)), Plan::PowerDown);</span>
+<span id="L908" class="line"><a href="#L908">908</a>         assert_eq!(</span>
+<span id="L909" class="line"><a href="#L909">909</a>             plan(</span>
+<span id="L910" class="line"><a href="#L910">910</a>                 &amp;salon(Some(false), vec![bulb(false, true)]),</span>
+<span id="L911" class="line"><a href="#L911">911</a>                 &amp;Setting::On(false)</span>
+<span id="L912" class="line"><a href="#L912">912</a>             ),</span>
+<span id="L913" class="line"><a href="#L913">913</a>             Plan::Nothing</span>
+<span id="L914" class="line"><a href="#L914">914</a>         );</span>
+<span id="L915" class="line"><a href="#L915">915</a>     }</span>
+<span id="L916" class="line"><a href="#L916">916</a> </span>
+<span id="L917" class="line"><a href="#L917">917</a>     #[test]</span>
+<span id="L918" class="line"><a href="#L918">918</a>     fn switching_on_restores_the_relay_first() {</span>
+<span id="L919" class="line"><a href="#L919">919</a>         let cut = salon(Some(false), vec![bulb(false, true), bulb(false, true)]);</span>
+<span id="L920" class="line"><a href="#L920">920</a>         assert_eq!(</span>
+<span id="L921" class="line"><a href="#L921">921</a>             plan(&amp;cut, &amp;Setting::On(true)),</span>
+<span id="L922" class="line"><a href="#L922">922</a>             Plan::PowerUp(vec![Setting::On(true)])</span>
+<span id="L923" class="line"><a href="#L923">923</a>         );</span>
+<span id="L924" class="line"><a href="#L924">924</a>         assert_eq!(</span>
+<span id="L925" class="line"><a href="#L925">925</a>             plan(&amp;cut, &amp;Setting::Color(&quot;#ff0000&quot;.into())),</span>
+<span id="L926" class="line"><a href="#L926">926</a>             Plan::PowerUp(vec![Setting::On(true), Setting::Color(&quot;#ff0000&quot;.into())])</span>
+<span id="L927" class="line"><a href="#L927">927</a>         );</span>
+<span id="L928" class="line"><a href="#L928">928</a>         let fed = salon(Some(true), vec![bulb(true, false), bulb(true, true)]);</span>
+<span id="L929" class="line"><a href="#L929">929</a>         assert_eq!(</span>
+<span id="L930" class="line"><a href="#L930">930</a>             plan(&amp;fed, &amp;Setting::On(true)),</span>
+<span id="L931" class="line"><a href="#L931">931</a>             Plan::Bulbs(vec![(0, vec![Setting::On(true)])])</span>
+<span id="L932" class="line"><a href="#L932">932</a>         );</span>
+<span id="L933" class="line"><a href="#L933">933</a>         assert_eq!(</span>
+<span id="L934" class="line"><a href="#L934">934</a>             plan(&amp;fed, &amp;Setting::Brightness(40.0)),</span>
+<span id="L935" class="line"><a href="#L935">935</a>             Plan::Bulbs(vec![</span>
+<span id="L936" class="line"><a href="#L936">936</a>                 (0, vec![Setting::On(true), Setting::Brightness(40.0)]),</span>
+<span id="L937" class="line"><a href="#L937">937</a>                 (1, vec![Setting::Brightness(40.0)]),</span>
+<span id="L938" class="line"><a href="#L938">938</a>             ])</span>
+<span id="L939" class="line"><a href="#L939">939</a>         );</span>
+<span id="L940" class="line"><a href="#L940">940</a>         // A bulb behind a wall switch: nothing Moli can do, and it says so.</span>
+<span id="L941" class="line"><a href="#L941">941</a>         let wall = salon(None, vec![bulb(false, true)]);</span>
+<span id="L942" class="line"><a href="#L942">942</a>         assert!(matches!(plan(&amp;wall, &amp;Setting::On(true)), Plan::Refuse(_)));</span>
+<span id="L943" class="line"><a href="#L943">943</a>         // A plain light on a relay.</span>
+<span id="L944" class="line"><a href="#L944">944</a>         assert_eq!(</span>
+<span id="L945" class="line"><a href="#L945">945</a>             plan(&amp;salon(Some(false), vec![]), &amp;Setting::On(true)),</span>
+<span id="L946" class="line"><a href="#L946">946</a>             Plan::PowerUp(vec![])</span>
+<span id="L947" class="line"><a href="#L947">947</a>         );</span>
+<span id="L948" class="line"><a href="#L948">948</a>         assert_eq!(</span>
+<span id="L949" class="line"><a href="#L949">949</a>             plan(&amp;salon(Some(true), vec![]), &amp;Setting::On(false)),</span>
+<span id="L950" class="line"><a href="#L950">950</a>             Plan::PowerDown</span>
+<span id="L951" class="line"><a href="#L951">951</a>         );</span>
+<span id="L952" class="line"><a href="#L952">952</a>     }</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a>     #[test]</span>
+<span id="L955" class="line"><a href="#L955">955</a>     fn a_bulb_without_power_is_never_lit() {</span>
+<span id="L956" class="line"><a href="#L956">956</a>         // The bridge still says « on »: the wall switch cut it.</span>
+<span id="L957" class="line"><a href="#L957">957</a>         let wall = salon(None, vec![bulb(false, true)]);</span>
+<span id="L958" class="line"><a href="#L958">958</a>         let shown = wall.shown();</span>
+<span id="L959" class="line"><a href="#L959">959</a>         assert!(!shown.on &amp;&amp; !shown.powered &amp;&amp; shown.online);</span>
+<span id="L960" class="line"><a href="#L960">960</a>         let cut = salon(Some(false), vec![bulb(true, true)]);</span>
+<span id="L961" class="line"><a href="#L961">961</a>         assert!(!cut.shown().on, &quot;the relay is off&quot;);</span>
+<span id="L962" class="line"><a href="#L962">962</a>         let half = salon(</span>
+<span id="L963" class="line"><a href="#L963">963</a>             Some(true),</span>
+<span id="L964" class="line"><a href="#L964">964</a>             vec![bulb(true, true), bulb(false, true), bulb(true, false)],</span>
+<span id="L965" class="line"><a href="#L965">965</a>         );</span>
+<span id="L966" class="line"><a href="#L966">966</a>         let shown = half.shown();</span>
+<span id="L967" class="line"><a href="#L967">967</a>         assert!(shown.on &amp;&amp; shown.powered);</span>
+<span id="L968" class="line"><a href="#L968">968</a>         assert_eq!(shown.brightness, Some(80.0));</span>
+<span id="L969" class="line"><a href="#L969">969</a>         assert!(salon(Some(true), vec![]).shown().on);</span>
+<span id="L970" class="line"><a href="#L970">970</a>     }</span>
+<span id="L971" class="line"><a href="#L971">971</a> </span>
+<span id="L972" class="line"><a href="#L972">972</a>     #[test]</span>
+<span id="L973" class="line"><a href="#L973">973</a>     fn checks_the_declaration() {</span>
+<span id="L974" class="line"><a href="#L974">974</a>         let parse = |text: &amp;str| {</span>
+<span id="L975" class="line"><a href="#L975">975</a>             #[derive(Deserialize)]</span>
+<span id="L976" class="line"><a href="#L976">976</a>             struct File {</span>
+<span id="L977" class="line"><a href="#L977">977</a>                 fixture: Vec&lt;Fixture&gt;,</span>
+<span id="L978" class="line"><a href="#L978">978</a>             }</span>
+<span id="L979" class="line"><a href="#L979">979</a>             check(&amp;toml::from_str::&lt;File&gt;(text).unwrap().fixture)</span>
+<span id="L980" class="line"><a href="#L980">980</a>         };</span>
+<span id="L981" class="line"><a href="#L981">981</a>         let ok = &quot;[[fixture]]\nid = \&quot;suspensions\&quot;\nname = \&quot;Suspensions\&quot;\nbulbs = [\&quot;hue:a\&quot;, \&quot;hue:b\&quot;]\npower = \&quot;tuya:r/switch_1\&quot;\n&quot;;</span>
+<span id="L982" class="line"><a href="#L982">982</a>         parse(ok).unwrap();</span>
+<span id="L983" class="line"><a href="#L983">983</a>         assert!(parse(&amp;ok.replace(&quot;suspensions&quot;, &quot;Suspensions&quot;)).is_err());</span>
+<span id="L984" class="line"><a href="#L984">984</a>         assert!(parse(&amp;ok.replace(&quot;tuya:r/switch_1&quot;, &quot;switch_1&quot;)).is_err());</span>
+<span id="L985" class="line"><a href="#L985">985</a>         assert!(</span>
+<span id="L986" class="line"><a href="#L986">986</a>             parse(&amp;ok.replace(&quot;hue:b&quot;, &quot;hue:a&quot;)).is_err(),</span>
+<span id="L987" class="line"><a href="#L987">987</a>             &quot;a bulb twice&quot;</span>
+<span id="L988" class="line"><a href="#L988">988</a>         );</span>
+<span id="L989" class="line"><a href="#L989">989</a>         assert!(</span>
+<span id="L990" class="line"><a href="#L990">990</a>             parse(&amp;format!(&quot;{ok}{}&quot;, ok.replace(&quot;suspensions&quot;, &quot;autre&quot;))).is_err(),</span>
+<span id="L991" class="line"><a href="#L991">991</a>             &quot;two fixtures share&quot;</span>
+<span id="L992" class="line"><a href="#L992">992</a>         );</span>
+<span id="L993" class="line"><a href="#L993">993</a>         assert!(</span>
+<span id="L994" class="line"><a href="#L994">994</a>             parse(&quot;[[fixture]]\nid = \&quot;x\&quot;\nname = \&quot;X\&quot;\n&quot;).is_err(),</span>
+<span id="L995" class="line"><a href="#L995">995</a>             &quot;nothing in it&quot;</span>
+<span id="L996" class="line"><a href="#L996">996</a>         );</span>
+<span id="L997" class="line"><a href="#L997">997</a>         assert!(</span>
+<span id="L998" class="line"><a href="#L998">998</a>             parse(&quot;[[fixture]]\nid = \&quot;x\&quot;\nname = \&quot;X\&quot;\npower = \&quot;tuya:r/switch_1\&quot;\n&quot;).is_ok()</span>
+<span id="L999" class="line"><a href="#L999">999</a>         );</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>     }</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> }</span></pre></body></html>

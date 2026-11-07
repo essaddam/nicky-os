@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>SMLIGHT : plan de supervision publique · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-smlight.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#sources-et-points">Sources et points</a><a class="h2" href="#écarts-du-moteur-et-interfaces-proposées">Écarts du moteur et interfaces proposées</a><a class="h2" href="#localisation-opt-in">Localisation opt-in</a><a class="h2" href="#découpage-et-preuves">Découpage et preuves</a><a class="h2" href="#relecture-à-la-soumission">Relecture à la soumission</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="smlight--plan-de-supervision-publique">SMLIGHT : plan de supervision publique</h1>
+<blockquote>
+<p>Exécution : <code>superpowers:executing-plans</code>, contrats rouges puis correction ciblée.</p>
+</blockquote>
+<p><strong>But.</strong> Livrer <code>integrations/smlight/</code> comme profil déclaratif, sans crate radio.
+Deux GET publics seulement, <code>/ha_info</code> chaque heure et <code>/ha_sensors</code> chaque minute.
+La cible est fournie par l'humain ; aucune qualification physique avant H1.</p>
+<p><strong>Spécification.</strong> <code>docs/components/reseau.md</code>, <code>reseau-qualification.md</code>, ticket N4.
+Base publiée : <code>8a4880e</code>. Branche dédiée <code>integ-reseau-smlight</code>.</p>
+<h2 id="sources-et-points">Sources et points</h2>
+<ul>
+<li>API constructeur : https://smlight.tech/support/manuals/books/slzb-os/page/slzb-os-api-endpoints
+(consultée le 21 octobre 2026) : GET publics et au plus une requête par seconde,
+HTTP sans HTTPS. Aucun chemin de l'API d'administration n'est repris.</li>
+<li>pysmlight <code>85142c6b80123819d31a388b210532fff09458eb</code>, <code>web.py</code> et <code>models.py</code> :
+objets <code>Info</code> et <code>Sensors</code>, identité <code>Info.MAC</code>, champs facultatifs scalaires.</li>
+<li>HA core <code>cbbd58b4ca6b657168339661a638136ce4387a02</code>, composant <code>smlight/sensor.py</code> :
+températures Celsius, uptime converti depuis des secondes. La mémoire y est étiquetée
+kilooctets, sans preuve de la base firmware ; aucun facteur vers B ou % n'est inventé.</li>
+</ul>
+<p>Sept liaisons fixes, toutes RO et explicitement <code>diagnostic</code> : <code>firmware</code> (<code>Info.sw_version</code>),
+<code>esp32_temp</code> et <code>zb_temp</code> (°C), <code>uptime</code> (s), <code>ram_usage</code> (valeur brute, sans unité
+jusqu'à qualification), <code>ethernet</code> et <code>wifi_connected</code> (booléens de liaison du coordinateur).
+Pas de présence humaine, SSID, IP, MAC en point, tableau radio indexé, toggle ou commande.
+Le modèle déclaratif déclare ces sept points fixes même si un champ est absent : alors
+sa valeur est inconnue. Une disparition/reprise conserve exactement les mêmes PointId,
+sans fabriquer de mesure, sans dynamique par capacité ou par position de tableau.</p>
+<h2 id="écarts-du-moteur-et-interfaces-proposées">Écarts du moteur et interfaces proposées</h2>
+<p>Petites options explicites, rétrocompatibles ; profils existants inchangés par défaut :</p>
+<ol>
+<li><code>[profile] min_request_interval_ms = 1000</code> (défaut0, entier borné0..5000).
+<code>Session</code> espace le départ de toutes ses lectures, initiales et régulières/reprises,
+avec une seule requête en vol. Les cadences restent calculées après achèvement.
+Une attente d'espacement et une lecture sont annulables ; aucun rattrapage.</li>
+<li><code>[[point]] missing = "null"</code> (défaut <code>"keep"</code>). <code>CompiledPoint</code> conserve la politique ;
+publication d'une réponse valide à champ absent =&gt; Null. À la première déclaration,
+les points configurés ainsi sont d'abord inconnus, même si un groupe manque ou avait
+une ancienne valeur non nulle en cache. Les sept définitions restent fixes à la reprise.</li>
+<li><code>[profile] fixed_target = true</code> (défautfalse). Requiert une identité déclarée ;
+désactive tout suivi d'adresse/ARP/relocalisation et tout usage d'une adresse apprise.
+Avec <code>mac</code> égal à <code>identity</code> (SMLIGHT : <code>info.Info.MAC</code>), la MAC est strictement validée
+et normalisée avant DeviceId ; aucune identité de repli. Un id connu différent/cache
+incompatible bloque la déclaration. Chaque relecture d'identité doit encore correspondre ;
+erreur/missing/substitution invalide les mesures et le cycle, sans nouveau DeviceId.
+Aucun nouveau mutateur du hub ni secret nécessaire.</li>
+</ol>
+<p>Les erreurs401/403, redirections, HTML de login et réponses invalides n'entraînent
+aucun login, désactivation d'authentification ou fallback <code>/api</code>. Une instance refusée
+reste non qualifiée ; les éventuelles reprises ne sont que les deux lectures publiques
+bornées. Délai5s et corps1Mio du moteur conservés.</p>
+<h2 id="localisation-opt-in">Localisation opt-in</h2>
+<p><code>profile.name_key</code> et <code>point.label_key</code> désignent explicitement une clé fr/en résolue
+par <code>tr!</code>, notamment à la publication dans la langue active. Aucun marqueur implicite :
+les anciens noms/libellés, y compris ceux préfixés par <code>@</code>, restent littéraux.
+La validation refuse une référence vide ou trop longue. Les erreurs nouvelles sont fr/en.
+MAC stricte : compacte ou séparateurs réguliers, pas de zéro/broadcast/contrôle.</p>
+<p>Pour la cible fixe, toutes les lectures initiales sont requises et une erreur ultérieure
+invalide le relevé. Un garde de destruction efface les mesures aussi lors d'une annulation
+par le superviseur. La barrière de lecture est partagée entre les sessions du pilote,
+y compris créneaux annulés ; première requête différée aussi lors d'une recréation.</p>
+<h2 id="découpage-et-preuves">Découpage et preuves</h2>
+<ul>
+<li>[ ] Contrats rouges moteur dans un module de tests distinct de <code>lib.rs</code> : espacement
+initial/régulier, valeurs manquantes/anciennes valeurs en cache, identité/cible fixes,
+annulation. Options invalides refusées, anciens défauts de configuration inchangés.</li>
+<li>[ ] Ajustements <code>profile.rs</code> (format/validation/BUILTIN alphabétique) et <code>lib.rs</code>
+(pacing, publication, identité/cible) ; nouvelles aides ciblées si cela évite de gonfler
+encore le fichier principal. Aucune réorganisation générale du moteur.</li>
+<li>[ ] Paquet complet et fixtures entièrement synthétiques : Info valide, Sensors complet,
+partiel/multichip, identité absente/invalide, login HTML. Rejeu par catalogue et tests.</li>
+<li>[ ] Tests vrais Hub/superviseur avec serveur loopback127.0.0.1 : compteur de requêtes,
+chemins/méthodes strictement attendus, 401/403/HTML/redirection, MAC absente/invalidée/
+substituée, identité issue du cache, disparition/retour/reprise avec anciennes valeurs,
+sept points RO/Diagnostic, refus d'ordre sans requête, 1Mio/5s et arrêt rapide.</li>
+<li>[ ] Documentation fr/en et localisation du profil via catalogues existants, README
+repris/deviné/reste, onboarding, docs du moteur et du réseau. Aucun frontend changé.</li>
+<li>[ ] Format, Clippy workspace strict, tests ciblés moli-profile/runtime/catalogue/binaire/
+i18n, catalogue, i18n et fuites. Rust1.99.1, target du worktree, jobs2. Seuls quatre tests
+profile à bind127.0.0.x différés sous Linux selon règle propriétaire ; aucune autre exclusion.</li>
+<li>[ ] Empreintes avant/après, audit des blobs, commit français et soumission à Rust.
+Aucun complet avant revue, push, fusion, appareil réel ou bascule depuis HA.</li>
+</ul>
+<h2 id="relecture-à-la-soumission">Relecture à la soumission</h2>
+<p>La dispense de revue préalable a été confirmée le21octobre2026 ; plan et code seront
+relus ensemble à la soumission. Vérifier les options additives/désactivées par défaut,
+l'identité fraîche avant publication, le pacing aux reprises, les littéraux historiques
+et les données manquantes/cache froid. H1 reste séparé.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-smlight.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

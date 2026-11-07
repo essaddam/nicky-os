@@ -1,0 +1,371 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-energy/src/store.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="store.rs">Code brut</a></p><h1>crates/moli-energy/src/store.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>cd8d0b267ad540b2a121a0e1efc8d221d37a0a64ec19788f5c55e34df570a78f</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! `energy.db`: kWh and cost per meter and hour, plus each meter&#x27;s last</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! reading. Never pruned: a year of ten meters is ~90 000 small rows.</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! A reading&#x27;s hours and the new « last reading » are written in one</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! transaction: after a crash, nothing is counted twice or lost (the next</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! reading is compared with the last one that was really written).</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::collections::HashMap;</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::path::Path;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::sync::atomic::{AtomicU64, Ordering::Relaxed};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::sync::{Mutex, PoisonError};</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> use rusqlite::{Connection, OptionalExtension as _, params};</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> use crate::meter::Reading;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> #[derive(Debug, thiserror::Error)]</span>
+<span id="L18" class="line"><a href="#L18">18</a> pub enum EnergyError {</span>
+<span id="L19" class="line"><a href="#L19">19</a>     #[error(&quot;energy database: {0}&quot;)]</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Sql(#[from] rusqlite::Error),</span>
+<span id="L21" class="line"><a href="#L21">21</a>     #[error(&quot;{0}&quot;)]</span>
+<span id="L22" class="line"><a href="#L22">22</a>     Invalid(String),</span>
+<span id="L23" class="line"><a href="#L23">23</a>     #[error(&quot;internal: {0}&quot;)]</span>
+<span id="L24" class="line"><a href="#L24">24</a>     Internal(String),</span>
+<span id="L25" class="line"><a href="#L25">25</a> }</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> /// One slice of consumption: a meter, an hour (ms, UTC), kWh and cost.</span>
+<span id="L28" class="line"><a href="#L28">28</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> pub struct HourRow {</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub meter: String,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub hour: u64,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     pub kwh: f64,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub cost: Option&lt;f64&gt;,</span>
+<span id="L34" class="line"><a href="#L34">34</a> }</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> #[derive(Debug)]</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub struct Store {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     conn: Mutex&lt;Connection&gt;,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     writes: Writes,</span>
+<span id="L40" class="line"><a href="#L40">40</a> }</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> /// Readings written, and not, since start; the last failure (when, what).</span>
+<span id="L43" class="line"><a href="#L43">43</a> #[derive(Debug, Default)]</span>
+<span id="L44" class="line"><a href="#L44">44</a> struct Writes {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     ok: AtomicU64,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     failed: AtomicU64,</span>
+<span id="L47" class="line"><a href="#L47">47</a>     last_error: Mutex&lt;Option&lt;(u64, String)&gt;&gt;,</span>
+<span id="L48" class="line"><a href="#L48">48</a> }</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> const SCHEMA: &amp;str = &quot;</span>
+<span id="L51" class="line"><a href="#L51">51</a>     PRAGMA journal_mode = WAL;</span>
+<span id="L52" class="line"><a href="#L52">52</a>     PRAGMA synchronous = NORMAL;</span>
+<span id="L53" class="line"><a href="#L53">53</a>     CREATE TABLE IF NOT EXISTS meter_last (</span>
+<span id="L54" class="line"><a href="#L54">54</a>         meter TEXT PRIMARY KEY,</span>
+<span id="L55" class="line"><a href="#L55">55</a>         kwh   REAL NOT NULL,</span>
+<span id="L56" class="line"><a href="#L56">56</a>         ts    INTEGER NOT NULL</span>
+<span id="L57" class="line"><a href="#L57">57</a>     ) STRICT;</span>
+<span id="L58" class="line"><a href="#L58">58</a>     CREATE TABLE IF NOT EXISTS energy_hour (</span>
+<span id="L59" class="line"><a href="#L59">59</a>         meter TEXT NOT NULL,</span>
+<span id="L60" class="line"><a href="#L60">60</a>         hour  INTEGER NOT NULL,</span>
+<span id="L61" class="line"><a href="#L61">61</a>         kwh   REAL NOT NULL,</span>
+<span id="L62" class="line"><a href="#L62">62</a>         cost  REAL,</span>
+<span id="L63" class="line"><a href="#L63">63</a>         PRIMARY KEY (meter, hour)</span>
+<span id="L64" class="line"><a href="#L64">64</a>     ) STRICT, WITHOUT ROWID;</span>
+<span id="L65" class="line"><a href="#L65">65</a>     CREATE INDEX IF NOT EXISTS energy_hour_by_hour ON energy_hour (hour);</span>
+<span id="L66" class="line"><a href="#L66">66</a>     -- When live recording of each meter began (its first reference</span>
+<span id="L67" class="line"><a href="#L67">67</a>     -- reading): imported history stops there, so nothing counts twice.</span>
+<span id="L68" class="line"><a href="#L68">68</a>     CREATE TABLE IF NOT EXISTS meter_first (</span>
+<span id="L69" class="line"><a href="#L69">69</a>         meter TEXT PRIMARY KEY,</span>
+<span id="L70" class="line"><a href="#L70">70</a>         ts    INTEGER NOT NULL</span>
+<span id="L71" class="line"><a href="#L71">71</a>     ) STRICT;</span>
+<span id="L72" class="line"><a href="#L72">72</a>     -- Databases from before meter_first: the older of the last reading</span>
+<span id="L73" class="line"><a href="#L73">73</a>     -- and the first recorded hour.</span>
+<span id="L74" class="line"><a href="#L74">74</a>     INSERT OR IGNORE INTO meter_first (meter, ts)</span>
+<span id="L75" class="line"><a href="#L75">75</a>         SELECT l.meter, min(l.ts, coalesce(</span>
+<span id="L76" class="line"><a href="#L76">76</a>             (SELECT min(h.hour) FROM energy_hour h WHERE h.meter = l.meter), l.ts))</span>
+<span id="L77" class="line"><a href="#L77">77</a>         FROM meter_last l;</span>
+<span id="L78" class="line"><a href="#L78">78</a> &quot;;</span>
+<span id="L79" class="line"><a href="#L79">79</a> </span>
+<span id="L80" class="line"><a href="#L80">80</a> fn ms(v: u64) -&gt; i64 {</span>
+<span id="L81" class="line"><a href="#L81">81</a>     i64::try_from(v).unwrap_or(i64::MAX)</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> fn unms(v: i64) -&gt; u64 {</span>
+<span id="L85" class="line"><a href="#L85">85</a>     u64::try_from(v).unwrap_or(0)</span>
+<span id="L86" class="line"><a href="#L86">86</a> }</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> impl Store {</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub fn open(path: &amp;Path) -&gt; Result&lt;Self, EnergyError&gt; {</span>
+<span id="L90" class="line"><a href="#L90">90</a>         if let Some(dir) = path.parent() {</span>
+<span id="L91" class="line"><a href="#L91">91</a>             std::fs::create_dir_all(dir)</span>
+<span id="L92" class="line"><a href="#L92">92</a>                 .map_err(|e| EnergyError::Internal(format!(&quot;{}: {e}&quot;, dir.display())))?;</span>
+<span id="L93" class="line"><a href="#L93">93</a>         }</span>
+<span id="L94" class="line"><a href="#L94">94</a>         let conn = Connection::open(path)?;</span>
+<span id="L95" class="line"><a href="#L95">95</a>         // The import tool writes while the hub runs.</span>
+<span id="L96" class="line"><a href="#L96">96</a>         conn.busy_timeout(std::time::Duration::from_secs(10))?;</span>
+<span id="L97" class="line"><a href="#L97">97</a>         conn.execute_batch(SCHEMA)?;</span>
+<span id="L98" class="line"><a href="#L98">98</a>         Ok(Self {</span>
+<span id="L99" class="line"><a href="#L99">99</a>             conn: Mutex::new(conn),</span>
+<span id="L100" class="line"><a href="#L100">100</a>             writes: Writes::default(),</span>
+<span id="L101" class="line"><a href="#L101">101</a>         })</span>
+<span id="L102" class="line"><a href="#L102">102</a>     }</span>
+<span id="L103" class="line"><a href="#L103">103</a> </span>
+<span id="L104" class="line"><a href="#L104">104</a>     #[cfg(test)]</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub fn memory() -&gt; Self {</span>
+<span id="L106" class="line"><a href="#L106">106</a>         let conn = Connection::open_in_memory().unwrap();</span>
+<span id="L107" class="line"><a href="#L107">107</a>         conn.execute_batch(SCHEMA).unwrap();</span>
+<span id="L108" class="line"><a href="#L108">108</a>         Self {</span>
+<span id="L109" class="line"><a href="#L109">109</a>             conn: Mutex::new(conn),</span>
+<span id="L110" class="line"><a href="#L110">110</a>             writes: Writes::default(),</span>
+<span id="L111" class="line"><a href="#L111">111</a>         }</span>
+<span id="L112" class="line"><a href="#L112">112</a>     }</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a>     fn conn(&amp;self) -&gt; std::sync::MutexGuard&lt;&#x27;_, Connection&gt; {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         self.conn.lock().unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L116" class="line"><a href="#L116">116</a>     }</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a>     pub fn last_readings(&amp;self) -&gt; Result&lt;HashMap&lt;String, Reading&gt;, EnergyError&gt; {</span>
+<span id="L119" class="line"><a href="#L119">119</a>         let conn = self.conn();</span>
+<span id="L120" class="line"><a href="#L120">120</a>         let mut stmt = conn.prepare(&quot;SELECT meter, kwh, ts FROM meter_last&quot;)?;</span>
+<span id="L121" class="line"><a href="#L121">121</a>         let rows = stmt.query_map([], |row| {</span>
+<span id="L122" class="line"><a href="#L122">122</a>             Ok((</span>
+<span id="L123" class="line"><a href="#L123">123</a>                 row.get::&lt;_, String&gt;(0)?,</span>
+<span id="L124" class="line"><a href="#L124">124</a>                 Reading {</span>
+<span id="L125" class="line"><a href="#L125">125</a>                     kwh: row.get(1)?,</span>
+<span id="L126" class="line"><a href="#L126">126</a>                     ts: unms(row.get(2)?),</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 },</span>
+<span id="L128" class="line"><a href="#L128">128</a>             ))</span>
+<span id="L129" class="line"><a href="#L129">129</a>         })?;</span>
+<span id="L130" class="line"><a href="#L130">130</a>         Ok(rows.collect::&lt;Result&lt;_, _&gt;&gt;()?)</span>
+<span id="L131" class="line"><a href="#L131">131</a>     }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>     /// Adds `slices` and sets the meter&#x27;s last reading, atomically. Counted.</span>
+<span id="L134" class="line"><a href="#L134">134</a>     pub fn record(</span>
+<span id="L135" class="line"><a href="#L135">135</a>         &amp;self,</span>
+<span id="L136" class="line"><a href="#L136">136</a>         meter: &amp;str,</span>
+<span id="L137" class="line"><a href="#L137">137</a>         last: Reading,</span>
+<span id="L138" class="line"><a href="#L138">138</a>         slices: &amp;[HourRow],</span>
+<span id="L139" class="line"><a href="#L139">139</a>     ) -&gt; Result&lt;(), EnergyError&gt; {</span>
+<span id="L140" class="line"><a href="#L140">140</a>         let result = self.write(meter, last, slices);</span>
+<span id="L141" class="line"><a href="#L141">141</a>         match &amp;result {</span>
+<span id="L142" class="line"><a href="#L142">142</a>             Ok(()) =&gt; {</span>
+<span id="L143" class="line"><a href="#L143">143</a>                 self.writes.ok.fetch_add(1, Relaxed);</span>
+<span id="L144" class="line"><a href="#L144">144</a>             }</span>
+<span id="L145" class="line"><a href="#L145">145</a>             Err(e) =&gt; {</span>
+<span id="L146" class="line"><a href="#L146">146</a>                 self.writes.failed.fetch_add(1, Relaxed);</span>
+<span id="L147" class="line"><a href="#L147">147</a>                 *self</span>
+<span id="L148" class="line"><a href="#L148">148</a>                     .writes</span>
+<span id="L149" class="line"><a href="#L149">149</a>                     .last_error</span>
+<span id="L150" class="line"><a href="#L150">150</a>                     .lock()</span>
+<span id="L151" class="line"><a href="#L151">151</a>                     .unwrap_or_else(PoisonError::into_inner) =</span>
+<span id="L152" class="line"><a href="#L152">152</a>                     Some((moli_core::now_ms(), e.to_string()));</span>
+<span id="L153" class="line"><a href="#L153">153</a>             }</span>
+<span id="L154" class="line"><a href="#L154">154</a>         }</span>
+<span id="L155" class="line"><a href="#L155">155</a>         result</span>
+<span id="L156" class="line"><a href="#L156">156</a>     }</span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a>     /// (written, not written, last failure) since start.</span>
+<span id="L159" class="line"><a href="#L159">159</a>     pub fn writes(&amp;self) -&gt; (u64, u64, Option&lt;(u64, String)&gt;) {</span>
+<span id="L160" class="line"><a href="#L160">160</a>         let w = &amp;self.writes;</span>
+<span id="L161" class="line"><a href="#L161">161</a>         let last = w</span>
+<span id="L162" class="line"><a href="#L162">162</a>             .last_error</span>
+<span id="L163" class="line"><a href="#L163">163</a>             .lock()</span>
+<span id="L164" class="line"><a href="#L164">164</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L165" class="line"><a href="#L165">165</a>             .clone();</span>
+<span id="L166" class="line"><a href="#L166">166</a>         (w.ok.load(Relaxed), w.failed.load(Relaxed), last)</span>
+<span id="L167" class="line"><a href="#L167">167</a>     }</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a>     /// Hour rows from `from` on (through the `hour` index).</span>
+<span id="L170" class="line"><a href="#L170">170</a>     pub fn rows_since(&amp;self, from: u64) -&gt; Result&lt;u64, EnergyError&gt; {</span>
+<span id="L171" class="line"><a href="#L171">171</a>         let n: i64 = self.conn().query_row(</span>
+<span id="L172" class="line"><a href="#L172">172</a>             &quot;SELECT COUNT(*) FROM energy_hour WHERE hour &gt;= ?1&quot;,</span>
+<span id="L173" class="line"><a href="#L173">173</a>             [ms(from)],</span>
+<span id="L174" class="line"><a href="#L174">174</a>             |r| r.get(0),</span>
+<span id="L175" class="line"><a href="#L175">175</a>         )?;</span>
+<span id="L176" class="line"><a href="#L176">176</a>         Ok(unms(n))</span>
+<span id="L177" class="line"><a href="#L177">177</a>     }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a>     fn write(&amp;self, meter: &amp;str, last: Reading, slices: &amp;[HourRow]) -&gt; Result&lt;(), EnergyError&gt; {</span>
+<span id="L180" class="line"><a href="#L180">180</a>         let mut conn = self.conn();</span>
+<span id="L181" class="line"><a href="#L181">181</a>         let tx = conn.transaction()?;</span>
+<span id="L182" class="line"><a href="#L182">182</a>         {</span>
+<span id="L183" class="line"><a href="#L183">183</a>             let mut add = tx.prepare(</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 &quot;INSERT INTO energy_hour (meter, hour, kwh, cost) VALUES (?1, ?2, ?3, ?4)</span>
+<span id="L185" class="line"><a href="#L185">185</a>                  ON CONFLICT (meter, hour) DO UPDATE SET</span>
+<span id="L186" class="line"><a href="#L186">186</a>                     kwh = kwh + excluded.kwh,</span>
+<span id="L187" class="line"><a href="#L187">187</a>                     cost = CASE WHEN excluded.cost IS NULL THEN cost</span>
+<span id="L188" class="line"><a href="#L188">188</a>                                 ELSE coalesce(cost, 0) + excluded.cost END&quot;,</span>
+<span id="L189" class="line"><a href="#L189">189</a>             )?;</span>
+<span id="L190" class="line"><a href="#L190">190</a>             for s in slices {</span>
+<span id="L191" class="line"><a href="#L191">191</a>                 add.execute(params![s.meter, ms(s.hour), s.kwh, s.cost])?;</span>
+<span id="L192" class="line"><a href="#L192">192</a>             }</span>
+<span id="L193" class="line"><a href="#L193">193</a>         }</span>
+<span id="L194" class="line"><a href="#L194">194</a>         tx.execute(</span>
+<span id="L195" class="line"><a href="#L195">195</a>             &quot;INSERT OR IGNORE INTO meter_first (meter, ts) VALUES (?1, ?2)&quot;,</span>
+<span id="L196" class="line"><a href="#L196">196</a>             params![meter, ms(last.ts)],</span>
+<span id="L197" class="line"><a href="#L197">197</a>         )?;</span>
+<span id="L198" class="line"><a href="#L198">198</a>         tx.execute(</span>
+<span id="L199" class="line"><a href="#L199">199</a>             &quot;INSERT INTO meter_last (meter, kwh, ts) VALUES (?1, ?2, ?3)</span>
+<span id="L200" class="line"><a href="#L200">200</a>              ON CONFLICT (meter) DO UPDATE SET kwh = excluded.kwh, ts = excluded.ts&quot;,</span>
+<span id="L201" class="line"><a href="#L201">201</a>             params![meter, last.kwh, ms(last.ts)],</span>
+<span id="L202" class="line"><a href="#L202">202</a>         )?;</span>
+<span id="L203" class="line"><a href="#L203">203</a>         tx.commit()?;</span>
+<span id="L204" class="line"><a href="#L204">204</a>         Ok(())</span>
+<span id="L205" class="line"><a href="#L205">205</a>     }</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a>     /// Adds history recorded elsewhere, only for hours that ended before</span>
+<span id="L208" class="line"><a href="#L208">208</a>     /// the meter&#x27;s live recording began and that hold nothing yet; an</span>
+<span id="L209" class="line"><a href="#L209">209</a>     /// imported hour that had no cost gets one. Returns (inserted,</span>
+<span id="L210" class="line"><a href="#L210">210</a>     /// repriced, skipped).</span>
+<span id="L211" class="line"><a href="#L211">211</a>     pub fn import(&amp;self, rows: &amp;[HourRow]) -&gt; Result&lt;(usize, usize, usize), EnergyError&gt; {</span>
+<span id="L212" class="line"><a href="#L212">212</a>         let mut conn = self.conn();</span>
+<span id="L213" class="line"><a href="#L213">213</a>         let tx = conn.transaction()?;</span>
+<span id="L214" class="line"><a href="#L214">214</a>         let (mut inserted, mut repriced, mut skipped) = (0, 0, 0);</span>
+<span id="L215" class="line"><a href="#L215">215</a>         {</span>
+<span id="L216" class="line"><a href="#L216">216</a>             let mut first = tx.prepare(&quot;SELECT ts FROM meter_first WHERE meter = ?1&quot;)?;</span>
+<span id="L217" class="line"><a href="#L217">217</a>             let mut add = tx.prepare(</span>
+<span id="L218" class="line"><a href="#L218">218</a>                 &quot;INSERT INTO energy_hour (meter, hour, kwh, cost) VALUES (?1, ?2, ?3, ?4)</span>
+<span id="L219" class="line"><a href="#L219">219</a>                  ON CONFLICT (meter, hour) DO NOTHING&quot;,</span>
+<span id="L220" class="line"><a href="#L220">220</a>             )?;</span>
+<span id="L221" class="line"><a href="#L221">221</a>             let mut price = tx.prepare(</span>
+<span id="L222" class="line"><a href="#L222">222</a>                 &quot;UPDATE energy_hour SET cost = ?3</span>
+<span id="L223" class="line"><a href="#L223">223</a>                  WHERE meter = ?1 AND hour = ?2 AND cost IS NULL AND ?3 IS NOT NULL&quot;,</span>
+<span id="L224" class="line"><a href="#L224">224</a>             )?;</span>
+<span id="L225" class="line"><a href="#L225">225</a>             let mut cutoffs: HashMap&lt;String, Option&lt;u64&gt;&gt; = HashMap::new();</span>
+<span id="L226" class="line"><a href="#L226">226</a>             for row in rows {</span>
+<span id="L227" class="line"><a href="#L227">227</a>                 if !cutoffs.contains_key(&amp;row.meter) {</span>
+<span id="L228" class="line"><a href="#L228">228</a>                     let ts: Option&lt;i64&gt; = first</span>
+<span id="L229" class="line"><a href="#L229">229</a>                         .query_row(params![row.meter], |r| r.get(0))</span>
+<span id="L230" class="line"><a href="#L230">230</a>                         .optional()?;</span>
+<span id="L231" class="line"><a href="#L231">231</a>                     cutoffs.insert(row.meter.clone(), ts.map(unms));</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 }</span>
+<span id="L233" class="line"><a href="#L233">233</a>                 let live = cutoffs[&amp;row.meter];</span>
+<span id="L234" class="line"><a href="#L234">234</a>                 if live.is_some_and(|live| row.hour + crate::meter::HOUR_MS &gt; live) {</span>
+<span id="L235" class="line"><a href="#L235">235</a>                     skipped += 1;</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 } else if add.execute(params![row.meter, ms(row.hour), row.kwh, row.cost])? == 1 {</span>
+<span id="L237" class="line"><a href="#L237">237</a>                     inserted += 1;</span>
+<span id="L238" class="line"><a href="#L238">238</a>                 } else if price.execute(params![row.meter, ms(row.hour), row.cost])? == 1 {</span>
+<span id="L239" class="line"><a href="#L239">239</a>                     repriced += 1;</span>
+<span id="L240" class="line"><a href="#L240">240</a>                 } else {</span>
+<span id="L241" class="line"><a href="#L241">241</a>                     skipped += 1;</span>
+<span id="L242" class="line"><a href="#L242">242</a>                 }</span>
+<span id="L243" class="line"><a href="#L243">243</a>             }</span>
+<span id="L244" class="line"><a href="#L244">244</a>         }</span>
+<span id="L245" class="line"><a href="#L245">245</a>         tx.commit()?;</span>
+<span id="L246" class="line"><a href="#L246">246</a>         Ok((inserted, repriced, skipped))</span>
+<span id="L247" class="line"><a href="#L247">247</a>     }</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a>     /// Every slice with `from &lt;= hour &lt; to`.</span>
+<span id="L250" class="line"><a href="#L250">250</a>     pub fn hours(&amp;self, from: u64, to: u64) -&gt; Result&lt;Vec&lt;HourRow&gt;, EnergyError&gt; {</span>
+<span id="L251" class="line"><a href="#L251">251</a>         let conn = self.conn();</span>
+<span id="L252" class="line"><a href="#L252">252</a>         let mut stmt = conn.prepare(</span>
+<span id="L253" class="line"><a href="#L253">253</a>             &quot;SELECT meter, hour, kwh, cost FROM energy_hour</span>
+<span id="L254" class="line"><a href="#L254">254</a>              WHERE hour &gt;= ?1 AND hour &lt; ?2 ORDER BY hour&quot;,</span>
+<span id="L255" class="line"><a href="#L255">255</a>         )?;</span>
+<span id="L256" class="line"><a href="#L256">256</a>         let rows = stmt.query_map(params![ms(from), ms(to)], |row| {</span>
+<span id="L257" class="line"><a href="#L257">257</a>             Ok(HourRow {</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 meter: row.get(0)?,</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 hour: unms(row.get(1)?),</span>
+<span id="L260" class="line"><a href="#L260">260</a>                 kwh: row.get(2)?,</span>
+<span id="L261" class="line"><a href="#L261">261</a>                 cost: row.get(3)?,</span>
+<span id="L262" class="line"><a href="#L262">262</a>             })</span>
+<span id="L263" class="line"><a href="#L263">263</a>         })?;</span>
+<span id="L264" class="line"><a href="#L264">264</a>         Ok(rows.collect::&lt;Result&lt;_, _&gt;&gt;()?)</span>
+<span id="L265" class="line"><a href="#L265">265</a>     }</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>     /// The first hour on record (for « depuis le … »).</span>
+<span id="L268" class="line"><a href="#L268">268</a>     pub fn first_hour(&amp;self) -&gt; Result&lt;Option&lt;u64&gt;, EnergyError&gt; {</span>
+<span id="L269" class="line"><a href="#L269">269</a>         let first: Option&lt;Option&lt;i64&gt;&gt; = self</span>
+<span id="L270" class="line"><a href="#L270">270</a>             .conn()</span>
+<span id="L271" class="line"><a href="#L271">271</a>             .query_row(&quot;SELECT min(hour) FROM energy_hour&quot;, [], |row| row.get(0))</span>
+<span id="L272" class="line"><a href="#L272">272</a>             .optional()?;</span>
+<span id="L273" class="line"><a href="#L273">273</a>         Ok(first.flatten().map(unms))</span>
+<span id="L274" class="line"><a href="#L274">274</a>     }</span>
+<span id="L275" class="line"><a href="#L275">275</a> }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> #[cfg(test)]</span>
+<span id="L278" class="line"><a href="#L278">278</a> mod tests {</span>
+<span id="L279" class="line"><a href="#L279">279</a>     use super::*;</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a>     fn row(meter: &amp;str, hour: u64, kwh: f64, cost: Option&lt;f64&gt;) -&gt; HourRow {</span>
+<span id="L282" class="line"><a href="#L282">282</a>         HourRow {</span>
+<span id="L283" class="line"><a href="#L283">283</a>             meter: meter.into(),</span>
+<span id="L284" class="line"><a href="#L284">284</a>             hour,</span>
+<span id="L285" class="line"><a href="#L285">285</a>             kwh,</span>
+<span id="L286" class="line"><a href="#L286">286</a>             cost,</span>
+<span id="L287" class="line"><a href="#L287">287</a>         }</span>
+<span id="L288" class="line"><a href="#L288">288</a>     }</span>
+<span id="L289" class="line"><a href="#L289">289</a> </span>
+<span id="L290" class="line"><a href="#L290">290</a>     #[test]</span>
+<span id="L291" class="line"><a href="#L291">291</a>     fn slices_add_up_and_last_reading_follows() {</span>
+<span id="L292" class="line"><a href="#L292">292</a>         let store = Store::memory();</span>
+<span id="L293" class="line"><a href="#L293">293</a>         let last = Reading { kwh: 10.0, ts: 5 };</span>
+<span id="L294" class="line"><a href="#L294">294</a>         store</span>
+<span id="L295" class="line"><a href="#L295">295</a>             .record(&quot;hc&quot;, last, &amp;[row(&quot;hc&quot;, 0, 1.0, Some(0.1))])</span>
+<span id="L296" class="line"><a href="#L296">296</a>             .unwrap();</span>
+<span id="L297" class="line"><a href="#L297">297</a>         store</span>
+<span id="L298" class="line"><a href="#L298">298</a>             .record(</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 &quot;hc&quot;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 Reading { kwh: 12.0, ts: 9 },</span>
+<span id="L301" class="line"><a href="#L301">301</a>                 &amp;[</span>
+<span id="L302" class="line"><a href="#L302">302</a>                     row(&quot;hc&quot;, 0, 0.5, Some(0.05)),</span>
+<span id="L303" class="line"><a href="#L303">303</a>                     row(&quot;hc&quot;, 3_600_000, 0.5, None),</span>
+<span id="L304" class="line"><a href="#L304">304</a>                 ],</span>
+<span id="L305" class="line"><a href="#L305">305</a>             )</span>
+<span id="L306" class="line"><a href="#L306">306</a>             .unwrap();</span>
+<span id="L307" class="line"><a href="#L307">307</a>         let hours = store.hours(0, u64::MAX / 2).unwrap();</span>
+<span id="L308" class="line"><a href="#L308">308</a>         assert_eq!(hours.len(), 2);</span>
+<span id="L309" class="line"><a href="#L309">309</a>         assert!((hours[0].kwh - 1.5).abs() &lt; 1e-9);</span>
+<span id="L310" class="line"><a href="#L310">310</a>         assert!((hours[0].cost.unwrap() - 0.15).abs() &lt; 1e-9);</span>
+<span id="L311" class="line"><a href="#L311">311</a>         assert_eq!(hours[1].cost, None);</span>
+<span id="L312" class="line"><a href="#L312">312</a>         assert_eq!(</span>
+<span id="L313" class="line"><a href="#L313">313</a>             store.last_readings().unwrap()[&quot;hc&quot;],</span>
+<span id="L314" class="line"><a href="#L314">314</a>             Reading { kwh: 12.0, ts: 9 }</span>
+<span id="L315" class="line"><a href="#L315">315</a>         );</span>
+<span id="L316" class="line"><a href="#L316">316</a>         assert_eq!(store.first_hour().unwrap(), Some(0));</span>
+<span id="L317" class="line"><a href="#L317">317</a>         assert_eq!(Store::memory().first_hour().unwrap(), None);</span>
+<span id="L318" class="line"><a href="#L318">318</a>         assert_eq!(store.writes(), (2, 0, None));</span>
+<span id="L319" class="line"><a href="#L319">319</a>         assert_eq!(store.rows_since(3_600_000).unwrap(), 1);</span>
+<span id="L320" class="line"><a href="#L320">320</a>     }</span>
+<span id="L321" class="line"><a href="#L321">321</a> </span>
+<span id="L322" class="line"><a href="#L322">322</a>     #[test]</span>
+<span id="L323" class="line"><a href="#L323">323</a>     fn imports_stop_where_live_recording_began() {</span>
+<span id="L324" class="line"><a href="#L324">324</a>         const H: u64 = 3_600_000;</span>
+<span id="L325" class="line"><a href="#L325">325</a>         let store = Store::memory();</span>
+<span id="L326" class="line"><a href="#L326">326</a>         // Live recording of « hc » began at 10:30.</span>
+<span id="L327" class="line"><a href="#L327">327</a>         store</span>
+<span id="L328" class="line"><a href="#L328">328</a>             .record(</span>
+<span id="L329" class="line"><a href="#L329">329</a>                 &quot;hc&quot;,</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 Reading {</span>
+<span id="L331" class="line"><a href="#L331">331</a>                     kwh: 5.0,</span>
+<span id="L332" class="line"><a href="#L332">332</a>                     ts: 10 * H + H / 2,</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 },</span>
+<span id="L334" class="line"><a href="#L334">334</a>                 &amp;[],</span>
+<span id="L335" class="line"><a href="#L335">335</a>             )</span>
+<span id="L336" class="line"><a href="#L336">336</a>             .unwrap();</span>
+<span id="L337" class="line"><a href="#L337">337</a>         store</span>
+<span id="L338" class="line"><a href="#L338">338</a>             .record(</span>
+<span id="L339" class="line"><a href="#L339">339</a>                 &quot;hc&quot;,</span>
+<span id="L340" class="line"><a href="#L340">340</a>                 Reading {</span>
+<span id="L341" class="line"><a href="#L341">341</a>                     kwh: 6.0,</span>
+<span id="L342" class="line"><a href="#L342">342</a>                     ts: 12 * H,</span>
+<span id="L343" class="line"><a href="#L343">343</a>                 },</span>
+<span id="L344" class="line"><a href="#L344">344</a>                 &amp;[row(&quot;hc&quot;, 10 * H, 0.2, None), row(&quot;hc&quot;, 11 * H, 0.8, None)],</span>
+<span id="L345" class="line"><a href="#L345">345</a>             )</span>
+<span id="L346" class="line"><a href="#L346">346</a>             .unwrap();</span>
+<span id="L347" class="line"><a href="#L347">347</a>         let (inserted, repriced, skipped) = store</span>
+<span id="L348" class="line"><a href="#L348">348</a>             .import(&amp;[</span>
+<span id="L349" class="line"><a href="#L349">349</a>                 row(&quot;hc&quot;, 8 * H, 1.0, Some(0.1)),</span>
+<span id="L350" class="line"><a href="#L350">350</a>                 row(&quot;hc&quot;, 9 * H, 1.0, Some(0.1)),</span>
+<span id="L351" class="line"><a href="#L351">351</a>                 row(&quot;hc&quot;, 10 * H, 9.0, None), // overlaps live: refused</span>
+<span id="L352" class="line"><a href="#L352">352</a>                 row(&quot;hc&quot;, 11 * H, 9.0, None),</span>
+<span id="L353" class="line"><a href="#L353">353</a>                 row(&quot;other&quot;, 11 * H, 2.0, None), // never live: taken</span>
+<span id="L354" class="line"><a href="#L354">354</a>             ])</span>
+<span id="L355" class="line"><a href="#L355">355</a>             .unwrap();</span>
+<span id="L356" class="line"><a href="#L356">356</a>         assert_eq!((inserted, skipped), (3, 2), &quot;{repriced}&quot;);</span>
+<span id="L357" class="line"><a href="#L357">357</a>         let total: f64 = store.hours(0, 24 * H).unwrap().iter().map(|r| r.kwh).sum();</span>
+<span id="L358" class="line"><a href="#L358">358</a>         assert!((total - 5.0).abs() &lt; 1e-9, &quot;{total}&quot;);</span>
+<span id="L359" class="line"><a href="#L359">359</a>         // Running it again changes nothing, except pricing what had no price.</span>
+<span id="L360" class="line"><a href="#L360">360</a>         assert_eq!(</span>
+<span id="L361" class="line"><a href="#L361">361</a>             store.import(&amp;[row(&quot;hc&quot;, 8 * H, 1.0, None)]).unwrap(),</span>
+<span id="L362" class="line"><a href="#L362">362</a>             (0, 0, 1)</span>
+<span id="L363" class="line"><a href="#L363">363</a>         );</span>
+<span id="L364" class="line"><a href="#L364">364</a>         assert_eq!(</span>
+<span id="L365" class="line"><a href="#L365">365</a>             store</span>
+<span id="L366" class="line"><a href="#L366">366</a>                 .import(&amp;[row(&quot;other&quot;, 11 * H, 2.0, Some(0.3))])</span>
+<span id="L367" class="line"><a href="#L367">367</a>                 .unwrap(),</span>
+<span id="L368" class="line"><a href="#L368">368</a>             (0, 1, 0)</span>
+<span id="L369" class="line"><a href="#L369">369</a>         );</span>
+<span id="L370" class="line"><a href="#L370">370</a>     }</span>
+<span id="L371" class="line"><a href="#L371">371</a> }</span></pre></body></html>

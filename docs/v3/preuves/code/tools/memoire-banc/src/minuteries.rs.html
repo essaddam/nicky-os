@@ -1,0 +1,167 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/memoire-banc/src/minuteries.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="minuteries.rs">Code brut</a></p><h1>tools/memoire-banc/src/minuteries.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6a218a70ab23266af21cae65f3d752fc0c3dbd997490e69606d92b98453a4097</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Les minuteries, aides tenues par le hub (mémoire v2, § 10.6) : l&#x27;échéance vit en horloge</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! monotone, qu&#x27;aucun réglage de l&#x27;heure ne touche ; pour survivre au redémarrage, on range</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! l&#x27;échéance murale, et l&#x27;on refuse une reprise impossible (il resterait plus que la durée :</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! l&#x27;horloge murale a reculé). La règle est celle de `moli-runtime/src/timers.rs` aujourd&#x27;hui.</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use crate::outils::Temps;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> pub mod etat {</span>
+<span id="L9" class="line"><a href="#L9">9</a>     pub const REPOS: u8 = 0;</span>
+<span id="L10" class="line"><a href="#L10">10</a>     pub const EN_COURS: u8 = 1;</span>
+<span id="L11" class="line"><a href="#L11">11</a>     pub const ANNULEE: u8 = 2;</span>
+<span id="L12" class="line"><a href="#L12">12</a>     pub const FINIE: u8 = 3;</span>
+<span id="L13" class="line"><a href="#L13">13</a>     /// Au redémarrage, l&#x27;échéance rangée n&#x27;a plus de sens : la minuterie ne repart pas seule.</span>
+<span id="L14" class="line"><a href="#L14">14</a>     pub const HORLOGE_INVALIDE: u8 = 4;</span>
+<span id="L15" class="line"><a href="#L15">15</a> }</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> /// Ce qui est rangé d&#x27;une minuterie : 24 octets.</span>
+<span id="L18" class="line"><a href="#L18">18</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]</span>
+<span id="L19" class="line"><a href="#L19">19</a> #[repr(C)]</span>
+<span id="L20" class="line"><a href="#L20">20</a> pub struct Rangee {</span>
+<span id="L21" class="line"><a href="#L21">21</a>     pub echeance_mur_ms: u64,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub duree_s: u32,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     pub generation: u32,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     pub etat: u8,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     pub _r: [u8; 7],</span>
+<span id="L26" class="line"><a href="#L26">26</a> }</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> /// Les minuteries, en colonnes, par numéro.</span>
+<span id="L29" class="line"><a href="#L29">29</a> #[derive(Default)]</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub struct Minuteries {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub duree_s: Vec&lt;u32&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     /// L&#x27;échéance vivante, en secondes monotones (u32::MAX : aucune).</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub echeance: Vec&lt;u32&gt;,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub echeance_mur_ms: Vec&lt;u64&gt;,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     pub generation: Vec&lt;u32&gt;,</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub etat: Vec&lt;u8&gt;,</span>
+<span id="L37" class="line"><a href="#L37">37</a> }</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> impl Minuteries {</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub fn ajouter(&amp;mut self) -&gt; u32 {</span>
+<span id="L41" class="line"><a href="#L41">41</a>         self.duree_s.push(0);</span>
+<span id="L42" class="line"><a href="#L42">42</a>         self.echeance.push(u32::MAX);</span>
+<span id="L43" class="line"><a href="#L43">43</a>         self.echeance_mur_ms.push(0);</span>
+<span id="L44" class="line"><a href="#L44">44</a>         self.generation.push(0);</span>
+<span id="L45" class="line"><a href="#L45">45</a>         self.etat.push(etat::REPOS);</span>
+<span id="L46" class="line"><a href="#L46">46</a>         (self.etat.len() - 1) as u32</span>
+<span id="L47" class="line"><a href="#L47">47</a>     }</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub fn demarrer(&amp;mut self, k: u32, duree_s: u32, t: Temps) {</span>
+<span id="L50" class="line"><a href="#L50">50</a>         let k = k as usize;</span>
+<span id="L51" class="line"><a href="#L51">51</a>         self.duree_s[k] = duree_s;</span>
+<span id="L52" class="line"><a href="#L52">52</a>         self.echeance[k] = t.mono + duree_s;</span>
+<span id="L53" class="line"><a href="#L53">53</a>         self.echeance_mur_ms[k] = t.mur_ms + u64::from(duree_s) * 1_000;</span>
+<span id="L54" class="line"><a href="#L54">54</a>         self.generation[k] += 1;</span>
+<span id="L55" class="line"><a href="#L55">55</a>         self.etat[k] = etat::EN_COURS;</span>
+<span id="L56" class="line"><a href="#L56">56</a>     }</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a>     pub fn annuler(&amp;mut self, k: u32) {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         let k = k as usize;</span>
+<span id="L60" class="line"><a href="#L60">60</a>         if self.etat[k] == etat::EN_COURS {</span>
+<span id="L61" class="line"><a href="#L61">61</a>             self.etat[k] = etat::ANNULEE;</span>
+<span id="L62" class="line"><a href="#L62">62</a>             self.echeance[k] = u32::MAX;</span>
+<span id="L63" class="line"><a href="#L63">63</a>         }</span>
+<span id="L64" class="line"><a href="#L64">64</a>     }</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a>     /// Le passage : les minuteries échues finissent. Rend leurs numéros.</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub fn passage(&amp;mut self, t: Temps) -&gt; Vec&lt;u32&gt; {</span>
+<span id="L68" class="line"><a href="#L68">68</a>         let mut finies = Vec::new();</span>
+<span id="L69" class="line"><a href="#L69">69</a>         for k in 0..self.etat.len() {</span>
+<span id="L70" class="line"><a href="#L70">70</a>             if self.etat[k] == etat::EN_COURS &amp;&amp; self.echeance[k] &lt;= t.mono {</span>
+<span id="L71" class="line"><a href="#L71">71</a>                 self.etat[k] = etat::FINIE;</span>
+<span id="L72" class="line"><a href="#L72">72</a>                 self.echeance[k] = u32::MAX;</span>
+<span id="L73" class="line"><a href="#L73">73</a>                 finies.push(k as u32);</span>
+<span id="L74" class="line"><a href="#L74">74</a>             }</span>
+<span id="L75" class="line"><a href="#L75">75</a>         }</span>
+<span id="L76" class="line"><a href="#L76">76</a>         finies</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub fn prochain(&amp;self) -&gt; u32 {</span>
+<span id="L80" class="line"><a href="#L80">80</a>         self.echeance.iter().copied().min().unwrap_or(u32::MAX)</span>
+<span id="L81" class="line"><a href="#L81">81</a>     }</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a>     pub fn ranger(&amp;self) -&gt; Vec&lt;Rangee&gt; {</span>
+<span id="L84" class="line"><a href="#L84">84</a>         (0..self.etat.len())</span>
+<span id="L85" class="line"><a href="#L85">85</a>             .map(|k| Rangee {</span>
+<span id="L86" class="line"><a href="#L86">86</a>                 echeance_mur_ms: self.echeance_mur_ms[k],</span>
+<span id="L87" class="line"><a href="#L87">87</a>                 duree_s: self.duree_s[k],</span>
+<span id="L88" class="line"><a href="#L88">88</a>                 generation: self.generation[k],</span>
+<span id="L89" class="line"><a href="#L89">89</a>                 etat: self.etat[k],</span>
+<span id="L90" class="line"><a href="#L90">90</a>                 _r: [0; 7],</span>
+<span id="L91" class="line"><a href="#L91">91</a>             })</span>
+<span id="L92" class="line"><a href="#L92">92</a>             .collect()</span>
+<span id="L93" class="line"><a href="#L93">93</a>     }</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a>     /// Au redémarrage : le reste se recalcule sur l&#x27;heure murale, et se refuse s&#x27;il dépasse la durée.</span>
+<span id="L96" class="line"><a href="#L96">96</a>     pub fn restaurer(rangees: &amp;[Rangee], t: Temps) -&gt; Self {</span>
+<span id="L97" class="line"><a href="#L97">97</a>         let mut m = Minuteries::default();</span>
+<span id="L98" class="line"><a href="#L98">98</a>         for r in rangees {</span>
+<span id="L99" class="line"><a href="#L99">99</a>             let k = m.ajouter() as usize;</span>
+<span id="L100" class="line"><a href="#L100">100</a>             m.duree_s[k] = r.duree_s;</span>
+<span id="L101" class="line"><a href="#L101">101</a>             m.generation[k] = r.generation;</span>
+<span id="L102" class="line"><a href="#L102">102</a>             m.echeance_mur_ms[k] = r.echeance_mur_ms;</span>
+<span id="L103" class="line"><a href="#L103">103</a>             m.etat[k] = r.etat;</span>
+<span id="L104" class="line"><a href="#L104">104</a>             if r.etat == etat::EN_COURS {</span>
+<span id="L105" class="line"><a href="#L105">105</a>                 let reste_ms = r.echeance_mur_ms.saturating_sub(t.mur_ms);</span>
+<span id="L106" class="line"><a href="#L106">106</a>                 if reste_ms &gt; u64::from(r.duree_s) * 1_000 {</span>
+<span id="L107" class="line"><a href="#L107">107</a>                     m.etat[k] = etat::HORLOGE_INVALIDE;</span>
+<span id="L108" class="line"><a href="#L108">108</a>                 } else {</span>
+<span id="L109" class="line"><a href="#L109">109</a>                     m.echeance[k] = t.mono + reste_ms.div_ceil(1_000) as u32;</span>
+<span id="L110" class="line"><a href="#L110">110</a>                 }</span>
+<span id="L111" class="line"><a href="#L111">111</a>             }</span>
+<span id="L112" class="line"><a href="#L112">112</a>         }</span>
+<span id="L113" class="line"><a href="#L113">113</a>         m</span>
+<span id="L114" class="line"><a href="#L114">114</a>     }</span>
+<span id="L115" class="line"><a href="#L115">115</a> }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> #[cfg(test)]</span>
+<span id="L118" class="line"><a href="#L118">118</a> mod tests {</span>
+<span id="L119" class="line"><a href="#L119">119</a>     use super::*;</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a>     const MUR: u64 = 1_792_778_400_000;</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a>     #[test]</span>
+<span id="L124" class="line"><a href="#L124">124</a>     fn l_echeance_suit_l_horloge_monotone() {</span>
+<span id="L125" class="line"><a href="#L125">125</a>         let mut m = Minuteries::default();</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let k = m.ajouter();</span>
+<span id="L127" class="line"><a href="#L127">127</a>         m.demarrer(k, 600, Temps { mono: 1_000, mur_ms: MUR });</span>
+<span id="L128" class="line"><a href="#L128">128</a>         // L&#x27;heure murale saute d&#x27;une heure en avant : la minuterie ne finit pas plus tôt.</span>
+<span id="L129" class="line"><a href="#L129">129</a>         assert!(m.passage(Temps { mono: 1_300, mur_ms: MUR + 3_900_000 }).is_empty());</span>
+<span id="L130" class="line"><a href="#L130">130</a>         assert_eq!(m.passage(Temps { mono: 1_600, mur_ms: MUR + 4_200_000 }), vec![k]);</span>
+<span id="L131" class="line"><a href="#L131">131</a>     }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>     #[test]</span>
+<span id="L134" class="line"><a href="#L134">134</a>     fn elle_reprend_apres_un_redemarrage_avec_ce_qui_reste() {</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let mut m = Minuteries::default();</span>
+<span id="L136" class="line"><a href="#L136">136</a>         let k = m.ajouter();</span>
+<span id="L137" class="line"><a href="#L137">137</a>         m.demarrer(k, 600, Temps { mono: 1_000, mur_ms: MUR });</span>
+<span id="L138" class="line"><a href="#L138">138</a>         let rangees = m.ranger();</span>
+<span id="L139" class="line"><a href="#L139">139</a>         // Redémarrage 7 min plus tard : l&#x27;horloge monotone repart de zéro.</span>
+<span id="L140" class="line"><a href="#L140">140</a>         let mut r = Minuteries::restaurer(&amp;rangees, Temps { mono: 20, mur_ms: MUR + 420_000 });</span>
+<span id="L141" class="line"><a href="#L141">141</a>         assert_eq!(r.echeance[0], 200, &quot;il reste 3 min&quot;);</span>
+<span id="L142" class="line"><a href="#L142">142</a>         assert!(r.passage(Temps { mono: 199, mur_ms: MUR + 599_000 }).is_empty());</span>
+<span id="L143" class="line"><a href="#L143">143</a>         assert_eq!(r.passage(Temps { mono: 200, mur_ms: MUR + 600_000 }), vec![k]);</span>
+<span id="L144" class="line"><a href="#L144">144</a>     }</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a>     #[test]</span>
+<span id="L147" class="line"><a href="#L147">147</a>     fn une_heure_murale_qui_a_recule_rend_la_reprise_impossible() {</span>
+<span id="L148" class="line"><a href="#L148">148</a>         let mut m = Minuteries::default();</span>
+<span id="L149" class="line"><a href="#L149">149</a>         let k = m.ajouter();</span>
+<span id="L150" class="line"><a href="#L150">150</a>         m.demarrer(k, 600, Temps { mono: 1_000, mur_ms: MUR });</span>
+<span id="L151" class="line"><a href="#L151">151</a>         // Au redémarrage, l&#x27;heure murale a reculé de 2 h (pile vide, pas encore NTP) : il resterait</span>
+<span id="L152" class="line"><a href="#L152">152</a>         // 2 h 10 pour une minuterie de 10 min. Elle ne repart pas seule.</span>
+<span id="L153" class="line"><a href="#L153">153</a>         let r = Minuteries::restaurer(&amp;m.ranger(), Temps { mono: 20, mur_ms: MUR - 7_200_000 });</span>
+<span id="L154" class="line"><a href="#L154">154</a>         assert_eq!(r.etat[k as usize], etat::HORLOGE_INVALIDE);</span>
+<span id="L155" class="line"><a href="#L155">155</a>         assert_eq!(r.prochain(), u32::MAX);</span>
+<span id="L156" class="line"><a href="#L156">156</a>     }</span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a>     #[test]</span>
+<span id="L159" class="line"><a href="#L159">159</a>     fn une_minuterie_annulee_ne_finit_pas() {</span>
+<span id="L160" class="line"><a href="#L160">160</a>         let mut m = Minuteries::default();</span>
+<span id="L161" class="line"><a href="#L161">161</a>         let k = m.ajouter();</span>
+<span id="L162" class="line"><a href="#L162">162</a>         m.demarrer(k, 60, Temps { mono: 0, mur_ms: MUR });</span>
+<span id="L163" class="line"><a href="#L163">163</a>         m.annuler(k);</span>
+<span id="L164" class="line"><a href="#L164">164</a>         assert!(m.passage(Temps { mono: 120, mur_ms: MUR + 120_000 }).is_empty());</span>
+<span id="L165" class="line"><a href="#L165">165</a>         assert_eq!(m.etat[k as usize], etat::ANNULEE);</span>
+<span id="L166" class="line"><a href="#L166">166</a>     }</span>
+<span id="L167" class="line"><a href="#L167">167</a> }</span></pre></body></html>

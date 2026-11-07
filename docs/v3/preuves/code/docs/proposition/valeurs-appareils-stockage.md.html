@@ -1,0 +1,1291 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/valeurs-appareils-stockage.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="valeurs-appareils-stockage.md">Code brut</a></p><h1>docs/proposition/valeurs-appareils-stockage.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>dccae07fca68d7e71e72006323e0713660740296e62161708688d28543011529</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Valeurs, appareils et stockage : proposition de consolidation</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; **Version 1, remplacée par la [V3](valeurs-appareils-stockage-v3.md)** (21 octobre 2026, après une</span>
+<span id="L4" class="line"><a href="#L4">4</a> &gt; [V2](valeurs-appareils-stockage-v2.md) intermédiaire). La V3 met le long terme dans l&#x27;archive</span>
+<span id="L5" class="line"><a href="#L5">5</a> &gt; Parquet, fait vieillir chaque valeur selon sa nature (segments, paliers, codes) et mesure ce</span>
+<span id="L6" class="line"><a href="#L6">6</a> &gt; que pèse chaque forme. Ce texte reste en historique ; ses parties encore valables sont listées</span>
+<span id="L7" class="line"><a href="#L7">7</a> &gt; au § 13 de la V3.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> &gt; **Proposition, non livrée.** Réflexion du 21 octobre 2026 sur `main`, références au code</span>
+<span id="L10" class="line"><a href="#L10">10</a> &gt; revérifiées sur `d0ce806`. Aucun code n&#x27;a été modifié pour l&#x27;écrire. Les tailles marquées</span>
+<span id="L11" class="line"><a href="#L11">11</a> &gt; *estimation* sont calculées sur le format d&#x27;enregistrement SQLite, que Turso reprend ; elles se</span>
+<span id="L12" class="line"><a href="#L12">12</a> &gt; mesurent avec `tools/storage-bench` avant toute décision. L&#x27;étude de la double écriture</span>
+<span id="L13" class="line"><a href="#L13">13</a> &gt; (§ 13.7 à 13.9) s&#x27;appuie sur une mesure datée : la série `2026-10-21T114647Z`, produite par</span>
+<span id="L14" class="line"><a href="#L14">14</a> &gt; [`tools/storage-writes`](../../tools/storage-writes/README.md), qui rejoue une vraie journée de</span>
+<span id="L15" class="line"><a href="#L15">15</a> &gt; relevés sur SQLite. Chaque chiffre mesuré de ce document en vient :</span>
+<span id="L16" class="line"><a href="#L16">16</a> &gt; [rapport de la série](../reports/mesure-ecritures-2026-10-21T114647Z.md).</span>
+<span id="L17" class="line"><a href="#L17">17</a> &gt;</span>
+<span id="L18" class="line"><a href="#L18">18</a> &gt; Page d&#x27;explication illustrée : [valeurs-appareils-stockage.html](valeurs-appareils-stockage.html).</span>
+<span id="L19" class="line"><a href="#L19">19</a> &gt; Inventaire de toutes les données persistées :</span>
+<span id="L20" class="line"><a href="#L20">20</a> &gt; [inventaire-persistance](../reports/inventaire-persistance-2026-10-20T060728Z.md). Décision de</span>
+<span id="L21" class="line"><a href="#L21">21</a> &gt; stockage : D13 dans [ARCHITECTURE.md](../ARCHITECTURE.md). Proposition voisine : [modes.md](modes.md).</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> ## En bref</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> Objectif : une structure de données plus rapide à lire, moins coûteuse à écrire et plus petite</span>
+<span id="L26" class="line"><a href="#L26">26</a> sur disque, sans perdre d&#x27;information. Chaque donnée a une seule copie, sauf un recouvrement</span>
+<span id="L27" class="line"><a href="#L27">27</a> voulu et borné : la dernière valeur de chaque point, dans l&#x27;état courant et dans l&#x27;historique</span>
+<span id="L28" class="line"><a href="#L28">28</a> (§ 13.7).</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> 1. **Une valeur canonique, jamais un libellé.** On transforme une seule fois, au bord : sens d&#x27;un</span>
+<span id="L31" class="line"><a href="#L31">31</a>    contact, échelle, unité, code d&#x27;énumération. On stocke le code et on traduit à l&#x27;affichage.</span>
+<span id="L32" class="line"><a href="#L32">32</a> 2. **Trois instants distincts** : observé (à la source), reçu (dernier rapport), changé (dernier</span>
+<span id="L33" class="line"><a href="#L33">33</a>    changement). Aujourd&#x27;hui, un seul `ts` désigne le dernier rapport dans l&#x27;instantané et le</span>
+<span id="L34" class="line"><a href="#L34">34</a>    dernier changement dans le flux.</span>
+<span id="L35" class="line"><a href="#L35">35</a> 3. **Une politique par valeur** : un défaut par famille, une surcharge possible par point. Elle</span>
+<span id="L36" class="line"><a href="#L36">36</a>    fixe la bande morte et l&#x27;intervalle minimal *au stockage*, l&#x27;anti-rebond *à l&#x27;entrée* là où</span>
+<span id="L37" class="line"><a href="#L37">37</a>    il est prouvé, la fraîcheur attendue, les durées et la fonction de consolidation.</span>
+<span id="L38" class="line"><a href="#L38">38</a> 4. **Consolider plutôt qu&#x27;éclaircir.** Les agrégats horaires sont tenus au fil de l&#x27;eau avec</span>
+<span id="L39" class="line"><a href="#L39">39</a>    `moli-rollup`, déjà écrit mais utilisé seulement par l&#x27;archive. La moyenne est pondérée par</span>
+<span id="L40" class="line"><a href="#L40">40</a>    le temps partout.</span>
+<span id="L41" class="line"><a href="#L41">41</a> 5. **Valeurs cumulées : l&#x27;agrégat est une différence, pas une moyenne.** On étend à tous les index</span>
+<span id="L42" class="line"><a href="#L42">42</a>    (eau, gaz, production, impulsions) ce que `moli-energy` fait déjà pour l&#x27;électricité : delta</span>
+<span id="L43" class="line"><a href="#L43">43</a>    réparti dans le temps, remise à zéro détectée, périodes additives, sous-compteurs non comptés</span>
+<span id="L44" class="line"><a href="#L44">44</a>    deux fois.</span>
+<span id="L45" class="line"><a href="#L45">45</a> 6. **Fraîcheur et qualité.** Chaque appareil a un rapport attendu (Linky ≈ 3 min, contact de porte</span>
+<span id="L46" class="line"><a href="#L46">46</a>    24 h) et chaque valeur une qualité : bonne, incertaine ou mauvaise. Une panne remonte à sa</span>
+<span id="L47" class="line"><a href="#L47">47</a>    cause : intégration, puis appareil, puis équipement.</span>
+<span id="L48" class="line"><a href="#L48">48</a> 7. **Des équipements logiques par liaisons**, en généralisant le luminaire D12. Un portail, c&#x27;est</span>
+<span id="L49" class="line"><a href="#L49">49</a>    la commande TaHoma plus l&#x27;état du contact Zigbee : aucune copie, et un mode dégradé explicite.</span>
+<span id="L50" class="line"><a href="#L50">50</a> 8. **Des conditions avec durée qui survivent.** `when_threshold … for_s` existe déjà. Il lui manque</span>
+<span id="L51" class="line"><a href="#L51">51</a>    la fraîcheur, l&#x27;hystérésis et la reprise après redémarrage, via un échéancier unique.</span>
+<span id="L52" class="line"><a href="#L52">52</a> 9. **Des algorithmes revus** (§ 12) : réception d&#x27;une valeur en O(1) sans écriture disque pour un</span>
+<span id="L53" class="line"><a href="#L53">53</a>    rapport identique, rédacteur filtré, purge après consolidation, moyennes pondérées par le temps,</span>
+<span id="L54" class="line"><a href="#L54">54</a>    échéancier unique, export compact.</span>
+<span id="L55" class="line"><a href="#L55">55</a> 10. **Deux bases** (§ 13) : l&#x27;historique (`moli.db` de D13) d&#x27;un côté, le fonctionnement direct</span>
+<span id="L56" class="line"><a href="#L56">56</a>     (`maison.db`) de l&#x27;autre. Chacune a son rédacteur et tourne en parallèle de l&#x27;autre : une</span>
+<span id="L57" class="line"><a href="#L57">57</a>     rafale de relevés ne retarde jamais un clic. C&#x27;est le parallélisme de Turso, obtenu sans</span>
+<span id="L58" class="line"><a href="#L58">58</a>     fonction expérimentale.</span>
+<span id="L59" class="line"><a href="#L59">59</a> 11. **Des changements de base** (§ 14) :</span>
+<span id="L60" class="line"><a href="#L60">60</a>     - un relevé amaigri (*estimation* : ≈ 39 → ≈ 21 octets), un vocabulaire de l&#x27;historique, des</span>
+<span id="L61" class="line"><a href="#L61">61</a>       dictionnaires et des agrégats ;</span>
+<span id="L62" class="line"><a href="#L62">62</a>     - l&#x27;état métier et les équipements en tables ;</span>
+<span id="L63" class="line"><a href="#L63">63</a>     - un journal d&#x27;export compact, à soumettre à la revue D13.</span>
+<span id="L64" class="line"><a href="#L64">64</a> 12. **Double écriture et travaux de nuit** (§ 13.7 à 13.9) :</span>
+<span id="L65" class="line"><a href="#L65">65</a>     - `maison.db` garde l&#x27;état courant complet de chaque point (valeur et trois instants), écrit</span>
+<span id="L66" class="line"><a href="#L66">66</a>       par lots de 60 s ; elle suffit seule au démarrage.</span>
+<span id="L67" class="line"><a href="#L67">67</a>     - `moli.db` reçoit l&#x27;historique en parallèle : un journal en ajout le jour, rangé par point à</span>
+<span id="L68" class="line"><a href="#L68">68</a>       chaque heure close.</span>
+<span id="L69" class="line"><a href="#L69">69</a>     - La nuit consolide le jour, purge et sauvegarde.</span>
+<span id="L70" class="line"><a href="#L70">70</a>     - Mesure sur une vraie journée (série `2026-10-21T114647Z`, `tools/storage-writes`) : ≈ 0,3 Go</span>
+<span id="L71" class="line"><a href="#L71">71</a>       écrits par jour, double écriture comprise, contre ≈ 3,1 Go pour le chemin d&#x27;écriture de D13</span>
+<span id="L72" class="line"><a href="#L72">72</a>       tel que décidé (*proxy* SQLite, à confirmer sur Turso et sur le Pi Zero 2 W de D10).</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> ## 1. Le besoin</span>
+<span id="L75" class="line"><a href="#L75">75</a> </span>
+<span id="L76" class="line"><a href="#L76">76</a> Reformulé depuis la demande :</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> - La valeur **reçue** n&#x27;est pas la valeur **stockée**, qui n&#x27;est pas la valeur **affichée**. Une</span>
+<span id="L79" class="line"><a href="#L79">79</a>   énumération se stocke en code compact. Pour « 0 = fermé », on stocke 0 et on affiche « Fermé ».</span>
+<span id="L80" class="line"><a href="#L80">80</a> - La **dernière mise à jour** n&#x27;est pas le **dernier changement**.</span>
+<span id="L81" class="line"><a href="#L81">81</a> - Un **anti-rebond** peut être utile, valeur par valeur.</span>
+<span id="L82" class="line"><a href="#L82">82</a> - Pour chaque valeur, il faut décider :</span>
+<span id="L83" class="line"><a href="#L83">83</a>   - combien de temps on garde l&#x27;historique ;</span>
+<span id="L84" class="line"><a href="#L84">84</a>   - combien de temps la dernière valeur reste utilisable ;</span>
+<span id="L85" class="line"><a href="#L85">85</a>   - comment on lisse les anciennes valeurs : éclaircir ou moyenner.</span>
+<span id="L86" class="line"><a href="#L86">86</a> - Les **usages** guident la structure. Exemple : « si la luminosité reste sous 200 plus de</span>
+<span id="L87" class="line"><a href="#L87">87</a>   10 minutes, alors agir ». Cette question doit avoir une réponse simple et rapide.</span>
+<span id="L88" class="line"><a href="#L88">88</a> - Il existe des **appareils physiques** (API, Zigbee…) et des **appareils logiques** qui en</span>
+<span id="L89" class="line"><a href="#L89">89</a>   combinent plusieurs. Exemple : un portail commandé par TaHoma, dont l&#x27;état vient d&#x27;un contact</span>
+<span id="L90" class="line"><a href="#L90">90</a>   Zigbee.</span>
+<span id="L91" class="line"><a href="#L91">91</a> - La **fraîcheur attendue** varie : Linky ≈ toutes les 3 min, ouverture de porte au moins une fois</span>
+<span id="L92" class="line"><a href="#L92">92</a>   par 24 h. Une panne peut toucher un appareil ou toute une API, avec plusieurs appareils derrière.</span>
+<span id="L93" class="line"><a href="#L93">93</a>   Un appareil logique doit savoir qu&#x27;il est en mode dégradé.</span>
+<span id="L94" class="line"><a href="#L94">94</a> - **Pas de double stockage** : une donnée physique transformée pour un appareil logique reste</span>
+<span id="L95" class="line"><a href="#L95">95</a>   stockée une fois, et la liaison se voit.</span>
+<span id="L96" class="line"><a href="#L96">96</a> - **Valeurs cumulées** : leur agrégation demande des précautions particulières.</span>
+<span id="L97" class="line"><a href="#L97">97</a> - **Algorithmes** : les expliquer et voir comment les améliorer.</span>
+<span id="L98" class="line"><a href="#L98">98</a> - **Historique dans une base à part**, et les données du fonctionnement direct dans une autre.</span>
+<span id="L99" class="line"><a href="#L99">99</a> - **Double écriture** : la base de production garde la dernière valeur avec tout ce qu&#x27;il faut</span>
+<span id="L100" class="line"><a href="#L100">100</a>   (dernière mise à jour, etc.) ; l&#x27;historique s&#x27;écrit en parallèle ; des travaux de nuit</span>
+<span id="L101" class="line"><a href="#L101">101</a>   consolident et purgent. Est-ce intéressant, dans le fonctionnement réel ?</span>
+<span id="L102" class="line"><a href="#L102">102</a> - **Turso** a été choisi pour l&#x27;embarqué et les vecteurs (embeddings) d&#x27;une part, et pour le</span>
+<span id="L103" class="line"><a href="#L103">103</a>   multithread d&#x27;autre part : il faut en tirer parti.</span>
+<span id="L104" class="line"><a href="#L104">104</a> - **Cas particuliers** :</span>
+<span id="L105" class="line"><a href="#L105">105</a>   - les notes scolaires, avec moyennes par semaine et par trimestre ;</span>
+<span id="L106" class="line"><a href="#L106">106</a>   - les informations texte, comme les derniers contenus vus sur la télévision.</span>
+<span id="L107" class="line"><a href="#L107">107</a> - **Normaliser au maximum.** Le but : rapidité, performance, place. On change la base si nécessaire.</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a> **Questions de cadrage (« Comment pourrions-nous… »)**</span>
+<span id="L110" class="line"><a href="#L110">110</a> </span>
+<span id="L111" class="line"><a href="#L111">111</a> 1. … stocker chaque information une seule fois, sous sa forme la plus compacte, tout en affichant</span>
+<span id="L112" class="line"><a href="#L112">112</a>    ce que l&#x27;humain attend ?</span>
+<span id="L113" class="line"><a href="#L113">113</a> 2. … savoir à tout instant si une valeur est fiable (fraîche, source vivante) sans balayer la base ?</span>
+<span id="L114" class="line"><a href="#L114">114</a> 3. … garder des années d&#x27;historique utiles sans que le fichier grossisse au rythme des capteurs</span>
+<span id="L115" class="line"><a href="#L115">115</a>    bavards ?</span>
+<span id="L116" class="line"><a href="#L116">116</a> 4. … décrire un équipement réel composé de plusieurs appareils, sans copie et avec un mode dégradé</span>
+<span id="L117" class="line"><a href="#L117">117</a>    explicite ?</span>
+<span id="L118" class="line"><a href="#L118">118</a> 5. … que l&#x27;historique ne ralentisse jamais la maison, et inversement ?</span>
+<span id="L119" class="line"><a href="#L119">119</a> 6. … écrire l&#x27;état courant et l&#x27;historique en parallèle, sans transaction commune, sans que les</span>
+<span id="L120" class="line"><a href="#L120">120</a>    deux copies se contredisent durablement ?</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a> **Critères de choix** :</span>
+<span id="L123" class="line"><a href="#L123">123</a> - octets par relevé et par jour ;</span>
+<span id="L124" class="line"><a href="#L124">124</a> - écritures par seconde et coût d&#x27;un rapport identique ;</span>
+<span id="L125" class="line"><a href="#L125">125</a> - latence d&#x27;une courbe, d&#x27;un résumé, d&#x27;un clic et du démarrage ;</span>
+<span id="L126" class="line"><a href="#L126">126</a> - aucune perte d&#x27;information utile ;</span>
+<span id="L127" class="line"><a href="#L127">127</a> - une seule autorité par donnée ;</span>
+<span id="L128" class="line"><a href="#L128">128</a> - garde, confidentialité et validation humaine intactes ;</span>
+<span id="L129" class="line"><a href="#L129">129</a> - budgets de [PERFORMANCE.md](../PERFORMANCE.md) tenus : 32 Mio anonymes, image ≤ 40 Mo, p95 API</span>
+<span id="L130" class="line"><a href="#L130">130</a>   ≤ 25 ms, démarrage ≤ 2 s.</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> ## 2. Ce qui existe déjà (réanalyse du 21 octobre)</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> | Sujet | Aujourd&#x27;hui | Écart |</span>
+<span id="L135" class="line"><a href="#L135">135</a> | --- | --- | --- |</span>
+<span id="L136" class="line"><a href="#L136">136</a> | Types de valeurs | `Value` = Null, Bool, Int, Float, Text ([value.rs:6](../../crates/moli-core/src/value.rs#L6)). Une énumération est un texte pris dans une liste ([spec.rs:47](../../crates/moli-core/src/spec.rs#L47)). La précision n&#x27;est pas dans le `PointSpec`. | Énumération stockée en texte et affichée brute. Une valeur publiée par un pilote n&#x27;est pas validée contre son `Kind` ([hub.rs:2371](../../crates/moli-runtime/src/hub.rs#L2371)) : un mélange Int/Float crée de faux changements. |</span>
+<span id="L137" class="line"><a href="#L137">137</a> | Transformation | Profils : `map`, `scale`, `round`, binaire, énumération fermée, `missing` ([profile.rs:1179](../../crates/moli-profile/src/profile.rs#L1179)). Pilotes natifs : conversions codées en dur. | Ni inversion ni conversion d&#x27;unité. Le sens d&#x27;un contact dépend du pilote : Zigbee `contact` vrai = fermé, Tuya `doorcontact_state` vrai = ouvert ([tuya/model.rs:182](../../crates/moli-tuya/src/model.rs#L182)). L&#x27;interface le corrige à plusieurs endroits (`formatValue`, `doorOpen`, `WORDS`). |</span>
+<span id="L138" class="line"><a href="#L138">138</a> | Instants | `Sample{value, ts}` ; `ts` = heure de réception, renouvelée à chaque rapport, même identique. L&#x27;événement n&#x27;est émis que sur changement ([hub.rs:2416](../../crates/moli-runtime/src/hub.rs#L2416)). Un pilote ne peut pas donner d&#x27;horodatage source ([driver.rs:559](../../crates/moli-runtime/src/driver.rs#L559)). | Un seul `ts` pour deux sens : l&#x27;instantané donne le dernier rapport, le flux le dernier changement. Le panneau Sécurité recalcule le vrai changement depuis l&#x27;historique. |</span>
+<span id="L139" class="line"><a href="#L139">139</a> | Filtres | Dédoublonnage par égalité. Compactage du rédacteur seulement en saturation. Règle écrite : ne pas arrondir arbitrairement une mesure pour réduire les écritures ([capteurs-lumieres.md:108](../components/capteurs-lumieres.md)). | Ni bande morte, ni anti-rebond, ni intervalle minimal. Zigbee2MQTT relaie chaque champ. |</span>
+<span id="L140" class="line"><a href="#L140">140</a> | Conservation | Familles `power`, `climate`, `energy`, `states`, `diagnostic`, `other` ([policy.rs:14](../../crates/moli-history/src/policy.rs#L14)). Sans `[storage]`, tout est gardé `history_days` = 30 j. Planchers et consentement par PIN (B1). Énergie jamais purgée. Fenêtres D13 décidées mais pas activées. | Pas d&#x27;horizon « agrégat ». Famille déduite de l&#x27;unité en dernier recours : un résumé en kWh devient `energy` ([policy.rs:92](../../crates/moli-history/src/policy.rs#L92)). |</span>
+<span id="L141" class="line"><a href="#L141">141</a> | Lissage | `moli-rollup` : moyenne pondérée par le temps, somme, nombre, durées par état, couverture, fraîcheur ([rollup/lib.rs:34](../../crates/moli-rollup/src/lib.rs#L34)), utilisé seulement par l&#x27;archive. Courbes du cœur : seaux à moyenne simple ([store.rs:846](../../crates/moli-history/src/store.rs#L846)). Statistiques MCP pondérées par nombre de relevés ([mcp.rs:641](../../crates/moli-api/src/mcp.rs#L641)). | Moyennes biaisées sur des relevés irréguliers. Aucun agrégat local. Plus de 64 états distincts dans une période empoisonnent la publication d&#x27;archive ([rollup/lib.rs:236](../../crates/moli-rollup/src/lib.rs#L236)). |</span>
+<span id="L142" class="line"><a href="#L142">142</a> | Valeurs cumulées | `moli-energy` traite un index correctement ([meter.rs:1](../../crates/moli-energy/src/meter.rs#L1)) : delta réparti sur les heures (31 j au plus), relevé suspect retenu, remise à zéro confirmée, recalage après 3 relevés cohérents, totaux jour/mois additifs. L&#x27;archive refuse de sommer un index d&#x27;énergie ([protocol.rs:277](../../crates/moli-archive/src/protocol.rs#L277)). | Réservé aux compteurs d&#x27;électricité. Eau, gaz, production, octets ou impulsions n&#x27;en profitent pas. Une valeur calculée Min/Max/Mean accepte un compteur en entrée. |</span>
+<span id="L143" class="line"><a href="#L143">143</a> | Fraîcheur | Disponibilité par appareil `online: Option&lt;bool&gt;` ; statut par pilote ; un pilote en panne met tous ses appareils hors ligne ([supervisor.rs:45](../../crates/moli-runtime/src/supervisor.rs#L45)). Silence détecté par quelques pilotes : Tuya 35 s, profils après 3 sondes ratées, Netatmo `valid_until`, `/availability` de Zigbee2MQTT. `max_age_s` seulement pour les valeurs calculées. | Pas d&#x27;intervalle de rapport attendu générique, pas de qualité de valeur, disponibilité non persistée. L&#x27;interface déduit un « périmé » à 26 h pour la sécurité ([SecurityPanel.svelte:14](../../web/src/maison/ui/SecurityPanel.svelte#L14)). |</span>
+<span id="L144" class="line"><a href="#L144">144</a> | Appareils logiques | Aides = appareils virtuels à état propre. `Device.members` sert aux groupes Hue. Seul vrai composite : le luminaire D12 (ampoules + relais, état dérivé, ordres redistribués) ([ARCHITECTURE.md:168](../ARCHITECTURE.md)). Valeurs calculées Min/Max/Mean publiées comme points et historisées. | Pas de composition générique : un portail Overkiz RTS n&#x27;expose qu&#x27;une commande, sans position ([pilotes.md:603](../components/pilotes.md)). Aucun lien vers un capteur d&#x27;une autre intégration, pas d&#x27;état « dégradé ». |</span>
+<span id="L145" class="line"><a href="#L145">145</a> | Usages | `when_threshold{below, for_s}` couvre « &lt; 200 pendant 10 min » ; `when_state(to, from, for_s)` aussi ([automation/model.rs:183](../../crates/moli-automation/src/model.rs#L183)). | Décompte en mémoire, perdu au redémarrage, et une valeur déjà sous le seuil au redémarrage ne relance rien ([engine.rs:341](../../crates/moli-automation/src/engine.rs#L341)). Ni fraîcheur ni disponibilité testées pendant le décompte ([engine.rs:476](../../crates/moli-automation/src/engine.rs#L476)), alors que [hub.rs:2733](../../crates/moli-runtime/src/hub.rs#L2733) l&#x27;exige. Pas d&#x27;hystérésis. |</span>
+<span id="L146" class="line"><a href="#L146">146</a> | Texte | `MAX_TEXT` = 4 000 caractères, pour les ordres seulement ([spec.rs:351](../../crates/moli-core/src/spec.rs#L351)). Titres de lecture publiés en points texte et historisés à chaque changement. | Texte d&#x27;un pilote non borné. Au-delà de 4 Mio, le lot entier échoue et les purges sont suspendues ([store.rs:376](../../crates/moli-history/src/store.rs#L376)). |</span>
+<span id="L147" class="line"><a href="#L147">147</a> | Familles à part | Notes scolaires : ni code ni plan. Pronote est prévu pour l&#x27;emploi du temps et les devoirs, notes exclues. « Récemment regardé » : absent. | À concevoir hors de l&#x27;historique ordinaire. |</span>
+<span id="L148" class="line"><a href="#L148">148</a> | État courant | `data/state.json` : dernière valeur et `ts` de chaque point ([state_cache.rs](../../crates/moli-runtime/src/state_cache.rs)). Le fichier entier est réécrit toutes les 60 s dès qu&#x27;un rapport est arrivé, même identique, puis à l&#x27;arrêt ([main.rs:705](../../crates/moli-os/src/main.rs#L705)). Au démarrage, chaque valeur relue est réémise comme un changement avec son ancien `ts` ([hub.rs:2134](../../crates/moli-runtime/src/hub.rs#L2134)). | C&#x27;est déjà une double écriture, mais coûteuse : ≈ 81 Ko réécrits chaque minute pour 1 512 points (*estimation*). Valeur relue sans marque d&#x27;incertitude. Environ un relevé en double par point à chaque redémarrage. Aucune réconciliation : après une coupure, l&#x27;historique peut avoir 60 s d&#x27;avance. |</span>
+<span id="L149" class="line"><a href="#L149">149</a> | État métier | Une vingtaine de fichiers JSON ou TOML. `StateFile` réécrit l&#x27;état entier à chaque changement, jusqu&#x27;à 4 Mio, avec fsync ([state_file.rs](../../crates/moli-runtime/src/state_file.rs)). La sauvegarde suit une liste `FILES` qui omet `people.json`, `settings.json` et `assistant.json` ([backup.rs:22](../../crates/moli-os/src/backup.rs#L22)). | Voir l&#x27;[inventaire](../reports/inventaire-persistance-2026-10-20T060728Z.md). |</span>
+<span id="L150" class="line"><a href="#L150">150</a> | Turso (D13) | Un seul fichier `moli.db` pour l&#x27;historique et l&#x27;énergie. Un rédacteur, et des lecteurs sur leurs connexions, sans blocage. `BEGIN CONCURRENT` (MVCC) fonctionne mais n&#x27;est pas utilisé, car expérimental ([ARCHITECTURE.md:209](../ARCHITECTURE.md)). Vecteurs compilés par défaut ; le schéma n&#x27;emploie rien que SQLite ne sache lire ([ARCHITECTURE.md:212](../ARCHITECTURE.md)). | L&#x27;état métier reste en fichiers. Le parallélisme entre une rafale de relevés et une décision humaine n&#x27;est pas exploité. |</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> ## 3. Le modèle proposé</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> ```text</span>
+<span id="L155" class="line"><a href="#L155">155</a> Intégration (pilote, API)        santé : en marche, en attente, en panne (statut existant)</span>
+<span id="L156" class="line"><a href="#L156">156</a>  └─ Appareil physique            dernier contact, rapport attendu                 maison.db</span>
+<span id="L157" class="line"><a href="#L157">157</a>      └─ Point source             type, nature, unité, échelle, dictionnaire, politique</span>
+<span id="L158" class="line"><a href="#L158">158</a>          ├─ État courant         valeur, observé, reçu, changé, qualité            mémoire + maison.db</span>
+<span id="L159" class="line"><a href="#L159">159</a>          ├─ Relevés              changements seulement                              moli.db</span>
+<span id="L160" class="line"><a href="#L160">160</a>          ├─ Agrégats             heure → jour → mois                                moli.db</span>
+<span id="L161" class="line"><a href="#L161">161</a>          └─ Archive              détail ou résumés                                  Parquet (D13)</span>
+<span id="L162" class="line"><a href="#L162">162</a> Équipement logique               rôles → points sources : liaisons sans copie      maison.db</span>
+<span id="L163" class="line"><a href="#L163">163</a> Usages                           seuils, durées, hystérésis : échéancier unique    mémoire + maison.db</span>
+<span id="L164" class="line"><a href="#L164">164</a> ```</span>
+<span id="L165" class="line"><a href="#L165">165</a> </span>
+<span id="L166" class="line"><a href="#L166">166</a> Principe : **le point source porte la donnée ; tout le reste la référence.** L&#x27;historique et le</span>
+<span id="L167" class="line"><a href="#L167">167</a> fonctionnement direct vivent dans deux bases (§ 13).</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> ## 4. La valeur : reçue, canonique, stockée, affichée</span>
+<span id="L170" class="line"><a href="#L170">170</a> </span>
+<span id="L171" class="line"><a href="#L171">171</a> ### 4.1 Types canoniques</span>
+<span id="L172" class="line"><a href="#L172">172</a> </span>
+<span id="L173" class="line"><a href="#L173">173</a> | Type | Exemples | Stocké | Affiché |</span>
+<span id="L174" class="line"><a href="#L174">174</a> | --- | --- | --- | --- |</span>
+<span id="L175" class="line"><a href="#L175">175</a> | Booléen | contact, présence, prise | `0` ou `1` (aucun octet de valeur en SQLite) | libellé de la sémantique : Ouvert/Fermé, Allumé/Éteint |</span>
+<span id="L176" class="line"><a href="#L176">176</a> | Énumération | mode de chauffage, programme, état d&#x27;un portail | code du dictionnaire du point (1 octet) | libellé traduit de la clé |</span>
+<span id="L177" class="line"><a href="#L177">177</a> | Entier | niveau, impulsions | entier | unité d&#x27;affichage |</span>
+<span id="L178" class="line"><a href="#L178">178</a> | Décimal | température, puissance, luminosité | entier mis à l&#x27;échelle de la source (21,57 °C → `2157`, échelle 0,01) ; réel de 8 octets si aucune échelle ne convient | précision d&#x27;affichage du point |</span>
+<span id="L179" class="line"><a href="#L179">179</a> | Index cumulé | kWh, m³, impulsions totales | comme un décimal, avec sa nature déclarée (§ 7.5) | consommation sur la période |</span>
+<span id="L180" class="line"><a href="#L180">180</a> | Texte | titre en cours, message | texte borné à 4 000 caractères ; dictionnaire s&#x27;il se répète | tel quel |</span>
+<span id="L181" class="line"><a href="#L181">181</a> | Instant ou durée | prochaine échéance, durée de lecture | entier en ms | date locale, durée lisible |</span>
+<span id="L182" class="line"><a href="#L182">182</a> | Inconnu | valeur non fournie | `Null`, jamais `0` ni texte vide | « — » |</span>
+<span id="L183" class="line"><a href="#L183">183</a> </span>
+<span id="L184" class="line"><a href="#L184">184</a> ### 4.2 Transformer une fois, au bord</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> - Le profil ou le pilote traduit la valeur reçue en valeur canonique. Il s&#x27;occupe :</span>
+<span id="L187" class="line"><a href="#L187">187</a>   - du sens : « ouvert » vaut vrai pour tout contact de porte, quel que soit le pilote ;</span>
+<span id="L188" class="line"><a href="#L188">188</a>   - de l&#x27;échelle et de l&#x27;unité canonique (W, Wh, °C, lx, %) ;</span>
+<span id="L189" class="line"><a href="#L189">189</a>   - du code d&#x27;énumération ;</span>
+<span id="L190" class="line"><a href="#L190">190</a>   - de la borne de texte : 4 000 caractères, comme les ordres et le contrat d&#x27;archive ;</span>
+<span id="L191" class="line"><a href="#L191">191</a>   - du contrôle du `Kind` : un entier reste un entier.</span>
+<span id="L192" class="line"><a href="#L192">192</a> - Le hub, l&#x27;historique et l&#x27;archive ne voient que la valeur canonique.</span>
+<span id="L193" class="line"><a href="#L193">193</a> - L&#x27;affichage la traduit avec le libellé de la sémantique et de la langue, plus l&#x27;unité et la</span>
+<span id="L194" class="line"><a href="#L194">194</a>   précision d&#x27;affichage du point. `formatValue`, `doorOpen` et `WORDS` deviennent une seule table</span>
+<span id="L195" class="line"><a href="#L195">195</a>   de libellés par sémantique.</span>
+<span id="L196" class="line"><a href="#L196">196</a> - Les profils gagnent `invert` et `offset`. En écriture, ils appliquent l&#x27;échelle inverse.</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> ### 4.3 Énumérations et dictionnaires</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> - Chaque énumération a un dictionnaire en ajout seul : clé stable → code (0, 1, 2…). Un code n&#x27;est</span>
+<span id="L201" class="line"><a href="#L201">201</a>   jamais réutilisé ni renuméroté.</span>
+<span id="L202" class="line"><a href="#L202">202</a> - Une valeur inconnue reçue (nouvelle option d&#x27;une API) reçoit un nouveau code, au lieu de devenir</span>
+<span id="L203" class="line"><a href="#L203">203</a>   `Null` avec un avertissement comme aujourd&#x27;hui dans les profils. Elle s&#x27;affiche brute en</span>
+<span id="L204" class="line"><a href="#L204">204</a>   attendant sa traduction.</span>
+<span id="L205" class="line"><a href="#L205">205</a> - Les textes répétitifs passent par le même mécanisme : applications, sources, chaînes, modes. Les</span>
+<span id="L206" class="line"><a href="#L206">206</a>   textes libres ou privés en sont exclus : messages, échanges avec l&#x27;assistant.</span>
+<span id="L207" class="line"><a href="#L207">207</a> - À l&#x27;import depuis Home Assistant, certaines énumérations ont déjà des mots français pour valeurs.</span>
+<span id="L208" class="line"><a href="#L208">208</a>   On les traduit en clés une fois, à l&#x27;import.</span>
+<span id="L209" class="line"><a href="#L209">209</a> - Les dictionnaires appartiennent à la base d&#x27;historique, seule à stocker des codes (§ 13.3).</span>
+<span id="L210" class="line"><a href="#L210">210</a> - Gains :</span>
+<span id="L211" class="line"><a href="#L211">211</a>   - un octet au lieu d&#x27;un mot ;</span>
+<span id="L212" class="line"><a href="#L212">212</a>   - des comparaisons entières ;</span>
+<span id="L213" class="line"><a href="#L213">213</a>   - un historique stable quand un libellé change ;</span>
+<span id="L214" class="line"><a href="#L214">214</a>   - un nombre d&#x27;états connu d&#x27;avance, ce qui supprime le risque des « plus de 64 états » à la</span>
+<span id="L215" class="line"><a href="#L215">215</a>     publication d&#x27;archive.</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> ### 4.4 Décimaux : l&#x27;échelle de la source, jamais plus grossière</span>
+<span id="L218" class="line"><a href="#L218">218</a> </span>
+<span id="L219" class="line"><a href="#L219">219</a> L&#x27;échelle d&#x27;un point est la résolution réelle de sa source. Zigbee2MQTT donne la température au</span>
+<span id="L220" class="line"><a href="#L220">220</a> centième : l&#x27;échelle est 0,01. Ce n&#x27;est pas un arrondi, et la règle « ne pas arrondir</span>
+<span id="L221" class="line"><a href="#L221">221</a> arbitrairement une mesure » reste respectée. Changer l&#x27;échelle ou l&#x27;unité d&#x27;un point en ouvre une</span>
+<span id="L222" class="line"><a href="#L222">222</a> nouvelle version, comme le fait déjà l&#x27;invalidation des valeurs calculées lors d&#x27;un changement</span>
+<span id="L223" class="line"><a href="#L223">223</a> d&#x27;unité ([hub.rs:2078](../../crates/moli-runtime/src/hub.rs#L2078)).</span>
+<span id="L224" class="line"><a href="#L224">224</a> </span>
+<span id="L225" class="line"><a href="#L225">225</a> ## 5. Trois instants par valeur</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> | Instant | Sens | Où il vit | Coût |</span>
+<span id="L228" class="line"><a href="#L228">228</a> | --- | --- | --- | --- |</span>
+<span id="L229" class="line"><a href="#L229">229</a> | Observé le (`observed_at`) | instant de la mesure selon la source : cloud, compteur, import | clé du relevé, donc la chronologie | aucun |</span>
+<span id="L230" class="line"><a href="#L230">230</a> | Reçu le (`received_at`) | dernier rapport, même identique | mémoire, persisté par lots dans `maison.db`, au rythme de l&#x27;écriture existante toutes les 60 s ([main.rs:705](../../crates/moli-os/src/main.rs#L705)) | une écriture groupée par minute au plus |</span>
+<span id="L231" class="line"><a href="#L231">231</a> | Changé le (`changed_at`) | dernier changement de valeur | mémoire et `point_state` de `maison.db`, écrit avec la valeur ; l&#x27;historique le porte aussi pour un point historisé (§ 13.7) | aucun en plus : même lot que « reçu le » |</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> - Un rapport identique ne crée aucun relevé : il avance seulement « reçu le ».</span>
+<span id="L234" class="line"><a href="#L234">234</a> - L&#x27;historique n&#x27;écrit jamais une valeur égale au dernier relevé du point. Les ré-énoncés du</span>
+<span id="L235" class="line"><a href="#L235">235</a>   démarrage cessent donc d&#x27;ajouter des lignes.</span>
+<span id="L236" class="line"><a href="#L236">236</a> - Chaque appareil a un « dernier contact » : tout message, même sans valeur. C&#x27;est lui qui mesure</span>
+<span id="L237" class="line"><a href="#L237">237</a>   la vie de l&#x27;appareil.</span>
+<span id="L238" class="line"><a href="#L238">238</a> - `DriverCtx` gagne un horodatage source facultatif, pour les clouds, les compteurs et les imports.</span>
+<span id="L239" class="line"><a href="#L239">239</a> - Après un redémarrage, une valeur relue reste incertaine jusqu&#x27;au premier rapport frais.</span>
+<span id="L240" class="line"><a href="#L240">240</a> - Une valeur relue n&#x27;est jamais réémise comme un changement : elle ne crée ni relevé ni</span>
+<span id="L241" class="line"><a href="#L241">241</a>   déclenchement. Aujourd&#x27;hui, elle l&#x27;est, avec son ancien `ts`</span>
+<span id="L242" class="line"><a href="#L242">242</a>   ([hub.rs:2134](../../crates/moli-runtime/src/hub.rs#L2134)).</span>
+<span id="L243" class="line"><a href="#L243">243</a> </span>
+<span id="L244" class="line"><a href="#L244">244</a> ## 6. Filtrer sans perdre de vrai</span>
+<span id="L245" class="line"><a href="#L245">245</a> </span>
+<span id="L246" class="line"><a href="#L246">246</a> | Filtre | Pour | Où | Effet |</span>
+<span id="L247" class="line"><a href="#L247">247</a> | --- | --- | --- | --- |</span>
+<span id="L248" class="line"><a href="#L248">248</a> | Anti-rebond | rebonds physiques d&#x27;un contact, détecteur qui se réarme | au bord (pilote ou profil), avant le hub | tout le monde voit la valeur stabilisée ; à n&#x27;activer que là où le rebond est prouvé, car une porte ouverte puis fermée en une seconde est un vrai événement |</span>
+<span id="L249" class="line"><a href="#L249">249</a> | Bande morte | bruit d&#x27;un capteur (±1 W, ±0,05 °C) | au stockage seulement | le hub et les automatismes voient la valeur exacte ; l&#x27;historique n&#x27;écrit que les écarts significatifs |</span>
+<span id="L250" class="line"><a href="#L250">250</a> | Intervalle minimal | capteurs bavards (puissance chaque seconde) | au stockage seulement | au plus un relevé par intervalle ; le dernier gagne ; min et max de l&#x27;intervalle restent dans l&#x27;agrégat |</span>
+<span id="L251" class="line"><a href="#L251">251</a> </span>
+<span id="L252" class="line"><a href="#L252">252</a> - Un filtre ne doit jamais cacher un franchissement de seuil utilisé par un automatisme. Bande morte</span>
+<span id="L253" class="line"><a href="#L253">253</a>   et intervalle s&#x27;appliquent donc au stockage, pas à l&#x27;entrée.</span>
+<span id="L254" class="line"><a href="#L254">254</a> - La bande morte n&#x27;est pas un arrondi arbitraire. Elle est déclarée par point, visible, réservée à</span>
+<span id="L255" class="line"><a href="#L255">255</a>   l&#x27;historique, et l&#x27;agrégat reçoit toutes les valeurs, filtrées comprises (§ 12.3) : ses</span>
+<span id="L256" class="line"><a href="#L256">256</a>   extrêmes et sa moyenne restent exacts.</span>
+<span id="L257" class="line"><a href="#L257">257</a> - La position de lecture d&#x27;un média ne s&#x27;historise pas : elle se déduit de l&#x27;état de lecture et de</span>
+<span id="L258" class="line"><a href="#L258">258</a>   son début. Selon la fréquence de publication du pilote, c&#x27;est peut-être aujourd&#x27;hui le point le</span>
+<span id="L259" class="line"><a href="#L259">259</a>   plus bavard de la maison.</span>
+<span id="L260" class="line"><a href="#L260">260</a> - Index cumulés : voir § 7.5.</span>
+<span id="L261" class="line"><a href="#L261">261</a> </span>
+<span id="L262" class="line"><a href="#L262">262</a> ## 7. Garder longtemps sans grossir</span>
+<span id="L263" class="line"><a href="#L263">263</a> </span>
+<span id="L264" class="line"><a href="#L264">264</a> ### 7.1 Horizons</span>
+<span id="L265" class="line"><a href="#L265">265</a> </span>
+<span id="L266" class="line"><a href="#L266">266</a> | Famille | Aujourd&#x27;hui | Cible D13 (détail local / archive) | Proposé en plus |</span>
+<span id="L267" class="line"><a href="#L267">267</a> | --- | --- | --- | --- |</span>
+<span id="L268" class="line"><a href="#L268">268</a> | `states` | 30 j | 31 j / détail 365 j | durées par état, chaque heure |</span>
+<span id="L269" class="line"><a href="#L269">269</a> | `power` | 30 j | 7 j / détail 30 j, heures 10 ans | moyenne pondérée, min, max chaque heure |</span>
+<span id="L270" class="line"><a href="#L270">270</a> | `climate` | 30 j | 14 j / détail 90 j, heures 5 ans | moyenne pondérée, min, max chaque heure |</span>
+<span id="L271" class="line"><a href="#L271">271</a> | `energy` | jamais purgée | heures 2 mois civils, totaux 62 j et 13 mois / heures 10 ans | même traitement pour tous les index (§ 7.5) |</span>
+<span id="L272" class="line"><a href="#L272">272</a> | `diagnostic` | 30 j | 7 j / pas d&#x27;archive | min, max, dernière chaque heure |</span>
+<span id="L273" class="line"><a href="#L273">273</a> | `other` | 30 j | 7 j / détail 30 j | selon la nature du point |</span>
+<span id="L274" class="line"><a href="#L274">274</a> </span>
+<span id="L275" class="line"><a href="#L275">275</a> La dernière valeur reste toujours en état courant, même pour un point exclu de l&#x27;historique.</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> ### 7.2 Fonction de consolidation selon la nature</span>
+<span id="L278" class="line"><a href="#L278">278</a> </span>
+<span id="L279" class="line"><a href="#L279">279</a> | Nature | Agrégat d&#x27;une heure, d&#x27;un jour, d&#x27;un mois | Pourquoi |</span>
+<span id="L280" class="line"><a href="#L280">280</a> | --- | --- | --- |</span>
+<span id="L281" class="line"><a href="#L281">281</a> | Mesure continue (température, luminosité, humidité, puissance) | moyenne pondérée par le temps, min, max | les relevés sont irréguliers : une moyenne simple des relevés est fausse |</span>
+<span id="L282" class="line"><a href="#L282">282</a> | Index cumulé (kWh, m³, impulsions) | delta réparti, total additif | on ne moyenne jamais un index (§ 7.5) |</span>
+<span id="L283" class="line"><a href="#L283">283</a> | Binaire, énumération | durée par état, nombre de transitions | « porte ouverte 2 h 10 hier, 14 ouvertures » |</span>
+<span id="L284" class="line"><a href="#L284">284</a> | Événement (bouton, sonnette) | nombre | — |</span>
+<span id="L285" class="line"><a href="#L285">285</a> | Texte | aucun : événements gardés selon leur rétention | — |</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a> - Les fonctions existent déjà dans `moli-rollup` : TimeWeighted, Sum, Count, Durations. Il manque</span>
+<span id="L288" class="line"><a href="#L288">288</a>   l&#x27;association nature → fonction ; aujourd&#x27;hui, l&#x27;archive range en `other` ce qui n&#x27;a pas de règle.</span>
+<span id="L289" class="line"><a href="#L289">289</a> - Chaque agrégat porte sa couverture : la part de la période couverte par des données fraîches. Un</span>
+<span id="L290" class="line"><a href="#L290">290</a>   trou n&#x27;est pas zéro.</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> ### 7.3 Éclaircir ou moyenner ?</span>
+<span id="L293" class="line"><a href="#L293">293</a> </span>
+<span id="L294" class="line"><a href="#L294">294</a> - Éclaircir, c&#x27;est-à-dire garder un point sur N, perd les extrêmes et biaise les moyennes : c&#x27;est</span>
+<span id="L295" class="line"><a href="#L295">295</a>   déconseillé au stockage.</span>
+<span id="L296" class="line"><a href="#L296">296</a> - Moyenner par période garde min, max et couverture : c&#x27;est recommandé.</span>
+<span id="L297" class="line"><a href="#L297">297</a> - Pour afficher une longue courbe, on réduit à la lecture, un point par pixel, pas sur le disque.</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a> ### 7.4 Agrégats tenus au fil de l&#x27;eau</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> - On reprend le principe de `energy_total` dans D13 : des totaux de période tenus dans la même</span>
+<span id="L302" class="line"><a href="#L302">302</a>   transaction que l&#x27;heure.</span>
+<span id="L303" class="line"><a href="#L303">303</a> - L&#x27;agrégat de l&#x27;heure en cours vit en mémoire et s&#x27;écrit une fois, à la fin de l&#x27;heure. Après un</span>
+<span id="L304" class="line"><a href="#L304">304</a>   arrêt brutal, l&#x27;heure partielle se recalcule depuis le détail récent, encore présent.</span>
+<span id="L305" class="line"><a href="#L305">305</a> - Une courbe de 30 jours lit 720 lignes au lieu de dizaines de milliers. Le détail peut garder une</span>
+<span id="L306" class="line"><a href="#L306">306</a>   fenêtre courte.</span>
+<span id="L307" class="line"><a href="#L307">307</a> - Les courbes du cœur et les statistiques MCP passent à la moyenne pondérée par le temps (§ 12.5).</span>
+<span id="L308" class="line"><a href="#L308">308</a> </span>
+<span id="L309" class="line"><a href="#L309">309</a> ### 7.5 Valeurs cumulées : l&#x27;agrégat est une différence</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a> Un index (compteur Linky, eau, gaz, production solaire, impulsions, octets transférés) ne se</span>
+<span id="L312" class="line"><a href="#L312">312</a> moyenne pas. Son maximum sur une période n&#x27;est que son dernier relevé. Ce qui compte, c&#x27;est la</span>
+<span id="L313" class="line"><a href="#L313">313</a> quantité consommée entre deux relevés.</span>
+<span id="L314" class="line"><a href="#L314">314</a> </span>
+<span id="L315" class="line"><a href="#L315">315</a> 1. **Nature déclarée, jamais devinée par l&#x27;unité.**</span>
+<span id="L316" class="line"><a href="#L316">316</a> </span>
+<span id="L317" class="line"><a href="#L317">317</a>    | Nature | Exemple | Agrégat |</span>
+<span id="L318" class="line"><a href="#L318">318</a>    | --- | --- | --- |</span>
+<span id="L319" class="line"><a href="#L319">319</a>    | Mesure | puissance, température | moyenne pondérée, min, max |</span>
+<span id="L320" class="line"><a href="#L320">320</a>    | Index monotone | Linky, compteur d&#x27;eau | delta réparti |</span>
+<span id="L321" class="line"><a href="#L321">321</a>    | Index à remise à zéro | consommation du jour, compteur qui redémarre | delta avec remise détectée |</span>
+<span id="L322" class="line"><a href="#L322">322</a>    | Résumé de période | `energie:maison/today_kwh` | aucun : déjà agrégé par sa source |</span>
+<span id="L323" class="line"><a href="#L323">323</a>    | Occurrences | appuis, ouvertures | nombre |</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a>    Aujourd&#x27;hui, un résumé en kWh est classé `energy` par son unité ([policy.rs:92](../../crates/moli-history/src/policy.rs#L92)),</span>
+<span id="L326" class="line"><a href="#L326">326</a>    alors que [points.rs:163](../../crates/moli-energy/src/points.rs#L163) précise que ces points ne</span>
+<span id="L327" class="line"><a href="#L327">327</a>    sont pas des compteurs à additionner.</span>
+<span id="L328" class="line"><a href="#L328">328</a> 2. **Delta réparti dans le temps.** La quantité entre deux relevés se répartit sur les heures</span>
+<span id="L329" class="line"><a href="#L329">329</a>    qu&#x27;ils couvrent, au prorata, et sur 31 jours au plus après un long trou. C&#x27;est déjà le cas dans</span>
+<span id="L330" class="line"><a href="#L330">330</a>    [meter.rs](../../crates/moli-energy/src/meter.rs).</span>
+<span id="L331" class="line"><a href="#L331">331</a> 3. **Remise à zéro et changement de compteur.** Une baisse est retenue comme suspecte. Une remise</span>
+<span id="L332" class="line"><a href="#L332">332</a>    à zéro confirmée compte le nouveau relevé depuis le précédent. Trois relevés anormaux cohérents</span>
+<span id="L333" class="line"><a href="#L333">333</a>    recalent l&#x27;index sans rien compter. Jamais de delta négatif.</span>
+<span id="L334" class="line"><a href="#L334">334</a> 4. **Périodes additives.** Jour = somme des heures, mois = somme des jours. Jamais « index de fin −</span>
+<span id="L335" class="line"><a href="#L335">335</a>    index de début » : c&#x27;est faux dès qu&#x27;il y a une remise à zéro, un changement de compteur ou un</span>
+<span id="L336" class="line"><a href="#L336">336</a>    trou.</span>
+<span id="L337" class="line"><a href="#L337">337</a> 5. **Plusieurs compteurs.** On somme des deltas, jamais des index. Un sous-compteur, par exemple une</span>
+<span id="L338" class="line"><a href="#L338">338</a>    prise mesurée sur le chauffe-eau, est déjà compté par le compteur principal. Une relation</span>
+<span id="L339" class="line"><a href="#L339">339</a>    « inclus dans » évite de le compter deux fois. « Autres usages » = principal − somme des</span>
+<span id="L340" class="line"><a href="#L340">340</a>    sous-compteurs, borné à zéro et signalé s&#x27;il devient négatif.</span>
+<span id="L341" class="line"><a href="#L341">341</a> 6. **Filtrage.** Sauter des relevés intermédiaires d&#x27;un index monotone ne perd aucune quantité,</span>
+<span id="L342" class="line"><a href="#L342">342</a>    seulement de la résolution temporelle : l&#x27;intervalle minimal y est sûr. Mais sur un index à</span>
+<span id="L343" class="line"><a href="#L343">343</a>    remise à zéro, le dernier relevé avant la remise doit toujours être gardé, sinon la fin de</span>
+<span id="L344" class="line"><a href="#L344">344</a>    période est perdue. Pas de bande morte sur un index.</span>
+<span id="L345" class="line"><a href="#L345">345</a> 7. **Valeurs calculées.** Une moyenne d&#x27;index n&#x27;a pas de sens : un index n&#x27;alimente qu&#x27;un calcul</span>
+<span id="L346" class="line"><a href="#L346">346</a>    de deltas.</span>
+<span id="L347" class="line"><a href="#L347">347</a> 8. **Puissance et énergie.** Intégrer la puissance donne une estimation. Quand un index existe, il</span>
+<span id="L348" class="line"><a href="#L348">348</a>    l&#x27;emporte. On n&#x27;additionne jamais les deux.</span>
+<span id="L349" class="line"><a href="#L349">349</a> 9. **Coût.** Prix × delta par période. Un coût inconnu reste inconnu, comme aujourd&#x27;hui.</span>
+<span id="L350" class="line"><a href="#L350">350</a> </span>
+<span id="L351" class="line"><a href="#L351">351</a> ## 8. Fraîcheur, qualité et pannes</span>
+<span id="L352" class="line"><a href="#L352">352</a> </span>
+<span id="L353" class="line"><a href="#L353">353</a> ### 8.1 Rapport attendu</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a> | Appareil | Rapport attendu (exemple) | Perdu après (proposition) |</span>
+<span id="L356" class="line"><a href="#L356">356</a> | --- | --- | --- |</span>
+<span id="L357" class="line"><a href="#L357">357</a> | Linky (téléinformation) | ≈ 3 min | 3 rapports manqués |</span>
+<span id="L358" class="line"><a href="#L358">358</a> | Zigbee sur secteur | 10 min, défaut de Zigbee2MQTT | 3 rapports manqués |</span>
+<span id="L359" class="line"><a href="#L359">359</a> | Zigbee sur pile (contact de porte) | 24 h ; Zigbee2MQTT prend 25 h | dépassement de l&#x27;intervalle |</span>
+<span id="L360" class="line"><a href="#L360">360</a> | Intégration cloud interrogée | l&#x27;intervalle d&#x27;interrogation | 3 interrogations sans réponse |</span>
+<span id="L361" class="line"><a href="#L361">361</a> | Valeur calculée | fraîcheur de ses entrées (`max_age_s` existe) | entrées toutes périmées |</span>
+<span id="L362" class="line"><a href="#L362">362</a> </span>
+<span id="L363" class="line"><a href="#L363">363</a> - Un défaut par type d&#x27;appareil vient du profil ou du pilote ; on peut le surcharger par appareil.</span>
+<span id="L364" class="line"><a href="#L364">364</a> - Trois états se déduisent à la lecture, sans balayage : frais, en retard, perdu. Perdu veut dire</span>
+<span id="L365" class="line"><a href="#L365">365</a>   indisponible, cause « silence ».</span>
+<span id="L366" class="line"><a href="#L366">366</a> - L&#x27;échéancier tient une seule échéance par appareil ; chaque rapport la repousse (§ 12.7).</span>
+<span id="L367" class="line"><a href="#L367">367</a> </span>
+<span id="L368" class="line"><a href="#L368">368</a> ### 8.2 Qualité d&#x27;une valeur</span>
+<span id="L369" class="line"><a href="#L369">369</a> </span>
+<span id="L370" class="line"><a href="#L370">370</a> | Qualité | Quand | Usage par défaut |</span>
+<span id="L371" class="line"><a href="#L371">371</a> | --- | --- | --- |</span>
+<span id="L372" class="line"><a href="#L372">372</a> | Bonne | source fraîche et disponible | tout usage |</span>
+<span id="L373" class="line"><a href="#L373">373</a> | Incertaine | en retard, ou relue après redémarrage sans confirmation | affichée avec un badge ; un automatisme décide selon sa règle |</span>
+<span id="L374" class="line"><a href="#L374">374</a> | Mauvaise | perdue, indisponible, intégration en panne | jamais utilisée pour déclencher |</span>
+<span id="L375" class="line"><a href="#L375">375</a> </span>
+<span id="L376" class="line"><a href="#L376">376</a> ### 8.3 Cascade</span>
+<span id="L377" class="line"><a href="#L377">377</a> </span>
+<span id="L378" class="line"><a href="#L378">378</a> - Intégration → appareils → points → équipements : chaque cause est portée une fois, à son niveau.</span>
+<span id="L379" class="line"><a href="#L379">379</a> - Une intégration en panne rend ses appareils indisponibles « par héritage » : une alerte, pas une</span>
+<span id="L380" class="line"><a href="#L380">380</a>   par appareil. C&#x27;est déjà le comportement du superviseur ; il manque la cause affichée et la</span>
+<span id="L381" class="line"><a href="#L381">381</a>   persistance de la disponibilité.</span>
+<span id="L382" class="line"><a href="#L382">382</a> - Les équipements calculent leur mode (normal, dégradé, indisponible) à partir de leurs rôles (§ 9).</span>
+<span id="L383" class="line"><a href="#L383">383</a> - Les automatismes ne déclenchent jamais sur une valeur de mauvaise qualité et revérifient la</span>
+<span id="L384" class="line"><a href="#L384">384</a>   qualité à l&#x27;échéance d&#x27;un `for_s`.</span>
+<span id="L385" class="line"><a href="#L385">385</a> </span>
+<span id="L386" class="line"><a href="#L386">386</a> ## 9. Appareils physiques et équipements logiques</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> - **Appareil physique** : ce qu&#x27;une intégration publie, avec une identité native stable</span>
+<span id="L389" class="line"><a href="#L389">389</a>   (`DeviceId`) et ses points sources.</span>
+<span id="L390" class="line"><a href="#L390">390</a> - **Équipement** : un objet de la maison (portail, chauffe-eau, voiture) décrit par des **rôles** :</span>
+<span id="L391" class="line"><a href="#L391">391</a>   commande, état, mesure, consigne…</span>
+<span id="L392" class="line"><a href="#L392">392</a> - Un rôle est une **liaison** vers un point source, avec une transformation sans perte : inversion,</span>
+<span id="L393" class="line"><a href="#L393">393</a>   correspondance de codes, échelle.</span>
+<span id="L394" class="line"><a href="#L394">394</a> - Lire un point d&#x27;équipement, c&#x27;est lire la valeur et l&#x27;historique du point source, transformation</span>
+<span id="L395" class="line"><a href="#L395">395</a>   appliquée à la lecture. Rien n&#x27;est recopié. L&#x27;interface montre la provenance : « état fourni</span>
+<span id="L396" class="line"><a href="#L396">396</a>   par : contact portail, Zigbee ».</span>
+<span id="L397" class="line"><a href="#L397">397</a> - Une commande d&#x27;équipement est routée vers le point source de commande, par le même chemin que</span>
+<span id="L398" class="line"><a href="#L398">398</a>   toute commande : hub, garde, journal.</span>
+<span id="L399" class="line"><a href="#L399">399</a> - Une **valeur calculée** (moyenne de plusieurs capteurs, agrégat) apporte une information</span>
+<span id="L400" class="line"><a href="#L400">400</a>   nouvelle. Elle se stocke une fois, comme point dérivé, avec sa définition versionnée et ses</span>
+<span id="L401" class="line"><a href="#L401">401</a>   entrées. C&#x27;est déjà le cas des valeurs calculées publiées par les aides. Une simple liaison ne se</span>
+<span id="L402" class="line"><a href="#L402">402</a>   stocke jamais.</span>
+<span id="L403" class="line"><a href="#L403">403</a> - **Mode de l&#x27;équipement**, exemple du portail :</span>
+<span id="L404" class="line"><a href="#L404">404</a> </span>
+<span id="L405" class="line"><a href="#L405">405</a>   | Commande (TaHoma) | État (contact Zigbee) | Portail |</span>
+<span id="L406" class="line"><a href="#L406">406</a>   | --- | --- | --- |</span>
+<span id="L407" class="line"><a href="#L407">407</a>   | saine | saine | normal |</span>
+<span id="L408" class="line"><a href="#L408">408</a>   | saine | perdue | dégradé : commande sans retour d&#x27;état |</span>
+<span id="L409" class="line"><a href="#L409">409</a>   | perdue | saine | dégradé : lecture seule |</span>
+<span id="L410" class="line"><a href="#L410">410</a>   | perdue | perdue | indisponible |</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a> - **Point de départ** : le luminaire D12 fait déjà cela pour les lumières : état dérivé des</span>
+<span id="L413" class="line"><a href="#L413">413</a>   membres, ordres redistribués. On le généralise.</span>
+<span id="L414" class="line"><a href="#L414">414</a>   - Déclaration : `[[equipment]]` dans `moli.toml`, à l&#x27;image de `[[fixture]]`.</span>
+<span id="L415" class="line"><a href="#L415">415</a>   - Édition depuis l&#x27;interface plus tard : brouillon et version validée par PIN, comme les</span>
+<span id="L416" class="line"><a href="#L416">416</a>     dépendances.</span>
+<span id="L417" class="line"><a href="#L417">417</a> - **Lien avec [modes.md](modes.md)** : un profil d&#x27;équipements y est un ensemble de valeurs cibles</span>
+<span id="L418" class="line"><a href="#L418">418</a>   (une scène), pas une composition. Les deux se complètent : une scène peut viser le rôle « commande »</span>
+<span id="L419" class="line"><a href="#L419">419</a>   d&#x27;un équipement. La qualité d&#x27;information et la politique de péremption que demande modes.md</span>
+<span id="L420" class="line"><a href="#L420">420</a>   sont celles du § 8.</span>
+<span id="L421" class="line"><a href="#L421">421</a> </span>
+<span id="L422" class="line"><a href="#L422">422</a> ## 10. Usages : conditions avec durée</span>
+<span id="L423" class="line"><a href="#L423">423</a> </span>
+<span id="L424" class="line"><a href="#L424">424</a> - « Luminosité &lt; 200 pendant 10 min » existe déjà : `when_threshold{below: 200, for_s: 600}`.</span>
+<span id="L425" class="line"><a href="#L425">425</a>   - Sur franchissement, une attente démarre.</span>
+<span id="L426" class="line"><a href="#L426">426</a>   - Si la valeur sort de la zone ou devient `Null`, l&#x27;attente s&#x27;annule.</span>
+<span id="L427" class="line"><a href="#L427">427</a>   - À l&#x27;échéance, la valeur est relue.</span>
+<span id="L428" class="line"><a href="#L428">428</a>   - Le coût est constant par changement, sans lecture d&#x27;historique : c&#x27;est la bonne forme.</span>
+<span id="L429" class="line"><a href="#L429">429</a> - Propositions, détaillées au § 12.7 :</span>
+<span id="L430" class="line"><a href="#L430">430</a>   1. **Survivre au redémarrage** : « vraie depuis » se reconstruit depuis le détail récent (dernier</span>
+<span id="L431" class="line"><a href="#L431">431</a>      franchissement dans la fenêtre). Aujourd&#x27;hui, une valeur déjà sous le seuil au redémarrage ne</span>
+<span id="L432" class="line"><a href="#L432">432</a>      relance aucun décompte.</span>
+<span id="L433" class="line"><a href="#L433">433</a>   2. **Qualité** : annuler le décompte si la valeur devient mauvaise, et revérifier la qualité à</span>
+<span id="L434" class="line"><a href="#L434">434</a>      l&#x27;échéance.</span>
+<span id="L435" class="line"><a href="#L435">435</a>   3. **Hystérésis** : un seuil de sortie distinct (&lt; 200 pour allumer, &gt; 250 pour revenir) évite le</span>
+<span id="L436" class="line"><a href="#L436">436</a>      battement autour du seuil.</span>
+<span id="L437" class="line"><a href="#L437">437</a>   4. **Échéancier unique** pour les minuteurs, les plannings, les échéances de fraîcheur, les durées</span>
+<span id="L438" class="line"><a href="#L438">438</a>      de conditions et les expirations (invitations, sessions).</span>
+<span id="L439" class="line"><a href="#L439">439</a>      - Les minuteurs persistent déjà une échéance UTC absolue, reconstruite au démarrage</span>
+<span id="L440" class="line"><a href="#L440">440</a>        ([timers.rs:87](../../crates/moli-runtime/src/timers.rs#L87)) ; on réutilise ce modèle.</span>
+<span id="L441" class="line"><a href="#L441">441</a>      - Les échéances durables se persistent ; les échéances dérivées se recalculent.</span>
+<span id="L442" class="line"><a href="#L442">442</a> </span>
+<span id="L443" class="line"><a href="#L443">443</a> ## 11. Familles particulières</span>
+<span id="L444" class="line"><a href="#L444">444</a> </span>
+<span id="L445" class="line"><a href="#L445">445</a> ### 11.1 Énergie (Linky)</span>
+<span id="L446" class="line"><a href="#L446">446</a> </span>
+<span id="L447" class="line"><a href="#L447">447</a> - Le Linky arrive aujourd&#x27;hui par des points Zigbee2MQTT ([moli.example.toml](../../moli.example.toml)).</span>
+<span id="L448" class="line"><a href="#L448">448</a> - Index et heures sont déjà tenus par `moli-energy` (§ 7.5) ; la puissance apparente (PAPP, en VA)</span>
+<span id="L449" class="line"><a href="#L449">449</a>   est une mesure continue.</span>
+<span id="L450" class="line"><a href="#L450">450</a> - Rapport attendu ≈ 3 min : une coupure se voit vite.</span>
+<span id="L451" class="line"><a href="#L451">451</a> - Le Linky doit déclarer sa nature (index monotone, puissance) plutôt que de la laisser déduire de</span>
+<span id="L452" class="line"><a href="#L452">452</a>   l&#x27;unité.</span>
+<span id="L453" class="line"><a href="#L453">453</a> </span>
+<span id="L454" class="line"><a href="#L454">454</a> ### 11.2 Notes scolaires</span>
+<span id="L455" class="line"><a href="#L455">455</a> </span>
+<span id="L456" class="line"><a href="#L456">456</a> Ce ne sont pas des mesures d&#x27;un capteur, mais des enregistrements. Aujourd&#x27;hui, le plan Pronote les</span>
+<span id="L457" class="line"><a href="#L457">457</a> exclut ; s&#x27;ils entrent un jour, ils vont dans `maison.db` :</span>
+<span id="L458" class="line"><a href="#L458">458</a> </span>
+<span id="L459" class="line"><a href="#L459">459</a> ```text</span>
+<span id="L460" class="line"><a href="#L460">460</a> eleve(id, personne)                              -- lien vers la personne de la maison</span>
+<span id="L461" class="line"><a href="#L461">461</a> periode(id, eleve, nom, debut, fin)              -- trimestres ou semestres du calendrier scolaire</span>
+<span id="L462" class="line"><a href="#L462">462</a> matiere(id, nom)                                 -- dictionnaire</span>
+<span id="L463" class="line"><a href="#L463">463</a> evaluation(id, eleve, matiere, periode, date, note, bareme, coefficient, non_comptee)</span>
+<span id="L464" class="line"><a href="#L464">464</a> moyenne_officielle(eleve, matiere, periode, valeur, publiee_le)   -- telle que publiée par la source</span>
+<span id="L465" class="line"><a href="#L465">465</a> ```</span>
+<span id="L466" class="line"><a href="#L466">466</a> </span>
+<span id="L467" class="line"><a href="#L467">467</a> - Les moyennes par semaine ou par trimestre se calculent à la demande : quelques centaines de notes</span>
+<span id="L468" class="line"><a href="#L468">468</a>   par an, en millisecondes, sur les périodes du calendrier scolaire et non du calendrier civil.</span>
+<span id="L469" class="line"><a href="#L469">469</a> - La moyenne officielle publiée par la source peut différer d&#x27;un recalcul (arrondis, notes non</span>
+<span id="L470" class="line"><a href="#L470">470</a>   comptées) : c&#x27;est une information différente, pas un doublon.</span>
+<span id="L471" class="line"><a href="#L471">471</a> - Ce sont des données d&#x27;enfants : accès par personne, rétention limitée à l&#x27;année scolaire, pas</span>
+<span id="L472" class="line"><a href="#L472">472</a>   d&#x27;archive par défaut. Le préalable de confidentialité F0 du plan famille s&#x27;applique.</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> ### 11.3 Informations texte et médias</span>
+<span id="L475" class="line"><a href="#L475">475</a> </span>
+<span id="L476" class="line"><a href="#L476">476</a> - Les points de lecture en cours (titre, application, état) restent des points texte pour l&#x27;état</span>
+<span id="L477" class="line"><a href="#L477">477</a>   courant.</span>
+<span id="L478" class="line"><a href="#L478">478</a> - Leur historique devient un journal d&#x27;événements :</span>
+<span id="L479" class="line"><a href="#L479">479</a>   `lecture(appareil, contenu, debut, fin)`, avec `contenu(id, titre, type, application)` dans un</span>
+<span id="L480" class="line"><a href="#L480">480</a>   dictionnaire. Un titre revu dix fois n&#x27;est stocké qu&#x27;une fois.</span>
+<span id="L481" class="line"><a href="#L481">481</a> - Position et durée de lecture ne s&#x27;historisent pas (§ 6).</span>
+<span id="L482" class="line"><a href="#L482">482</a> - Un historique de visionnage est personnel : rétention courte et effaçable.</span>
+<span id="L483" class="line"><a href="#L483">483</a> </span>
+<span id="L484" class="line"><a href="#L484">484</a> ### 11.4 Textes libres</span>
+<span id="L485" class="line"><a href="#L485">485</a> </span>
+<span id="L486" class="line"><a href="#L486">486</a> Borne à 4 000 caractères au bord, avec un indicateur de troncature. Un texte trop long ne doit plus</span>
+<span id="L487" class="line"><a href="#L487">487</a> faire échouer tout un lot d&#x27;historique ni suspendre les purges.</span>
+<span id="L488" class="line"><a href="#L488">488</a> </span>
+<span id="L489" class="line"><a href="#L489">489</a> ## 12. Les algorithmes : aujourd&#x27;hui, limites, améliorations</span>
+<span id="L490" class="line"><a href="#L490">490</a> </span>
+<span id="L491" class="line"><a href="#L491">491</a> ### 12.1 Vue d&#x27;ensemble</span>
+<span id="L492" class="line"><a href="#L492">492</a> </span>
+<span id="L493" class="line"><a href="#L493">493</a> | Algorithme | Aujourd&#x27;hui | Limite | Amélioration |</span>
+<span id="L494" class="line"><a href="#L494">494</a> | --- | --- | --- | --- |</span>
+<span id="L495" class="line"><a href="#L495">495</a> | Réception d&#x27;une valeur (hub) | O(1) : filtre privé, comparaison à la valeur précédente, événement si changement, `ts` renouvelé à chaque rapport ([hub.rs:2371](../../crates/moli-runtime/src/hub.rs#L2371)) | `ts` à double sens, pas de contrôle du `Kind`, texte non borné | valeur canonique au bord, deux instants, qualité (§ 12.2) |</span>
+<span id="L496" class="line"><a href="#L496">496</a> | Rédacteur de l&#x27;historique | lots de 2 s ou 1 000 lignes. En saturation (4 000 en attente), il garde le dernier changement par point, puis jette les plus anciens ([lib.rs:384](../../crates/moli-history/src/lib.rs#L384)) | ré-énoncés au démarrage ; en saturation, extrêmes perdus ; une page par point et par lot (§ 13.8) | filtres de politique, jamais une valeur égale au dernier relevé, agrégat alimenté par toutes les valeurs (§ 12.3) ; journal en ajout, rangé par point à l&#x27;heure close (§ 13.8) |</span>
+<span id="L497" class="line"><a href="#L497">497</a> | Purge ancrée | toutes les 6 h, par point, lots de 5 000, pause de 2 ms. Elle garde le dernier relevé avant la coupe et vérifie plancher, suspension et génération à chaque suppression (B1) | solide | ne purger que ce qui est consolidé et publié ; plages de rowid en D13 (§ 12.4) ; la nuit (§ 13.9) |</span>
+<span id="L498" class="line"><a href="#L498">498</a> | Courbes du cœur | brut si ≤ N points, sinon seaux de largeur fixe en moyenne simple ; non numérique : les N derniers ([store.rs:846](../../crates/moli-history/src/store.rs#L846)) | moyenne biaisée, états tronqués | moyenne pondérée par le temps, agrégats au-delà de quelques jours, états en segments (§ 12.5) |</span>
+<span id="L499" class="line"><a href="#L499">499</a> | Statistiques MCP | pondérées par nombre de relevés ([mcp.rs:641](../../crates/moli-api/src/mcp.rs#L641)) | biais vers les périodes bavardes | pondération par le temps (§ 12.5) |</span>
+<span id="L500" class="line"><a href="#L500">500</a> | Consolidation `moli-rollup` | moyenne pondérée, somme, nombre, durées par état, couverture ; archive seulement | absente du cœur ; plus de 64 états bloque la publication | agrégats horaires incrémentaux dans le cœur (§ 12.5) |</span>
+<span id="L501" class="line"><a href="#L501">501</a> | Index (`meter.rs`) | delta réparti, relevé suspect, remise à zéro, recalage, 31 j au plus | électricité seulement | toute nature cumulée, relation « inclus dans » (§ 7.5) |</span>
+<span id="L502" class="line"><a href="#L502">502</a> | Valeurs calculées | Min/Max/Mean de 32 sources fraîches au plus ; publiée dès une source valide ; `ts` = source la plus ancienne ([aggregate.rs](../../crates/moli-core/src/aggregate.rs)) | pas de quorum : la dernière source restante fait « la moyenne » sans le dire ; accepte un index | quorum minimal, qualité exposée, somme explicite, index refusés (§ 12.6) |</span>
+<span id="L503" class="line"><a href="#L503">503</a> | Durées des automatismes | franchissement → tâche `sleep(for_s)`, annulée en sortie de zone ou sur `Null`, revérifiée à l&#x27;échéance ([engine.rs:458](../../crates/moli-automation/src/engine.rs#L458)) | perdue au redémarrage ; ni qualité ni hystérésis ; une tâche par décompte | échéancier unique, reprise, qualité, hystérésis (§ 12.7) |</span>
+<span id="L504" class="line"><a href="#L504">504</a> | Disponibilité | un pilote en panne met ses appareils hors ligne, avec un backoff de 1 à 60 s ; quelques pilotes détectent le silence ([supervisor.rs:45](../../crates/moli-runtime/src/supervisor.rs#L45)) | pas d&#x27;échéance générique ; cause non portée ; disponibilité non persistée | échéance par appareil dans l&#x27;échéancier, cause racine, persistance (§ 8, § 12.7) |</span>
+<span id="L505" class="line"><a href="#L505">505</a> | État courant (`state.json`) | tout le fichier réécrit toutes les 60 s dès qu&#x27;un rapport est arrivé ; relu et réémis au démarrage | ≈ 81 Ko par minute (*estimation*, 1 512 points) ; un relevé en double par point à chaque redémarrage ; ni incertitude ni réconciliation | `point_state` par lots de 60 s, réconciliation silencieuse au démarrage (§ 13.7) |</span>
+<span id="L506" class="line"><a href="#L506">506</a> | Écriture de l&#x27;état métier (`StateFile`) | sérialise tout l&#x27;état, l&#x27;écrit à côté, fsync, renomme, fsync du dossier ; `commit_unknown` après le renommage | coût proportionnel à la taille totale (jusqu&#x27;à 4 Mio) à chaque changement | une ligne par changement dans `maison.db` (§ 13) |</span>
+<span id="L507" class="line"><a href="#L507">507</a> | Journal des actions | ajout ; au-delà de 8 Mio, réécrit les 2 000 dernières lignes | réécriture complète, aucune requête possible | table en ajout seul, purge par plage de rowid |</span>
+<span id="L508" class="line"><a href="#L508">508</a> | Export (D13) | outbox et journal NDJSON immuable par opération, lots de 5 000 au plus, en gzip | ≈ 128 octets par opération ; lots ≤ 100 ms : presque une validation et un fsync par relevé | opération compacte figée, lot rendu une fois puis figé (§ 12.8) ; elle sert aussi de journal du jour ; lots de 2 s (§ 13.8) |</span>
+<span id="L509" class="line"><a href="#L509">509</a> | Sauvegarde | liste `FILES` et `VACUUM INTO` par base, à la main ; manifeste avec les tailles | oublis, pas d&#x27;empreintes, aucune planification | deux instantanés, empreintes SHA-256, plus aucune liste (§ 13.6) ; `moli.db` la nuit (§ 13.9) |</span>
+<span id="L510" class="line"><a href="#L510">510</a> </span>
+<span id="L511" class="line"><a href="#L511">511</a> ### 12.2 Réception d&#x27;une valeur</span>
+<span id="L512" class="line"><a href="#L512">512</a> </span>
+<span id="L513" class="line"><a href="#L513">513</a> ```text</span>
+<span id="L514" class="line"><a href="#L514">514</a> au bord (pilote ou profil), une fois :</span>
+<span id="L515" class="line"><a href="#L515">515</a>     v     ← canonique(brut)            -- Kind contrôlé, sens, échelle, unité, code, texte ≤ 4 000</span>
+<span id="L516" class="line"><a href="#L516">516</a>     t_obs ← horodatage source s&#x27;il existe, sinon maintenant</span>
+<span id="L517" class="line"><a href="#L517">517</a> </span>
+<span id="L518" class="line"><a href="#L518">518</a> dans le hub, en O(1) :</span>
+<span id="L519" class="line"><a href="#L519">519</a>     p.reçu_le ← maintenant ; appareil.dernier_contact ← maintenant</span>
+<span id="L520" class="line"><a href="#L520">520</a>     échéancier.repousser(appareil, maintenant + attendu(appareil))</span>
+<span id="L521" class="line"><a href="#L521">521</a>     si v ≠ p.valeur :</span>
+<span id="L522" class="line"><a href="#L522">522</a>         p.valeur ← v ; p.changé_le ← t_obs ; p.qualité ← bonne</span>
+<span id="L523" class="line"><a href="#L523">523</a>         émettre État(p, v, t_obs)</span>
+<span id="L524" class="line"><a href="#L524">524</a>     sinon si p.qualité ≠ bonne :          -- confirmée après un retard ou un redémarrage</span>
+<span id="L525" class="line"><a href="#L525">525</a>         p.qualité ← bonne ; émettre Qualité(p)</span>
+<span id="L526" class="line"><a href="#L526">526</a> ```</span>
+<span id="L527" class="line"><a href="#L527">527</a> </span>
+<span id="L528" class="line"><a href="#L528">528</a> Un rapport identique coûte deux affectations et une opération sur le tas des échéances : aucune</span>
+<span id="L529" class="line"><a href="#L529">529</a> écriture disque immédiate, aucun événement. Le contrôle du `Kind` au bord supprime les faux</span>
+<span id="L530" class="line"><a href="#L530">530</a> changements Int/Float.</span>
+<span id="L531" class="line"><a href="#L531">531</a> </span>
+<span id="L532" class="line"><a href="#L532">532</a> ### 12.3 Rédacteur de l&#x27;historique</span>
+<span id="L533" class="line"><a href="#L533">533</a> </span>
+<span id="L534" class="line"><a href="#L534">534</a> ```text</span>
+<span id="L535" class="line"><a href="#L535">535</a> pour chaque État(p, v, t) :</span>
+<span id="L536" class="line"><a href="#L536">536</a>     agrégat[p].ajouter(v, t)                              -- toujours : l&#x27;agrégat voit tout</span>
+<span id="L537" class="line"><a href="#L537">537</a>     si v = dernier_écrit[p] : ignorer                     -- plus aucun ré-énoncé</span>
+<span id="L538" class="line"><a href="#L538">538</a>     si nature(p) = mesure et |v − dernier_écrit[p]| &lt; bande_morte(p) : ignorer</span>
+<span id="L539" class="line"><a href="#L539">539</a>     si t − dernier_t[p] &lt; intervalle_min(p) :</span>
+<span id="L540" class="line"><a href="#L540">540</a>         en_attente[p] ← (v, t) ; continuer                -- le dernier gagne</span>
+<span id="L541" class="line"><a href="#L541">541</a>     si nature(p) = index à remise et v &lt; dernier_écrit[p] :</span>
+<span id="L542" class="line"><a href="#L542">542</a>         écrire d&#x27;abord en_attente[p]                      -- la fin de période n&#x27;est jamais perdue</span>
+<span id="L543" class="line"><a href="#L543">543</a>     lot.ajouter(p, v, t) ; dernier_écrit[p] ← v ; dernier_t[p] ← t</span>
+<span id="L544" class="line"><a href="#L544">544</a> toutes les 2 s ou 1 000 lignes : une transaction, une opération compacte en ajout par relevé (§ 13.8)</span>
+<span id="L545" class="line"><a href="#L545">545</a> à l&#x27;heure close : ranger l&#x27;heure par point dans samples et écrire son agrégat, une transaction</span>
+<span id="L546" class="line"><a href="#L546">546</a> en cas d&#x27;erreur : rollback, puis suspension des purges (B1, inchangé)</span>
+<span id="L547" class="line"><a href="#L547">547</a> ```</span>
+<span id="L548" class="line"><a href="#L548">548</a> </span>
+<span id="L549" class="line"><a href="#L549">549</a> - La bande morte compare au dernier relevé **écrit**, pas au dernier reçu : une dérive lente finit</span>
+<span id="L550" class="line"><a href="#L550">550</a>   toujours par s&#x27;écrire.</span>
+<span id="L551" class="line"><a href="#L551">551</a> - L&#x27;agrégat reçoit toutes les valeurs, même celles que le détail n&#x27;écrit pas. Moyenne, min et max</span>
+<span id="L552" class="line"><a href="#L552">552</a>   de l&#x27;heure restent exacts, même quand le rédacteur sature.</span>
+<span id="L553" class="line"><a href="#L553">553</a> </span>
+<span id="L554" class="line"><a href="#L554">554</a> ### 12.4 Purge</span>
+<span id="L555" class="line"><a href="#L555">555</a> </span>
+<span id="L556" class="line"><a href="#L556">556</a> ```text</span>
+<span id="L557" class="line"><a href="#L557">557</a> chaque nuit (§ 13.9 ; aujourd&#x27;hui toutes les 6 h), par point, lots de 5 000 :</span>
+<span id="L558" class="line"><a href="#L558">558</a>     coupe ← maintenant − durée_effective(p)               -- plancher et consentement B1 inclus</span>
+<span id="L559" class="line"><a href="#L559">559</a>     coupe ← min(coupe, consolidé_jusqu&#x27;à(p))              -- jamais avant l&#x27;agrégat de l&#x27;heure</span>
+<span id="L560" class="line"><a href="#L560">560</a>     si famille archivée : coupe ← min(coupe, instant(published_upto))</span>
+<span id="L561" class="line"><a href="#L561">561</a>     ancre ← dernier relevé &lt; coupe ; supprimer [plus ancien, ancre)</span>
+<span id="L562" class="line"><a href="#L562">562</a>     à chaque lot : vérifier plancher, suspension et génération (B1, inchangé)</span>
+<span id="L563" class="line"><a href="#L563">563</a> ```</span>
+<span id="L564" class="line"><a href="#L564">564</a> </span>
+<span id="L565" class="line"><a href="#L565">565</a> En D13, chaque suppression est une plage de rowid : `[(p &lt;&lt; 44) + début, (p &lt;&lt; 44) + ancre)`.</span>
+<span id="L566" class="line"><a href="#L566">566</a> </span>
+<span id="L567" class="line"><a href="#L567">567</a> ### 12.5 Consolidation et courbes</span>
+<span id="L568" class="line"><a href="#L568">568</a> </span>
+<span id="L569" class="line"><a href="#L569">569</a> ```text</span>
+<span id="L570" class="line"><a href="#L570">570</a> en mémoire, par point, pour l&#x27;heure en cours (fonctions de moli-rollup) :</span>
+<span id="L571" class="line"><a href="#L571">571</a>     mesure : Σ v·Δt, min, max, couverture      -- la valeur tient jusqu&#x27;au changement suivant</span>
+<span id="L572" class="line"><a href="#L572">572</a>     état   : durée par code, nombre de transitions</span>
+<span id="L573" class="line"><a href="#L573">573</a>     index  : delta réparti (meter.rs)</span>
+<span id="L574" class="line"><a href="#L574">574</a> à chaque heure pleine : une transaction écrit agg_hour / state_hour de l&#x27;heure close</span>
+<span id="L575" class="line"><a href="#L575">575</a>                        et range l&#x27;heure du journal par point dans samples (§ 13.8)</span>
+<span id="L576" class="line"><a href="#L576">576</a> la nuit : agg_day depuis les heures du jour clos (23 ou 25 lors d&#x27;un changement d&#x27;heure, § 13.9)</span>
+<span id="L577" class="line"><a href="#L577">577</a> courbe demandée : ≤ 2 j → relevés (les états en segments début–fin)</span>
+<span id="L578" class="line"><a href="#L578">578</a>                   ≤ 90 j → agg_hour ; au-delà → agg_day</span>
+<span id="L579" class="line"><a href="#L579">579</a> ```</span>
+<span id="L580" class="line"><a href="#L580">580</a> </span>
+<span id="L581" class="line"><a href="#L581">581</a> La moyenne pondérée corrige le biais actuel des courbes et des statistiques MCP : une période</span>
+<span id="L582" class="line"><a href="#L582">582</a> bavarde ne pèse plus plus lourd qu&#x27;une période calme. Un état se rend en segments exacts, au lieu</span>
+<span id="L583" class="line"><a href="#L583">583</a> des N derniers relevés tronqués.</span>
+<span id="L584" class="line"><a href="#L584">584</a> </span>
+<span id="L585" class="line"><a href="#L585">585</a> ### 12.6 Valeurs calculées</span>
+<span id="L586" class="line"><a href="#L586">586</a> </span>
+<span id="L587" class="line"><a href="#L587">587</a> - La fenêtre de fraîcheur `[obs, obs + max_age)` est bonne et reste.</span>
+<span id="L588" class="line"><a href="#L588">588</a> - **Quorum** : un nombre minimal de sources, par exemple 2 sur 3. En dessous, la qualité devient</span>
+<span id="L589" class="line"><a href="#L589">589</a>   incertaine, ou la valeur `Null` selon la politique.</span>
+<span id="L590" class="line"><a href="#L590">590</a> - **Qualité exposée** : `valid` et les sources utilisées deviennent visibles sur le point, et pas</span>
+<span id="L591" class="line"><a href="#L591">591</a>   seulement dans le journal.</span>
+<span id="L592" class="line"><a href="#L592">592</a> - **Fonctions** : un index n&#x27;alimente jamais Min, Max ou Mean. On ajoute une `Sum` explicite de</span>
+<span id="L593" class="line"><a href="#L593">593</a>   mesures instantanées, par exemple la puissance totale de plusieurs prises.</span>
+<span id="L594" class="line"><a href="#L594">594</a> </span>
+<span id="L595" class="line"><a href="#L595">595</a> ### 12.7 Échéancier unique</span>
+<span id="L596" class="line"><a href="#L596">596</a> </span>
+<span id="L597" class="line"><a href="#L597">597</a> ```text</span>
+<span id="L598" class="line"><a href="#L598">598</a> un tas binaire d&#x27;échéances (instant, type, référence, génération)</span>
+<span id="L599" class="line"><a href="#L599">599</a> une seule tâche, réveillée à l&#x27;échéance la plus proche</span>
+<span id="L600" class="line"><a href="#L600">600</a> types : fraîcheur d&#x27;appareil, durée de condition, minuteur, planning, expiration (invitation, session)</span>
+<span id="L601" class="line"><a href="#L601">601</a> repousser : O(log n) ; annuler : incrémenter la génération (l&#x27;ancienne entrée est ignorée)</span>
+<span id="L602" class="line"><a href="#L602">602</a> persister seulement les échéances durables (maison.db)</span>
+<span id="L603" class="line"><a href="#L603">603</a> </span>
+<span id="L604" class="line"><a href="#L604">604</a> au démarrage :</span>
+<span id="L605" class="line"><a href="#L605">605</a>     recharger les échéances durables</span>
+<span id="L606" class="line"><a href="#L606">606</a>     fraîcheur : échéance ← dernier_contact + attendu</span>
+<span id="L607" class="line"><a href="#L607">607</a>     condition avec durée, si la valeur est déjà dans la zone :</span>
+<span id="L608" class="line"><a href="#L608">608</a>         vraie_depuis ← dernier franchissement, lu dans les relevés récents</span>
+<span id="L609" class="line"><a href="#L609">609</a>         reste ← for_s − (maintenant − vraie_depuis)</span>
+<span id="L610" class="line"><a href="#L610">610</a>         si reste &gt; 0 : programmer à maintenant + reste</span>
+<span id="L611" class="line"><a href="#L611">611</a>         sinon : ne pas rattraper par défaut, comme les horaires manqués aujourd&#x27;hui</span>
+<span id="L612" class="line"><a href="#L612">612</a> ```</span>
+<span id="L613" class="line"><a href="#L613">613</a> </span>
+<span id="L614" class="line"><a href="#L614">614</a> Cet échéancier remplace une tâche tokio par décompte. Il survit au redémarrage et se teste avec</span>
+<span id="L615" class="line"><a href="#L615">615</a> une horloge injectée.</span>
+<span id="L616" class="line"><a href="#L616">616</a> </span>
+<span id="L617" class="line"><a href="#L617">617</a> ### 12.8 Export vers l&#x27;archive (à soumettre à la revue D13)</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a> ```text</span>
+<span id="L620" class="line"><a href="#L620">620</a> dans la transaction du lot : opération compacte figée(seq, point, t, valeur), en ajout   -- ≈ 15–25 o,</span>
+<span id="L621" class="line"><a href="#L621">621</a>                              elle tient lieu d&#x27;outbox (seq contiguë) et de journal du jour (§ 13.8)</span>
+<span id="L622" class="line"><a href="#L622">622</a> à la formation d&#x27;un lot (5 000 opérations au plus) : rendre le NDJSON, gzip, stocker les octets du lot</span>
+<span id="L623" class="line"><a href="#L623">623</a> envoi et réessais : toujours ces mêmes octets ; après publication, purge 7 jours plus tard, par préfixes</span>
+<span id="L624" class="line"><a href="#L624">624</a> ```</span>
+<span id="L625" class="line"><a href="#L625">625</a> </span>
+<span id="L626" class="line"><a href="#L626">626</a> - La garantie de D13, un réessai identique au octet près, tient : les octets sont figés dès la</span>
+<span id="L627" class="line"><a href="#L627">627</a>   formation du lot.</span>
+<span id="L628" class="line"><a href="#L628">628</a> - L&#x27;opération est figée dès sa transaction, avec ses valeurs et non une référence à une ligne</span>
+<span id="L629" class="line"><a href="#L629">629</a>   mutable.</span>
+<span id="L630" class="line"><a href="#L630">630</a> - Seul le rendu change de place. L&#x27;expurgation de confidentialité doit alors s&#x27;appliquer aux</span>
+<span id="L631" class="line"><a href="#L631">631</a>   opérations compactes et aux lots non publiés : c&#x27;est à vérifier par la revue.</span>
+<span id="L632" class="line"><a href="#L632">632</a> - L&#x27;opération compacte, écrite en ajout dans l&#x27;ordre du temps, sert aussi de journal du jour :</span>
+<span id="L633" class="line"><a href="#L633">633</a>   `samples` est rempli depuis elle à l&#x27;heure close, au lieu d&#x27;être écrit relevé par relevé</span>
+<span id="L634" class="line"><a href="#L634">634</a>   (§ 13.8). Une ligne d&#x27;environ 20 octets par relevé remplace alors trois écritures : le relevé,</span>
+<span id="L635" class="line"><a href="#L635">635</a>   l&#x27;outbox et le NDJSON.</span>
+<span id="L636" class="line"><a href="#L636">636</a> </span>
+<span id="L637" class="line"><a href="#L637">637</a> ## 13. Deux bases : l&#x27;historique à part, le fonctionnement direct à part</span>
+<span id="L638" class="line"><a href="#L638">638</a> </span>
+<span id="L639" class="line"><a href="#L639">639</a> ### 13.1 Pourquoi</span>
+<span id="L640" class="line"><a href="#L640">640</a> </span>
+<span id="L641" class="line"><a href="#L641">641</a> | | Fonctionnement direct (`maison.db`, nom proposé) | Historique (`moli.db`, nom de D13) |</span>
+<span id="L642" class="line"><a href="#L642">642</a> | --- | --- | --- |</span>
+<span id="L643" class="line"><a href="#L643">643</a> | Taille | quelques Mo | des centaines de Mo |</span>
+<span id="L644" class="line"><a href="#L644">644</a> | Écritures | petites, décidées par un humain ou un automatisme ; état courant par lots de 60 s | journal en ajout par lots de 2 s, rangement et agrégats à l&#x27;heure close, travaux de nuit |</span>
+<span id="L645" class="line"><a href="#L645">645</a> | Lectures | ponctuelles, surtout au démarrage : le hub tient l&#x27;état en mémoire | des plages : courbes, résumés, export |</span>
+<span id="L646" class="line"><a href="#L646">646</a> | Valeur | précieuse : c&#x27;est la maison | en partie remplaçable : l&#x27;archive garde le long terme |</span>
+<span id="L647" class="line"><a href="#L647">647</a> | Sauvegarde | fréquente et rapide | chaque nuit |</span>
+<span id="L648" class="line"><a href="#L648">648</a> | Panne | ne doit jamais attendre l&#x27;historique | réparable (confidentialité, purge) sans bloquer la maison |</span>
+<span id="L649" class="line"><a href="#L649">649</a> </span>
+<span id="L650" class="line"><a href="#L650">650</a> - Un rédacteur par base : les deux rédacteurs tournent en parallèle. Une rafale de relevés ne</span>
+<span id="L651" class="line"><a href="#L651">651</a>   retarde jamais un clic, la validation d&#x27;un automatisme ou la modification d&#x27;une personne.</span>
+<span id="L652" class="line"><a href="#L652">652</a> - La réparation de confidentialité de D13 (DELETE, `VACUUM INTO`, remplacement atomique) ne</span>
+<span id="L653" class="line"><a href="#L653">653</a>   réécrit que la base d&#x27;historique.</span>
+<span id="L654" class="line"><a href="#L654">654</a> - La garde B1 garde son rédacteur unique dans la base d&#x27;historique : rien ne change pour elle.</span>
+<span id="L655" class="line"><a href="#L655">655</a> </span>
+<span id="L656" class="line"><a href="#L656">656</a> ### 13.2 Contenu</span>
+<span id="L657" class="line"><a href="#L657">657</a> </span>
+<span id="L658" class="line"><a href="#L658">658</a> - **`maison.db`, fonctionnement direct** :</span>
+<span id="L659" class="line"><a href="#L659">659</a>   - état courant complet de chaque point, historisé ou non : valeur canonique, observé, reçu,</span>
+<span id="L660" class="line"><a href="#L660">660</a>     changé (§ 13.7) ;</span>
+<span id="L661" class="line"><a href="#L661">661</a>   - appareils : dernier contact, disponibilité, rapport attendu ;</span>
+<span id="L662" class="line"><a href="#L662">662</a>   - équipements et rôles ;</span>
+<span id="L663" class="line"><a href="#L663">663</a>   - état métier : personnes, zones, invitations, téléphones, étiquettes, pièces, tableau de bord,</span>
+<span id="L664" class="line"><a href="#L664">664</a>     plan, automatismes, dépendances, aides, réglages ;</span>
+<span id="L665" class="line"><a href="#L665">665</a>   - échéances durables, journal des actions.</span>
+<span id="L666" class="line"><a href="#L666">666</a> - **`moli.db`, historique** :</span>
+<span id="L667" class="line"><a href="#L667">667</a>   - vocabulaire de l&#x27;historique : points (identifiant interne, `PointId`, type, nature, échelle,</span>
+<span id="L668" class="line"><a href="#L668">668</a>     version) et dictionnaires ;</span>
+<span id="L669" class="line"><a href="#L669">669</a>   - relevés, agrégats ;</span>
+<span id="L670" class="line"><a href="#L670">670</a>   - énergie : `meter_state`, `energy_hour`, `energy_total` ;</span>
+<span id="L671" class="line"><a href="#L671">671</a>   - garde de conservation B1 : planchers, journal, garde, consentements ;</span>
+<span id="L672" class="line"><a href="#L672">672</a>   - export : opérations compactes (journal du jour, § 13.8), lots figés, `archive_ack` ; méta ;</span>
+<span id="L673" class="line"><a href="#L673">673</a>   - progrès des travaux de nuit (§ 13.9).</span>
+<span id="L674" class="line"><a href="#L674">674</a> - **À part**, sans changement : le coffre `secrets.enc`, chiffré, et `moli.toml`, le fichier</span>
+<span id="L675" class="line"><a href="#L675">675</a>   d&#x27;amorçage.</span>
+<span id="L676" class="line"><a href="#L676">676</a> </span>
+<span id="L677" class="line"><a href="#L677">677</a> ### 13.3 Règle des clés : des entiers dans une base, des noms entre les bases</span>
+<span id="L678" class="line"><a href="#L678">678</a> </span>
+<span id="L679" class="line"><a href="#L679">679</a> - Dans une base : des clés entières compactes (rowid calculé).</span>
+<span id="L680" class="line"><a href="#L680">680</a> - Entre les deux bases : des noms stables (`PointId`, `DeviceId`), jamais des entiers internes.</span>
+<span id="L681" class="line"><a href="#L681">681</a> - Conséquences :</span>
+<span id="L682" class="line"><a href="#L682">682</a>   - chaque base se restaure ou se reconstruit seule ;</span>
+<span id="L683" class="line"><a href="#L683">683</a>   - vider l&#x27;historique ne touche pas à la maison ;</span>
+<span id="L684" class="line"><a href="#L684">684</a>   - aucune clé étrangère entre fichiers.</span>
+<span id="L685" class="line"><a href="#L685">685</a> - `maison.db` garde ses valeurs sous forme canonique, sans code : elle ne dépend pas des</span>
+<span id="L686" class="line"><a href="#L686">686</a>   dictionnaires de l&#x27;historique.</span>
+<span id="L687" class="line"><a href="#L687">687</a> - **Double écriture voulue, recouvrement borné** (§ 13.7) :</span>
+<span id="L688" class="line"><a href="#L688">688</a>   - l&#x27;état courant (une ligne par point, dans `maison.db`) et l&#x27;historique (une ligne par</span>
+<span id="L689" class="line"><a href="#L689">689</a>     changement retenu, dans `moli.db`) ne sont pas la même donnée : ce qui est vrai maintenant,</span>
+<span id="L690" class="line"><a href="#L690">690</a>     et ce qu&#x27;on a gardé du passé ;</span>
+<span id="L691" class="line"><a href="#L691">691</a>   - la dernière ligne de l&#x27;historique est souvent égale à l&#x27;état courant, mais pas toujours :</span>
+<span id="L692" class="line"><a href="#L692">692</a>     bande morte, intervalle minimal, point non historisé, lot pas encore validé ;</span>
+<span id="L693" class="line"><a href="#L693">693</a>   - le recouvrement tient en une ligne par point, quelle que soit la durée d&#x27;historique ;</span>
+<span id="L694" class="line"><a href="#L694">694</a>   - « reçu le » vit seulement dans `maison.db` ;</span>
+<span id="L695" class="line"><a href="#L695">695</a>   - le vocabulaire de l&#x27;historique n&#x27;est pas une copie : il fige l&#x27;encodage des relevés, alors</span>
+<span id="L696" class="line"><a href="#L696">696</a>     que `maison.db` porte les descriptions modifiables.</span>
+<span id="L697" class="line"><a href="#L697">697</a> - La règle « pas de double stockage » du § 1 reste entière pour les équipements : une valeur</span>
+<span id="L698" class="line"><a href="#L698">698</a>   physique n&#x27;est jamais recopiée dans un équipement logique (§ 9).</span>
+<span id="L699" class="line"><a href="#L699">699</a> </span>
+<span id="L700" class="line"><a href="#L700">700</a> ### 13.4 L&#x27;algorithme de bout en bout</span>
+<span id="L701" class="line"><a href="#L701">701</a> </span>
+<span id="L702" class="line"><a href="#L702">702</a> 1. **Bord** : le pilote ou le profil produit la valeur canonique (§ 12.2).</span>
+<span id="L703" class="line"><a href="#L703">703</a> 2. **Hub, en mémoire** : il met à jour « reçu le », « changé le », la qualité et l&#x27;échéancier.</span>
+<span id="L704" class="line"><a href="#L704">704</a> 3. **Rédacteur direct (`maison.db`)** :</span>
+<span id="L705" class="line"><a href="#L705">705</a>    - une décision humaine ou d&#x27;automatisme s&#x27;écrit tout de suite, en petite transaction ;</span>
+<span id="L706" class="line"><a href="#L706">706</a>    - l&#x27;état courant de chaque point touché (valeur, observé, reçu, changé), le dernier contact</span>
+<span id="L707" class="line"><a href="#L707">707</a>      et la disponibilité s&#x27;écrivent par lots toutes les 60 s, et à l&#x27;arrêt (§ 13.7).</span>
+<span id="L708" class="line"><a href="#L708">708</a> 4. **Rédacteur de l&#x27;historique (`moli.db`)** :</span>
+<span id="L709" class="line"><a href="#L709">709</a>    - filtres de politique, puis lots de 2 s : une opération compacte en ajout par relevé retenu</span>
+<span id="L710" class="line"><a href="#L710">710</a>      (§ 12.3, § 13.8) ;</span>
+<span id="L711" class="line"><a href="#L711">711</a>    - à chaque heure close, une transaction : l&#x27;agrégat de l&#x27;heure (§ 12.5) et le rangement de</span>
+<span id="L712" class="line"><a href="#L712">712</a>      l&#x27;heure par point dans `samples` (§ 13.8) ;</span>
+<span id="L713" class="line"><a href="#L713">713</a>    - la nuit : heures à vérifier, agrégats du jour, purge B1, sauvegarde (§ 13.9).</span>
+<span id="L714" class="line"><a href="#L714">714</a> 5. **Export** : lots vers l&#x27;archive Parquet (§ 12.8).</span>
+<span id="L715" class="line"><a href="#L715">715</a> 6. **Lectures** :</span>
+<span id="L716" class="line"><a href="#L716">716</a>    - l&#x27;état courant se lit en mémoire ;</span>
+<span id="L717" class="line"><a href="#L717">717</a>    - les courbes se lisent dans `moli.db`, sur des connexions de lecture, une par requête ou par</span>
+<span id="L718" class="line"><a href="#L718">718</a>      fil d&#x27;exécution : une plage de `samples`, plus le journal de l&#x27;heure en cours ; le dernier</span>
+<span id="L719" class="line"><a href="#L719">719</a>      point d&#x27;une courbe est la valeur en mémoire, si bien qu&#x27;une courbe ne retarde jamais d&#x27;un lot.</span>
+<span id="L720" class="line"><a href="#L720">720</a> 7. **Démarrage** :</span>
+<span id="L721" class="line"><a href="#L721">721</a>    - ouvrir `maison.db`, qui est petite : maison, équipements, échéances, état courant complet ;</span>
+<span id="L722" class="line"><a href="#L722">722</a>    - toutes les valeurs relues sont incertaines et ne déclenchent rien ; la maison repart sans</span>
+<span id="L723" class="line"><a href="#L723">723</a>      attendre `moli.db` ;</span>
+<span id="L724" class="line"><a href="#L724">724</a>    - en arrière-plan, la réconciliation compare chaque point au dernier relevé de `moli.db`</span>
+<span id="L725" class="line"><a href="#L725">725</a>      (§ 13.7) ;</span>
+<span id="L726" class="line"><a href="#L726">726</a>    - l&#x27;échéancier est reconstruit (§ 12.7).</span>
+<span id="L727" class="line"><a href="#L727">727</a> 8. **Sauvegarde** : `VACUUM INTO` des deux bases par le processus qui tourne, `maison.db` souvent</span>
+<span id="L728" class="line"><a href="#L728">728</a>    et `moli.db` chaque nuit, plus un manifeste avec empreintes SHA-256.</span>
+<span id="L729" class="line"><a href="#L729">729</a> </span>
+<span id="L730" class="line"><a href="#L730">730</a> ### 13.5 Turso : embarqué, multithread, vecteurs</span>
+<span id="L731" class="line"><a href="#L731">731</a> </span>
+<span id="L732" class="line"><a href="#L732">732</a> - **Embarqué** : les deux bases tournent dans le processus, sans serveur, dans un seul binaire.</span>
+<span id="L733" class="line"><a href="#L733">733</a>   D13 a accepté le surcoût de Turso (+11,4 Mo) dans un budget d&#x27;image de 40 Mo.</span>
+<span id="L734" class="line"><a href="#L734">734</a> - **Multithread** :</span>
+<span id="L735" class="line"><a href="#L735">735</a>   - Les lecteurs ont chacun leur connexion. Ils ne bloquent pas et gardent leur instantané : D13</span>
+<span id="L736" class="line"><a href="#L736">736</a>     l&#x27;a vérifié. Courbes et API tournent donc en parallèle des écritures.</span>
+<span id="L737" class="line"><a href="#L737">737</a>   - Deux bases, ce sont deux rédacteurs réellement parallèles, sans fonction expérimentale.</span>
+<span id="L738" class="line"><a href="#L738">738</a>   - `BEGIN CONCURRENT` (MVCC) fonctionne mais reste expérimental, et D13 ne l&#x27;utilise pas. On le</span>
+<span id="L739" class="line"><a href="#L739">739</a>     réévaluera pour que consolidation et purge écrivent en même temps que le rédacteur des relevés,</span>
+<span id="L740" class="line"><a href="#L740">740</a>     mais pas avant qu&#x27;il soit stable : la garde B1 repose sur un rédacteur unique.</span>
+<span id="L741" class="line"><a href="#L741">741</a> - **Vecteurs (embeddings)** :</span>
+<span id="L742" class="line"><a href="#L742">742</a>   - Les types `vector32`, `vector8` et `vector1bit` et les distances sont compilés par défaut.</span>
+<span id="L743" class="line"><a href="#L743">743</a>     Turso ne calcule pas les vecteurs, et son seul index (`toy_vector_sparse_ivf`) est</span>
+<span id="L744" class="line"><a href="#L744">744</a>     expérimental : une recherche lit tous les vecteurs du sous-ensemble filtré.</span>
+<span id="L745" class="line"><a href="#L745">745</a>   - Les vecteurs vont dans `maison.db`, ou dans une base de l&#x27;assistant, rangés en BLOB : le</span>
+<span id="L746" class="line"><a href="#L746">746</a>     fichier reste lisible par SQLite, comme l&#x27;exige D13.</span>
+<span id="L747" class="line"><a href="#L747">747</a>   - Usages possibles :</span>
+<span id="L748" class="line"><a href="#L748">748</a>     - la mémoire de l&#x27;assistant, avec les faits structurés d&#x27;abord et les vecteurs en complément,</span>
+<span id="L749" class="line"><a href="#L749">749</a>       comme déjà décidé pour l&#x27;assistant ;</span>
+<span id="L750" class="line"><a href="#L750">750</a>     - retrouver un appareil ou une pièce par le sens (« la lampe près du canapé ») à partir des</span>
+<span id="L751" class="line"><a href="#L751">751</a>       libellés.</span>
+<span id="L752" class="line"><a href="#L752">752</a>   - Jamais dans `moli.db` : les relevés n&#x27;en ont pas besoin.</span>
+<span id="L753" class="line"><a href="#L753">753</a> </span>
+<span id="L754" class="line"><a href="#L754">754</a> ### 13.6 Sauvegarde, restauration, migration</span>
+<span id="L755" class="line"><a href="#L755">755</a> </span>
+<span id="L756" class="line"><a href="#L756">756</a> - **Sauvegarde** : deux instantanés, le coffre et un manifeste d&#x27;empreintes. Plus de liste `FILES`</span>
+<span id="L757" class="line"><a href="#L757">757</a>   à tenir pour l&#x27;état métier : tout est dans `maison.db`.</span>
+<span id="L758" class="line"><a href="#L758">758</a> - **Restauration** : `maison.db` seule rend une maison intacte, avec les dernières valeurs de</span>
+<span id="L759" class="line"><a href="#L759">759</a>   chaque point, sans historique. `moli.db` seule rend les courbes ; les noms stables permettent</span>
+<span id="L760" class="line"><a href="#L760">760</a>   de les rattacher.</span>
+<span id="L761" class="line"><a href="#L761">761</a> - **Migration** :</span>
+<span id="L762" class="line"><a href="#L762">762</a>   - `history.db` et `energy.db` (SQLite) passent dans `moli.db` (Turso), selon C2 et D13 ;</span>
+<span id="L763" class="line"><a href="#L763">763</a>   - les fichiers JSON passent dans `maison.db`, domaine par domaine, importés au premier démarrage ;</span>
+<span id="L764" class="line"><a href="#L764">764</a>   - les fichiers d&#x27;origine sont renommés et gardés 30 jours, comme la période de retour arrière</span>
+<span id="L765" class="line"><a href="#L765">765</a>     de D13.</span>
+<span id="L766" class="line"><a href="#L766">766</a> </span>
+<span id="L767" class="line"><a href="#L767">767</a> ### 13.7 Double écriture : l&#x27;état courant complet dans `maison.db`</span>
+<span id="L768" class="line"><a href="#L768">768</a> </span>
+<span id="L769" class="line"><a href="#L769">769</a> **Question** : la base de production garde la dernière valeur de chaque point avec tous ses</span>
+<span id="L770" class="line"><a href="#L770">770</a> instants, l&#x27;historique s&#x27;écrit en parallèle, et la nuit consolide et purge. Est-ce intéressant ?</span>
+<span id="L771" class="line"><a href="#L771">771</a> </span>
+<span id="L772" class="line"><a href="#L772">772</a> **Réponse : oui, à trois conditions** (plus bas). C&#x27;est déjà ce que fait Moli, sous une forme</span>
+<span id="L773" class="line"><a href="#L773">773</a> coûteuse : `state.json` est réécrit en entier chaque minute, à côté de l&#x27;historique (§ 2). La</span>
+<span id="L774" class="line"><a href="#L774">774</a> proposition garde l&#x27;idée et en corrige le coût et les défauts. Elle remplace aussi la règle</span>
+<span id="L775" class="line"><a href="#L775">775</a> « jamais dans les deux » de la version précédente de ce document (§ 13.3).</span>
+<span id="L776" class="line"><a href="#L776">776</a> </span>
+<span id="L777" class="line"><a href="#L777">777</a> | | Version précédente | Double écriture |</span>
+<span id="L778" class="line"><a href="#L778">778</a> | --- | --- | --- |</span>
+<span id="L779" class="line"><a href="#L779">779</a> | Valeur d&#x27;un point historisé | dernier relevé de `moli.db` | `point_state` de `maison.db`, et relevés dans `moli.db` |</span>
+<span id="L780" class="line"><a href="#L780">780</a> | « Changé le » | lu dans le dernier relevé | colonne de `point_state` |</span>
+<span id="L781" class="line"><a href="#L781">781</a> | Après une bande morte | le dernier relevé écrit, pas la vraie dernière valeur | la vraie dernière valeur |</span>
+<span id="L782" class="line"><a href="#L782">782</a> | Point exclu de l&#x27;historique | cas à part | même ligne que les autres |</span>
+<span id="L783" class="line"><a href="#L783">783</a> | Démarrage | `maison.db`, puis une descente de b-arbre par point dans `moli.db` | `maison.db` seule ; `moli.db` s&#x27;ouvre ensuite, en arrière-plan |</span>
+<span id="L784" class="line"><a href="#L784">784</a> | `moli.db` illisible, en réparation ou en migration | dernières valeurs perdues | maison intacte |</span>
+<span id="L785" class="line"><a href="#L785">785</a> </span>
+<span id="L786" class="line"><a href="#L786">786</a> **Le fonctionnement, situation par situation** :</span>
+<span id="L787" class="line"><a href="#L787">787</a> </span>
+<span id="L788" class="line"><a href="#L788">788</a> | Situation | Ce qui se passe | Effet |</span>
+<span id="L789" class="line"><a href="#L789">789</a> | --- | --- | --- |</span>
+<span id="L790" class="line"><a href="#L790">790</a> | Rapport identique (un contact se réannonce) | mémoire : « reçu le » avance et la ligne est marquée à écrire ; `moli.db` : rien | aucune écriture immédiate |</span>
+<span id="L791" class="line"><a href="#L791">791</a> | Changement (porte ouverte) | mémoire et événement tout de suite ; les automatismes lisent la mémoire ; relevé dans le lot de 2 s ; ligne d&#x27;état dans le lot de 60 s | aucun disque sur le chemin d&#x27;une décision |</span>
+<span id="L792" class="line"><a href="#L792">792</a> | Petite variation (21,03 → 21,05 °C) | l&#x27;état courant prend la valeur exacte ; l&#x27;historique l&#x27;ignore (bande morte) ; l&#x27;agrégat la compte | l&#x27;historique maigrit sans fausser l&#x27;état courant |</span>
+<span id="L793" class="line"><a href="#L793">793</a> | Rafale (jusqu&#x27;à 241 valeurs en une seconde, observé chez Home Assistant) | la mémoire absorbe ; un lot d&#x27;historique ; dix rapports d&#x27;un point = une ligne d&#x27;état | aucune base n&#x27;en ralentit une autre |</span>
+<span id="L794" class="line"><a href="#L794">794</a> | Coupure entre deux écritures | une base a au plus un lot de retard sur l&#x27;autre | la réconciliation du démarrage prend la plus récente |</span>
+<span id="L795" class="line"><a href="#L795">795</a> | Redémarrage | `maison.db` rend tout l&#x27;état, en qualité incertaine ; la maison repart sans attendre l&#x27;historique | démarrage indépendant de la taille de l&#x27;historique (budget ≤ 2 s) |</span>
+<span id="L796" class="line"><a href="#L796">796</a> | Nuit | consolidation, purge et sauvegarde dans `moli.db`, par tranches (§ 13.9) | une nuit lente ne retarde aucun clic |</span>
+<span id="L797" class="line"><a href="#L797">797</a> | Restauration | `maison.db` seule : la maison et ses dernières valeurs ; `moli.db` seule : les courbes | chaque base se suffit |</span>
+<span id="L798" class="line"><a href="#L798">798</a> | Historique corrompu ou plein | le rédacteur d&#x27;historique s&#x27;arrête et le signale ; la maison continue | panne isolée |</span>
+<span id="L799" class="line"><a href="#L799">799</a> </span>
+<span id="L800" class="line"><a href="#L800">800</a> Chaque rapport prend aujourd&#x27;hui le verrou d&#x27;écriture du hub</span>
+<span id="L801" class="line"><a href="#L801">801</a> ([hub.rs:2371](../../crates/moli-runtime/src/hub.rs#L2371)). Une écriture disque à cet endroit</span>
+<span id="L802" class="line"><a href="#L802">802</a> sérialiserait tous les pilotes : les deux rédacteurs reçoivent donc leur travail par canal, comme</span>
+<span id="L803" class="line"><a href="#L803">803</a> l&#x27;historique aujourd&#x27;hui.</span>
+<span id="L804" class="line"><a href="#L804">804</a> </span>
+<span id="L805" class="line"><a href="#L805">805</a> **Fenêtres de perte sur coupure** :</span>
+<span id="L806" class="line"><a href="#L806">806</a> </span>
+<span id="L807" class="line"><a href="#L807">807</a> | Donnée | Base | Écrite | Perte au plus | Rattrapage |</span>
+<span id="L808" class="line"><a href="#L808">808</a> | --- | --- | --- | --- | --- |</span>
+<span id="L809" class="line"><a href="#L809">809</a> | Décision (humain, automatisme), échéance durable | `maison.db` | tout de suite | rien | — |</span>
+<span id="L810" class="line"><a href="#L810">810</a> | Relevé retenu | `moli.db` | lot de 2 s | 2 s | — |</span>
+<span id="L811" class="line"><a href="#L811">811</a> | État courant : valeur, instants, disponibilité | `maison.db` | lot de 60 s, et à l&#x27;arrêt | 60 s | réconciliation avec `moli.db`, puis rapports suivants |</span>
+<span id="L812" class="line"><a href="#L812">812</a> | Agrégat de l&#x27;heure en cours | mémoire | à l&#x27;heure close | l&#x27;heure en cours | recalcul depuis les relevés (§ 7.4, § 13.9) |</span>
+<span id="L813" class="line"><a href="#L813">813</a> </span>
+<span id="L814" class="line"><a href="#L814">814</a> Les deux bases se couvrent : pour une valeur historisée, la perte réelle est celle du lot le plus</span>
+<span id="L815" class="line"><a href="#L815">815</a> court, 2 s.</span>
+<span id="L816" class="line"><a href="#L816">816</a> </span>
+<span id="L817" class="line"><a href="#L817">817</a> **Réconciliation au démarrage** :</span>
+<span id="L818" class="line"><a href="#L818">818</a> </span>
+<span id="L819" class="line"><a href="#L819">819</a> ```text</span>
+<span id="L820" class="line"><a href="#L820">820</a> état ← point_state (maison.db) ; qualité ← incertaine ; aucun événement</span>
+<span id="L821" class="line"><a href="#L821">821</a> la maison démarre sans attendre moli.db</span>
+<span id="L822" class="line"><a href="#L822">822</a> en arrière-plan, quand moli.db est ouverte, pour chaque point historisé :</span>
+<span id="L823" class="line"><a href="#L823">823</a>     d ← dernier relevé du point                        -- une descente de b-arbre</span>
+<span id="L824" class="line"><a href="#L824">824</a>     si d.instant &gt; p.changé_le :                        -- maison.db avait un lot de retard</span>
+<span id="L825" class="line"><a href="#L825">825</a>         p.valeur ← d.valeur ; p.changé_le ← d.instant</span>
+<span id="L826" class="line"><a href="#L826">826</a>     sinon si d.valeur ≠ p.valeur :                      -- le dernier relevé s&#x27;est perdu</span>
+<span id="L827" class="line"><a href="#L827">827</a>         proposer p au rédacteur d&#x27;historique           -- il repasse par les filtres</span>
+<span id="L828" class="line"><a href="#L828">828</a> en silence : aucun événement ; la qualité reste incertaine jusqu&#x27;au premier rapport frais (§ 12.2)</span>
+<span id="L829" class="line"><a href="#L829">829</a> ```</span>
+<span id="L830" class="line"><a href="#L830">830</a> </span>
+<span id="L831" class="line"><a href="#L831">831</a> Le silence compte : une porte ouverte juste avant la coupure ne doit pas redéclencher « porte</span>
+<span id="L832" class="line"><a href="#L832">832</a> ouverte » au redémarrage. Aujourd&#x27;hui, chaque valeur relue est réémise comme un changement, ce qui</span>
+<span id="L833" class="line"><a href="#L833">833</a> ajoute environ un relevé en double par point à chaque redémarrage</span>
+<span id="L834" class="line"><a href="#L834">834</a> ([hub.rs:2134](../../crates/moli-runtime/src/hub.rs#L2134)).</span>
+<span id="L835" class="line"><a href="#L835">835</a> </span>
+<span id="L836" class="line"><a href="#L836">836</a> **Trois conditions** :</span>
+<span id="L837" class="line"><a href="#L837">837</a> </span>
+<span id="L838" class="line"><a href="#L838">838</a> 1. **La mémoire reste la seule vérité vive.** Les deux bases en sont des copies datées : on ne les</span>
+<span id="L839" class="line"><a href="#L839">839</a>    relit qu&#x27;au démarrage, jamais pour décider.</span>
+<span id="L840" class="line"><a href="#L840">840</a> 2. **L&#x27;état courant s&#x27;écrit par lots, jamais à chaque rapport.** C&#x27;est ce qui rend la double</span>
+<span id="L841" class="line"><a href="#L841">841</a>    écriture presque gratuite (mesure ci-dessous).</span>
+<span id="L842" class="line"><a href="#L842">842</a> 3. **Aucune transaction commune aux deux fichiers.** En WAL, SQLite garantit l&#x27;atomicité dans</span>
+<span id="L843" class="line"><a href="#L843">843</a>    chaque fichier, mais pas entre fichiers attachés : un arrêt pendant la validation peut laisser</span>
+<span id="L844" class="line"><a href="#L844">844</a>    l&#x27;un à jour et l&#x27;autre non ([documentation d&#x27;`ATTACH`](https://www.sqlite.org/lang_attach.html)).</span>
+<span id="L845" class="line"><a href="#L845">845</a>    Les fenêtres bornées et la réconciliation remplacent cette transaction.</span>
+<span id="L846" class="line"><a href="#L846">846</a> </span>
+<span id="L847" class="line"><a href="#L847">847</a> **Coût mesuré** de `point_state` (1 512 points, une vraie journée ; série `2026-10-21T114647Z`,</span>
+<span id="L848" class="line"><a href="#L848">848</a> méthode au § 13.8) :</span>
+<span id="L849" class="line"><a href="#L849">849</a> </span>
+<span id="L850" class="line"><a href="#L850">850</a> | Écriture de l&#x27;état courant | Validations par jour | Écrit par jour |</span>
+<span id="L851" class="line"><a href="#L851">851</a> | --- | --- | --- |</span>
+<span id="L852" class="line"><a href="#L852">852</a> | Aujourd&#x27;hui : `state.json` entier chaque minute | 1 440 (2 fsync chacune) | ≈ 117 Mo (*estimation* : ≈ 81 Ko × 1 440) |</span>
+<span id="L853" class="line"><a href="#L853">853</a> | `point_state`, lots de 2 s | 42 557 | ≈ 495 Mo |</span>
+<span id="L854" class="line"><a href="#L854">854</a> | `point_state`, lots de 60 s (proposé) | 1 440 | ≈ 65 Mo |</span>
+<span id="L855" class="line"><a href="#L855">855</a> | `point_state`, lots de 15 min | 96 | ≈ 5,9 Mo |</span>
+<span id="L856" class="line"><a href="#L856">856</a> </span>
+<span id="L857" class="line"><a href="#L857">857</a> **Analogie** : Home Assistant fait le même découpage. Son état vit en mémoire ;</span>
+<span id="L858" class="line"><a href="#L858">858</a> `core.restore_state` est réécrit toutes les 15 min et à l&#x27;arrêt ; l&#x27;enregistreur valide</span>
+<span id="L859" class="line"><a href="#L859">859</a> l&#x27;historique toutes les 5 s, dans son propre fil ; la purge passe chaque nuit à 04 h 12 ; les</span>
+<span id="L860" class="line"><a href="#L860">860</a> statistiques horaires ne sont jamais purgées automatiquement. La proposition reprend ce découpage</span>
+<span id="L861" class="line"><a href="#L861">861</a> avec une table au lieu d&#x27;un fichier réécrit, et des instants que Home Assistant n&#x27;a pas tous.</span>
+<span id="L862" class="line"><a href="#L862">862</a> </span>
+<span id="L863" class="line"><a href="#L863">863</a> ### 13.8 Ce que coûte vraiment une écriture : des pages, pas des octets</span>
+<span id="L864" class="line"><a href="#L864">864</a> </span>
+<span id="L865" class="line"><a href="#L865">865</a> Pour chiffrer la double écriture, il a fallu mesurer ce qu&#x27;écrit chaque base. Le résultat dépasse</span>
+<span id="L866" class="line"><a href="#L866">866</a> la question posée.</span>
+<span id="L867" class="line"><a href="#L867">867</a> </span>
+<span id="L868" class="line"><a href="#L868">868</a> **Le mécanisme.** SQLite et Turso écrivent le WAL par pages de 4 Kio. Une validation réécrit</span>
+<span id="L869" class="line"><a href="#L869">869</a> chaque page qu&#x27;elle a touchée, même pour une ligne de 20 octets. Or `samples` est rangé par point</span>
+<span id="L870" class="line"><a href="#L870">870</a> (`(point &lt;&lt; 44) + ts`) et les relevés arrivent dans l&#x27;ordre du temps : chaque point présent dans</span>
+<span id="L871" class="line"><a href="#L871">871</a> un lot salit sa propre page. Le coût suit le nombre de points distincts par validation, pas le</span>
+<span id="L872" class="line"><a href="#L872">872</a> volume des données. À elle seule, la table `samples` rangée par point écrit ≈ 880 Mo par jour en</span>
+<span id="L873" class="line"><a href="#L873">873</a> lots de 2 s : 4,9 pages par validation pour 3,9 relevés en moyenne. Des lots plus longs n&#x27;y</span>
+<span id="L874" class="line"><a href="#L874">874</a> changent presque rien : ≈ 842 Mo en lots de 10 s, ≈ 502 Mo en lots de 60 s.</span>
+<span id="L875" class="line"><a href="#L875">875</a> </span>
+<span id="L876" class="line"><a href="#L876">876</a> **Mesure.**</span>
+<span id="L877" class="line"><a href="#L877">877</a> </span>
+<span id="L878" class="line"><a href="#L878">878</a> - *Série* : `2026-10-21T114647Z`, produite par</span>
+<span id="L879" class="line"><a href="#L879">879</a>   [`tools/storage-writes/measure.py`](../../tools/storage-writes/README.md). Son</span>
+<span id="L880" class="line"><a href="#L880">880</a>   [rapport daté](../reports/mesure-ecritures-2026-10-21T114647Z.md) donne l&#x27;environnement, les</span>
+<span id="L881" class="line"><a href="#L881">881</a>   empreintes de l&#x27;outil et de l&#x27;entrée, tous les scénarios et les données brutes. Relancer l&#x27;outil</span>
+<span id="L882" class="line"><a href="#L882">882</a>   écrit une nouvelle série ; les chiffres de ce document restent ceux de celle-ci.</span>
+<span id="L883" class="line"><a href="#L883">883</a> - *Méthode* : SQLite 3.53, *proxy* du format de pages que reprend Turso ; pages de 4 Kio ; on</span>
+<span id="L884" class="line"><a href="#L884">884</a>   compte les octets écrits dans le WAL et par les points de contrôle.</span>
+<span id="L885" class="line"><a href="#L885">885</a> - *Charge* : une vraie journée de 164 126 relevés, rejouée sur 1 512 séries. Ce sont les comptes</span>
+<span id="L886" class="line"><a href="#L886">886</a>   horaires réels, anonymisés, de deux installations Home Assistant, la même charge « ×1 » que le</span>
+<span id="L887" class="line"><a href="#L887">887</a>   banc D13. Cinq jours d&#x27;historique sont pré-remplis.</span>
+<span id="L888" class="line"><a href="#L888">888</a> - *Ordre de grandeur* : une maison entièrement passée de Home Assistant à Moli. L&#x27;installation</span>
+<span id="L889" class="line"><a href="#L889">889</a>   Moli actuelle est bien plus petite : ≈ 2,5 Mo pour 70 appareils sur 30 jours</span>
+<span id="L890" class="line"><a href="#L890">890</a>   ([historique-energie.md](../components/historique-energie.md)).</span>
+<span id="L891" class="line"><a href="#L891">891</a> </span>
+<span id="L892" class="line"><a href="#L892">892</a> | Chemin d&#x27;écriture de l&#x27;historique | Validations par jour | Écrit par jour |</span>
+<span id="L893" class="line"><a href="#L893">893</a> | --- | --- | --- |</span>
+<span id="L894" class="line"><a href="#L894">894</a> | D13 tel que décidé : relevé + outbox + journal NDJSON + `meta`, lots ≤ 100 ms | 150 311 | ≈ 3,1 Go |</span>
+<span id="L895" class="line"><a href="#L895">895</a> | D13 avec des lots de 2 s | 42 638 | ≈ 1,75 Go |</span>
+<span id="L896" class="line"><a href="#L896">896</a> | Proposé, lots ≤ 100 ms, rangement la nuit | 150 313 | ≈ 659 Mo |</span>
+<span id="L897" class="line"><a href="#L897">897</a> | **Proposé : opération compacte en ajout, lots de 2 s, rangement à l&#x27;heure close** | 42 663 | **≈ 258 Mo** |</span>
+<span id="L898" class="line"><a href="#L898">898</a> | Proposé, lots de 2 s, rangement la nuit | 42 640 | ≈ 218 Mo |</span>
+<span id="L899" class="line"><a href="#L899">899</a> | Proposé, lots de 10 s, rangement la nuit | 8 723 | ≈ 79 Mo |</span>
+<span id="L900" class="line"><a href="#L900">900</a> </span>
+<span id="L901" class="line"><a href="#L901">901</a> Pour ≈ 3,4 Mo de données utiles par jour.</span>
+<span id="L902" class="line"><a href="#L902">902</a> </span>
+<span id="L903" class="line"><a href="#L903">903</a> - **Deux leviers.**</span>
+<span id="L904" class="line"><a href="#L904">904</a>   - *La disposition* : écrire la journée en ajout, dans l&#x27;ordre du temps, puis la ranger par point</span>
+<span id="L905" class="line"><a href="#L905">905</a>     d&#x27;un coup. L&#x27;opération compacte du § 12.8 sert de journal : une ligne d&#x27;environ 20 octets par</span>
+<span id="L906" class="line"><a href="#L906">906</a>     relevé remplace trois écritures (relevé, outbox, NDJSON).</span>
+<span id="L907" class="line"><a href="#L907">907</a>   - *Le rythme* : une validation écrit au moins une page. Avec ≈ 2 relevés par seconde, des lots</span>
+<span id="L908" class="line"><a href="#L908">908</a>     ≤ 100 ms valident presque chaque relevé seul, avec un fsync chacun en `FULL`.</span>
+<span id="L909" class="line"><a href="#L909">909</a> - **Ranger à l&#x27;heure close plutôt que la nuit.** La nuit écrit un peu moins (218 contre 258 Mo).</span>
+<span id="L910" class="line"><a href="#L910">910</a>   Mais une courbe du jour devrait alors balayer tout le journal du jour. Pour le point le plus</span>
+<span id="L911" class="line"><a href="#L911">911</a>   bavard (14 136 relevés en 24 h), sur la machine de mesure :</span>
+<span id="L912" class="line"><a href="#L912">912</a>   - une plage de `samples` : 9,8 ms ;</span>
+<span id="L913" class="line"><a href="#L913">913</a>   - le journal du jour entier : 19,5 ms, et ce coût s&#x27;applique à chaque courbe, même pour un point</span>
+<span id="L914" class="line"><a href="#L914">914</a>     calme ;</span>
+<span id="L915" class="line"><a href="#L915">915</a>   - le journal d&#x27;une heure : 0,46 ms.</span>
+<span id="L916" class="line"><a href="#L916">916</a>   Le rangement de l&#x27;heure se fait dans la même transaction que son agrégat.</span>
+<span id="L917" class="line"><a href="#L917">917</a> - **Lots de 2 s plutôt que ≤ 100 ms.** Rien sur le chemin vif n&#x27;attend l&#x27;historique (§ 13.7). `FULL`</span>
+<span id="L918" class="line"><a href="#L918">918</a>   reste : une séquence n&#x27;est envoyée à l&#x27;archive qu&#x27;après sa validation. Un lot plus long retarde</span>
+<span id="L919" class="line"><a href="#L919">919</a>   l&#x27;export de 2 s au plus, sans affaiblir la garantie de D13. C&#x27;est déjà le rythme du recorder</span>
+<span id="L920" class="line"><a href="#L920">920</a>   actuel ([lib.rs:39](../../crates/moli-history/src/lib.rs#L39)).</span>
+<span id="L921" class="line"><a href="#L921">921</a> - **Ensemble.** Historique ≈ 258 Mo + état courant ≈ 65 Mo ≈ 0,32 Go par jour. D13 tel que décidé</span>
+<span id="L922" class="line"><a href="#L922">922</a>   écrit ≈ 3,1 Go. La proposition écrit donc environ dix fois moins et fait 3,4 fois moins de</span>
+<span id="L923" class="line"><a href="#L923">923</a>   validations, double écriture comprise.</span>
+<span id="L924" class="line"><a href="#L924">924</a> - **Pourquoi c&#x27;est important.** D10 vise un Pi Zero 2 W, donc une carte microSD. De petites</span>
+<span id="L925" class="line"><a href="#L925">925</a>   écritures synchrones y usent la carte bien plus que leur volume ne le laisse croire. Sur le</span>
+<span id="L926" class="line"><a href="#L926">926</a>   SSD d&#x27;un mini-PC, ces volumes ne posent pas de problème d&#x27;usure ; ils restent du temps disque.</span>
+<span id="L927" class="line"><a href="#L927">927</a> - **Contraintes relevées dans le banc D13** :</span>
+<span id="L928" class="line"><a href="#L928">928</a>   - la déduplication `ON CONFLICT (id)` se fait au rangement ;</span>
+<span id="L929" class="line"><a href="#L929">929</a>   - `outbox.ref` disparaît : l&#x27;export lit l&#x27;opération ;</span>
+<span id="L930" class="line"><a href="#L930">930</a>   - la purge et son ancre ne voient que des heures déjà rangées ;</span>
+<span id="L931" class="line"><a href="#L931">931</a>   - les lectures restent des plages de rowid, plus le journal de l&#x27;heure. Un rowid ordinaire avec</span>
+<span id="L932" class="line"><a href="#L932">932</a>     un index `(point_id, ts)` a été mesuré 2,8 à 6 fois plus lent : on ne l&#x27;ajoute pas au journal.</span>
+<span id="L933" class="line"><a href="#L933">933</a> - **À confirmer sur Turso et sur Pi.** Le banc D13 relève déjà la taille du WAL</span>
+<span id="L934" class="line"><a href="#L934">934</a>   ([perf.rs:155](../../tools/storage-bench/src/perf.rs#L155)), mais aucun résumé ne la reprend, et</span>
+<span id="L935" class="line"><a href="#L935">935</a>   la taille d&#x27;un fichier ne donne pas les octets écrits. Il faut y porter les scénarios de</span>
+<span id="L936" class="line"><a href="#L936">936</a>   `tools/storage-writes`, qui comptent les octets écrits (§ 17).</span>
+<span id="L937" class="line"><a href="#L937">937</a> </span>
+<span id="L938" class="line"><a href="#L938">938</a> ### 13.9 La nuit : consolider, purger, sauvegarder</span>
+<span id="L939" class="line"><a href="#L939">939</a> </span>
+<span id="L940" class="line"><a href="#L940">940</a> Principe : **ce qui a besoin de toutes les valeurs reste au fil de l&#x27;eau ; ce qui peut attendre</span>
+<span id="L941" class="line"><a href="#L941">941</a> passe la nuit.**</span>
+<span id="L942" class="line"><a href="#L942">942</a> </span>
+<span id="L943" class="line"><a href="#L943">943</a> | Tâche | Quand | Pourquoi |</span>
+<span id="L944" class="line"><a href="#L944">944</a> | --- | --- | --- |</span>
+<span id="L945" class="line"><a href="#L945">945</a> | État courant | lots de 60 s | § 13.7 |</span>
+<span id="L946" class="line"><a href="#L946">946</a> | Relevés retenus | lots de 2 s, en ajout | § 13.8 |</span>
+<span id="L947" class="line"><a href="#L947">947</a> | Agrégat de l&#x27;heure et rangement de l&#x27;heure | à l&#x27;heure close, en une transaction | l&#x27;agrégat voit toutes les valeurs, filtrées comprises, alors que la nuit ne verrait que les relevés écrits |</span>
+<span id="L948" class="line"><a href="#L948">948</a> | Énergie (`meter.rs`) | au fil de l&#x27;eau | la consommation du jour s&#x27;affiche en direct |</span>
+<span id="L949" class="line"><a href="#L949">949</a> | Export | lots de 5 000 au plus | inchangé |</span>
+<span id="L950" class="line"><a href="#L950">950</a> | Vérifier les heures du jour clos ; recalculer celles qu&#x27;un arrêt a laissées partielles | la nuit | les relevés sont encore là |</span>
+<span id="L951" class="line"><a href="#L951">951</a> | Agrégats du jour (`agg_day`, `state_day`) | la nuit | 24 lignes par point à lire |</span>
+<span id="L952" class="line"><a href="#L952">952</a> | Purge B1 | la nuit, au lieu de toutes les 6 h et au démarrage | une coupe au jour près suffit ; garde B1 inchangée |</span>
+<span id="L953" class="line"><a href="#L953">953</a> | Sauvegarde `VACUUM INTO` de `moli.db` | la nuit | aujourd&#x27;hui, la sauvegarde ne se lance qu&#x27;à la main ; `maison.db` se sauvegarde plus souvent |</span>
+<span id="L954" class="line"><a href="#L954">954</a> | Point de contrôle `TRUNCATE` | la nuit | WAL vide pour la journée |</span>
+<span id="L955" class="line"><a href="#L955">955</a> </span>
+<span id="L956" class="line"><a href="#L956">956</a> ```text</span>
+<span id="L957" class="line"><a href="#L957">957</a> chaque nuit à 03 h 30, heure locale (après l&#x27;heure qui saute ou se répète) :</span>
+<span id="L958" class="line"><a href="#L958">958</a>     pour chaque tâche, dans l&#x27;ordre : heures du jour clos, agrégats du jour, purge, sauvegarde,</span>
+<span id="L959" class="line"><a href="#L959">959</a>                                       point de contrôle</span>
+<span id="L960" class="line"><a href="#L960">960</a>         reprendre à progrès[tâche]                      -- une ligne par tâche dans moli.db</span>
+<span id="L961" class="line"><a href="#L961">961</a>         par tranches courtes (≤ 50 ms), écrites par le rédacteur de l&#x27;historique entre deux lots</span>
+<span id="L962" class="line"><a href="#L962">962</a>         progrès[tâche] ← où on en est                   -- dans la transaction de la tranche</span>
+<span id="L963" class="line"><a href="#L963">963</a>     à 06 h 00 : s&#x27;arrêter ; la tâche reprendra la nuit suivante</span>
+<span id="L964" class="line"><a href="#L964">964</a> nuit manquée (machine arrêtée) : rattrapage au démarrage suivant, après 10 min, jour le plus ancien</span>
+<span id="L965" class="line"><a href="#L965">965</a>                                  d&#x27;abord</span>
+<span id="L966" class="line"><a href="#L966">966</a> ```</span>
+<span id="L967" class="line"><a href="#L967">967</a> </span>
+<span id="L968" class="line"><a href="#L968">968</a> - **Reprenable et idempotente** : recalculer un jour remplace les mêmes lignes, puisque leur</span>
+<span id="L969" class="line"><a href="#L969">969</a>   identifiant est calculé.</span>
+<span id="L970" class="line"><a href="#L970">970</a> - **Un seul rédacteur** : les tranches passent par le rédacteur de l&#x27;historique. La garde B1 ne</span>
+<span id="L971" class="line"><a href="#L971">971</a>   change pas, et MVCC reste inutile.</span>
+<span id="L972" class="line"><a href="#L972">972</a> - **Après un arrêt non propre**, B1 suspend les purges jusqu&#x27;à une validation par PIN</span>
+<span id="L973" class="line"><a href="#L973">973</a>   ([store.rs:649](../../crates/moli-history/src/store.rs#L649)). La nuit saute alors la purge et</span>
+<span id="L974" class="line"><a href="#L974">974</a>   l&#x27;interface le dit ; les autres tâches continuent.</span>
+<span id="L975" class="line"><a href="#L975">975</a> - **Planification** : il n&#x27;existe aujourd&#x27;hui que des intervalles tokio, sans heure fixe. La nuit</span>
+<span id="L976" class="line"><a href="#L976">976</a>   est une échéance de plus dans l&#x27;échéancier unique (§ 12.7).</span>
+<span id="L977" class="line"><a href="#L977">977</a> - **Place** : la place libérée par la purge est réutilisée par les nouvelles lignes, et le fichier</span>
+<span id="L978" class="line"><a href="#L978">978</a>   se stabilise. Le banc D13 le constate : le fichier garde sa taille après purge. Aucun `VACUUM` du</span>
+<span id="L979" class="line"><a href="#L979">979</a>   fichier vivant n&#x27;est nécessaire en régime établi.</span>
+<span id="L980" class="line"><a href="#L980">980</a> </span>
+<span id="L981" class="line"><a href="#L981">981</a> ## 14. Changements de base proposés</span>
+<span id="L982" class="line"><a href="#L982">982</a> </span>
+<span id="L983" class="line"><a href="#L983">983</a> Ces changements visent la cible D13. Les décider **avant l&#x27;intégration de C2** évite une migration</span>
+<span id="L984" class="line"><a href="#L984">984</a> de données réelles.</span>
+<span id="L985" class="line"><a href="#L985">985</a> </span>
+<span id="L986" class="line"><a href="#L986">986</a> ### 14.1 Un relevé amaigri (`moli.db`)</span>
+<span id="L987" class="line"><a href="#L987">987</a> </span>
+<span id="L988" class="line"><a href="#L988">988</a> ```sql</span>
+<span id="L989" class="line"><a href="#L989">989</a> CREATE TABLE samples (</span>
+<span id="L990" class="line"><a href="#L990">990</a>     id  INTEGER PRIMARY KEY,  -- (point &lt;&lt; 44) + ts en ms, comme D13 : courbe et purge = plages</span>
+<span id="L991" class="line"><a href="#L991">991</a>     seq INTEGER NOT NULL,     -- à garder seulement si l&#x27;export l&#x27;exige (question ouverte)</span>
+<span id="L992" class="line"><a href="#L992">992</a>     num ANY,                  -- 0/1, code d&#x27;énumération, entier mis à l&#x27;échelle ou réel</span>
+<span id="L993" class="line"><a href="#L993">993</a>     txt TEXT,                 -- texte seulement</span>
+<span id="L994" class="line"><a href="#L994">994</a>     q   INTEGER               -- NULL normalement (1 octet d&#x27;en-tête) ; marqueur rare : texte tronqué</span>
+<span id="L995" class="line"><a href="#L995">995</a> ) STRICT;</span>
+<span id="L996" class="line"><a href="#L996">996</a> ```</span>
+<span id="L997" class="line"><a href="#L997">997</a> </span>
+<span id="L998" class="line"><a href="#L998">998</a> - `samples` n&#x27;est plus écrit relevé par relevé : il est rempli à l&#x27;heure close, trié par point,</span>
+<span id="L999" class="line"><a href="#L999">999</a>   depuis le journal du jour (§ 13.8, § 14.6).</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> - `point_id` et `ts` sont retirés : ils sont déjà dans la clé calculée (`id &gt;&gt; 44`,</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>   `id &amp; (2^44 − 1)`).</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> - `kind` est retiré : il est dans le vocabulaire (§ 14.2).</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a> - `num ANY` garde les entiers entiers : SQLite écrit 0 et 1 sans octet de valeur, un petit entier</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>   sur 1 à 3 octets, alors qu&#x27;un réel coûte toujours 8 octets. Il faut vérifier au banc que Turso</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>   en fait autant.</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> </span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> | Relevé | Octets (*estimation*, pointeur de cellule compris) |</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> | --- | --- |</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> | `history.db` actuel (`WITHOUT ROWID`) | ≈ 26 |</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> | Cible D13 actuelle, décimal | ≈ 39 |</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a> | Proposé, décimal mis à l&#x27;échelle (2 octets) | ≈ 22 |</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> | Proposé, binaire ou énumération | ≈ 20 à 21 |</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> </span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> Au banc ×2, la cible D13 sans journal d&#x27;export pèse 151,74 Mo pour 2,32 millions de relevés et</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a> 127 452 heures d&#x27;énergie. Le relevé amaigri réduit la part des relevés d&#x27;environ 45 %, à confirmer</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a> au banc.</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a> </span>
+<span id="L1018" class="line"><a href="#L1018">1018</a> ### 14.2 Le vocabulaire de l&#x27;historique (`moli.db`)</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a> </span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> ```sql</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> CREATE TABLE catalog (            -- étend le catalog de D13</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>     id      INTEGER PRIMARY KEY,</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>     point   TEXT NOT NULL UNIQUE, -- PointId : le nom stable partagé avec maison.db</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>     type    INTEGER NOT NULL,     -- booléen, énumération, entier, décimal, texte, instant</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>     nature  INTEGER NOT NULL,     -- mesure, index, index à remise, résumé, occurrences (§ 7.5)</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>     scale   INTEGER,              -- puissance de 10 : -2 = centièmes ; fixe pour une version</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>     dict_id INTEGER,              -- dictionnaire de l&#x27;énumération</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>     family  TEXT NOT NULL,</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>     unit    TEXT,</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>     version INTEGER NOT NULL DEFAULT 1</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a> ) STRICT;</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a> CREATE TABLE dict_entry (</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>     id   INTEGER PRIMARY KEY,     -- (dict &lt;&lt; 16) + code : décoder = une recherche de rowid</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>     dict INTEGER NOT NULL,</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>     key  TEXT NOT NULL,</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>     seen INTEGER NOT NULL,        -- première apparition, pour l&#x27;audit</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>     UNIQUE (dict, key)</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a> ) STRICT;</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a> ```</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a> </span>
+<span id="L1041" class="line"><a href="#L1041">1041</a> Les dictionnaires sont chargés en mémoire au démarrage. L&#x27;encodage à l&#x27;écriture se fait en</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a> mémoire ; l&#x27;index d&#x27;unicité ne sert qu&#x27;à l&#x27;ajout d&#x27;une nouvelle clé.</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a> </span>
+<span id="L1044" class="line"><a href="#L1044">1044</a> ### 14.3 Les agrégats (`moli.db`)</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a> </span>
+<span id="L1046" class="line"><a href="#L1046">1046</a> ```sql</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a> CREATE TABLE agg_hour (</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>     id      INTEGER PRIMARY KEY,      -- (point &lt;&lt; 24) + heures depuis 1970 : une courbe = une plage</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>     mean    ANY, min ANY, max ANY,    -- mesures (moyenne pondérée par le temps)</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>     delta   ANY,                      -- index (§ 7.5)</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>     covered INTEGER NOT NULL          -- secondes couvertes par des données fraîches</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a> ) STRICT;</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a> CREATE TABLE state_hour (</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>     id      INTEGER PRIMARY KEY,      -- (point &lt;&lt; 32) + (heure &lt;&lt; 8) + code</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>     ms      INTEGER NOT NULL,         -- durée passée dans l&#x27;état</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>     entries INTEGER NOT NULL          -- transitions vers cet état</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> ) STRICT;</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> ```</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> </span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> Les tables `agg_day` et `state_day` suivent le même modèle, au jour local. L&#x27;énergie garde</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a> `energy_hour` et `energy_total` de D13.</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a> </span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> ### 14.4 La base de fonctionnement direct (`maison.db`)</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a> </span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> ```sql</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a> CREATE TABLE point_state (            -- état courant complet, historisé ou non (§ 13.7)</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>     id          INTEGER PRIMARY KEY,</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>     point       TEXT NOT NULL UNIQUE,  -- PointId</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>     num         ANY,                   -- valeur canonique, sans code de dictionnaire</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>     txt         TEXT,</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>     observed_at INTEGER,               -- instant de la mesure selon la source (§ 5)</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>     received_at INTEGER NOT NULL,      -- dernier rapport</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>     changed_at  INTEGER                -- dernier changement</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a> ) STRICT;</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a> CREATE TABLE device (</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>     id           INTEGER PRIMARY KEY,</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>     device       TEXT NOT NULL UNIQUE, -- DeviceId</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>     integration  TEXT NOT NULL,        -- InstanceId</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a>     expected_ms  INTEGER,              -- rapport attendu (§ 8.1)</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a>     last_contact INTEGER,              -- persisté par lots</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a>     online       INTEGER               -- dernière disponibilité connue, aujourd&#x27;hui perdue au redémarrage</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a> ) STRICT;</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a> CREATE TABLE equipment (</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a>     id      INTEGER PRIMARY KEY,</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a>     name    TEXT NOT NULL,</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a>     kind    TEXT NOT NULL,             -- portail, chauffe-eau…</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a>     room_id INTEGER</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a> ) STRICT;</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a> CREATE TABLE equipment_role (</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a>     id        INTEGER PRIMARY KEY,     -- (equipment &lt;&lt; 8) + rôle</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>     point     TEXT NOT NULL,           -- PointId de la source, jamais une copie</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>     transform TEXT                     -- inversion, correspondance de codes, échelle</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a> ) STRICT;</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a> CREATE TABLE deadline (</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a>     id         INTEGER PRIMARY KEY,</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a>     kind       INTEGER NOT NULL,       -- minuteur, planning, expiration, condition (§ 12.7)</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a>     ref        TEXT NOT NULL,</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a>     at         INTEGER NOT NULL,       -- échéance UTC absolue</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a>     generation INTEGER NOT NULL</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a> ) STRICT;</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a> ```</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a> </span>
+<span id="L1103" class="line"><a href="#L1103">1103</a> `point_state` remplace `state.json`, aujourd&#x27;hui entièrement réécrit chaque minute. Chaque point a</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a> sa ligne complète, qu&#x27;il soit historisé ou non : `maison.db` suffit au démarrage, et `moli.db` ne</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a> sert qu&#x27;à la réconciliation, en arrière-plan (§ 13.7). La qualité n&#x27;est pas stockée : après un</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a> redémarrage, elle est incertaine jusqu&#x27;au premier rapport.</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a> </span>
+<span id="L1108" class="line"><a href="#L1108">1108</a> ### 14.5 Les politiques</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a> </span>
+<span id="L1110" class="line"><a href="#L1110">1110</a> Recommandé : étendre `[storage]` de `moli.toml`, déjà validé par B1, pour garder une seule</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a> autorité. On y ajoute bande morte, intervalle minimal, anti-rebond, rapport attendu, validité de la</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a> dernière valeur et consolidation, avec des défauts par famille et des surcharges par point, comme</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a> les durées aujourd&#x27;hui. Une table ne se justifie que si l&#x27;interface doit les éditer. Baisser une</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a> durée garde la validation humaine B1.</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a> </span>
+<span id="L1116" class="line"><a href="#L1116">1116</a> ### 14.6 Un journal d&#x27;export compact (à soumettre à la revue D13)</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a> </span>
+<span id="L1118" class="line"><a href="#L1118">1118</a> - Au banc ×2, le contenu immuable du journal d&#x27;export ajoute 313,4 Mo pour 2,45 millions</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a>   d&#x27;opérations, soit ≈ 128 octets par opération : du NDJSON avec le nom complet du point à chaque</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a>   ligne.</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a> - Proposition (algorithme au § 12.8) : une opération compacte figée dans la transaction métier,</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a>   puis le lot rendu une fois et figé à sa formation. Le protocole de l&#x27;archive (NDJSON gzip,</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a>   opérations nommées) ne change pas.</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a> - *Estimation* : 15 à 25 octets par opération en attente, soit 80 à 90 % de moins sur ce poste.</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a> - En régime établi, le journal ne garde que 7 jours après publication. Le gain de place compte</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a>   surtout quand l&#x27;archive est injoignable.</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a> - L&#x27;opération compacte sert aussi de journal du jour (§ 13.8) : c&#x27;est elle qui économise le plus</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>   d&#x27;écritures, bien plus que de place.</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a> </span>
+<span id="L1130" class="line"><a href="#L1130">1130</a> ```sql</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a> CREATE TABLE ops (                 -- opération compacte figée : export, journal du jour, rangement</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a>     seq   INTEGER PRIMARY KEY,     -- séquence d&#x27;export contiguë ; ajout en fin de b-arbre</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a>     kind  INTEGER NOT NULL,        -- relevé ou heure d&#x27;énergie, comme l&#x27;outbox de D13</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a>     point INTEGER NOT NULL,        -- catalog.id (ou compteur pour une heure d&#x27;énergie)</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>     ts    INTEGER NOT NULL,</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a>     num   ANY,                     -- valeur, ou kWh d&#x27;une heure d&#x27;énergie</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>     txt   TEXT,</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>     cost  ANY                      -- coût d&#x27;une heure d&#x27;énergie ; NULL (1 octet) pour un relevé</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a> ) STRICT;</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a> CREATE TABLE progress (            -- reprise des travaux de nuit et du rangement (§ 13.9)</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a>     task INTEGER PRIMARY KEY,</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>     upto INTEGER NOT NULL          -- dernière séquence rangée, dernier jour consolidé…</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a> ) STRICT;</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a> ```</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a> </span>
+<span id="L1146" class="line"><a href="#L1146">1146</a> - Le rangement de l&#x27;heure lit `ops` par plage de `seq`, trie par point et insère dans `samples`</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>   avec `ON CONFLICT DO NOTHING`, dans la même transaction que l&#x27;agrégat de l&#x27;heure.</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a> - Une ligne de `ops` n&#x27;est supprimée qu&#x27;une fois rangée, publiée, puis gardée 7 jours, par</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>   préfixes de `seq`, comme le journal de D13.</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a> - `ops` remplace l&#x27;`outbox` et l&#x27;`export_journal` de D13 ; `archive_ack` et `meta` restent.</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a> - La séquence suivante se lit à la fin de `ops`. `meta.next_seq` ne s&#x27;écrit donc qu&#x27;avant une</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a>   purge qui viderait le journal, et non à chaque lot comme dans le banc D13 : une page de moins</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a>   par validation. Une séquence n&#x27;est jamais réattribuée, comme l&#x27;exige D13.</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a> </span>
+<span id="L1155" class="line"><a href="#L1155">1155</a> ### 14.7 L&#x27;état métier en tables (`maison.db`)</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a> </span>
+<span id="L1157" class="line"><a href="#L1157">1157</a> - Les fichiers JSON d&#x27;état se regroupent en six formes, chacune avec ses tables :</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>   - registres : personnes, téléphones, étiquettes, Tuya, profils approuvés ;</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a>   - documents validés en bloc : plan, tableau de bord ;</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a>   - définitions versionnées : automatismes, dépendances ;</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a>   - états d&#x27;exécution : compteurs, minuteurs, dates, occurrences ;</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a>   - journaux bornés ;</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a>   - réglages.</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a> - Certaines entités sont aujourd&#x27;hui recopiées sans lien et deviennent des tables pivots :</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a>   - **pièce** : `room` dans `labels.toml`, disposition dans `home.json`, géométrie dans</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a>     `plan.json` ;</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a>   - **personne** : `people.json`, `personnes:&lt;id&gt;` dans `phones.json`, mots de passe et sessions</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>     dans le coffre.</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a> - Gains :</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a>   - une écriture = une ligne, au lieu de réécrire tout le fichier avec fsync ;</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a>   - des transactions entre domaines ;</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>   - une sauvegarde complète par construction, en un instantané, sans liste à tenir.</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a> - Le coffre reste chiffré et séparé.</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a> </span>
+<span id="L1175" class="line"><a href="#L1175">1175</a> ### 14.8 Synthèse</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a> </span>
+<span id="L1177" class="line"><a href="#L1177">1177</a> | Changement | Vitesse | Place | Coût, risque | Mesure à faire |</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a> | --- | --- | --- | --- | --- |</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a> | Deux bases | un clic n&#x27;attend jamais une rafale de relevés | — | deux rédacteurs, règle des noms stables | p95 d&#x27;un clic pendant une rafale, avec et sans séparation |</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a> | Relevé amaigri | moins de pages par courbe | ≈ −45 % par relevé (*estimation*) | faible avant l&#x27;intégration de C2 | banc ×2 : taille, p95 d&#x27;une courbe de 7 j |</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a> | Bande morte et intervalle au stockage | moins d&#x27;écritures | fort sur les capteurs bavards | réglage par famille | part des points qui changent plus d&#x27;une fois par minute |</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a> | Agrégats au fil de l&#x27;eau | courbe de 30 j ou d&#x27;un an en quelques centaines de lignes | détail plus court possible | écriture horaire, recalcul après panne | p95 d&#x27;une courbe de 30 j |</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a> | Moyennes pondérées par le temps | — | — | corrige un biais actuel | comparer sur une journée réelle |</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a> | Index généralisés (§ 7.5) | totaux sans relecture | — | réutilise `meter.rs` | cas : remise, trou, changement de compteur |</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a> | Dictionnaires | comparaisons entières | 1 octet par état | ajout seul | — |</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a> | État courant en table, double écriture | démarrage sans attendre l&#x27;historique | +1 ligne par point ; ≈ 65 Mo écrits par jour (mesuré) contre ≈ 117 pour `state.json` (*estimation*) | réconciliation silencieuse au démarrage | coupure entre deux lots de chaque base |</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a> | Journal du jour, rangé à l&#x27;heure close | courbe = une plage + une heure de journal | ≈ 3,1 Go → ≈ 0,26 Go écrits par jour (mesuré, *proxy* SQLite) | revue D13 ; déduplication au rangement | octets écrits sur Turso, puis sur Pi Zero 2 W |</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a> | Lots de 2 s au lieu de ≤ 100 ms | — | 3,5 fois moins de validations et de fsync | export retardé de 2 s au plus | idem |</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a> | Travaux de nuit | journée plus calme | — | reprise, rattrapage, purge suspendue après un arrêt non propre | durée d&#x27;une nuit à charge ×2 |</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a> | Échéancier unique | aucun balayage, une seule tâche | — | regroupe l&#x27;existant | reprise après redémarrage |</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a> | Équipements par liaisons | lecture en mémoire | zéro copie | généralise D12 | trois équipements sur papier |</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a> | Journal d&#x27;export compact | — | −80 à −90 % du poste (*estimation*) | revue D13 | banc ×2 |</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a> | État métier en tables | une ligne au lieu d&#x27;un fichier | — | migration par domaine | — |</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a> </span>
+<span id="L1195" class="line"><a href="#L1195">1195</a> ## 15. Ce qu&#x27;on ne fait pas</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a> </span>
+<span id="L1197" class="line"><a href="#L1197">1197</a> Exercice d&#x27;inversion : comment rater cette consolidation à coup sûr ? Chaque réponse devient un</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a> garde-fou.</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a> </span>
+<span id="L1200" class="line"><a href="#L1200">1200</a> - Stocker un libellé, une unité d&#x27;affichage ou une traduction.</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a> - Recopier la valeur d&#x27;un appareil physique dans un équipement logique.</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a> - Moyenner un index, ou calculer un mois par « index de fin − index de début ».</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a> - Éclaircir l&#x27;historique au hasard pour gagner de la place.</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a> - Appliquer bande morte ou intervalle à l&#x27;entrée, et cacher un seuil à un automatisme.</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a> - Traiter une erreur de lecture comme une absence, ce qui écrase des données.</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a> - Relier les deux bases par des entiers internes.</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a> - Activer MVCC avant qu&#x27;il soit stable, au détriment de la garde B1.</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a> - Chercher une transaction commune aux deux bases : en WAL, elle n&#x27;est pas atomique.</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a> - Écrire l&#x27;état courant à chaque rapport, ou le relire pour décider.</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a> - Réémettre une valeur relue au démarrage comme un changement.</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a> - Écrire chaque relevé directement à sa place par point, lot après lot.</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a> - Faire la nuit en une seule grosse transaction, qui bloquerait le rédacteur.</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a> - Une table clé/valeur universelle.</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a> - Un secret en clair dans une table.</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a> - Toucher au code avant que ces choix soient tranchés.</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a> </span>
+<span id="L1217" class="line"><a href="#L1217">1217</a> ## 16. Décisions à prendre</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a> </span>
+<span id="L1219" class="line"><a href="#L1219">1219</a> 1. Anti-rebond : seulement là où un rebond est prouvé (proposé) ou par défaut sur tous les</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a>    contacts ?</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a> 2. `seq` dans `samples` : nécessaire à l&#x27;export et à l&#x27;expurgation, ou supprimable ?</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a> 3. Journal d&#x27;export compact : le présenter à la revue D13 ?</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a> 4. Politiques : dans `[storage]` de `moli.toml` (proposé) ou dans la base ?</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a> 5. Deux bases : noms définitifs (`maison.db` proposé), frontière exacte, et place des vecteurs</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a>    (`maison.db` ou une base de l&#x27;assistant) ?</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a> 6. Reprise d&#x27;une condition avec durée après redémarrage : reprendre le temps restant sans jamais</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a>    rattraper (proposé), ou rattraper ?</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a> 7. Équipements : `[[equipment]]` à l&#x27;image de D12 d&#x27;abord (proposé), puis édition validée par PIN ?</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a> 8. Notes scolaires : les faire entrer dans le périmètre Pronote ? Garder aussi les moyennes</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a>    officielles ?</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a> 9. Sous-compteurs : qui déclare la relation « inclus dans », et où ?</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a> 10. MVCC (`BEGIN CONCURRENT`) : quels critères pour l&#x27;adopter un jour ?</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a> 11. Double écriture de l&#x27;état courant dans `maison.db` : l&#x27;adopter (proposé) ? Avec des lots de</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a>     60 s (proposé, comme aujourd&#x27;hui) ou de 15 min comme Home Assistant (≈ 5,9 Mo par jour) ?</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a> 12. Rythme des lots de l&#x27;historique : 2 s comme le recorder actuel (proposé), ou ≤ 100 ms comme</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a>     écrit dans D13 ?</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a> 13. Journal du jour en ajout, rangé à l&#x27;heure close (proposé) ou la nuit ? À présenter à la revue</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a>     D13 avec l&#x27;export compact (décision 3).</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a> 14. Nuit : fenêtre 03 h 30 – 06 h 00 (proposé) ? Purge B1 déplacée de « toutes les 6 h » à la</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a>     nuit ?</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a> </span>
+<span id="L1242" class="line"><a href="#L1242">1242</a> ## 17. Expériences proposées, sans toucher au code de production</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a> </span>
+<span id="L1244" class="line"><a href="#L1244">1244</a> - **Banc `tools/storage-bench`** :</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a>   - variante « relevé amaigri » sur la charge ×2 : taille du fichier, débit d&#x27;écriture, p95 d&#x27;une</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a>     courbe de 7 j ; vérifier aussi que Turso écrit 0 et 1 sans octet de valeur et garde les</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a>     entiers en `ANY` ;</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a>   - variante « deux bases » : une rafale de relevés pendant des écritures métier ; on mesure le</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a>     p95 d&#x27;une écriture métier avec et sans séparation ;</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a>   - **octets écrits par jour** : porter les scénarios de `tools/storage-writes` (chemin D13</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a>     actuel, lots de 2 s, journal compact rangé à l&#x27;heure close) dans ce banc, sur Turso, en</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a>     comptant les octets écrits et non la taille du WAL.</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a> - **`tools/storage-writes` sur le matériel cible** : l&#x27;outil n&#x27;a besoin que de Python. Le relancer</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a>   sur un Pi Zero 2 W avec sa carte microSD donne une nouvelle série datée, à comparer à</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a>   `2026-10-21T114647Z`.</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a> - **Coupure** : `kill -9` entre deux lots de chaque base, puis vérifier la réconciliation : la</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a>   valeur la plus récente gagne, aucun événement n&#x27;est émis, aucun relevé n&#x27;est dupliqué.</span>
+<span id="L1258" class="line"><a href="#L1258">1258</a> - **Nuit** : durée de chaque tâche à charge ×2, et rattrapage de trois nuits manquées.</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a> - **Sur un export réel anonymisé** : la part des points qui changent plus d&#x27;une fois par minute, et</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a>   le volume de la position de lecture des médias. Cela donne le gain réel de la bande morte et de</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a>   l&#x27;exclusion.</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a> - **Exercice papier n° 1** : faire passer dix points réels dans les quatre états et la table des</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a>   politiques : contact Zigbee, contact Tuya, Linky (index et puissance), thermostat en énumération,</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a>   luminosité, titre en cours.</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a> - **Exercice papier n° 2** : décrire trois équipements en rôles (portail, chauffe-eau, voiture) et</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a>   vérifier chaque mode dégradé.</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a> - **Exercice papier n° 3** : rejouer une journée de compteur du jour avec une remise à minuit et un</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a>   trou de deux heures. Le total jour = somme des heures doit être exact.</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a> </span>
+<span id="L1270" class="line"><a href="#L1270">1270</a> ## 18. Méthode</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a> </span>
+<span id="L1272" class="line"><a href="#L1272">1272</a> - Premiers principes : ce que chaque valeur doit permettre (lire, décider, consolider), avant le</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a>   moteur de stockage.</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a> - Analyse morphologique : pour chaque décision, les options et la proposition retenue (tableaux</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a>   ci-dessus).</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a> - Analogies :</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a>   - historiens industriels : OPC UA distingue qualité bonne, incertaine ou mauvaise, et horodatage</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a>     source ou serveur ; PI fait exception puis compression ;</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a>   - Zigbee2MQTT : disponibilité à 10 min sur secteur et 25 h sur pile ;</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a>   - Prometheus : clause `for:` d&#x27;une règle d&#x27;alerte ;</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a>   - RRDtool : fonctions de consolidation par archive ;</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a>   - Home Assistant : `last_changed`, `last_updated` et `last_reported`, registres en JSON et</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a>     historique en SQLite ; état en mémoire, `core.restore_state` toutes les 15 min, enregistreur</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a>     validé toutes les 5 s, purge chaque nuit à 04 h 12, statistiques horaires jamais purgées ;</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a>   - arbres LSM : écrire en ajout, ranger plus tard d&#x27;un seul geste.</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a> - Parcours de scénarios : rapport, rafale, coupure, redémarrage, nuit, restauration (§ 13.7).</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a> - Mesure sur une journée réelle plutôt qu&#x27;une estimation, dès que la question en dépend (§ 13.8) :</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a>   un outil versionné (`tools/storage-writes`), une série datée, un rapport généré</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a>   ([`2026-10-21T114647Z`](../reports/mesure-ecritures-2026-10-21T114647Z.md)).</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a> - Inversion : comment rater (§ 15).</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a> - Convergence : vitesse, place, risque et mesure à faire (§ 14.8).</span></pre></body></html>

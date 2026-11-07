@@ -1,0 +1,542 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : web/src/maison/pages/Accueil.svelte</title><link rel="stylesheet" href="../../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../../tests/README.html">Tests et preuves</a> · <a href="Accueil.svelte">Code brut</a></p><h1>web/src/maison/pages/Accueil.svelte</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>61abad9a2136427b6bb47716ffd732779f0b63ebbfca9d9e1ac23a9e1984ea93</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> &lt;script&gt;</span>
+<span id="L2" class="line"><a href="#L2">2</a>   import { onMount } from &#x27;svelte&#x27;;</span>
+<span id="L3" class="line"><a href="#L3">3</a>   import { home, hub, value, device, isOn, clock, num, relative, lastSeen, roomList, lampsOf, nameOf, doorOpen, leak, lowBattery, act, pending } from &#x27;../lib/home.svelte.js&#x27;;</span>
+<span id="L4" class="line"><a href="#L4">4</a>   import { isPrinter, phase } from &#x27;../lib/printers.js&#x27;;</span>
+<span id="L5" class="line"><a href="#L5">5</a>   import { t, locale } from &#x27;../../lib/i18n.svelte.js&#x27;;</span>
+<span id="L6" class="line"><a href="#L6">6</a>   import Icon from &#x27;../ui/Icon.svelte&#x27;;</span>
+<span id="L7" class="line"><a href="#L7">7</a>   import LightTile from &#x27;../ui/LightTile.svelte&#x27;;</span>
+<span id="L8" class="line"><a href="#L8">8</a>   import ClimateCard from &#x27;../ui/ClimateCard.svelte&#x27;;</span>
+<span id="L9" class="line"><a href="#L9">9</a>   import EnergyCard from &#x27;../ui/EnergyCard.svelte&#x27;;</span>
+<span id="L10" class="line"><a href="#L10">10</a>   import CameraTile from &#x27;../ui/CameraTile.svelte&#x27;;</span>
+<span id="L11" class="line"><a href="#L11">11</a>   import AmbiancePicker from &#x27;../ui/AmbiancePicker.svelte&#x27;;</span>
+<span id="L12" class="line"><a href="#L12">12</a>   import Routines from &#x27;../ui/Routines.svelte&#x27;;</span>
+<span id="L13" class="line"><a href="#L13">13</a>   import SkyHero from &#x27;../ui/SkyHero.svelte&#x27;;</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a>   const cfg = $derived(home.config ?? {});</span>
+<span id="L16" class="line"><a href="#L16">16</a>   const out = $derived(cfg.outdoor ?? {});</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a>   const lights = $derived(cfg.favorites?.lights ?? []);</span>
+<span id="L19" class="line"><a href="#L19">19</a>   const litCount = $derived(lights.filter((l) =&gt; [l.id, ...(l.also ?? [])].some((i) =&gt; isOn(i))).length);</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a>   // Ambiances, room by room (the last room chosen is remembered here).</span>
+<span id="L22" class="line"><a href="#L22">22</a>   const moodRooms = $derived(roomList().map((r) =&gt; ({ name: r.name, lamps: lampsOf(r) })).filter((r) =&gt; r.lamps.length));</span>
+<span id="L23" class="line"><a href="#L23">23</a>   let moodPick = $state((() =&gt; {</span>
+<span id="L24" class="line"><a href="#L24">24</a>     try {</span>
+<span id="L25" class="line"><a href="#L25">25</a>       return localStorage.getItem(&#x27;moli.mood-room&#x27;);</span>
+<span id="L26" class="line"><a href="#L26">26</a>     } catch {</span>
+<span id="L27" class="line"><a href="#L27">27</a>       return null;</span>
+<span id="L28" class="line"><a href="#L28">28</a>     }</span>
+<span id="L29" class="line"><a href="#L29">29</a>   })());</span>
+<span id="L30" class="line"><a href="#L30">30</a>   const mood = $derived(moodRooms.find((r) =&gt; r.name === moodPick) ?? moodRooms.find((r) =&gt; r.name === &#x27;Salon&#x27;) ?? moodRooms[0]);</span>
+<span id="L31" class="line"><a href="#L31">31</a>   function pickRoom(name) {</span>
+<span id="L32" class="line"><a href="#L32">32</a>     moodPick = name;</span>
+<span id="L33" class="line"><a href="#L33">33</a>     try {</span>
+<span id="L34" class="line"><a href="#L34">34</a>       localStorage.setItem(&#x27;moli.mood-room&#x27;, name);</span>
+<span id="L35" class="line"><a href="#L35">35</a>     } catch {</span>
+<span id="L36" class="line"><a href="#L36">36</a>       /* remembered for this visit only */</span>
+<span id="L37" class="line"><a href="#L37">37</a>     }</span>
+<span id="L38" class="line"><a href="#L38">38</a>   }</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a>   // The house&#x27;s mode (a helper, « Mode Maison »): one tap, like Home</span>
+<span id="L41" class="line"><a href="#L41">41</a>   // Assistant&#x27;s mode buttons.</span>
+<span id="L42" class="line"><a href="#L42">42</a>   const modeDevice = $derived(Object.values(hub.devices).find((d) =&gt; d.id.endsWith(&#x27;:mode_maison&#x27;)));</span>
+<span id="L43" class="line"><a href="#L43">43</a>   const modes = $derived(modeDevice?.points.find((p) =&gt; p.key === &#x27;state&#x27;)?.kind.values ?? []);</span>
+<span id="L44" class="line"><a href="#L44">44</a>   const mode = $derived(modeDevice ? value(modeDevice.id, &#x27;state&#x27;) : null);</span>
+<span id="L45" class="line"><a href="#L45">45</a>   const MODE_ICON = { Normal: &#x27;home&#x27;, Nuit: &#x27;moon&#x27;, Absent: &#x27;lock&#x27;, Vacances: &#x27;palm&#x27; };</span>
+<span id="L46" class="line"><a href="#L46">46</a>   /** A mode&#x27;s name in the house&#x27;s language (an unknown one shows as it is). */</span>
+<span id="L47" class="line"><a href="#L47">47</a>   function modeName(m) {</span>
+<span id="L48" class="line"><a href="#L48">48</a>     const key = `maison.accueil.mode.${String(m).toLowerCase()}`;</span>
+<span id="L49" class="line"><a href="#L49">49</a>     const word = t(key);</span>
+<span id="L50" class="line"><a href="#L50">50</a>     return word === key ? m : word;</span>
+<span id="L51" class="line"><a href="#L51">51</a>   }</span>
+<span id="L52" class="line"><a href="#L52">52</a>   function setMode(m) {</span>
+<span id="L53" class="line"><a href="#L53">53</a>     if (m !== mode) act(`${modeDevice.id}/state`, m, t(&#x27;maison.accueil.mode_action&#x27;, { mode: modeName(m) }));</span>
+<span id="L54" class="line"><a href="#L54">54</a>   }</span>
+<span id="L55" class="line"><a href="#L55">55</a> </span>
+<span id="L56" class="line"><a href="#L56">56</a>   // The speakers that talk (announcements): one tap silences them all, for</span>
+<span id="L57" class="line"><a href="#L57">57</a>   // four hours at most (they speak again by themselves).</span>
+<span id="L58" class="line"><a href="#L58">58</a>   const talkers = $derived(Object.values(hub.devices).filter((d) =&gt; d.points.some((p) =&gt; p.key === &#x27;quiet&#x27; &amp;&amp; p.access?.write)));</span>
+<span id="L59" class="line"><a href="#L59">59</a>   const quiet = $derived(talkers.some((d) =&gt; value(d.id, &#x27;quiet&#x27;) === true));</span>
+<span id="L60" class="line"><a href="#L60">60</a>   const quietUntil = $derived(Math.max(0, ...talkers.map((d) =&gt; Number(value(d.id, &#x27;quiet_until&#x27;) ?? 0))));</span>
+<span id="L61" class="line"><a href="#L61">61</a>   function toggleQuiet() {</span>
+<span id="L62" class="line"><a href="#L62">62</a>     for (const d of talkers) act(`${d.id}/quiet`, !quiet, quiet ? t(&#x27;maison.accueil.annonces_retablies&#x27;) : t(&#x27;maison.accueil.annonces_coupees&#x27;));</span>
+<span id="L63" class="line"><a href="#L63">63</a>   }</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a>   // What deserves a word right now. Silence when all is well.</span>
+<span id="L66" class="line"><a href="#L66">66</a>   const notices = $derived.by(() =&gt; {</span>
+<span id="L67" class="line"><a href="#L67">67</a>     const list = [];</span>
+<span id="L68" class="line"><a href="#L68">68</a>     // Smoke and water from any sensor that knows it, not only the listed ones.</span>
+<span id="L69" class="line"><a href="#L69">69</a>     const all = Object.values(hub.devices);</span>
+<span id="L70" class="line"><a href="#L70">70</a>     for (const d of all) {</span>
+<span id="L71" class="line"><a href="#L71">71</a>       if (value(d.id, &#x27;smoke&#x27;) === true) list.push({ tone: &#x27;alert&#x27;, icon: &#x27;fire&#x27;, text: t(&#x27;maison.accueil.fumee&#x27;, { name: nameOf(d.id) }), href: &#x27;#/pieces&#x27; });</span>
+<span id="L72" class="line"><a href="#L72">72</a>       if (leak(d.id)) list.push({ tone: &#x27;alert&#x27;, icon: &#x27;water&#x27;, text: t(&#x27;maison.accueil.fuite&#x27;, { name: nameOf(d.id) }), href: &#x27;#/pieces&#x27; });</span>
+<span id="L73" class="line"><a href="#L73">73</a>     }</span>
+<span id="L74" class="line"><a href="#L74">74</a>     if (hub.approvals?.length) list.push({ tone: &#x27;cool&#x27;, icon: &#x27;lock&#x27;, text: t(&#x27;maison.accueil.demandes&#x27;, { count: hub.approvals.length }), href: &#x27;#/atelier&#x27; });</span>
+<span id="L75" class="line"><a href="#L75">75</a>     for (const door of cfg.doors ?? []) {</span>
+<span id="L76" class="line"><a href="#L76">76</a>       const d = device(door.id);</span>
+<span id="L77" class="line"><a href="#L77">77</a>       if (!d) continue;</span>
+<span id="L78" class="line"><a href="#L78">78</a>       if (doorOpen(door.id) === true) list.push({ tone: &#x27;warm&#x27;, icon: &#x27;door-open&#x27;, text: t(&#x27;maison.accueil.porte_ouverte&#x27;, { name: door.name }), href: &#x27;#/pieces&#x27; });</span>
+<span id="L79" class="line"><a href="#L79">79</a>     }</span>
+<span id="L80" class="line"><a href="#L80">80</a>     const bell = (cfg.favorites?.cameras ?? [])[0]?.id;</span>
+<span id="L81" class="line"><a href="#L81">81</a>     if (bell &amp;&amp; value(bell, &#x27;doorbell&#x27;) === true) list.push({ tone: &#x27;alert&#x27;, icon: &#x27;bell&#x27;, text: t(&#x27;maison.accueil.sonnette&#x27;), href: &#x27;#/cameras&#x27; });</span>
+<span id="L82" class="line"><a href="#L82">82</a>     if (bell &amp;&amp; value(bell, &#x27;person&#x27;) === true) list.push({ tone: &#x27;warm&#x27;, icon: &#x27;account&#x27;, text: t(&#x27;maison.accueil.quelquun&#x27;), href: &#x27;#/cameras&#x27; });</span>
+<span id="L83" class="line"><a href="#L83">83</a>     for (const p of Object.values(hub.devices).filter(isPrinter)) {</span>
+<span id="L84" class="line"><a href="#L84">84</a>       if (p.online === false) continue;</span>
+<span id="L85" class="line"><a href="#L85">85</a>       const st = phase(value(p.id, &#x27;state&#x27;));</span>
+<span id="L86" class="line"><a href="#L86">86</a>       const left = value(p.id, &#x27;remaining&#x27;);</span>
+<span id="L87" class="line"><a href="#L87">87</a>       const pct = Math.round(Number(value(p.id, &#x27;progress&#x27;) ?? 0));</span>
+<span id="L88" class="line"><a href="#L88">88</a>       if (st === &#x27;printing&#x27;) {</span>
+<span id="L89" class="line"><a href="#L89">89</a>         const text =</span>
+<span id="L90" class="line"><a href="#L90">90</a>           typeof left === &#x27;number&#x27;</span>
+<span id="L91" class="line"><a href="#L91">91</a>             ? t(&#x27;maison.accueil.impression_fin&#x27;, { name: nameOf(p.id), pct, time: clock(home.now + left * 60_000) })</span>
+<span id="L92" class="line"><a href="#L92">92</a>             : t(&#x27;maison.accueil.impression&#x27;, { name: nameOf(p.id), pct });</span>
+<span id="L93" class="line"><a href="#L93">93</a>         list.push({ tone: &#x27;cool&#x27;, icon: &#x27;printer3d&#x27;, text, href: &#x27;#/impression&#x27; });</span>
+<span id="L94" class="line"><a href="#L94">94</a>       } else if (st === &#x27;paused&#x27;) {</span>
+<span id="L95" class="line"><a href="#L95">95</a>         list.push({ tone: &#x27;warm&#x27;, icon: &#x27;printer3d&#x27;, text: t(&#x27;maison.accueil.impression_pause&#x27;, { name: nameOf(p.id), pct }), href: &#x27;#/impression&#x27; });</span>
+<span id="L96" class="line"><a href="#L96">96</a>       } else if (st === &#x27;error&#x27;) {</span>
+<span id="L97" class="line"><a href="#L97">97</a>         list.push({ tone: &#x27;alert&#x27;, icon: &#x27;printer3d&#x27;, text: t(&#x27;maison.accueil.impression_erreur&#x27;, { name: nameOf(p.id) }), href: &#x27;#/impression&#x27; });</span>
+<span id="L98" class="line"><a href="#L98">98</a>       }</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a>     if (value(&#x27;energie:maison&#x27;, &#x27;over_budget&#x27;) === true) {</span>
+<span id="L101" class="line"><a href="#L101">101</a>       const bill = value(&#x27;energie:maison&#x27;, &#x27;bill_projection&#x27;);</span>
+<span id="L102" class="line"><a href="#L102">102</a>       list.push({ tone: &#x27;warm&#x27;, icon: &#x27;bolt&#x27;, text: t(&#x27;maison.accueil.facture&#x27;, { bill: num(bill) }), href: &#x27;#/energie&#x27; });</span>
+<span id="L103" class="line"><a href="#L103">103</a>     }</span>
+<span id="L104" class="line"><a href="#L104">104</a>     // A dead battery takes its sensor offline: count it all the same.</span>
+<span id="L105" class="line"><a href="#L105">105</a>     const flat = all.filter((d) =&gt; lowBattery(d.id));</span>
+<span id="L106" class="line"><a href="#L106">106</a>     if (flat.length) {</span>
+<span id="L107" class="line"><a href="#L107">107</a>       const text =</span>
+<span id="L108" class="line"><a href="#L108">108</a>         flat.length &lt;= 3</span>
+<span id="L109" class="line"><a href="#L109">109</a>           ? t(&#x27;maison.accueil.piles_liste&#x27;, { count: flat.length, names: flat.map((d) =&gt; nameOf(d.id)).join(&#x27;, &#x27;) })</span>
+<span id="L110" class="line"><a href="#L110">110</a>           : t(&#x27;maison.accueil.piles&#x27;, { count: flat.length });</span>
+<span id="L111" class="line"><a href="#L111">111</a>       list.push({ tone: &#x27;cool&#x27;, icon: &#x27;alert&#x27;, text, href: &#x27;#/pieces&#x27; });</span>
+<span id="L112" class="line"><a href="#L112">112</a>     }</span>
+<span id="L113" class="line"><a href="#L113">113</a>     if (out.pool &amp;&amp; value(out.pool, &#x27;action_required&#x27;) === true) list.push({ tone: &#x27;cool&#x27;, icon: &#x27;pool&#x27;, text: t(&#x27;maison.accueil.piscine_oeil&#x27;), href: &#x27;#/dehors&#x27; });</span>
+<span id="L114" class="line"><a href="#L114">114</a>     return list;</span>
+<span id="L115" class="line"><a href="#L115">115</a>   });</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a>   const tv = $derived(cfg.salon?.tv);</span>
+<span id="L118" class="line"><a href="#L118">118</a>   const speaker = $derived(cfg.salon?.speaker);</span>
+<span id="L119" class="line"><a href="#L119">119</a>   const tvOn = $derived(value(tv, &#x27;power&#x27;) === true);</span>
+<span id="L120" class="line"><a href="#L120">120</a>   const playing = $derived(value(speaker, &#x27;playing&#x27;) === true);</span>
+<span id="L121" class="line"><a href="#L121">121</a>   const aqi = $derived(value(out.air, &#x27;aqi&#x27;));</span>
+<span id="L122" class="line"><a href="#L122">122</a>   const aqiWord = $derived(</span>
+<span id="L123" class="line"><a href="#L123">123</a>     aqi == null</span>
+<span id="L124" class="line"><a href="#L124">124</a>       ? &#x27;—&#x27;</span>
+<span id="L125" class="line"><a href="#L125">125</a>       : aqi &lt;= 20</span>
+<span id="L126" class="line"><a href="#L126">126</a>         ? t(&#x27;maison.air.tres_bon&#x27;)</span>
+<span id="L127" class="line"><a href="#L127">127</a>         : aqi &lt;= 40</span>
+<span id="L128" class="line"><a href="#L128">128</a>           ? t(&#x27;maison.air.bon&#x27;)</span>
+<span id="L129" class="line"><a href="#L129">129</a>           : aqi &lt;= 60</span>
+<span id="L130" class="line"><a href="#L130">130</a>             ? t(&#x27;maison.air.moyen&#x27;)</span>
+<span id="L131" class="line"><a href="#L131">131</a>             : aqi &lt;= 80</span>
+<span id="L132" class="line"><a href="#L132">132</a>               ? t(&#x27;maison.air.mediocre&#x27;)</span>
+<span id="L133" class="line"><a href="#L133">133</a>               : t(&#x27;maison.air.mauvais&#x27;),</span>
+<span id="L134" class="line"><a href="#L134">134</a>   );</span>
+<span id="L135" class="line"><a href="#L135">135</a>   const bell = $derived((cfg.favorites?.cameras ?? [])[0]);</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a>   // The last real passage at the door (the history knows; the live value</span>
+<span id="L138" class="line"><a href="#L138">138</a>   // is refreshed every few seconds whatever happens).</span>
+<span id="L139" class="line"><a href="#L139">139</a>   let passage = $state(null);</span>
+<span id="L140" class="line"><a href="#L140">140</a>   onMount(() =&gt; {</span>
+<span id="L141" class="line"><a href="#L141">141</a>     const refresh = () =&gt; bell &amp;&amp; lastSeen(bell.id).then((ts) =&gt; (passage = ts));</span>
+<span id="L142" class="line"><a href="#L142">142</a>     const t = setInterval(refresh, 120_000);</span>
+<span id="L143" class="line"><a href="#L143">143</a>     return () =&gt; clearInterval(t);</span>
+<span id="L144" class="line"><a href="#L144">144</a>   });</span>
+<span id="L145" class="line"><a href="#L145">145</a>   $effect(() =&gt; {</span>
+<span id="L146" class="line"><a href="#L146">146</a>     if (bell) lastSeen(bell.id).then((ts) =&gt; (passage = ts));</span>
+<span id="L147" class="line"><a href="#L147">147</a>   });</span>
+<span id="L148" class="line"><a href="#L148">148</a> &lt;/script&gt;</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> &lt;div class=&quot;accueil&quot;&gt;</span>
+<span id="L151" class="line"><a href="#L151">151</a>   &lt;SkyHero /&gt;</span>
+<span id="L152" class="line"><a href="#L152">152</a> </span>
+<span id="L153" class="line"><a href="#L153">153</a>   {#if modes.length}</span>
+<span id="L154" class="line"><a href="#L154">154</a>     &lt;div class=&quot;modes&quot; role=&quot;radiogroup&quot; aria-label={t(&#x27;maison.accueil.mode_maison&#x27;)}&gt;</span>
+<span id="L155" class="line"><a href="#L155">155</a>       {#each modes as m (m)}</span>
+<span id="L156" class="line"><a href="#L156">156</a>         &lt;button role=&quot;radio&quot; aria-checked={m === mode} class:on={m === mode} disabled={pending(modeDevice.id, &#x27;state&#x27;)} onclick={() =&gt; setMode(m)}&gt;</span>
+<span id="L157" class="line"><a href="#L157">157</a>           &lt;Icon name={MODE_ICON[m] ?? &#x27;home&#x27;} size={16} /&gt;{modeName(m)}</span>
+<span id="L158" class="line"><a href="#L158">158</a>         &lt;/button&gt;</span>
+<span id="L159" class="line"><a href="#L159">159</a>       {/each}</span>
+<span id="L160" class="line"><a href="#L160">160</a>       {#if talkers.length}</span>
+<span id="L161" class="line"><a href="#L161">161</a>         &lt;span class=&quot;sep&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;</span>
+<span id="L162" class="line"><a href="#L162">162</a>         &lt;button class=&quot;hush&quot; class:on={quiet} aria-pressed={quiet} onclick={toggleQuiet} title={quiet ? t(&#x27;maison.accueil.sonos_reparle&#x27;) : t(&#x27;maison.accueil.sonos_coupe&#x27;)}&gt;</span>
+<span id="L163" class="line"><a href="#L163">163</a>           &lt;Icon name={quiet ? &#x27;volume-off&#x27; : &#x27;speaker&#x27;} size={16} /&gt;{quiet &amp;&amp; quietUntil ? t(&#x27;maison.accueil.sonos_muette_jusqua&#x27;, { time: new Date(quietUntil).toLocaleTimeString(locale(), { hour: &#x27;2-digit&#x27;, minute: &#x27;2-digit&#x27; }) }) : t(&#x27;maison.accueil.sonos_muette&#x27;)}</span>
+<span id="L164" class="line"><a href="#L164">164</a>         &lt;/button&gt;</span>
+<span id="L165" class="line"><a href="#L165">165</a>       {/if}</span>
+<span id="L166" class="line"><a href="#L166">166</a>     &lt;/div&gt;</span>
+<span id="L167" class="line"><a href="#L167">167</a>   {/if}</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a>   &lt;section class=&quot;notices&quot; aria-label={t(&#x27;maison.accueil.a_savoir&#x27;)}&gt;</span>
+<span id="L170" class="line"><a href="#L170">170</a>     {#each notices as n (n.text)}</span>
+<span id="L171" class="line"><a href="#L171">171</a>       &lt;a class=&quot;chip {n.tone}&quot; href={n.href}&gt;&lt;Icon name={n.icon} size={16} /&gt;{n.text}&lt;/a&gt;</span>
+<span id="L172" class="line"><a href="#L172">172</a>     {:else}</span>
+<span id="L173" class="line"><a href="#L173">173</a>       &lt;span class=&quot;chip good&quot;&gt;&lt;Icon name=&quot;leaf&quot; size={16} /&gt;{t(&#x27;maison.accueil.calme&#x27;)}&lt;/span&gt;</span>
+<span id="L174" class="line"><a href="#L174">174</a>     {/each}</span>
+<span id="L175" class="line"><a href="#L175">175</a>   &lt;/section&gt;</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a>   &lt;div class=&quot;grid&quot;&gt;</span>
+<span id="L178" class="line"><a href="#L178">178</a>     &lt;section class=&quot;card lights&quot;&gt;</span>
+<span id="L179" class="line"><a href="#L179">179</a>       &lt;div class=&quot;card-head&quot;&gt;</span>
+<span id="L180" class="line"><a href="#L180">180</a>         &lt;h2&gt;&lt;Icon name=&quot;light&quot; size={18} /&gt;{t(&#x27;maison.accueil.lumieres&#x27;)} &lt;span class=&quot;count&quot;&gt;{litCount ? t(&#x27;maison.accueil.allumees&#x27;, { count: litCount }) : t(&#x27;maison.accueil.tout_eteint&#x27;)}&lt;/span&gt;&lt;/h2&gt;</span>
+<span id="L181" class="line"><a href="#L181">181</a>         &lt;a class=&quot;more&quot; href=&quot;#/pieces&quot; aria-label={t(&#x27;maison.accueil.toutes_pieces&#x27;)}&gt;&lt;Icon name=&quot;arrow-top-right&quot; size={18} /&gt;&lt;/a&gt;</span>
+<span id="L182" class="line"><a href="#L182">182</a>       &lt;/div&gt;</span>
+<span id="L183" class="line"><a href="#L183">183</a>       &lt;div class=&quot;tiles&quot;&gt;</span>
+<span id="L184" class="line"><a href="#L184">184</a>         {#each lights as l (l.id)}</span>
+<span id="L185" class="line"><a href="#L185">185</a>           &lt;LightTile id={l.id} name={l.name} icon={l.icon} also={l.also ?? []} /&gt;</span>
+<span id="L186" class="line"><a href="#L186">186</a>         {/each}</span>
+<span id="L187" class="line"><a href="#L187">187</a>       &lt;/div&gt;</span>
+<span id="L188" class="line"><a href="#L188">188</a>       {#if mood}</span>
+<span id="L189" class="line"><a href="#L189">189</a>         &lt;div class=&quot;moods&quot;&gt;</span>
+<span id="L190" class="line"><a href="#L190">190</a>           &lt;div class=&quot;moods-head&quot;&gt;</span>
+<span id="L191" class="line"><a href="#L191">191</a>             &lt;span class=&quot;moods-title&quot;&gt;&lt;Icon name=&quot;palette&quot; size={16} /&gt;{t(&#x27;maison.accueil.ambiance&#x27;)}&lt;/span&gt;</span>
+<span id="L192" class="line"><a href="#L192">192</a>             &lt;div class=&quot;rooms&quot; role=&quot;group&quot; aria-label={t(&#x27;maison.accueil.piece&#x27;)}&gt;</span>
+<span id="L193" class="line"><a href="#L193">193</a>               {#each moodRooms as r (r.name)}</span>
+<span id="L194" class="line"><a href="#L194">194</a>                 &lt;button class:on={r.name === mood.name} onclick={() =&gt; pickRoom(r.name)} aria-pressed={r.name === mood.name}&gt;{r.name}&lt;/button&gt;</span>
+<span id="L195" class="line"><a href="#L195">195</a>               {/each}</span>
+<span id="L196" class="line"><a href="#L196">196</a>             &lt;/div&gt;</span>
+<span id="L197" class="line"><a href="#L197">197</a>           &lt;/div&gt;</span>
+<span id="L198" class="line"><a href="#L198">198</a>           &lt;AmbiancePicker lights={mood.lamps} label={mood.name} /&gt;</span>
+<span id="L199" class="line"><a href="#L199">199</a>         &lt;/div&gt;</span>
+<span id="L200" class="line"><a href="#L200">200</a>       {/if}</span>
+<span id="L201" class="line"><a href="#L201">201</a>     &lt;/section&gt;</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a>     &lt;div class=&quot;side&quot;&gt;</span>
+<span id="L204" class="line"><a href="#L204">204</a>       &lt;EnergyCard /&gt;</span>
+<span id="L205" class="line"><a href="#L205">205</a>       &lt;Routines /&gt;</span>
+<span id="L206" class="line"><a href="#L206">206</a>     &lt;/div&gt;</span>
+<span id="L207" class="line"><a href="#L207">207</a> </span>
+<span id="L208" class="line"><a href="#L208">208</a>     &lt;section class=&quot;card climate&quot;&gt;</span>
+<span id="L209" class="line"><a href="#L209">209</a>       &lt;div class=&quot;card-head&quot;&gt;&lt;h2&gt;&lt;Icon name=&quot;air-conditioner&quot; size={18} /&gt;{t(&#x27;maison.accueil.clim&#x27;)}&lt;/h2&gt;&lt;/div&gt;</span>
+<span id="L210" class="line"><a href="#L210">210</a>       &lt;div class=&quot;clims&quot;&gt;</span>
+<span id="L211" class="line"><a href="#L211">211</a>         {#each cfg.favorites?.climate ?? [] as c (c.id)}</span>
+<span id="L212" class="line"><a href="#L212">212</a>           &lt;ClimateCard id={c.id} name={c.name} /&gt;</span>
+<span id="L213" class="line"><a href="#L213">213</a>         {/each}</span>
+<span id="L214" class="line"><a href="#L214">214</a>       &lt;/div&gt;</span>
+<span id="L215" class="line"><a href="#L215">215</a>     &lt;/section&gt;</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a>     {#if bell}</span>
+<span id="L218" class="line"><a href="#L218">218</a>       &lt;section class=&quot;card doorbell&quot;&gt;</span>
+<span id="L219" class="line"><a href="#L219">219</a>         &lt;div class=&quot;card-head&quot;&gt;</span>
+<span id="L220" class="line"><a href="#L220">220</a>           &lt;h2&gt;&lt;Icon name=&quot;bell&quot; size={18} /&gt;{t(&#x27;maison.accueil.devant_porte&#x27;)}&lt;/h2&gt;</span>
+<span id="L221" class="line"><a href="#L221">221</a>           &lt;a class=&quot;more&quot; href=&quot;#/cameras&quot; aria-label={t(&#x27;maison.accueil.toutes_cameras&#x27;)}&gt;&lt;Icon name=&quot;arrow-top-right&quot; size={18} /&gt;&lt;/a&gt;</span>
+<span id="L222" class="line"><a href="#L222">222</a>         &lt;/div&gt;</span>
+<span id="L223" class="line"><a href="#L223">223</a>         &lt;CameraTile id={bell.id} name={bell.name} refresh={15} /&gt;</span>
+<span id="L224" class="line"><a href="#L224">224</a>         &lt;p class=&quot;muted small&quot;&gt;{passage ? t(&#x27;maison.accueil.dernier_passage&#x27;, { when: relative(passage, home.now) }) : t(&#x27;maison.accueil.personne&#x27;)}&lt;/p&gt;</span>
+<span id="L225" class="line"><a href="#L225">225</a>       &lt;/section&gt;</span>
+<span id="L226" class="line"><a href="#L226">226</a>     {/if}</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a>     &lt;a class=&quot;card remote&quot; href=&quot;#/salon&quot;&gt;</span>
+<span id="L229" class="line"><a href="#L229">229</a>       &lt;span class=&quot;tv-object&quot; aria-hidden=&quot;true&quot;&gt;</span>
+<span id="L230" class="line"><a href="#L230">230</a>         &lt;span class=&quot;screen&quot; class:lit={tvOn}&gt;&lt;/span&gt;</span>
+<span id="L231" class="line"><a href="#L231">231</a>         &lt;span class=&quot;stand&quot;&gt;&lt;/span&gt;</span>
+<span id="L232" class="line"><a href="#L232">232</a>       &lt;/span&gt;</span>
+<span id="L233" class="line"><a href="#L233">233</a>       &lt;span class=&quot;remote-text&quot;&gt;</span>
+<span id="L234" class="line"><a href="#L234">234</a>         &lt;strong&gt;{t(&#x27;maison.accueil.telecommande&#x27;)}&lt;/strong&gt;</span>
+<span id="L235" class="line"><a href="#L235">235</a>         &lt;span class=&quot;muted&quot;&gt;{tvOn ? t(&#x27;maison.accueil.tele_allumee&#x27;) : t(&#x27;maison.accueil.tele_veille&#x27;)}{playing ? ` · ${t(&#x27;maison.accueil.son_joue&#x27;)}` : &#x27;&#x27;}&lt;/span&gt;</span>
+<span id="L236" class="line"><a href="#L236">236</a>       &lt;/span&gt;</span>
+<span id="L237" class="line"><a href="#L237">237</a>       &lt;span class=&quot;go&quot;&gt;&lt;Icon name=&quot;arrow-top-right&quot; size={20} /&gt;&lt;/span&gt;</span>
+<span id="L238" class="line"><a href="#L238">238</a>     &lt;/a&gt;</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a>     &lt;a class=&quot;card outside&quot; href=&quot;#/dehors&quot;&gt;</span>
+<span id="L241" class="line"><a href="#L241">241</a>       &lt;div class=&quot;card-head&quot;&gt;&lt;h2&gt;&lt;Icon name=&quot;flower-outline&quot; size={18} /&gt;{t(&#x27;maison.accueil.dehors&#x27;)}&lt;/h2&gt;&lt;span class=&quot;more&quot; aria-hidden=&quot;true&quot;&gt;&lt;Icon name=&quot;arrow-top-right&quot; size={18} /&gt;&lt;/span&gt;&lt;/div&gt;</span>
+<span id="L242" class="line"><a href="#L242">242</a>       &lt;div class=&quot;facts&quot;&gt;</span>
+<span id="L243" class="line"><a href="#L243">243</a>         &lt;div&gt;&lt;small&gt;{t(&#x27;maison.accueil.air&#x27;)}&lt;/small&gt;&lt;b&gt;{aqiWord}&lt;/b&gt;&lt;/div&gt;</span>
+<span id="L244" class="line"><a href="#L244">244</a>         &lt;div&gt;&lt;small&gt;UV&lt;/small&gt;&lt;b class=&quot;num&quot;&gt;{num(value(out.air, &#x27;uv_index&#x27;), 0)}&lt;/b&gt;&lt;/div&gt;</span>
+<span id="L245" class="line"><a href="#L245">245</a>         &lt;div&gt;&lt;small&gt;{t(&#x27;maison.accueil.humidite&#x27;)}&lt;/small&gt;&lt;b class=&quot;num&quot;&gt;{value(out.weather, &#x27;humidity&#x27;) != null ? `${num(value(out.weather, &#x27;humidity&#x27;))} %` : &#x27;—&#x27;}&lt;/b&gt;&lt;/div&gt;</span>
+<span id="L246" class="line"><a href="#L246">246</a>         &lt;div&gt;&lt;small&gt;{t(&#x27;maison.accueil.piscine&#x27;)}&lt;/small&gt;&lt;b class=&quot;num&quot;&gt;{value(out.pool, &#x27;temperature&#x27;) != null ? `${num(value(out.pool, &#x27;temperature&#x27;), 1)}°` : &#x27;—&#x27;}&lt;/b&gt;&lt;/div&gt;</span>
+<span id="L247" class="line"><a href="#L247">247</a>       &lt;/div&gt;</span>
+<span id="L248" class="line"><a href="#L248">248</a>     &lt;/a&gt;</span>
+<span id="L249" class="line"><a href="#L249">249</a>   &lt;/div&gt;</span>
+<span id="L250" class="line"><a href="#L250">250</a> &lt;/div&gt;</span>
+<span id="L251" class="line"><a href="#L251">251</a> </span>
+<span id="L252" class="line"><a href="#L252">252</a> &lt;style&gt;</span>
+<span id="L253" class="line"><a href="#L253">253</a>   .accueil {</span>
+<span id="L254" class="line"><a href="#L254">254</a>     display: grid;</span>
+<span id="L255" class="line"><a href="#L255">255</a>     gap: 22px;</span>
+<span id="L256" class="line"><a href="#L256">256</a>   }</span>
+<span id="L257" class="line"><a href="#L257">257</a> </span>
+<span id="L258" class="line"><a href="#L258">258</a>   .modes {</span>
+<span id="L259" class="line"><a href="#L259">259</a>     display: flex;</span>
+<span id="L260" class="line"><a href="#L260">260</a>     gap: 8px;</span>
+<span id="L261" class="line"><a href="#L261">261</a>     overflow-x: auto;</span>
+<span id="L262" class="line"><a href="#L262">262</a>     scrollbar-width: none;</span>
+<span id="L263" class="line"><a href="#L263">263</a>     min-width: 0;</span>
+<span id="L264" class="line"><a href="#L264">264</a>   }</span>
+<span id="L265" class="line"><a href="#L265">265</a> </span>
+<span id="L266" class="line"><a href="#L266">266</a>   .modes button {</span>
+<span id="L267" class="line"><a href="#L267">267</a>     flex: none;</span>
+<span id="L268" class="line"><a href="#L268">268</a>     display: inline-flex;</span>
+<span id="L269" class="line"><a href="#L269">269</a>     align-items: center;</span>
+<span id="L270" class="line"><a href="#L270">270</a>     gap: 6px;</span>
+<span id="L271" class="line"><a href="#L271">271</a>     border: 0;</span>
+<span id="L272" class="line"><a href="#L272">272</a>     border-radius: 999px;</span>
+<span id="L273" class="line"><a href="#L273">273</a>     padding: 8px 14px;</span>
+<span id="L274" class="line"><a href="#L274">274</a>     font: inherit;</span>
+<span id="L275" class="line"><a href="#L275">275</a>     font-size: 14px;</span>
+<span id="L276" class="line"><a href="#L276">276</a>     font-weight: 650;</span>
+<span id="L277" class="line"><a href="#L277">277</a>     background: var(--surface-2);</span>
+<span id="L278" class="line"><a href="#L278">278</a>     color: var(--ink-3);</span>
+<span id="L279" class="line"><a href="#L279">279</a>     cursor: pointer;</span>
+<span id="L280" class="line"><a href="#L280">280</a>   }</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a>   .modes button.on {</span>
+<span id="L283" class="line"><a href="#L283">283</a>     background: var(--warm-soft);</span>
+<span id="L284" class="line"><a href="#L284">284</a>     color: var(--warm-ink);</span>
+<span id="L285" class="line"><a href="#L285">285</a>   }</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a>   .modes .sep {</span>
+<span id="L288" class="line"><a href="#L288">288</a>     flex: none;</span>
+<span id="L289" class="line"><a href="#L289">289</a>     width: 1px;</span>
+<span id="L290" class="line"><a href="#L290">290</a>     margin: 6px 4px;</span>
+<span id="L291" class="line"><a href="#L291">291</a>     background: var(--line, color-mix(in srgb, var(--ink) 14%, transparent));</span>
+<span id="L292" class="line"><a href="#L292">292</a>   }</span>
+<span id="L293" class="line"><a href="#L293">293</a> </span>
+<span id="L294" class="line"><a href="#L294">294</a>   .modes button.hush.on {</span>
+<span id="L295" class="line"><a href="#L295">295</a>     background: color-mix(in srgb, var(--alert) 16%, var(--surface-2));</span>
+<span id="L296" class="line"><a href="#L296">296</a>     color: var(--alert);</span>
+<span id="L297" class="line"><a href="#L297">297</a>   }</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a>   .notices {</span>
+<span id="L300" class="line"><a href="#L300">300</a>     display: flex;</span>
+<span id="L301" class="line"><a href="#L301">301</a>     flex-wrap: wrap;</span>
+<span id="L302" class="line"><a href="#L302">302</a>     gap: 10px;</span>
+<span id="L303" class="line"><a href="#L303">303</a>   }</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>   .notices a {</span>
+<span id="L306" class="line"><a href="#L306">306</a>     text-decoration: none;</span>
+<span id="L307" class="line"><a href="#L307">307</a>   }</span>
+<span id="L308" class="line"><a href="#L308">308</a> </span>
+<span id="L309" class="line"><a href="#L309">309</a>   .notices .chip {</span>
+<span id="L310" class="line"><a href="#L310">310</a>     padding: 9px 14px;</span>
+<span id="L311" class="line"><a href="#L311">311</a>     font-size: 14px;</span>
+<span id="L312" class="line"><a href="#L312">312</a>   }</span>
+<span id="L313" class="line"><a href="#L313">313</a> </span>
+<span id="L314" class="line"><a href="#L314">314</a>   .grid {</span>
+<span id="L315" class="line"><a href="#L315">315</a>     display: grid;</span>
+<span id="L316" class="line"><a href="#L316">316</a>     grid-template-columns: repeat(12, minmax(0, 1fr));</span>
+<span id="L317" class="line"><a href="#L317">317</a>     gap: 20px;</span>
+<span id="L318" class="line"><a href="#L318">318</a>     align-items: start;</span>
+<span id="L319" class="line"><a href="#L319">319</a>   }</span>
+<span id="L320" class="line"><a href="#L320">320</a> </span>
+<span id="L321" class="line"><a href="#L321">321</a>   .lights {</span>
+<span id="L322" class="line"><a href="#L322">322</a>     grid-column: span 8;</span>
+<span id="L323" class="line"><a href="#L323">323</a>   }</span>
+<span id="L324" class="line"><a href="#L324">324</a> </span>
+<span id="L325" class="line"><a href="#L325">325</a>   .side {</span>
+<span id="L326" class="line"><a href="#L326">326</a>     grid-column: span 4;</span>
+<span id="L327" class="line"><a href="#L327">327</a>   }</span>
+<span id="L328" class="line"><a href="#L328">328</a> </span>
+<span id="L329" class="line"><a href="#L329">329</a>   .climate {</span>
+<span id="L330" class="line"><a href="#L330">330</a>     grid-column: span 7;</span>
+<span id="L331" class="line"><a href="#L331">331</a>   }</span>
+<span id="L332" class="line"><a href="#L332">332</a> </span>
+<span id="L333" class="line"><a href="#L333">333</a>   .doorbell {</span>
+<span id="L334" class="line"><a href="#L334">334</a>     grid-column: span 5;</span>
+<span id="L335" class="line"><a href="#L335">335</a>     grid-row: span 2;</span>
+<span id="L336" class="line"><a href="#L336">336</a>   }</span>
+<span id="L337" class="line"><a href="#L337">337</a> </span>
+<span id="L338" class="line"><a href="#L338">338</a>   .remote {</span>
+<span id="L339" class="line"><a href="#L339">339</a>     grid-column: span 3;</span>
+<span id="L340" class="line"><a href="#L340">340</a>   }</span>
+<span id="L341" class="line"><a href="#L341">341</a> </span>
+<span id="L342" class="line"><a href="#L342">342</a>   .outside {</span>
+<span id="L343" class="line"><a href="#L343">343</a>     grid-column: span 4;</span>
+<span id="L344" class="line"><a href="#L344">344</a>   }</span>
+<span id="L345" class="line"><a href="#L345">345</a> </span>
+<span id="L346" class="line"><a href="#L346">346</a>   .moods {</span>
+<span id="L347" class="line"><a href="#L347">347</a>     grid-template-columns: minmax(0, 1fr);</span>
+<span id="L348" class="line"><a href="#L348">348</a>     margin-top: 18px;</span>
+<span id="L349" class="line"><a href="#L349">349</a>     padding-top: 16px;</span>
+<span id="L350" class="line"><a href="#L350">350</a>     border-top: 1px solid var(--line);</span>
+<span id="L351" class="line"><a href="#L351">351</a>     display: grid;</span>
+<span id="L352" class="line"><a href="#L352">352</a>     gap: 12px;</span>
+<span id="L353" class="line"><a href="#L353">353</a>   }</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a>   .moods-head {</span>
+<span id="L356" class="line"><a href="#L356">356</a>     min-width: 0;</span>
+<span id="L357" class="line"><a href="#L357">357</a>     display: flex;</span>
+<span id="L358" class="line"><a href="#L358">358</a>     align-items: center;</span>
+<span id="L359" class="line"><a href="#L359">359</a>     gap: 10px 14px;</span>
+<span id="L360" class="line"><a href="#L360">360</a>     flex-wrap: wrap;</span>
+<span id="L361" class="line"><a href="#L361">361</a>   }</span>
+<span id="L362" class="line"><a href="#L362">362</a> </span>
+<span id="L363" class="line"><a href="#L363">363</a>   .moods-title {</span>
+<span id="L364" class="line"><a href="#L364">364</a>     display: inline-flex;</span>
+<span id="L365" class="line"><a href="#L365">365</a>     align-items: center;</span>
+<span id="L366" class="line"><a href="#L366">366</a>     gap: 6px;</span>
+<span id="L367" class="line"><a href="#L367">367</a>     font-weight: 700;</span>
+<span id="L368" class="line"><a href="#L368">368</a>     font-size: 14px;</span>
+<span id="L369" class="line"><a href="#L369">369</a>   }</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a>   .rooms {</span>
+<span id="L372" class="line"><a href="#L372">372</a>     display: flex;</span>
+<span id="L373" class="line"><a href="#L373">373</a>     gap: 6px;</span>
+<span id="L374" class="line"><a href="#L374">374</a>     overflow-x: auto;</span>
+<span id="L375" class="line"><a href="#L375">375</a>     scrollbar-width: none;</span>
+<span id="L376" class="line"><a href="#L376">376</a>     min-width: 0;</span>
+<span id="L377" class="line"><a href="#L377">377</a>     flex: 1;</span>
+<span id="L378" class="line"><a href="#L378">378</a>   }</span>
+<span id="L379" class="line"><a href="#L379">379</a> </span>
+<span id="L380" class="line"><a href="#L380">380</a>   .rooms button {</span>
+<span id="L381" class="line"><a href="#L381">381</a>     flex: none;</span>
+<span id="L382" class="line"><a href="#L382">382</a>     border: 0;</span>
+<span id="L383" class="line"><a href="#L383">383</a>     border-radius: 999px;</span>
+<span id="L384" class="line"><a href="#L384">384</a>     padding: 6px 12px;</span>
+<span id="L385" class="line"><a href="#L385">385</a>     font: inherit;</span>
+<span id="L386" class="line"><a href="#L386">386</a>     font-size: 13px;</span>
+<span id="L387" class="line"><a href="#L387">387</a>     font-weight: 650;</span>
+<span id="L388" class="line"><a href="#L388">388</a>     background: var(--surface-2);</span>
+<span id="L389" class="line"><a href="#L389">389</a>     color: var(--ink-3);</span>
+<span id="L390" class="line"><a href="#L390">390</a>     cursor: pointer;</span>
+<span id="L391" class="line"><a href="#L391">391</a>   }</span>
+<span id="L392" class="line"><a href="#L392">392</a> </span>
+<span id="L393" class="line"><a href="#L393">393</a>   .rooms button.on {</span>
+<span id="L394" class="line"><a href="#L394">394</a>     background: var(--warm-soft);</span>
+<span id="L395" class="line"><a href="#L395">395</a>     color: var(--warm-ink);</span>
+<span id="L396" class="line"><a href="#L396">396</a>   }</span>
+<span id="L397" class="line"><a href="#L397">397</a> </span>
+<span id="L398" class="line"><a href="#L398">398</a>   .count {</span>
+<span id="L399" class="line"><a href="#L399">399</a>     font-weight: 550;</span>
+<span id="L400" class="line"><a href="#L400">400</a>     color: var(--ink-3);</span>
+<span id="L401" class="line"><a href="#L401">401</a>     margin-left: 4px;</span>
+<span id="L402" class="line"><a href="#L402">402</a>   }</span>
+<span id="L403" class="line"><a href="#L403">403</a> </span>
+<span id="L404" class="line"><a href="#L404">404</a>   .tiles {</span>
+<span id="L405" class="line"><a href="#L405">405</a>     display: grid;</span>
+<span id="L406" class="line"><a href="#L406">406</a>     grid-template-columns: repeat(3, minmax(0, 1fr));</span>
+<span id="L407" class="line"><a href="#L407">407</a>     gap: 12px;</span>
+<span id="L408" class="line"><a href="#L408">408</a>   }</span>
+<span id="L409" class="line"><a href="#L409">409</a> </span>
+<span id="L410" class="line"><a href="#L410">410</a>   .clims {</span>
+<span id="L411" class="line"><a href="#L411">411</a>     display: grid;</span>
+<span id="L412" class="line"><a href="#L412">412</a>     grid-template-columns: 1fr 1fr;</span>
+<span id="L413" class="line"><a href="#L413">413</a>     gap: 12px;</span>
+<span id="L414" class="line"><a href="#L414">414</a>   }</span>
+<span id="L415" class="line"><a href="#L415">415</a> </span>
+<span id="L416" class="line"><a href="#L416">416</a>   .small {</span>
+<span id="L417" class="line"><a href="#L417">417</a>     font-size: 13px;</span>
+<span id="L418" class="line"><a href="#L418">418</a>     margin-top: 10px;</span>
+<span id="L419" class="line"><a href="#L419">419</a>   }</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a>   .remote {</span>
+<span id="L422" class="line"><a href="#L422">422</a>     display: grid;</span>
+<span id="L423" class="line"><a href="#L423">423</a>     grid-template-columns: 1fr auto;</span>
+<span id="L424" class="line"><a href="#L424">424</a>     gap: 14px;</span>
+<span id="L425" class="line"><a href="#L425">425</a>     color: inherit;</span>
+<span id="L426" class="line"><a href="#L426">426</a>     text-decoration: none;</span>
+<span id="L427" class="line"><a href="#L427">427</a>     min-height: 168px;</span>
+<span id="L428" class="line"><a href="#L428">428</a>     align-content: space-between;</span>
+<span id="L429" class="line"><a href="#L429">429</a>     transition: transform 0.2s var(--ease);</span>
+<span id="L430" class="line"><a href="#L430">430</a>   }</span>
+<span id="L431" class="line"><a href="#L431">431</a> </span>
+<span id="L432" class="line"><a href="#L432">432</a>   .remote:hover,</span>
+<span id="L433" class="line"><a href="#L433">433</a>   .outside:hover {</span>
+<span id="L434" class="line"><a href="#L434">434</a>     transform: translateY(-2px);</span>
+<span id="L435" class="line"><a href="#L435">435</a>   }</span>
+<span id="L436" class="line"><a href="#L436">436</a> </span>
+<span id="L437" class="line"><a href="#L437">437</a>   .tv-object {</span>
+<span id="L438" class="line"><a href="#L438">438</a>     grid-column: 1 / -1;</span>
+<span id="L439" class="line"><a href="#L439">439</a>     display: grid;</span>
+<span id="L440" class="line"><a href="#L440">440</a>     justify-items: center;</span>
+<span id="L441" class="line"><a href="#L441">441</a>   }</span>
+<span id="L442" class="line"><a href="#L442">442</a> </span>
+<span id="L443" class="line"><a href="#L443">443</a>   .screen {</span>
+<span id="L444" class="line"><a href="#L444">444</a>     width: 96px;</span>
+<span id="L445" class="line"><a href="#L445">445</a>     height: 56px;</span>
+<span id="L446" class="line"><a href="#L446">446</a>     border-radius: 8px;</span>
+<span id="L447" class="line"><a href="#L447">447</a>     background: #171c28;</span>
+<span id="L448" class="line"><a href="#L448">448</a>     box-shadow: inset 0 0 0 3px #2a3142;</span>
+<span id="L449" class="line"><a href="#L449">449</a>     transition: background 0.4s;</span>
+<span id="L450" class="line"><a href="#L450">450</a>   }</span>
+<span id="L451" class="line"><a href="#L451">451</a> </span>
+<span id="L452" class="line"><a href="#L452">452</a>   .screen.lit {</span>
+<span id="L453" class="line"><a href="#L453">453</a>     background: linear-gradient(135deg, #5fb4f0, #8f8cf5 55%, #f0a53a);</span>
+<span id="L454" class="line"><a href="#L454">454</a>     box-shadow: inset 0 0 0 3px #2a3142, 0 8px 26px -6px #8f8cf5aa;</span>
+<span id="L455" class="line"><a href="#L455">455</a>   }</span>
+<span id="L456" class="line"><a href="#L456">456</a> </span>
+<span id="L457" class="line"><a href="#L457">457</a>   .stand {</span>
+<span id="L458" class="line"><a href="#L458">458</a>     width: 30px;</span>
+<span id="L459" class="line"><a href="#L459">459</a>     height: 6px;</span>
+<span id="L460" class="line"><a href="#L460">460</a>     border-radius: 0 0 6px 6px;</span>
+<span id="L461" class="line"><a href="#L461">461</a>     background: #2a3142;</span>
+<span id="L462" class="line"><a href="#L462">462</a>   }</span>
+<span id="L463" class="line"><a href="#L463">463</a> </span>
+<span id="L464" class="line"><a href="#L464">464</a>   .remote-text {</span>
+<span id="L465" class="line"><a href="#L465">465</a>     display: grid;</span>
+<span id="L466" class="line"><a href="#L466">466</a>   }</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a>   .remote-text strong {</span>
+<span id="L469" class="line"><a href="#L469">469</a>     font-size: 18px;</span>
+<span id="L470" class="line"><a href="#L470">470</a>   }</span>
+<span id="L471" class="line"><a href="#L471">471</a> </span>
+<span id="L472" class="line"><a href="#L472">472</a>   .remote-text span {</span>
+<span id="L473" class="line"><a href="#L473">473</a>     font-size: 13px;</span>
+<span id="L474" class="line"><a href="#L474">474</a>   }</span>
+<span id="L475" class="line"><a href="#L475">475</a> </span>
+<span id="L476" class="line"><a href="#L476">476</a>   .go {</span>
+<span id="L477" class="line"><a href="#L477">477</a>     align-self: end;</span>
+<span id="L478" class="line"><a href="#L478">478</a>     width: 36px;</span>
+<span id="L479" class="line"><a href="#L479">479</a>     height: 36px;</span>
+<span id="L480" class="line"><a href="#L480">480</a>     border-radius: 50%;</span>
+<span id="L481" class="line"><a href="#L481">481</a>     background: var(--surface-2);</span>
+<span id="L482" class="line"><a href="#L482">482</a>     display: grid;</span>
+<span id="L483" class="line"><a href="#L483">483</a>     place-items: center;</span>
+<span id="L484" class="line"><a href="#L484">484</a>     color: var(--ink-2);</span>
+<span id="L485" class="line"><a href="#L485">485</a>   }</span>
+<span id="L486" class="line"><a href="#L486">486</a> </span>
+<span id="L487" class="line"><a href="#L487">487</a>   .outside {</span>
+<span id="L488" class="line"><a href="#L488">488</a>     color: inherit;</span>
+<span id="L489" class="line"><a href="#L489">489</a>     text-decoration: none;</span>
+<span id="L490" class="line"><a href="#L490">490</a>     transition: transform 0.2s var(--ease);</span>
+<span id="L491" class="line"><a href="#L491">491</a>   }</span>
+<span id="L492" class="line"><a href="#L492">492</a> </span>
+<span id="L493" class="line"><a href="#L493">493</a>   .facts {</span>
+<span id="L494" class="line"><a href="#L494">494</a>     display: grid;</span>
+<span id="L495" class="line"><a href="#L495">495</a>     grid-template-columns: repeat(4, 1fr);</span>
+<span id="L496" class="line"><a href="#L496">496</a>     gap: 8px;</span>
+<span id="L497" class="line"><a href="#L497">497</a>   }</span>
+<span id="L498" class="line"><a href="#L498">498</a> </span>
+<span id="L499" class="line"><a href="#L499">499</a>   .facts small {</span>
+<span id="L500" class="line"><a href="#L500">500</a>     display: block;</span>
+<span id="L501" class="line"><a href="#L501">501</a>     font-size: 11px;</span>
+<span id="L502" class="line"><a href="#L502">502</a>     color: var(--ink-3);</span>
+<span id="L503" class="line"><a href="#L503">503</a>     font-weight: 650;</span>
+<span id="L504" class="line"><a href="#L504">504</a>   }</span>
+<span id="L505" class="line"><a href="#L505">505</a> </span>
+<span id="L506" class="line"><a href="#L506">506</a>   .facts b {</span>
+<span id="L507" class="line"><a href="#L507">507</a>     font-size: 17px;</span>
+<span id="L508" class="line"><a href="#L508">508</a>     font-weight: 650;</span>
+<span id="L509" class="line"><a href="#L509">509</a>   }</span>
+<span id="L510" class="line"><a href="#L510">510</a> </span>
+<span id="L511" class="line"><a href="#L511">511</a>   @media (max-width: 1180px) {</span>
+<span id="L512" class="line"><a href="#L512">512</a>     .lights,</span>
+<span id="L513" class="line"><a href="#L513">513</a>     .climate {</span>
+<span id="L514" class="line"><a href="#L514">514</a>       grid-column: span 12;</span>
+<span id="L515" class="line"><a href="#L515">515</a>     }</span>
+<span id="L516" class="line"><a href="#L516">516</a> </span>
+<span id="L517" class="line"><a href="#L517">517</a>     .side,</span>
+<span id="L518" class="line"><a href="#L518">518</a>     .doorbell {</span>
+<span id="L519" class="line"><a href="#L519">519</a>       grid-column: span 6;</span>
+<span id="L520" class="line"><a href="#L520">520</a>       grid-row: auto;</span>
+<span id="L521" class="line"><a href="#L521">521</a>     }</span>
+<span id="L522" class="line"><a href="#L522">522</a> </span>
+<span id="L523" class="line"><a href="#L523">523</a>     .remote,</span>
+<span id="L524" class="line"><a href="#L524">524</a>     .outside {</span>
+<span id="L525" class="line"><a href="#L525">525</a>       grid-column: span 6;</span>
+<span id="L526" class="line"><a href="#L526">526</a>     }</span>
+<span id="L527" class="line"><a href="#L527">527</a>   }</span>
+<span id="L528" class="line"><a href="#L528">528</a> </span>
+<span id="L529" class="line"><a href="#L529">529</a>   @media (max-width: 760px) {</span>
+<span id="L530" class="line"><a href="#L530">530</a>     .grid &gt; * {</span>
+<span id="L531" class="line"><a href="#L531">531</a>       grid-column: span 12 !important;</span>
+<span id="L532" class="line"><a href="#L532">532</a>     }</span>
+<span id="L533" class="line"><a href="#L533">533</a> </span>
+<span id="L534" class="line"><a href="#L534">534</a>     .tiles {</span>
+<span id="L535" class="line"><a href="#L535">535</a>       grid-template-columns: 1fr 1fr;</span>
+<span id="L536" class="line"><a href="#L536">536</a>     }</span>
+<span id="L537" class="line"><a href="#L537">537</a> </span>
+<span id="L538" class="line"><a href="#L538">538</a>     .clims {</span>
+<span id="L539" class="line"><a href="#L539">539</a>       grid-template-columns: 1fr;</span>
+<span id="L540" class="line"><a href="#L540">540</a>     }</span>
+<span id="L541" class="line"><a href="#L541">541</a>   }</span>
+<span id="L542" class="line"><a href="#L542">542</a> &lt;/style&gt;</span></pre></body></html>

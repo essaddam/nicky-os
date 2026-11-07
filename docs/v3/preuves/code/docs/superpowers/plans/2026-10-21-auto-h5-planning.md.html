@@ -1,0 +1,64 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-21-auto-h5-planning.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-21-auto-h5-planning.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-21-auto-h5-planning.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>9a3301c9ba99ee1bc576359f8187b5cdace3858aa89ab8bcf763780db385efb5</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # AUTO-H5 — Planning hebdomadaire : plan d’implémentation</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; **Exécution :** compétence `superpowers:executing-plans`, directement dans cette session. La revue finale appartient à Rust ; aucune revue intermédiaire n’est attendue.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> **Objectif :** éditer des plannings hebdomadaires durables, dont seule la version explicitement validée par un humain alimente les graphes.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> **Architecture :** identités stables et enveloppe générique brouillon/courant dans le domaine pur ; un propriétaire runtime écrit un fichier métier borné via `StateFile`. Un index des graphes concernés et un verrou commun de publication rendent la confirmation exacte malgré les éditions concurrentes. Le planning publie un état booléen en lecture seule, calculé dans son fuseau.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> **Technologies :** Rust, Serde, Tokio, Jiff et Svelte ; aucune dépendance nouvelle.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> **Spécification :** `docs/components/automatismes-primitives.md`, contrat rectifié et AUTO-H5. Le cadrage du premier lot est soumis avec son code au relecteur Rust.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ## Contraintes</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> - Base `ecf16e9`, branche `auto-h5-planning`, candidat H3 immuable ; aucun merge ni push.</span>
+<span id="L16" class="line"><a href="#L16">16</a> - Aucun LLM ni appareil réel. Les valeurs des autres aides restent sans version de définition.</span>
+<span id="L17" class="line"><a href="#L17">17</a> - Brouillon initial et toute édition inertes ; publication avec session PIN existante, version attendue et liste des graphes concernés.</span>
+<span id="L18" class="line"><a href="#L18">18</a> - Identités des dépendances couvertes par l’empreinte du graphe ; résolution de leur version validée courante, sans figer son numéro dans l’empreinte.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - Un fichier `dependencies.json`, schéma versionné, 128 définitions, 4 Mio ; 256 créneaux après découpage, au plus deux versions par définition.</span>
+<span id="L20" class="line"><a href="#L20">20</a> - Jours lundi=1 à dimanche=7 ; minutes 0..1440, intervalles semi-ouverts ; traversées de minuit découpées, chevauchements rejetés.</span>
+<span id="L21" class="line"><a href="#L21">21</a> - État durable écrit en temporaire, fsync, rename, fsync du répertoire avant acquittement. Issue incertaine : fermer mutations et projections jusqu’à reprise.</span>
+<span id="L22" class="line"><a href="#L22">22</a> - Textes fr/en ; REST, MCP, CLI, éditeur, OpenAPI et sauvegarde cohérents.</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> ## Points de revue</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> - Une simple origine UI sans session ne publie aucune définition.</span>
+<span id="L27" class="line"><a href="#L27">27</a> - Un graphe ajouté entre aperçu et confirmation invalide la confirmation.</span>
+<span id="L28" class="line"><a href="#L28">28</a> - Une heure sautée n’invente aucun instant ; les deux copies d’une heure répétée suivent le même prédicat civil.</span>
+<span id="L29" class="line"><a href="#L29">29</a> - La reprise projette l’état actuel sans rejouer les transitions manquées ni un événement déjà consommé.</span>
+<span id="L30" class="line"><a href="#L30">30</a> - Un demandeur parti après engagement n’annule pas l’écriture ; une erreur après rename ne permet aucun nouvel essai aveugle.</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> ## 1. Contrat commun additif — commit distinct</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> Fichiers : `crates/moli-core/src/dependency.rs`, exports et tests de contrat.</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> - [x] Tests rouges : édition concurrente, brouillon inerte, publication de la version exacte, version maximale, restauration invalide.</span>
+<span id="L37" class="line"><a href="#L37">37</a> - [x] Enveloppe `VersionedDefinition&lt;T&gt;` à deux têtes, `DefinitionVersion&lt;T&gt;`, préconditions de publication et identités typées réutilisables.</span>
+<span id="L38" class="line"><a href="#L38">38</a> - [x] Exécuter les contrats purs et Clippy ; commit séparé du planning.</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> ## 2. Planning, propriétaire durable et projection</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> Fichiers : domaine `weekly.rs`, runtime `dependencies/`, point `Kind::Schedule`, `moli-helpers` et intégration du démarrage.</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> - [x] Tests rouges : dimanche/minuit, chevauchements, limite après découpage, DST, redémarrage et coupures.</span>
+<span id="L45" class="line"><a href="#L45">45</a> - [x] Normalisation pure ; validation de fuseau et recherche du prochain changement incluant les transitions de fuseau dans Jiff.</span>
+<span id="L46" class="line"><a href="#L46">46</a> - [x] Propriétaire global paresseux, chargement validé, éditions CAS, publication durable et journalisée ; un ordonnanceur global borné.</span>
+<span id="L47" class="line"><a href="#L47">47</a> - [x] Projection sans cache périodique ni commande directe ; le brouillon ne publie aucun état.</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> ## 3. Dépendances des graphes et confirmation humaine</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> Fichiers : `moli-automation` (index et vérification), `moli-runtime` (verrou de définition et instantané des consommateurs).</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> - [x] Tests rouges : brouillon sans effet, graphe sans version courante inexécutable, mutation concurrente des consommateurs.</span>
+<span id="L54" class="line"><a href="#L54">54</a> - [x] Index par identité ; graphe validé utilisant le courant ; verrou partagé pour save/approve/restore/delete et publication.</span>
+<span id="L55" class="line"><a href="#L55">55</a> - [x] Aperçu signé par empreinte des versions et consommateurs ; tout changement pertinent exige un nouvel aperçu.</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> ## 4. Surfaces et vérification finale</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> Fichiers : API dépendances/MCP/OpenAPI, CLI, sauvegarde, éditeur web, locales, documentation automatismes.</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> - [x] Contrats API pour brouillon/CAS/aperçu/publication PIN et refus invité ; CLI et MCP ne contournent aucune validation.</span>
+<span id="L62" class="line"><a href="#L62">62</a> - [x] Éditeur avec fuseau, créneaux, versions, conflits et graphes concernés avant confirmation ; tests de conversion des horaires.</span>
+<span id="L63" class="line"><a href="#L63">63</a> - [x] fmt, Clippy workspace strict, suites Rust ciblées (-j2), npm ci/test/build, i18n, catalogue et fuites.</span>
+<span id="L64" class="line"><a href="#L64">64</a> - [ ] Commit final et soumission à Rust avec preuves ; contrôle complet au tour d’intégration selon la file existante.</span></pre></body></html>

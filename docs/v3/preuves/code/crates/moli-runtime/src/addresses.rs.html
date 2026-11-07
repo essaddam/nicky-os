@@ -1,0 +1,68 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/addresses.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="addresses.rs">Code brut</a></p><h1>crates/moli-runtime/src/addresses.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>c06c13e86796234ef212e10b507c06ff8a293efb0f668bce136f28ce802cd4d6</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Where each driver instance last reached its device (`data/addresses.json`).</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A device on the home network can get another address from the box any</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! day. A driver that knows its device&#x27;s MAC and identity can find it again</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! (`moli_net::lan`) and remember where, here. What is learned holds only</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! while the configuration gives the same address: a person who edits it is</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! obeyed. Only learned things: lost, the file is learned again.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::collections::BTreeMap;</span>
+<span id="L10" class="line"><a href="#L10">10</a> use std::io;</span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::path::Path;</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> use moli_core::InstanceId;</span>
+<span id="L14" class="line"><a href="#L14">14</a> use serde::{Deserialize, Serialize};</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> /// Longest identity kept: a device&#x27;s own id (MAC, serial), never a text.</span>
+<span id="L17" class="line"><a href="#L17">17</a> const MAX_IDENTITY: usize = 128;</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L20" class="line"><a href="#L20">20</a> pub struct KnownAddress {</span>
+<span id="L21" class="line"><a href="#L21">21</a>     /// The address the configuration gives, which the rest was learned for.</span>
+<span id="L22" class="line"><a href="#L22">22</a>     pub configured: String,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     /// Where the device answered last.</span>
+<span id="L24" class="line"><a href="#L24">24</a>     pub host: String,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     /// Its MAC address (`aabbccddeeff`), when known.</span>
+<span id="L26" class="line"><a href="#L26">26</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub mac: Option&lt;String&gt;,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     /// What it says it is (its native id), to recognise it elsewhere.</span>
+<span id="L29" class="line"><a href="#L29">29</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub identity: Option&lt;String&gt;,</span>
+<span id="L31" class="line"><a href="#L31">31</a> }</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> impl KnownAddress {</span>
+<span id="L34" class="line"><a href="#L34">34</a>     /// As kept: an identity too long to be one is not kept.</span>
+<span id="L35" class="line"><a href="#L35">35</a>     #[must_use]</span>
+<span id="L36" class="line"><a href="#L36">36</a>     pub(crate) fn bounded(mut self) -&gt; Self {</span>
+<span id="L37" class="line"><a href="#L37">37</a>         if self</span>
+<span id="L38" class="line"><a href="#L38">38</a>             .identity</span>
+<span id="L39" class="line"><a href="#L39">39</a>             .as_ref()</span>
+<span id="L40" class="line"><a href="#L40">40</a>             .is_some_and(|i| i.len() &gt; MAX_IDENTITY)</span>
+<span id="L41" class="line"><a href="#L41">41</a>         {</span>
+<span id="L42" class="line"><a href="#L42">42</a>             self.identity = None;</span>
+<span id="L43" class="line"><a href="#L43">43</a>         }</span>
+<span id="L44" class="line"><a href="#L44">44</a>         self</span>
+<span id="L45" class="line"><a href="#L45">45</a>     }</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> pub(crate) type Book = BTreeMap&lt;InstanceId, KnownAddress&gt;;</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> /// The book, or an empty one (missing, or unreadable: it is learned again).</span>
+<span id="L51" class="line"><a href="#L51">51</a> pub(crate) fn load(path: &amp;Path) -&gt; Book {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     match std::fs::read(path) {</span>
+<span id="L53" class="line"><a href="#L53">53</a>         Ok(bytes) =&gt; serde_json::from_slice(&amp;bytes).unwrap_or_else(|e| {</span>
+<span id="L54" class="line"><a href="#L54">54</a>             tracing::warn!(error = %e, &quot;addresses unreadable, learning them again&quot;);</span>
+<span id="L55" class="line"><a href="#L55">55</a>             Book::new()</span>
+<span id="L56" class="line"><a href="#L56">56</a>         }),</span>
+<span id="L57" class="line"><a href="#L57">57</a>         Err(e) if e.kind() == io::ErrorKind::NotFound =&gt; Book::new(),</span>
+<span id="L58" class="line"><a href="#L58">58</a>         Err(e) =&gt; {</span>
+<span id="L59" class="line"><a href="#L59">59</a>             tracing::warn!(error = %e, &quot;addresses unreadable, learning them again&quot;);</span>
+<span id="L60" class="line"><a href="#L60">60</a>             Book::new()</span>
+<span id="L61" class="line"><a href="#L61">61</a>         }</span>
+<span id="L62" class="line"><a href="#L62">62</a>     }</span>
+<span id="L63" class="line"><a href="#L63">63</a> }</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> pub(crate) async fn save(path: &amp;Path, book: &amp;Book) -&gt; io::Result&lt;()&gt; {</span>
+<span id="L66" class="line"><a href="#L66">66</a>     let bytes = serde_json::to_vec_pretty(book).map_err(io::Error::other)?;</span>
+<span id="L67" class="line"><a href="#L67">67</a>     crate::labels::write_atomic(path, &amp;bytes).await</span>
+<span id="L68" class="line"><a href="#L68">68</a> }</span></pre></body></html>

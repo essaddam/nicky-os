@@ -1,0 +1,501 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/memoire-banc/src/valeurs.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="valeurs.rs">Code brut</a></p><h1>tools/memoire-banc/src/valeurs.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>9329b5a989d6cca38a2a39c6e2448284ab917005e08330466aacf433aa0825fb</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! La mémoire des valeurs : la forme d&#x27;aujourd&#x27;hui (recopiée de moli-core et moli-runtime), et la</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! forme proposée, où le numéro d&#x27;un point est sa place.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::collections::{BTreeMap, HashMap};</span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::hint::black_box;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::{Arc, RwLock};</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use crate::maison::{Maison, Nature};</span>
+<span id="L9" class="line"><a href="#L9">9</a> use crate::outils::{Alea, ns, poids, resultat};</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L12" class="line"><a href="#L12">12</a> // Aujourd&#x27;hui : moli_core::{Value, Sample}, moli-runtime States, le miroir du moteur.</span>
+<span id="L13" class="line"><a href="#L13">13</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> #[derive(Clone, Debug, PartialEq)]</span>
+<span id="L16" class="line"><a href="#L16">16</a> pub enum Value {</span>
+<span id="L17" class="line"><a href="#L17">17</a>     Null,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     Bool(bool),</span>
+<span id="L19" class="line"><a href="#L19">19</a>     Int(i64),</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Float(f64),</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Text(Arc&lt;str&gt;),</span>
+<span id="L22" class="line"><a href="#L22">22</a> }</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> #[derive(Clone, Debug)]</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub struct Sample {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub value: Value,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub ts: u64,</span>
+<span id="L28" class="line"><a href="#L28">28</a> }</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> /// `HashMap&lt;DeviceId, BTreeMap&lt;Arc&lt;str&gt;, Sample&gt;&gt;` (state_cache.rs:15), derrière le verrou du hub.</span>
+<span id="L31" class="line"><a href="#L31">31</a> pub type States = HashMap&lt;Arc&lt;str&gt;, BTreeMap&lt;Arc&lt;str&gt;, Sample&gt;&gt;;</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> pub fn valeur_aujourdhui(n: usize, nature: Nature) -&gt; Value {</span>
+<span id="L34" class="line"><a href="#L34">34</a>     match nature {</span>
+<span id="L35" class="line"><a href="#L35">35</a>         Nature::Mesure =&gt; Value::Float(18.0 + (n % 70) as f64 / 10.0),</span>
+<span id="L36" class="line"><a href="#L36">36</a>         Nature::Binaire =&gt; Value::Bool(n % 2 == 0),</span>
+<span id="L37" class="line"><a href="#L37">37</a>         // Les énumérations sont en texte aujourd&#x27;hui.</span>
+<span id="L38" class="line"><a href="#L38">38</a>         Nature::Enum =&gt; Value::Text(Arc::from([&quot;auto&quot;, &quot;manuel&quot;, &quot;absent&quot;][n % 3])),</span>
+<span id="L39" class="line"><a href="#L39">39</a>         Nature::Texte =&gt; Value::Text(Arc::from(&quot;Lecture : France Inter&quot;)),</span>
+<span id="L40" class="line"><a href="#L40">40</a>         Nature::Vide =&gt; Value::Null,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     }</span>
+<span id="L42" class="line"><a href="#L42">42</a> }</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> pub fn states_aujourdhui(m: &amp;Maison) -&gt; States {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     let mut s = States::new();</span>
+<span id="L46" class="line"><a href="#L46">46</a>     for (n, p) in m.points.iter().enumerate() {</span>
+<span id="L47" class="line"><a href="#L47">47</a>         let (d, k) = p.nom.split_once(&#x27;/&#x27;).unwrap();</span>
+<span id="L48" class="line"><a href="#L48">48</a>         s.entry(Arc::from(d))</span>
+<span id="L49" class="line"><a href="#L49">49</a>             .or_default()</span>
+<span id="L50" class="line"><a href="#L50">50</a>             .insert(Arc::from(k), Sample { value: valeur_aujourdhui(n, p.nature), ts: 1_792_675_624_123 });</span>
+<span id="L51" class="line"><a href="#L51">51</a>     }</span>
+<span id="L52" class="line"><a href="#L52">52</a>     s</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> /// `Hub::state` (hub.rs:779) : `PointId::split` alloue un `DeviceId`, puis le verrou, deux</span>
+<span id="L56" class="line"><a href="#L56">56</a> /// recherches et une copie du relevé.</span>
+<span id="L57" class="line"><a href="#L57">57</a> pub fn hub_state(s: &amp;RwLock&lt;States&gt;, point: &amp;str) -&gt; Option&lt;Sample&gt; {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     let (d, k) = point.split_once(&#x27;/&#x27;)?;</span>
+<span id="L59" class="line"><a href="#L59">59</a>     let device: Arc&lt;str&gt; = Arc::from(d);</span>
+<span id="L60" class="line"><a href="#L60">60</a>     s.read().unwrap().get(&amp;device)?.get(k).cloned()</span>
+<span id="L61" class="line"><a href="#L61">61</a> }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> /// Le miroir du moteur d&#x27;automatismes : `HashMap&lt;String, Value&gt;` (engine.rs, `last`).</span>
+<span id="L64" class="line"><a href="#L64">64</a> pub fn miroir_aujourdhui(m: &amp;Maison) -&gt; HashMap&lt;String, Value&gt; {</span>
+<span id="L65" class="line"><a href="#L65">65</a>     m.points.iter().enumerate().map(|(n, p)| (p.nom.clone(), valeur_aujourdhui(n, p.nature))).collect()</span>
+<span id="L66" class="line"><a href="#L66">66</a> }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L69" class="line"><a href="#L69">69</a> // Proposé : l&#x27;annuaire (nom → numéro) au bord, puis des fiches de taille fixe rangées par numéro.</span>
+<span id="L70" class="line"><a href="#L70">70</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> pub mod qualite {</span>
+<span id="L73" class="line"><a href="#L73">73</a>     pub const BONNE: u8 = 0;</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub const INCERTAINE: u8 = 1;</span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub const MAUVAISE: u8 = 2;</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> pub mod vie {</span>
+<span id="L78" class="line"><a href="#L78">78</a>     pub const VIVANT: u8 = 0;</span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub const MUET: u8 = 1;</span>
+<span id="L80" class="line"><a href="#L80">80</a> }</span>
+<span id="L81" class="line"><a href="#L81">81</a> </span>
+<span id="L82" class="line"><a href="#L82">82</a> /// La valeur vive d&#x27;un point (§ 11.2 de la V7) : 40 octets, aucune allocation.</span>
+<span id="L83" class="line"><a href="#L83">83</a> #[derive(Clone, Copy, Default, Debug)]</span>
+<span id="L84" class="line"><a href="#L84">84</a> #[repr(C)]</span>
+<span id="L85" class="line"><a href="#L85">85</a> pub struct Vif {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     pub valeur: i64,</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub precedente: i64,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     pub observe_ms: u64,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub change_ms: u64,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     pub recu_s: u32,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     pub genres: u8,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     pub qualite: u8,</span>
+<span id="L93" class="line"><a href="#L93">93</a> }</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> /// La variante à 32 octets : deux fiches par ligne de cache, aucune à cheval.</span>
+<span id="L96" class="line"><a href="#L96">96</a> #[derive(Clone, Copy, Default, Debug)]</span>
+<span id="L97" class="line"><a href="#L97">97</a> #[repr(C)]</span>
+<span id="L98" class="line"><a href="#L98">98</a> pub struct Vif32 {</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub valeur: i64,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     pub precedente: i64,</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub change_ms: u64,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     pub recu_s: u32,</span>
+<span id="L103" class="line"><a href="#L103">103</a>     pub observe_ecart_ms: i16,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     pub genres: u8,</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub qualite: u8,</span>
+<span id="L106" class="line"><a href="#L106">106</a> }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a> /// Ce qu&#x27;une condition lit, seul dans sa colonne : 16 octets, quatre par ligne de cache.</span>
+<span id="L109" class="line"><a href="#L109">109</a> #[derive(Clone, Copy, Default, Debug)]</span>
+<span id="L110" class="line"><a href="#L110">110</a> #[repr(C)]</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub struct Chaud {</span>
+<span id="L112" class="line"><a href="#L112">112</a>     pub valeur: i64,</span>
+<span id="L113" class="line"><a href="#L113">113</a>     pub change_s: u32,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     pub genre: u8,</span>
+<span id="L115" class="line"><a href="#L115">115</a>     pub qualite: u8,</span>
+<span id="L116" class="line"><a href="#L116">116</a>     pub _r: u16,</span>
+<span id="L117" class="line"><a href="#L117">117</a> }</span>
+<span id="L118" class="line"><a href="#L118">118</a> </span>
+<span id="L119" class="line"><a href="#L119">119</a> /// La définition d&#x27;un point (§ 11.4.4 de la V7) : 16 octets.</span>
+<span id="L120" class="line"><a href="#L120">120</a> #[derive(Clone, Copy, Default, Debug)]</span>
+<span id="L121" class="line"><a href="#L121">121</a> #[repr(C)]</span>
+<span id="L122" class="line"><a href="#L122">122</a> pub struct Def {</span>
+<span id="L123" class="line"><a href="#L123">123</a>     pub appareil: u32,</span>
+<span id="L124" class="line"><a href="#L124">124</a>     pub libelle: u32,</span>
+<span id="L125" class="line"><a href="#L125">125</a>     pub cle: u16,</span>
+<span id="L126" class="line"><a href="#L126">126</a>     pub dico: u16,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     pub nature: u8,</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub unite: u8,</span>
+<span id="L129" class="line"><a href="#L129">129</a>     pub echelle: i8,</span>
+<span id="L130" class="line"><a href="#L130">130</a>     pub sens: u8,</span>
+<span id="L131" class="line"><a href="#L131">131</a> }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a> /// La santé d&#x27;un appareil : 20 octets.</span>
+<span id="L134" class="line"><a href="#L134">134</a> #[derive(Clone, Copy, Default, Debug)]</span>
+<span id="L135" class="line"><a href="#L135">135</a> #[repr(C)]</span>
+<span id="L136" class="line"><a href="#L136">136</a> pub struct Sante {</span>
+<span id="L137" class="line"><a href="#L137">137</a>     pub contact_s: u32,</span>
+<span id="L138" class="line"><a href="#L138">138</a>     pub change_s: u32,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     pub rythme_s: u32,</span>
+<span id="L140" class="line"><a href="#L140">140</a>     pub appris_s: u32,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     pub pertes: u8,</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub vie: u8,</span>
+<span id="L143" class="line"><a href="#L143">143</a> }</span>
+<span id="L144" class="line"><a href="#L144">144</a> </span>
+<span id="L145" class="line"><a href="#L145">145</a> /// Le seul endroit où un nom devient un numéro. Chaque nom une fois, bout à bout ; la table de</span>
+<span id="L146" class="line"><a href="#L146">146</a> /// hachage ne garde que des numéros. Un numéro n&#x27;est jamais réutilisé.</span>
+<span id="L147" class="line"><a href="#L147">147</a> #[derive(Clone)]</span>
+<span id="L148" class="line"><a href="#L148">148</a> pub struct Annuaire {</span>
+<span id="L149" class="line"><a href="#L149">149</a>     texte: String,</span>
+<span id="L150" class="line"><a href="#L150">150</a>     fins: Vec&lt;u32&gt;,</span>
+<span id="L151" class="line"><a href="#L151">151</a>     table: hashbrown::HashTable&lt;u32&gt;,</span>
+<span id="L152" class="line"><a href="#L152">152</a>     hacheur: std::hash::RandomState,</span>
+<span id="L153" class="line"><a href="#L153">153</a> }</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> impl Default for Annuaire {</span>
+<span id="L156" class="line"><a href="#L156">156</a>     fn default() -&gt; Self {</span>
+<span id="L157" class="line"><a href="#L157">157</a>         Self { texte: String::new(), fins: Vec::new(), table: hashbrown::HashTable::new(), hacheur: std::hash::RandomState::new() }</span>
+<span id="L158" class="line"><a href="#L158">158</a>     }</span>
+<span id="L159" class="line"><a href="#L159">159</a> }</span>
+<span id="L160" class="line"><a href="#L160">160</a> </span>
+<span id="L161" class="line"><a href="#L161">161</a> impl Annuaire {</span>
+<span id="L162" class="line"><a href="#L162">162</a>     pub fn nom(&amp;self, n: u32) -&gt; &amp;str {</span>
+<span id="L163" class="line"><a href="#L163">163</a>         let debut = if n == 0 { 0 } else { self.fins[n as usize - 1] as usize };</span>
+<span id="L164" class="line"><a href="#L164">164</a>         &amp;self.texte[debut..self.fins[n as usize] as usize]</span>
+<span id="L165" class="line"><a href="#L165">165</a>     }</span>
+<span id="L166" class="line"><a href="#L166">166</a>     pub fn numero(&amp;self, nom: &amp;str) -&gt; Option&lt;u32&gt; {</span>
+<span id="L167" class="line"><a href="#L167">167</a>         use std::hash::BuildHasher;</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let h = self.hacheur.hash_one(nom);</span>
+<span id="L169" class="line"><a href="#L169">169</a>         self.table.find(h, |&amp;n| self.nom(n) == nom).copied()</span>
+<span id="L170" class="line"><a href="#L170">170</a>     }</span>
+<span id="L171" class="line"><a href="#L171">171</a>     /// Le prochain numéro, au bout : la place suivante dans toutes les colonnes.</span>
+<span id="L172" class="line"><a href="#L172">172</a>     pub fn attribuer(&amp;mut self, nom: &amp;str) -&gt; u32 {</span>
+<span id="L173" class="line"><a href="#L173">173</a>         use std::hash::BuildHasher;</span>
+<span id="L174" class="line"><a href="#L174">174</a>         if let Some(n) = self.numero(nom) {</span>
+<span id="L175" class="line"><a href="#L175">175</a>             return n;</span>
+<span id="L176" class="line"><a href="#L176">176</a>         }</span>
+<span id="L177" class="line"><a href="#L177">177</a>         let n = u32::try_from(self.fins.len()).expect(&quot;4 milliards de points&quot;);</span>
+<span id="L178" class="line"><a href="#L178">178</a>         self.texte.push_str(nom);</span>
+<span id="L179" class="line"><a href="#L179">179</a>         self.fins.push(self.texte.len() as u32);</span>
+<span id="L180" class="line"><a href="#L180">180</a>         let h = self.hacheur.hash_one(nom);</span>
+<span id="L181" class="line"><a href="#L181">181</a>         let (texte, fins, hacheur) = (&amp;self.texte, &amp;self.fins, &amp;self.hacheur);</span>
+<span id="L182" class="line"><a href="#L182">182</a>         let nom_de = |k: u32| {</span>
+<span id="L183" class="line"><a href="#L183">183</a>             let debut = if k == 0 { 0 } else { fins[k as usize - 1] as usize };</span>
+<span id="L184" class="line"><a href="#L184">184</a>             &amp;texte[debut..fins[k as usize] as usize]</span>
+<span id="L185" class="line"><a href="#L185">185</a>         };</span>
+<span id="L186" class="line"><a href="#L186">186</a>         self.table.insert_unique(h, n, |&amp;k| hacheur.hash_one(nom_de(k)));</span>
+<span id="L187" class="line"><a href="#L187">187</a>         n</span>
+<span id="L188" class="line"><a href="#L188">188</a>     }</span>
+<span id="L189" class="line"><a href="#L189">189</a>     pub fn len(&amp;self) -&gt; usize {</span>
+<span id="L190" class="line"><a href="#L190">190</a>         self.fins.len()</span>
+<span id="L191" class="line"><a href="#L191">191</a>     }</span>
+<span id="L192" class="line"><a href="#L192">192</a>     /// Au démarrage, l&#x27;annuaire relu a sa taille exacte : on rend la marge d&#x27;agrandissement.</span>
+<span id="L193" class="line"><a href="#L193">193</a>     pub fn serrer(&amp;mut self) {</span>
+<span id="L194" class="line"><a href="#L194">194</a>         use std::hash::BuildHasher;</span>
+<span id="L195" class="line"><a href="#L195">195</a>         self.texte.shrink_to_fit();</span>
+<span id="L196" class="line"><a href="#L196">196</a>         self.fins.shrink_to_fit();</span>
+<span id="L197" class="line"><a href="#L197">197</a>         let (texte, fins, hacheur) = (&amp;self.texte, &amp;self.fins, &amp;self.hacheur);</span>
+<span id="L198" class="line"><a href="#L198">198</a>         self.table.shrink_to_fit(|&amp;k| {</span>
+<span id="L199" class="line"><a href="#L199">199</a>             let debut = if k == 0 { 0 } else { fins[k as usize - 1] as usize };</span>
+<span id="L200" class="line"><a href="#L200">200</a>             hacheur.hash_one(&amp;texte[debut..fins[k as usize] as usize])</span>
+<span id="L201" class="line"><a href="#L201">201</a>         });</span>
+<span id="L202" class="line"><a href="#L202">202</a>     }</span>
+<span id="L203" class="line"><a href="#L203">203</a> }</span>
+<span id="L204" class="line"><a href="#L204">204</a> </span>
+<span id="L205" class="line"><a href="#L205">205</a> /// L&#x27;état vif du hub : une colonne par sorte de fiche, toutes indexées par le même numéro.</span>
+<span id="L206" class="line"><a href="#L206">206</a> #[derive(Clone)]</span>
+<span id="L207" class="line"><a href="#L207">207</a> pub struct Etat {</span>
+<span id="L208" class="line"><a href="#L208">208</a>     pub annuaire: Annuaire,</span>
+<span id="L209" class="line"><a href="#L209">209</a>     pub defs: Vec&lt;Def&gt;,</span>
+<span id="L210" class="line"><a href="#L210">210</a>     pub vifs: Vec&lt;Vif&gt;,</span>
+<span id="L211" class="line"><a href="#L211">211</a>     pub sante: Vec&lt;Sante&gt;,</span>
+<span id="L212" class="line"><a href="#L212">212</a>     /// Par appareil : rythme × (pertes + 1), calculé une fois (0 : jamais muet).</span>
+<span id="L213" class="line"><a href="#L213">213</a>     pub delai: Vec&lt;u32&gt;,</span>
+<span id="L214" class="line"><a href="#L214">214</a>     /// Par appareil : contact + délai, écrit à chaque nouvelle (u32::MAX : aucune échéance).</span>
+<span id="L215" class="line"><a href="#L215">215</a>     pub echeance: Vec&lt;u32&gt;,</span>
+<span id="L216" class="line"><a href="#L216">216</a>     /// Par point : la fraîcheur demandée (`fraicheur_s` de la méta), 0 si aucune.</span>
+<span id="L217" class="line"><a href="#L217">217</a>     pub fraicheur: Vec&lt;u32&gt;,</span>
+<span id="L218" class="line"><a href="#L218">218</a>     /// Par point : reçu + fraîcheur (u32::MAX : aucune).</span>
+<span id="L219" class="line"><a href="#L219">219</a>     pub perime: Vec&lt;u32&gt;,</span>
+<span id="L220" class="line"><a href="#L220">220</a>     /// Le tiroir des textes : la fiche porte le rang, le texte vit ici.</span>
+<span id="L221" class="line"><a href="#L221">221</a>     pub textes: Vec&lt;Box&lt;str&gt;&gt;,</span>
+<span id="L222" class="line"><a href="#L222">222</a> }</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> impl Etat {</span>
+<span id="L225" class="line"><a href="#L225">225</a>     pub fn depuis(m: &amp;Maison) -&gt; Self {</span>
+<span id="L226" class="line"><a href="#L226">226</a>         let mut e = Etat {</span>
+<span id="L227" class="line"><a href="#L227">227</a>             annuaire: Annuaire::default(),</span>
+<span id="L228" class="line"><a href="#L228">228</a>             defs: Vec::with_capacity(m.points.len()),</span>
+<span id="L229" class="line"><a href="#L229">229</a>             vifs: Vec::with_capacity(m.points.len()),</span>
+<span id="L230" class="line"><a href="#L230">230</a>             sante: Vec::with_capacity(m.appareils.len()),</span>
+<span id="L231" class="line"><a href="#L231">231</a>             delai: Vec::with_capacity(m.appareils.len()),</span>
+<span id="L232" class="line"><a href="#L232">232</a>             echeance: Vec::with_capacity(m.appareils.len()),</span>
+<span id="L233" class="line"><a href="#L233">233</a>             fraicheur: Vec::with_capacity(m.points.len()),</span>
+<span id="L234" class="line"><a href="#L234">234</a>             perime: Vec::with_capacity(m.points.len()),</span>
+<span id="L235" class="line"><a href="#L235">235</a>             textes: Vec::new(),</span>
+<span id="L236" class="line"><a href="#L236">236</a>         };</span>
+<span id="L237" class="line"><a href="#L237">237</a>         for a in &amp;m.appareils {</span>
+<span id="L238" class="line"><a href="#L238">238</a>             let r = a.classe.rythme_s();</span>
+<span id="L239" class="line"><a href="#L239">239</a>             e.sante.push(Sante { rythme_s: r, pertes: a.classe.pertes(), ..Sante::default() });</span>
+<span id="L240" class="line"><a href="#L240">240</a>             let delai = r.saturating_mul(u32::from(a.classe.pertes()) + 1);</span>
+<span id="L241" class="line"><a href="#L241">241</a>             e.delai.push(delai);</span>
+<span id="L242" class="line"><a href="#L242">242</a>             e.echeance.push(if delai == 0 { u32::MAX } else { delai });</span>
+<span id="L243" class="line"><a href="#L243">243</a>         }</span>
+<span id="L244" class="line"><a href="#L244">244</a>         for (n, p) in m.points.iter().enumerate() {</span>
+<span id="L245" class="line"><a href="#L245">245</a>             let numero = e.annuaire.attribuer(&amp;p.nom);</span>
+<span id="L246" class="line"><a href="#L246">246</a>             debug_assert_eq!(numero as usize, n);</span>
+<span id="L247" class="line"><a href="#L247">247</a>             e.defs.push(Def { appareil: p.appareil, nature: p.nature as u8, ..Def::default() });</span>
+<span id="L248" class="line"><a href="#L248">248</a>             let valeur = match p.nature {</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 Nature::Texte =&gt; {</span>
+<span id="L250" class="line"><a href="#L250">250</a>                     e.textes.push(&quot;Lecture : France Inter&quot;.into());</span>
+<span id="L251" class="line"><a href="#L251">251</a>                     (e.textes.len() - 1) as i64</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 }</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 Nature::Mesure =&gt; 1_800 + (n % 700) as i64,</span>
+<span id="L254" class="line"><a href="#L254">254</a>                 _ =&gt; (n % 3) as i64,</span>
+<span id="L255" class="line"><a href="#L255">255</a>             };</span>
+<span id="L256" class="line"><a href="#L256">256</a>             e.vifs.push(Vif { valeur, ..Vif::default() });</span>
+<span id="L257" class="line"><a href="#L257">257</a>             // Une mesure sur deux demande sa fraîcheur (« une température de moins de 10 min »).</span>
+<span id="L258" class="line"><a href="#L258">258</a>             let f = if p.nature == Nature::Mesure &amp;&amp; n % 2 == 0 { 600 } else { 0 };</span>
+<span id="L259" class="line"><a href="#L259">259</a>             e.fraicheur.push(f);</span>
+<span id="L260" class="line"><a href="#L260">260</a>             e.perime.push(if f == 0 { u32::MAX } else { f });</span>
+<span id="L261" class="line"><a href="#L261">261</a>         }</span>
+<span id="L262" class="line"><a href="#L262">262</a>         e.annuaire.serrer();</span>
+<span id="L263" class="line"><a href="#L263">263</a>         e.textes.shrink_to_fit();</span>
+<span id="L264" class="line"><a href="#L264">264</a>         e</span>
+<span id="L265" class="line"><a href="#L265">265</a>     }</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>     /// Une nouvelle d&#x27;un point : en place, sans allocation. Rend vrai si la valeur a changé.</span>
+<span id="L268" class="line"><a href="#L268">268</a>     /// Les instants montrés sont en heure murale (ms) ; les échéances, en secondes monotones.</span>
+<span id="L269" class="line"><a href="#L269">269</a>     #[inline]</span>
+<span id="L270" class="line"><a href="#L270">270</a>     pub fn rapport(&amp;mut self, n: u32, valeur: i64, mur_ms: u64, mono_s: u32) -&gt; bool {</span>
+<span id="L271" class="line"><a href="#L271">271</a>         let s = (mur_ms / 1_000) as u32;</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let i = n as usize;</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let v = &amp;mut self.vifs[i];</span>
+<span id="L274" class="line"><a href="#L274">274</a>         let change = v.valeur != valeur;</span>
+<span id="L275" class="line"><a href="#L275">275</a>         if change {</span>
+<span id="L276" class="line"><a href="#L276">276</a>             v.precedente = v.valeur;</span>
+<span id="L277" class="line"><a href="#L277">277</a>             v.valeur = valeur;</span>
+<span id="L278" class="line"><a href="#L278">278</a>             v.change_ms = mur_ms;</span>
+<span id="L279" class="line"><a href="#L279">279</a>         }</span>
+<span id="L280" class="line"><a href="#L280">280</a>         v.observe_ms = mur_ms;</span>
+<span id="L281" class="line"><a href="#L281">281</a>         v.recu_s = s;</span>
+<span id="L282" class="line"><a href="#L282">282</a>         v.qualite = qualite::BONNE;</span>
+<span id="L283" class="line"><a href="#L283">283</a>         let d = self.defs[i].appareil as usize;</span>
+<span id="L284" class="line"><a href="#L284">284</a>         let sante = &amp;mut self.sante[d];</span>
+<span id="L285" class="line"><a href="#L285">285</a>         sante.contact_s = s;</span>
+<span id="L286" class="line"><a href="#L286">286</a>         sante.vie = vie::VIVANT;</span>
+<span id="L287" class="line"><a href="#L287">287</a>         if self.delai[d] != 0 {</span>
+<span id="L288" class="line"><a href="#L288">288</a>             self.echeance[d] = mono_s.saturating_add(self.delai[d]);</span>
+<span id="L289" class="line"><a href="#L289">289</a>         }</span>
+<span id="L290" class="line"><a href="#L290">290</a>         if self.fraicheur[i] != 0 {</span>
+<span id="L291" class="line"><a href="#L291">291</a>             self.perime[i] = mono_s.saturating_add(self.fraicheur[i]);</span>
+<span id="L292" class="line"><a href="#L292">292</a>         }</span>
+<span id="L293" class="line"><a href="#L293">293</a>         change</span>
+<span id="L294" class="line"><a href="#L294">294</a>     }</span>
+<span id="L295" class="line"><a href="#L295">295</a> </span>
+<span id="L296" class="line"><a href="#L296">296</a>     /// Au redémarrage : chaque appareil et chaque fraîcheur reçoivent un délai complet, le hub</span>
+<span id="L297" class="line"><a href="#L297">297</a>     /// n&#x27;écoutait pas. L&#x27;horloge monotone repart de zéro : les échéances se recalculent.</span>
+<span id="L298" class="line"><a href="#L298">298</a>     pub fn grace(&amp;mut self, mono_s: u32) {</span>
+<span id="L299" class="line"><a href="#L299">299</a>         for d in 0..self.sante.len() {</span>
+<span id="L300" class="line"><a href="#L300">300</a>             if self.delai[d] != 0 {</span>
+<span id="L301" class="line"><a href="#L301">301</a>                 self.echeance[d] = mono_s.saturating_add(self.delai[d]);</span>
+<span id="L302" class="line"><a href="#L302">302</a>             }</span>
+<span id="L303" class="line"><a href="#L303">303</a>         }</span>
+<span id="L304" class="line"><a href="#L304">304</a>         for n in 0..self.fraicheur.len() {</span>
+<span id="L305" class="line"><a href="#L305">305</a>             if self.fraicheur[n] != 0 {</span>
+<span id="L306" class="line"><a href="#L306">306</a>                 self.perime[n] = mono_s.saturating_add(self.fraicheur[n]);</span>
+<span id="L307" class="line"><a href="#L307">307</a>             }</span>
+<span id="L308" class="line"><a href="#L308">308</a>         }</span>
+<span id="L309" class="line"><a href="#L309">309</a>     }</span>
+<span id="L310" class="line"><a href="#L310">310</a> </span>
+<span id="L311" class="line"><a href="#L311">311</a>     /// Les points d&#x27;un appareil (leurs numéros se suivent à la déclaration).</span>
+<span id="L312" class="line"><a href="#L312">312</a>     pub fn points_de(&amp;self, d: u32) -&gt; impl Iterator&lt;Item = u32&gt; + &#x27;_ {</span>
+<span id="L313" class="line"><a href="#L313">313</a>         self.defs.iter().enumerate().filter(move |(_, x)| x.appareil == d).map(|(n, _)| n as u32)</span>
+<span id="L314" class="line"><a href="#L314">314</a>     }</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a>     /// Ce qu&#x27;une condition lit. La qualité effective tient compte de l&#x27;appareil : un appareil</span>
+<span id="L317" class="line"><a href="#L317">317</a>     /// muet rend toutes ses valeurs mauvaises sans réécrire une seule fiche.</span>
+<span id="L318" class="line"><a href="#L318">318</a>     #[inline]</span>
+<span id="L319" class="line"><a href="#L319">319</a>     pub fn lire(&amp;self, n: u32) -&gt; (i64, u8) {</span>
+<span id="L320" class="line"><a href="#L320">320</a>         let i = n as usize;</span>
+<span id="L321" class="line"><a href="#L321">321</a>         let v = &amp;self.vifs[i];</span>
+<span id="L322" class="line"><a href="#L322">322</a>         let muet = self.sante[self.defs[i].appareil as usize].vie == vie::MUET;</span>
+<span id="L323" class="line"><a href="#L323">323</a>         (v.valeur, if muet { qualite::MAUVAISE } else { v.qualite })</span>
+<span id="L324" class="line"><a href="#L324">324</a>     }</span>
+<span id="L325" class="line"><a href="#L325">325</a> }</span>
+<span id="L326" class="line"><a href="#L326">326</a> </span>
+<span id="L327" class="line"><a href="#L327">327</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L328" class="line"><a href="#L328">328</a> // Le banc : retrouver une valeur, l&#x27;écrire, copier tout l&#x27;état.</span>
+<span id="L329" class="line"><a href="#L329">329</a> // ---------------------------------------------------------------------------------------------</span>
+<span id="L330" class="line"><a href="#L330">330</a> </span>
+<span id="L331" class="line"><a href="#L331">331</a> pub fn banc(echelle: u32) {</span>
+<span id="L332" class="line"><a href="#L332">332</a>     let m = crate::maison::generer(echelle);</span>
+<span id="L333" class="line"><a href="#L333">333</a>     let nb = m.points.len();</span>
+<span id="L334" class="line"><a href="#L334">334</a>     let sec = &quot;valeurs&quot;;</span>
+<span id="L335" class="line"><a href="#L335">335</a>     resultat(sec, echelle, &quot;points&quot;, nb as f64, &quot;&quot;);</span>
+<span id="L336" class="line"><a href="#L336">336</a>     resultat(sec, echelle, &quot;appareils&quot;, m.appareils.len() as f64, &quot;&quot;);</span>
+<span id="L337" class="line"><a href="#L337">337</a>     let noms_moyens = m.points.iter().map(|p| p.nom.len()).sum::&lt;usize&gt;() as f64 / nb as f64;</span>
+<span id="L338" class="line"><a href="#L338">338</a>     resultat(sec, echelle, &quot;longueur_moyenne_nom&quot;, noms_moyens, &quot;car&quot;);</span>
+<span id="L339" class="line"><a href="#L339">339</a> </span>
+<span id="L340" class="line"><a href="#L340">340</a>     // Les tailles, par la règle du compilateur.</span>
+<span id="L341" class="line"><a href="#L341">341</a>     use std::mem::size_of;</span>
+<span id="L342" class="line"><a href="#L342">342</a>     for (cle, t) in [</span>
+<span id="L343" class="line"><a href="#L343">343</a>         (&quot;taille_vif&quot;, size_of::&lt;Vif&gt;()),</span>
+<span id="L344" class="line"><a href="#L344">344</a>         (&quot;taille_vif32&quot;, size_of::&lt;Vif32&gt;()),</span>
+<span id="L345" class="line"><a href="#L345">345</a>         (&quot;taille_chaud&quot;, size_of::&lt;Chaud&gt;()),</span>
+<span id="L346" class="line"><a href="#L346">346</a>         (&quot;taille_def&quot;, size_of::&lt;Def&gt;()),</span>
+<span id="L347" class="line"><a href="#L347">347</a>         (&quot;taille_sante&quot;, size_of::&lt;Sante&gt;()),</span>
+<span id="L348" class="line"><a href="#L348">348</a>         (&quot;taille_value_aujourdhui&quot;, size_of::&lt;Value&gt;()),</span>
+<span id="L349" class="line"><a href="#L349">349</a>         (&quot;taille_sample_aujourdhui&quot;, size_of::&lt;Sample&gt;()),</span>
+<span id="L350" class="line"><a href="#L350">350</a>     ] {</span>
+<span id="L351" class="line"><a href="#L351">351</a>         resultat(sec, echelle, cle, t as f64, &quot;o&quot;);</span>
+<span id="L352" class="line"><a href="#L352">352</a>     }</span>
+<span id="L353" class="line"><a href="#L353">353</a> </span>
+<span id="L354" class="line"><a href="#L354">354</a>     // La mémoire, octets demandés (allocateur compté). Aujourd&#x27;hui : seulement jusqu&#x27;à ×10.</span>
+<span id="L355" class="line"><a href="#L355">355</a>     let aujourdhui = echelle &lt;= 10;</span>
+<span id="L356" class="line"><a href="#L356">356</a>     let (states, o_states) = poids(|| if aujourdhui { states_aujourdhui(&amp;m) } else { States::new() });</span>
+<span id="L357" class="line"><a href="#L357">357</a>     let (miroir, o_miroir) = poids(|| if aujourdhui { miroir_aujourdhui(&amp;m) } else { HashMap::new() });</span>
+<span id="L358" class="line"><a href="#L358">358</a>     if aujourdhui {</span>
+<span id="L359" class="line"><a href="#L359">359</a>         resultat(sec, echelle, &quot;memoire_states_aujourdhui&quot;, o_states as f64, &quot;o&quot;);</span>
+<span id="L360" class="line"><a href="#L360">360</a>         resultat(sec, echelle, &quot;memoire_miroir_moteur_aujourdhui&quot;, o_miroir as f64, &quot;o&quot;);</span>
+<span id="L361" class="line"><a href="#L361">361</a>     }</span>
+<span id="L362" class="line"><a href="#L362">362</a>     let (mut etat, o_etat) = poids(|| Etat::depuis(&amp;m));</span>
+<span id="L363" class="line"><a href="#L363">363</a>     resultat(sec, echelle, &quot;memoire_etat_propose&quot;, o_etat as f64, &quot;o&quot;);</span>
+<span id="L364" class="line"><a href="#L364">364</a>     let o_annuaire = {</span>
+<span id="L365" class="line"><a href="#L365">365</a>         let (a, o) = poids(|| {</span>
+<span id="L366" class="line"><a href="#L366">366</a>             let mut a = Annuaire::default();</span>
+<span id="L367" class="line"><a href="#L367">367</a>             for p in &amp;m.points {</span>
+<span id="L368" class="line"><a href="#L368">368</a>                 a.attribuer(&amp;p.nom);</span>
+<span id="L369" class="line"><a href="#L369">369</a>             }</span>
+<span id="L370" class="line"><a href="#L370">370</a>             a.serrer();</span>
+<span id="L371" class="line"><a href="#L371">371</a>             a</span>
+<span id="L372" class="line"><a href="#L372">372</a>         });</span>
+<span id="L373" class="line"><a href="#L373">373</a>         black_box(a.len());</span>
+<span id="L374" class="line"><a href="#L374">374</a>         o</span>
+<span id="L375" class="line"><a href="#L375">375</a>     };</span>
+<span id="L376" class="line"><a href="#L376">376</a>     resultat(sec, echelle, &quot;memoire_annuaire_points&quot;, o_annuaire as f64, &quot;o&quot;);</span>
+<span id="L377" class="line"><a href="#L377">377</a>     let colonnes = nb * (size_of::&lt;Def&gt;() + size_of::&lt;Vif&gt;() + 8)</span>
+<span id="L378" class="line"><a href="#L378">378</a>         + m.appareils.len() * (size_of::&lt;Sante&gt;() + 8);</span>
+<span id="L379" class="line"><a href="#L379">379</a>     resultat(sec, echelle, &quot;memoire_colonnes_seules&quot;, colonnes as f64, &quot;o&quot;);</span>
+<span id="L380" class="line"><a href="#L380">380</a> </span>
+<span id="L381" class="line"><a href="#L381">381</a>     // Lectures dans un ordre tiré au hasard (une condition lit un point quelconque).</span>
+<span id="L382" class="line"><a href="#L382">382</a>     let mut a = Alea::new(7);</span>
+<span id="L383" class="line"><a href="#L383">383</a>     const N: usize = 4_096;</span>
+<span id="L384" class="line"><a href="#L384">384</a>     let ordre: Vec&lt;u32&gt; = (0..N).map(|_| a.sous(nb) as u32).collect();</span>
+<span id="L385" class="line"><a href="#L385">385</a>     let noms: Vec&lt;&amp;str&gt; = ordre.iter().map(|&amp;n| m.points[n as usize].nom.as_str()).collect();</span>
+<span id="L386" class="line"><a href="#L386">386</a>     let verrou = RwLock::new(states);</span>
+<span id="L387" class="line"><a href="#L387">387</a>     if aujourdhui {</span>
+<span id="L388" class="line"><a href="#L388">388</a>         let t = ns(N, 31, || {</span>
+<span id="L389" class="line"><a href="#L389">389</a>             let mut x = 0u64;</span>
+<span id="L390" class="line"><a href="#L390">390</a>             for nom in &amp;noms {</span>
+<span id="L391" class="line"><a href="#L391">391</a>                 x += u64::from(hub_state(&amp;verrou, nom).is_some());</span>
+<span id="L392" class="line"><a href="#L392">392</a>             }</span>
+<span id="L393" class="line"><a href="#L393">393</a>             x</span>
+<span id="L394" class="line"><a href="#L394">394</a>         });</span>
+<span id="L395" class="line"><a href="#L395">395</a>         resultat(sec, echelle, &quot;lire_hub_state_aujourdhui&quot;, t, &quot;ns&quot;);</span>
+<span id="L396" class="line"><a href="#L396">396</a>         let t = ns(N, 31, || {</span>
+<span id="L397" class="line"><a href="#L397">397</a>             let mut x = 0u64;</span>
+<span id="L398" class="line"><a href="#L398">398</a>             for nom in &amp;noms {</span>
+<span id="L399" class="line"><a href="#L399">399</a>                 x += u64::from(miroir.get(*nom).is_some());</span>
+<span id="L400" class="line"><a href="#L400">400</a>             }</span>
+<span id="L401" class="line"><a href="#L401">401</a>             x</span>
+<span id="L402" class="line"><a href="#L402">402</a>         });</span>
+<span id="L403" class="line"><a href="#L403">403</a>         resultat(sec, echelle, &quot;lire_miroir_moteur_aujourdhui&quot;, t, &quot;ns&quot;);</span>
+<span id="L404" class="line"><a href="#L404">404</a>     }</span>
+<span id="L405" class="line"><a href="#L405">405</a>     drop(verrou);</span>
+<span id="L406" class="line"><a href="#L406">406</a>     drop(miroir);</span>
+<span id="L407" class="line"><a href="#L407">407</a>     let t = ns(N, 31, || {</span>
+<span id="L408" class="line"><a href="#L408">408</a>         let mut x = 0u64;</span>
+<span id="L409" class="line"><a href="#L409">409</a>         for nom in &amp;noms {</span>
+<span id="L410" class="line"><a href="#L410">410</a>             x += u64::from(etat.annuaire.numero(nom).unwrap_or(0));</span>
+<span id="L411" class="line"><a href="#L411">411</a>         }</span>
+<span id="L412" class="line"><a href="#L412">412</a>         x</span>
+<span id="L413" class="line"><a href="#L413">413</a>     });</span>
+<span id="L414" class="line"><a href="#L414">414</a>     resultat(sec, echelle, &quot;annuaire_nom_vers_numero&quot;, t, &quot;ns&quot;);</span>
+<span id="L415" class="line"><a href="#L415">415</a>     let t = ns(N, 101, || {</span>
+<span id="L416" class="line"><a href="#L416">416</a>         let mut x = 0i64;</span>
+<span id="L417" class="line"><a href="#L417">417</a>         for &amp;n in &amp;ordre {</span>
+<span id="L418" class="line"><a href="#L418">418</a>             x = x.wrapping_add(etat.vifs[n as usize].valeur);</span>
+<span id="L419" class="line"><a href="#L419">419</a>         }</span>
+<span id="L420" class="line"><a href="#L420">420</a>         x as u64</span>
+<span id="L421" class="line"><a href="#L421">421</a>     });</span>
+<span id="L422" class="line"><a href="#L422">422</a>     resultat(sec, echelle, &quot;lire_par_numero_vif40&quot;, t, &quot;ns&quot;);</span>
+<span id="L423" class="line"><a href="#L423">423</a>     let vif32: Vec&lt;Vif32&gt; = etat.vifs.iter().map(|v| Vif32 { valeur: v.valeur, ..Vif32::default() }).collect();</span>
+<span id="L424" class="line"><a href="#L424">424</a>     let t = ns(N, 101, || {</span>
+<span id="L425" class="line"><a href="#L425">425</a>         let mut x = 0i64;</span>
+<span id="L426" class="line"><a href="#L426">426</a>         for &amp;n in &amp;ordre {</span>
+<span id="L427" class="line"><a href="#L427">427</a>             x = x.wrapping_add(vif32[n as usize].valeur);</span>
+<span id="L428" class="line"><a href="#L428">428</a>         }</span>
+<span id="L429" class="line"><a href="#L429">429</a>         x as u64</span>
+<span id="L430" class="line"><a href="#L430">430</a>     });</span>
+<span id="L431" class="line"><a href="#L431">431</a>     resultat(sec, echelle, &quot;lire_par_numero_vif32&quot;, t, &quot;ns&quot;);</span>
+<span id="L432" class="line"><a href="#L432">432</a>     let chaud: Vec&lt;Chaud&gt; = etat.vifs.iter().map(|v| Chaud { valeur: v.valeur, ..Chaud::default() }).collect();</span>
+<span id="L433" class="line"><a href="#L433">433</a>     let t = ns(N, 101, || {</span>
+<span id="L434" class="line"><a href="#L434">434</a>         let mut x = 0i64;</span>
+<span id="L435" class="line"><a href="#L435">435</a>         for &amp;n in &amp;ordre {</span>
+<span id="L436" class="line"><a href="#L436">436</a>             x = x.wrapping_add(chaud[n as usize].valeur);</span>
+<span id="L437" class="line"><a href="#L437">437</a>         }</span>
+<span id="L438" class="line"><a href="#L438">438</a>         x as u64</span>
+<span id="L439" class="line"><a href="#L439">439</a>     });</span>
+<span id="L440" class="line"><a href="#L440">440</a>     resultat(sec, echelle, &quot;lire_par_numero_chaud16&quot;, t, &quot;ns&quot;);</span>
+<span id="L441" class="line"><a href="#L441">441</a>     let t = ns(N, 101, || {</span>
+<span id="L442" class="line"><a href="#L442">442</a>         let mut x = 0i64;</span>
+<span id="L443" class="line"><a href="#L443">443</a>         for &amp;n in &amp;ordre {</span>
+<span id="L444" class="line"><a href="#L444">444</a>             let (v, q) = etat.lire(n);</span>
+<span id="L445" class="line"><a href="#L445">445</a>             x = x.wrapping_add(v + i64::from(q));</span>
+<span id="L446" class="line"><a href="#L446">446</a>         }</span>
+<span id="L447" class="line"><a href="#L447">447</a>         x as u64</span>
+<span id="L448" class="line"><a href="#L448">448</a>     });</span>
+<span id="L449" class="line"><a href="#L449">449</a>     resultat(sec, echelle, &quot;lire_par_numero_qualite_effective&quot;, t, &quot;ns&quot;);</span>
+<span id="L450" class="line"><a href="#L450">450</a>     // Lire derrière un verrou (un lecteur d&#x27;un autre fil, sans rival).</span>
+<span id="L451" class="line"><a href="#L451">451</a>     let partage = RwLock::new(chaud.clone());</span>
+<span id="L452" class="line"><a href="#L452">452</a>     let t = ns(N, 101, || {</span>
+<span id="L453" class="line"><a href="#L453">453</a>         let mut x = 0i64;</span>
+<span id="L454" class="line"><a href="#L454">454</a>         for &amp;n in &amp;ordre {</span>
+<span id="L455" class="line"><a href="#L455">455</a>             x = x.wrapping_add(partage.read().unwrap()[n as usize].valeur);</span>
+<span id="L456" class="line"><a href="#L456">456</a>         }</span>
+<span id="L457" class="line"><a href="#L457">457</a>         x as u64</span>
+<span id="L458" class="line"><a href="#L458">458</a>     });</span>
+<span id="L459" class="line"><a href="#L459">459</a>     resultat(sec, echelle, &quot;lire_par_numero_derriere_verrou&quot;, t, &quot;ns&quot;);</span>
+<span id="L460" class="line"><a href="#L460">460</a> </span>
+<span id="L461" class="line"><a href="#L461">461</a>     // Écrire une nouvelle (valeur, instants, santé, échéances), en place.</span>
+<span id="L462" class="line"><a href="#L462">462</a>     let mut horloge = 1_792_675_624_123u64;</span>
+<span id="L463" class="line"><a href="#L463">463</a>     let t = ns(N, 101, || {</span>
+<span id="L464" class="line"><a href="#L464">464</a>         let mut x = 0u64;</span>
+<span id="L465" class="line"><a href="#L465">465</a>         for &amp;n in &amp;ordre {</span>
+<span id="L466" class="line"><a href="#L466">466</a>             horloge += 250;</span>
+<span id="L467" class="line"><a href="#L467">467</a>             x += u64::from(etat.rapport(n, (horloge % 900) as i64, horloge, (horloge / 1_000) as u32));</span>
+<span id="L468" class="line"><a href="#L468">468</a>         }</span>
+<span id="L469" class="line"><a href="#L469">469</a>         x</span>
+<span id="L470" class="line"><a href="#L470">470</a>     });</span>
+<span id="L471" class="line"><a href="#L471">471</a>     resultat(sec, echelle, &quot;ecrire_une_nouvelle&quot;, t, &quot;ns&quot;);</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a>     // Copier tout l&#x27;état vif (un instantané pour un écran, l&#x27;API ou le disque).</span>
+<span id="L474" class="line"><a href="#L474">474</a>     let t = ns(1, 31, || {</span>
+<span id="L475" class="line"><a href="#L475">475</a>         let c = etat.vifs.clone();</span>
+<span id="L476" class="line"><a href="#L476">476</a>         let s = etat.sante.clone();</span>
+<span id="L477" class="line"><a href="#L477">477</a>         (c.len() + s.len()) as u64</span>
+<span id="L478" class="line"><a href="#L478">478</a>     });</span>
+<span id="L479" class="line"><a href="#L479">479</a>     resultat(sec, echelle, &quot;copier_vifs_et_sante&quot;, t / 1_000.0, &quot;us&quot;);</span>
+<span id="L480" class="line"><a href="#L480">480</a>     let t = ns(1, 31, || {</span>
+<span id="L481" class="line"><a href="#L481">481</a>         let c = chaud.clone();</span>
+<span id="L482" class="line"><a href="#L482">482</a>         c.len() as u64</span>
+<span id="L483" class="line"><a href="#L483">483</a>     });</span>
+<span id="L484" class="line"><a href="#L484">484</a>     resultat(sec, echelle, &quot;copier_colonne_chaude&quot;, t / 1_000.0, &quot;us&quot;);</span>
+<span id="L485" class="line"><a href="#L485">485</a>     // L&#x27;instantané binaire : toutes les colonnes bout à bout, octet pour octet.</span>
+<span id="L486" class="line"><a href="#L486">486</a>     let t = ns(1, 31, || {</span>
+<span id="L487" class="line"><a href="#L487">487</a>         let mut sortie: Vec&lt;u8&gt; = Vec::with_capacity(colonnes);</span>
+<span id="L488" class="line"><a href="#L488">488</a>         for v in &amp;etat.vifs {</span>
+<span id="L489" class="line"><a href="#L489">489</a>             sortie.extend_from_slice(&amp;v.valeur.to_le_bytes());</span>
+<span id="L490" class="line"><a href="#L490">490</a>             sortie.extend_from_slice(&amp;v.precedente.to_le_bytes());</span>
+<span id="L491" class="line"><a href="#L491">491</a>             sortie.extend_from_slice(&amp;v.observe_ms.to_le_bytes());</span>
+<span id="L492" class="line"><a href="#L492">492</a>             sortie.extend_from_slice(&amp;v.change_ms.to_le_bytes());</span>
+<span id="L493" class="line"><a href="#L493">493</a>             sortie.extend_from_slice(&amp;v.recu_s.to_le_bytes());</span>
+<span id="L494" class="line"><a href="#L494">494</a>             sortie.push(v.genres);</span>
+<span id="L495" class="line"><a href="#L495">495</a>             sortie.push(v.qualite);</span>
+<span id="L496" class="line"><a href="#L496">496</a>         }</span>
+<span id="L497" class="line"><a href="#L497">497</a>         sortie.len() as u64</span>
+<span id="L498" class="line"><a href="#L498">498</a>     });</span>
+<span id="L499" class="line"><a href="#L499">499</a>     resultat(sec, echelle, &quot;instantane_binaire_vifs&quot;, t / 1_000.0, &quot;us&quot;);</span>
+<span id="L500" class="line"><a href="#L500">500</a>     black_box(&amp;etat.textes);</span>
+<span id="L501" class="line"><a href="#L501">501</a> }</span></pre></body></html>

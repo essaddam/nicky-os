@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Rapport : ha multimaison pont local · Documentation V3</title><link rel="stylesheet" href="../../assets/lecture.css"><script defer src="../../assets/lecture.js"></script></head>
+<body data-home="../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="ha-multimaison-pont-local.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../README.html">Accueil</a><a href="../../synthese.html">État et cible</a><a href="../../architecture/README.html">Architecture</a><a href="../../domaines/README.html">Domaines</a><a href="../../decisions/README.html">Décisions</a><a href="../README.html">Tests et preuves</a><a href="../../reference/README.html">Référence</a><a href="../../exploitation/README.html">Exploitation</a><a href="../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#périmètre-demandé-et-exécuté">Périmètre demandé et exécuté</a><a class="h2" href="#résultats-des-quatre-pannes">Résultats des quatre pannes</a><a class="h2" href="#mémoire-et-cpu-mesurés">Mémoire et CPU mesurés</a><a class="h2" href="#preuves-reproduction-et-limites">Preuves, reproduction et limites</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="rapport--ha-multimaison-pont-local">Rapport : ha multimaison pont local</h1>
+<blockquote>
+<p>Résultat daté repris ; lire son environnement, ses limites et son protocole. Aucun banc rejoué pour cette reprise.</p>
+</blockquote>
+<h2 id="périmètre-demandé-et-exécuté">Périmètre demandé et exécuté</h2>
+<p>Le propriétaire a précisé : faire tomber le pont entre deux instances sur le Mac. Chaque processus Rust possède son courtier MQTT, le primaire de sa maison et une copie passive de l’autre. Chaque primaire produit ses changements toutes les2s et renouvelle son bail toutes les200ms. Le contrôleur Python déclenche les défauts et lit les statuts ; il ne produit aucun changement d’état pour les maisons.</p>
+<table>
+<thead>
+<tr>
+<th>Instance</th>
+<th>Maison A</th>
+<th>Maison B</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A</td>
+<td>Active</td>
+<td>Passive</td>
+</tr>
+<tr>
+<td>B</td>
+<td>Passive</td>
+<td>Active</td>
+</tr>
+</tbody>
+</table>
+<p>Les ports sont distincts et toutes les adresses sont loopback. Les entrées sont les deux structures HA exportées, anonymisées puis projetées par le pont existant. Les changements pendant le test sont synthétiques ; aucun connecteur vers les appareils réels n’est chargé.</p>
+<table>
+<thead>
+<tr>
+<th>Jeu initial</th>
+<th>Appareils projetés</th>
+<th>Points</th>
+<th>État initial</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>house-a</td>
+<td>289</td>
+<td>1606</td>
+<td>2,00 Mio</td>
+</tr>
+<tr>
+<td>house-b</td>
+<td>200</td>
+<td>1463</td>
+<td>1,84 Mio</td>
+</tr>
+</tbody>
+</table>
+<p>La campagne vise une perte de pont locale. Elle ne revendique pas une panne du Mac entier, un déploiement dans deux maisons, un consensus distribué ou une reprise de radios et de secrets.</p>
+<h2 id="résultats-des-quatre-pannes">Résultats des quatre pannes</h2>
+<table>
+<thead>
+<tr>
+<th>Défaut</th>
+<th>Résultat</th>
+<th>Durée mesurée</th>
+<th>Rangs gagnés A / B</th>
+<th>Convergence après rétablissement</th>
+<th>Reprise observée</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fermeture TCP des deux ponts</td>
+<td>PASS</td>
+<td>8,051 s</td>
+<td>4 / 4</td>
+<td>1,393 s</td>
+<td>Deltas</td>
+</tr>
+<tr>
+<td>Silence bref, mêmes connexions</td>
+<td>PASS</td>
+<td>3,009 s</td>
+<td>2 / 2</td>
+<td>0,706 s</td>
+<td>Deltas</td>
+</tr>
+<tr>
+<td>Arrêt du seul flux B→A</td>
+<td>PASS</td>
+<td>8,009 s</td>
+<td>4 / 4</td>
+<td>1,331 s</td>
+<td>Deltas</td>
+</tr>
+<tr>
+<td>Silence prolongé des deux ponts</td>
+<td>PASS</td>
+<td>120,012 s</td>
+<td>60 / 60</td>
+<td>1,198 s</td>
+<td>2 instantanés</td>
+</tr>
+</tbody>
+</table>
+<p>La durée mesurée inclut les contrôles de mise en défaut et de rétablissement ; chaque entrée interrompue a été maintenue en défaut au moins pendant la durée visée. Le compteur d’octets transmis reste constant après stabilisation sur les entrées interrompues. Les copies visées gardent leur rang et leur empreinte ; les deux primaires continuent et leurs effets factices sont admis. Les baux restent valides, les rôles restent actifs chez soi et passifs pour l’autre, à l’époque1.</p>
+<p>Le silence de3s reprend les mêmes connexions : compteurs d’acceptation, générations et connexions RPC inchangés. Le cas B→A laisse progresser la copie de A chez B. Après120s, chaque primaire a gagné60rangs et60effets factices ; les deux copies ont repris chacune par un instantané.</p>
+<p>La convergence est contrôlée sans gel : source avant lecture, copie distante, source après lecture doivent présenter le même rang et le même SHA-256. Le retour des deux maisons est vérifié sous une échéance de30s. Ces temps sont des mesures loopback en debug, pas des RTO entre deux sites.</p>
+<h2 id="mémoire-et-cpu-mesurés">Mémoire et CPU mesurés</h2>
+<table>
+<thead>
+<tr>
+<th>Processus</th>
+<th>Allocations vivantes après reprise longue</th>
+<th>Pic d’allocations</th>
+<th>RSS après reprise longue</th>
+<th>Maximum RSS échantillonné</th>
+<th>CPU moyen, un cœur</th>
+<th>Fenêtre CPU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Instance A</td>
+<td>14,69 Mio</td>
+<td>51,47 Mio</td>
+<td>63,42 Mio</td>
+<td>65,94 Mio</td>
+<td>9,68 %</td>
+<td>145,06 s</td>
+</tr>
+<tr>
+<td>Instance B</td>
+<td>14,69 Mio</td>
+<td>51,64 Mio</td>
+<td>66,22 Mio</td>
+<td>66,22 Mio</td>
+<td>9,26 %</td>
+<td>144,85 s</td>
+</tr>
+<tr>
+<td>Contrôleur Python</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>105,56 Mio</td>
+<td>0,61 %</td>
+<td>146,82 s</td>
+</tr>
+</tbody>
+</table>
+<p>Les deux processus incluent chacun deux documents de maison, leur courtier, le primaire, le passif et les tâches de réplication. RSS et CPU sont relevés par PID avec <code>ps</code> sur macOS, toutes les2s et aux fins de cas. Les allocations proviennent de l’allocateur instrumenté. Le contrôleur Python est mesuré séparément et inclut la préparation des jeux d’entrée.</p>
+<p>Les allocations vivantes ne s’ajoutent pas au RSS. Les maximums sont échantillonnés ; une somme de RSS ne mesure pas des pages physiques uniques. Le pic d’initialisation et de reconstruction des documents JSON diffère du volume encore alloué après reprise. Ce banc ne remplace pas un snapshot de tas pour attribuer chaque page, ni une mesure du cœur compact en release.</p>
+<p>À chaque contrôle, la file reste sous256deltas/1Mio et les connexions de pair sous16. La suspension n’ajoute aucun tampon applicatif. Les files MQTT, les instantanés en construction et les buffers du noyau conservent leur propre coût. Le tampon stdin initial est libéré après son décodage dans le mode site.</p>
+<h2 id="preuves-reproduction-et-limites">Preuves, reproduction et limites</h2>
+<p><strong>67tests Rust, formatage et Clippy stricts réussis.</strong> La campagne utilise le binaire correspondant au reçu natif et aux empreintes de sources vérifiées. Les résultats bruts conservent les statuts avant, pendant et après chaque défaut, les compteurs de connexions, les reprises, les empreintes et les échantillons de processus. Le script exécuté est archivé à son empreinte exacte dans <a href="../../preuves/documents/proposition/analyse/v6/bancs/pont-local-runner-execute.py">les sources de preuve du banc</a>.</p>
+<pre><code class="language-text">python3 tests/experiments/ha-multihome-poc/run-link-faults.py
+</code></pre>
+<p>La variante <code>--skip-check</code> réutilise un reçu natif vérifié. Les variantes <code>--fixture</code> et <code>--quick</code> servent aux diagnostics et ne qualifient pas la campagne complète de120s sur les deux exports.</p>
+<p>Les faux workflows prouvent l’admission déterministe des effets, pas une livraison à un appareil. L’égalité finale prouve la convergence de l’état, pas la livraison de chaque état intermédiaire. Aucune promotion étrangère n’est exécutée par ce mode. La durée de vie est bornée pour rester sous le plafond de256reçus, sans les effacer. Le service interactif1416 peut atteindre ce plafond après une session prolongée ; ce constat antérieur reste documenté.</p>
+<p>Les deux instances temporaires ont accepté l’arrêt HTTP puis ont été récoltées avec un code0, sans terminaison forcée. Les services1414 et1416 sont restés en place. Zéro commande physique, aucune modification VPN ou HA. La tentative interhôtes antérieure reste un <a href="../../preuves/documents/proposition/analyse/v6/ha-multimaison-wan.html">constat séparé et historique</a> ; elle n’est pas un prérequis à cette simulation locale.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="ha-multimaison-pont-local.md">Source Markdown</a> · <a href="../../README.html">Accueil</a></footer></main></div></body></html>

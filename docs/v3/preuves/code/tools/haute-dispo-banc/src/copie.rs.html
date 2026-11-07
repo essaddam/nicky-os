@@ -1,0 +1,245 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/haute-dispo-banc/src/copie.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="copie.rs">Code brut</a></p><h1>tools/haute-dispo-banc/src/copie.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>5dd867be03d855aadff47132bb2e195f667404e73478845a5f7169791603a2f2</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Copier la mémoire par les sorties de l&#x27;actif, ou par ses entrées : la question de fond du pont.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Une heure de la maison (la cadence de la mémoire v2 : ≈ 1,96 rapport par seconde à ×1) est jouée</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! sur l&#x27;actif. Deux secours la suivent par un pont qui est coupé 30 s au milieu de l&#x27;heure :</span>
+<span id="L5" class="line"><a href="#L5">5</a> //!</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! - **A, par les sorties** : il reçoit `val/` et `vu/` avec le rang `s` et les instants de l&#x27;actif ;</span>
+<span id="L7" class="line"><a href="#L7">7</a> //!   au retour du pont, le premier rang reçu montre le trou, que le journal de l&#x27;actif comble ;</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! - **B, par les entrées** : il reçoit les mêmes messages des modules (`in/`) et les traite lui-même,</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!   avec son horloge (NTP à 23 ms près) et le délai du pont ; ce qui passe pendant la coupure est</span>
+<span id="L10" class="line"><a href="#L10">10</a> //!   perdu, aucun rang ne le dit, et un module ne garde pas de journal.</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! À la fin, on compare les deux mémoires à celle de l&#x27;actif, et on rejoue la question des attentes</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! de la v2 (§ 8.5) : une attente « depuis 10 min », armée sur l&#x27;actif, se revérifie après la bascule</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! par `changé == depuis`. Sur B, l&#x27;instant « changé » n&#x27;est pas celui de l&#x27;actif.</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> use crate::flux::{Actif, Replique, Sortie, differences, empreinte};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use crate::maison::{Maison, generer};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use crate::outils::{Alea, Temps, ns, resultat};</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> /// Un rapport d&#x27;un module : à l&#x27;instant `t_ms` (depuis le début de la période), le point `n` vaut</span>
+<span id="L21" class="line"><a href="#L21">21</a> /// `valeur` ; `module` est la classe de l&#x27;appareil (un module par classe).</span>
+<span id="L22" class="line"><a href="#L22">22</a> #[derive(Clone, Copy, Debug)]</span>
+<span id="L23" class="line"><a href="#L23">23</a> pub struct Rapport {</span>
+<span id="L24" class="line"><a href="#L24">24</a>     pub t_ms: u64,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     pub n: u32,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     pub valeur: i64,</span>
+<span id="L27" class="line"><a href="#L27">27</a> }</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> /// L&#x27;heure murale du début des mesures (le 23 octobre 2026, 18:00:00 UTC).</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub const DEBUT_MS: u64 = 1_792_778_400_000;</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> /// `secondes` de la maison : chaque appareil émet à son rythme (± 20 %), comme l&#x27;heure simulée du</span>
+<span id="L33" class="line"><a href="#L33">33</a> /// banc mémoire ; un rapport porte sur un des points de l&#x27;appareil, une fois sur deux sans changement.</span>
+<span id="L34" class="line"><a href="#L34">34</a> pub fn rapports(m: &amp;Maison, secondes: u64, graine: u64) -&gt; Vec&lt;Rapport&gt; {</span>
+<span id="L35" class="line"><a href="#L35">35</a>     let mut a = Alea::new(graine);</span>
+<span id="L36" class="line"><a href="#L36">36</a>     let mut valeurs: Vec&lt;i64&gt; = (0..m.points.len()).map(|n| 1_800 + (n % 700) as i64).collect();</span>
+<span id="L37" class="line"><a href="#L37">37</a>     let mut sortie = Vec::new();</span>
+<span id="L38" class="line"><a href="#L38">38</a>     for app in &amp;m.appareils {</span>
+<span id="L39" class="line"><a href="#L39">39</a>         let i = u64::from(app.classe.intervalle_s());</span>
+<span id="L40" class="line"><a href="#L40">40</a>         let mut t = a.sous(i as usize) as u64;</span>
+<span id="L41" class="line"><a href="#L41">41</a>         while t &lt; secondes {</span>
+<span id="L42" class="line"><a href="#L42">42</a>             let n = app.premier + a.sous(app.nb as usize) as u32;</span>
+<span id="L43" class="line"><a href="#L43">43</a>             if a.sous(2) == 0 {</span>
+<span id="L44" class="line"><a href="#L44">44</a>                 valeurs[n as usize] += a.sous(41) as i64 - 20;</span>
+<span id="L45" class="line"><a href="#L45">45</a>             }</span>
+<span id="L46" class="line"><a href="#L46">46</a>             sortie.push(Rapport { t_ms: t * 1_000 + a.sous(1_000) as u64, n, valeur: valeurs[n as usize] });</span>
+<span id="L47" class="line"><a href="#L47">47</a>             let j = i / 5;</span>
+<span id="L48" class="line"><a href="#L48">48</a>             t += (i - j + a.sous((2 * j + 1) as usize) as u64).max(1);</span>
+<span id="L49" class="line"><a href="#L49">49</a>         }</span>
+<span id="L50" class="line"><a href="#L50">50</a>     }</span>
+<span id="L51" class="line"><a href="#L51">51</a>     sortie.sort_by_key(|r| r.t_ms);</span>
+<span id="L52" class="line"><a href="#L52">52</a>     sortie</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> pub fn temps_actif(t_ms: u64) -&gt; Temps {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     Temps { mono: 5_000 + (t_ms / 1_000) as u32, mur_ms: DEBUT_MS + t_ms }</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> /// Le bilan d&#x27;une heure, pour les deux copies.</span>
+<span id="L60" class="line"><a href="#L60">60</a> pub struct Bilan {</span>
+<span id="L61" class="line"><a href="#L61">61</a>     pub sorties: usize,</span>
+<span id="L62" class="line"><a href="#L62">62</a>     pub vu: usize,</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub octets_mqtt: usize,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub a_perdues_au_pont: usize,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub a_trous: usize,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     pub a_identique: bool,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub a_differences: (u32, u32, u32),</span>
+<span id="L68" class="line"><a href="#L68">68</a>     pub b_perdues: usize,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     pub b_differences: (u32, u32, u32),</span>
+<span id="L70" class="line"><a href="#L70">70</a>     /// La médiane de l&#x27;écart de « changé » sur les valeurs justes.</span>
+<span id="L71" class="line"><a href="#L71">71</a>     pub b_ecart_change_ms: f64,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     /// Les valeurs justes dont « changé » est faux de plus d&#x27;une seconde.</span>
+<span id="L73" class="line"><a href="#L73">73</a>     pub b_faux_changements: usize,</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub attentes: usize,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub a_attentes_tenues: usize,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     pub b_attentes_tenues: usize,</span>
+<span id="L77" class="line"><a href="#L77">77</a> }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> /// Joue l&#x27;heure. `coupure` : la fenêtre (ms) pendant laquelle le pont est coupé. `decalage_ms` :</span>
+<span id="L80" class="line"><a href="#L80">80</a> /// l&#x27;écart de l&#x27;horloge murale de B. Le délai du pont : 2 ms, plus 0 à 3 ms.</span>
+<span id="L81" class="line"><a href="#L81">81</a> pub fn jouer(m: &amp;Maison, secondes: u64, coupure: (u64, u64), decalage_ms: u64) -&gt; Bilan {</span>
+<span id="L82" class="line"><a href="#L82">82</a>     let rs = rapports(m, secondes, 7);</span>
+<span id="L83" class="line"><a href="#L83">83</a>     let mut actif = Actif::new(m);</span>
+<span id="L84" class="line"><a href="#L84">84</a>     let mut a = Replique::new(m);</span>
+<span id="L85" class="line"><a href="#L85">85</a>     let mut b = Actif::new(m); // B traite les entrées comme un hub : c&#x27;est ce qu&#x27;on lui demanderait</span>
+<span id="L86" class="line"><a href="#L86">86</a>     let mut alea = Alea::new(11);</span>
+<span id="L87" class="line"><a href="#L87">87</a>     let mut tampon = Vec::new();</span>
+<span id="L88" class="line"><a href="#L88">88</a>     let (mut octets, mut vu, mut a_perdues, mut a_trous, mut b_perdues) = (0, 0, 0, 0, 0);</span>
+<span id="L89" class="line"><a href="#L89">89</a>     let mut sorties_coupees: Vec&lt;Sortie&gt; = Vec::new();</span>
+<span id="L90" class="line"><a href="#L90">90</a>     for r in &amp;rs {</span>
+<span id="L91" class="line"><a href="#L91">91</a>         let so = actif.rapport(r.n, r.valeur, temps_actif(r.t_ms));</span>
+<span id="L92" class="line"><a href="#L92">92</a>         so.charge(&amp;mut tampon);</span>
+<span id="L93" class="line"><a href="#L93">93</a>         octets += Sortie::octets_mqtt(so.sujet(m.points[r.n as usize].nom.as_str()).len(), tampon.len());</span>
+<span id="L94" class="line"><a href="#L94">94</a>         vu += usize::from(so.vu);</span>
+<span id="L95" class="line"><a href="#L95">95</a>         let delai = 2 + alea.sous(4) as u64;</span>
+<span id="L96" class="line"><a href="#L96">96</a>         let arrivee = r.t_ms + delai;</span>
+<span id="L97" class="line"><a href="#L97">97</a>         if arrivee &gt;= coupure.0 &amp;&amp; arrivee &lt; coupure.1 {</span>
+<span id="L98" class="line"><a href="#L98">98</a>             // Le pont est coupé : A perd la sortie (session propre), B perd l&#x27;entrée.</span>
+<span id="L99" class="line"><a href="#L99">99</a>             a_perdues += 1;</span>
+<span id="L100" class="line"><a href="#L100">100</a>             b_perdues += 1;</span>
+<span id="L101" class="line"><a href="#L101">101</a>             sorties_coupees.push(so);</span>
+<span id="L102" class="line"><a href="#L102">102</a>             continue;</span>
+<span id="L103" class="line"><a href="#L103">103</a>         }</span>
+<span id="L104" class="line"><a href="#L104">104</a>         // A : le premier rang après la coupure montre le trou ; le journal de l&#x27;actif le comble.</span>
+<span id="L105" class="line"><a href="#L105">105</a>         let t_a = Temps { mono: 90_000 + (arrivee / 1_000) as u32, mur_ms: DEBUT_MS + arrivee };</span>
+<span id="L106" class="line"><a href="#L106">106</a>         if let Some((de, jusqu_a)) = a.recevoir(so, t_a) {</span>
+<span id="L107" class="line"><a href="#L107">107</a>             a_trous += 1;</span>
+<span id="L108" class="line"><a href="#L108">108</a>             for x in actif.troncon(de, jusqu_a) {</span>
+<span id="L109" class="line"><a href="#L109">109</a>                 a.recevoir(*x, t_a);</span>
+<span id="L110" class="line"><a href="#L110">110</a>             }</span>
+<span id="L111" class="line"><a href="#L111">111</a>         }</span>
+<span id="L112" class="line"><a href="#L112">112</a>         // B : il date l&#x27;entrée avec son horloge, à l&#x27;arrivée.</span>
+<span id="L113" class="line"><a href="#L113">113</a>         let mur_b = DEBUT_MS + arrivee + decalage_ms;</span>
+<span id="L114" class="line"><a href="#L114">114</a>         b.rapport(r.n, r.valeur, Temps { mono: 90_000 + (arrivee / 1_000) as u32, mur_ms: mur_b });</span>
+<span id="L115" class="line"><a href="#L115">115</a>     }</span>
+<span id="L116" class="line"><a href="#L116">116</a>     let _ = sorties_coupees;</span>
+<span id="L117" class="line"><a href="#L117">117</a>     let b_differences = differences(&amp;actif.etat, &amp;b.etat);</span>
+<span id="L118" class="line"><a href="#L118">118</a>     // L&#x27;écart de l&#x27;instant « changé », pour les valeurs justes : le plus souvent le délai du pont</span>
+<span id="L119" class="line"><a href="#L119">119</a>     // plus l&#x27;écart des horloges ; parfois des minutes, quand B a vu un « changement » que l&#x27;actif</span>
+<span id="L120" class="line"><a href="#L120">120</a>     // n&#x27;avait pas (sa valeur d&#x27;avant était fausse, perdue pendant la coupure).</span>
+<span id="L121" class="line"><a href="#L121">121</a>     let mut ecarts: Vec&lt;u64&gt; = actif</span>
+<span id="L122" class="line"><a href="#L122">122</a>         .etat</span>
+<span id="L123" class="line"><a href="#L123">123</a>         .vifs</span>
+<span id="L124" class="line"><a href="#L124">124</a>         .iter()</span>
+<span id="L125" class="line"><a href="#L125">125</a>         .zip(&amp;b.etat.vifs)</span>
+<span id="L126" class="line"><a href="#L126">126</a>         .filter(|(x, y)| x.valeur == y.valeur &amp;&amp; x.change_ms != y.change_ms)</span>
+<span id="L127" class="line"><a href="#L127">127</a>         .map(|(x, y)| x.change_ms.abs_diff(y.change_ms))</span>
+<span id="L128" class="line"><a href="#L128">128</a>         .collect();</span>
+<span id="L129" class="line"><a href="#L129">129</a>     ecarts.sort_unstable();</span>
+<span id="L130" class="line"><a href="#L130">130</a>     // Les attentes de la v2 : un déclencheur « depuis 10 min » sur chaque point lu par une règle qui</span>
+<span id="L131" class="line"><a href="#L131">131</a>     // a changé dans les 10 dernières minutes. Armée sur l&#x27;actif avec `depuis = changé`, elle se</span>
+<span id="L132" class="line"><a href="#L132">132</a>     // revérifie sur le secours après la bascule.</span>
+<span id="L133" class="line"><a href="#L133">133</a>     let fin = DEBUT_MS + secondes * 1_000;</span>
+<span id="L134" class="line"><a href="#L134">134</a>     let lus: Vec&lt;u32&gt; = m.lus_binaires.iter().chain(&amp;m.lus_mesures).copied().collect();</span>
+<span id="L135" class="line"><a href="#L135">135</a>     let (mut attentes, mut tenues_a, mut tenues_b) = (0, 0, 0);</span>
+<span id="L136" class="line"><a href="#L136">136</a>     for &amp;n in &amp;lus {</span>
+<span id="L137" class="line"><a href="#L137">137</a>         let v = actif.etat.vifs[n as usize];</span>
+<span id="L138" class="line"><a href="#L138">138</a>         if v.change_ms &gt; DEBUT_MS &amp;&amp; v.change_ms + 600_000 &gt; fin {</span>
+<span id="L139" class="line"><a href="#L139">139</a>             attentes += 1;</span>
+<span id="L140" class="line"><a href="#L140">140</a>             tenues_a += usize::from(a.etat.vifs[n as usize].change_ms == v.change_ms);</span>
+<span id="L141" class="line"><a href="#L141">141</a>             tenues_b += usize::from(b.etat.vifs[n as usize].change_ms == v.change_ms);</span>
+<span id="L142" class="line"><a href="#L142">142</a>         }</span>
+<span id="L143" class="line"><a href="#L143">143</a>     }</span>
+<span id="L144" class="line"><a href="#L144">144</a>     Bilan {</span>
+<span id="L145" class="line"><a href="#L145">145</a>         sorties: rs.len(),</span>
+<span id="L146" class="line"><a href="#L146">146</a>         vu,</span>
+<span id="L147" class="line"><a href="#L147">147</a>         octets_mqtt: octets,</span>
+<span id="L148" class="line"><a href="#L148">148</a>         a_perdues_au_pont: a_perdues,</span>
+<span id="L149" class="line"><a href="#L149">149</a>         a_trous,</span>
+<span id="L150" class="line"><a href="#L150">150</a>         a_identique: empreinte(&amp;a.etat) == empreinte(&amp;actif.etat),</span>
+<span id="L151" class="line"><a href="#L151">151</a>         a_differences: differences(&amp;actif.etat, &amp;a.etat),</span>
+<span id="L152" class="line"><a href="#L152">152</a>         b_perdues,</span>
+<span id="L153" class="line"><a href="#L153">153</a>         b_differences,</span>
+<span id="L154" class="line"><a href="#L154">154</a>         b_ecart_change_ms: ecarts.get(ecarts.len() / 2).map_or(0.0, |&amp;x| x as f64),</span>
+<span id="L155" class="line"><a href="#L155">155</a>         b_faux_changements: ecarts.iter().filter(|&amp;&amp;x| x &gt; 1_000).count(),</span>
+<span id="L156" class="line"><a href="#L156">156</a>         attentes,</span>
+<span id="L157" class="line"><a href="#L157">157</a>         a_attentes_tenues: tenues_a,</span>
+<span id="L158" class="line"><a href="#L158">158</a>         b_attentes_tenues: tenues_b,</span>
+<span id="L159" class="line"><a href="#L159">159</a>     }</span>
+<span id="L160" class="line"><a href="#L160">160</a> }</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a> pub fn banc(echelle: u32) {</span>
+<span id="L163" class="line"><a href="#L163">163</a>     let m = generer(echelle);</span>
+<span id="L164" class="line"><a href="#L164">164</a>     let sec = &quot;copie&quot;;</span>
+<span id="L165" class="line"><a href="#L165">165</a>     // Une heure ; le pont coupé 30 s à la 25e minute ; l&#x27;horloge de B à 23 ms de celle de l&#x27;actif.</span>
+<span id="L166" class="line"><a href="#L166">166</a>     let bilan = jouer(&amp;m, 3_600, (1_500_000, 1_530_000), 23);</span>
+<span id="L167" class="line"><a href="#L167">167</a>     let r = |cle: &amp;str, v: f64, u: &amp;str| resultat(sec, echelle, cle, v, u);</span>
+<span id="L168" class="line"><a href="#L168">168</a>     r(&quot;sorties_heure&quot;, bilan.sorties as f64, &quot;messages&quot;);</span>
+<span id="L169" class="line"><a href="#L169">169</a>     r(&quot;vu_heure&quot;, bilan.vu as f64, &quot;messages&quot;);</span>
+<span id="L170" class="line"><a href="#L170">170</a>     r(&quot;octets_mqtt_heure&quot;, bilan.octets_mqtt as f64, &quot;o&quot;);</span>
+<span id="L171" class="line"><a href="#L171">171</a>     r(&quot;octets_mqtt_jour&quot;, (bilan.octets_mqtt * 24) as f64, &quot;o&quot;);</span>
+<span id="L172" class="line"><a href="#L172">172</a>     r(&quot;octets_journal_jour&quot;, (bilan.sorties * 24 * crate::flux::OCTETS_BINAIRE) as f64, &quot;o&quot;);</span>
+<span id="L173" class="line"><a href="#L173">173</a>     r(&quot;a_perdues_au_pont&quot;, bilan.a_perdues_au_pont as f64, &quot;messages&quot;);</span>
+<span id="L174" class="line"><a href="#L174">174</a>     r(&quot;a_trous_combles&quot;, bilan.a_trous as f64, &quot;trous&quot;);</span>
+<span id="L175" class="line"><a href="#L175">175</a>     r(&quot;a_identique&quot;, f64::from(u8::from(bilan.a_identique)), &quot;booléen&quot;);</span>
+<span id="L176" class="line"><a href="#L176">176</a>     r(&quot;a_fiches_differentes&quot;, f64::from(bilan.a_differences.0 + bilan.a_differences.1 + bilan.a_differences.2), &quot;fiches&quot;);</span>
+<span id="L177" class="line"><a href="#L177">177</a>     r(&quot;b_perdues&quot;, bilan.b_perdues as f64, &quot;messages&quot;);</span>
+<span id="L178" class="line"><a href="#L178">178</a>     r(&quot;b_valeur_differente&quot;, f64::from(bilan.b_differences.0), &quot;fiches&quot;);</span>
+<span id="L179" class="line"><a href="#L179">179</a>     r(&quot;b_change_different&quot;, f64::from(bilan.b_differences.1), &quot;fiches&quot;);</span>
+<span id="L180" class="line"><a href="#L180">180</a>     r(&quot;b_autre_different&quot;, f64::from(bilan.b_differences.2), &quot;fiches&quot;);</span>
+<span id="L181" class="line"><a href="#L181">181</a>     r(&quot;b_ecart_change_ms_median&quot;, bilan.b_ecart_change_ms, &quot;ms&quot;);</span>
+<span id="L182" class="line"><a href="#L182">182</a>     r(&quot;b_faux_changements&quot;, bilan.b_faux_changements as f64, &quot;fiches&quot;);</span>
+<span id="L183" class="line"><a href="#L183">183</a>     r(&quot;attentes&quot;, bilan.attentes as f64, &quot;attentes&quot;);</span>
+<span id="L184" class="line"><a href="#L184">184</a>     r(&quot;a_attentes_tenues&quot;, bilan.a_attentes_tenues as f64, &quot;attentes&quot;);</span>
+<span id="L185" class="line"><a href="#L185">185</a>     r(&quot;b_attentes_tenues&quot;, bilan.b_attentes_tenues as f64, &quot;attentes&quot;);</span>
+<span id="L186" class="line"><a href="#L186">186</a> </span>
+<span id="L187" class="line"><a href="#L187">187</a>     // Les coûts : appliquer une sortie sur la réplique ; l&#x27;empreinte de toute la mémoire répliquée.</span>
+<span id="L188" class="line"><a href="#L188">188</a>     let rs = rapports(&amp;m, 3_600, 7);</span>
+<span id="L189" class="line"><a href="#L189">189</a>     let mut actif = Actif::new(&amp;m);</span>
+<span id="L190" class="line"><a href="#L190">190</a>     let sorties: Vec&lt;Sortie&gt; = rs.iter().map(|x| actif.rapport(x.n, x.valeur, temps_actif(x.t_ms))).collect();</span>
+<span id="L191" class="line"><a href="#L191">191</a>     let t = temps_actif(3_600_000);</span>
+<span id="L192" class="line"><a href="#L192">192</a>     let appliquer = ns(sorties.len(), 21, || {</span>
+<span id="L193" class="line"><a href="#L193">193</a>         let mut rep = Replique::new(&amp;m);</span>
+<span id="L194" class="line"><a href="#L194">194</a>         for so in &amp;sorties {</span>
+<span id="L195" class="line"><a href="#L195">195</a>             rep.recevoir(*so, t);</span>
+<span id="L196" class="line"><a href="#L196">196</a>         }</span>
+<span id="L197" class="line"><a href="#L197">197</a>         rep.dernier</span>
+<span id="L198" class="line"><a href="#L198">198</a>     });</span>
+<span id="L199" class="line"><a href="#L199">199</a>     r(&quot;appliquer_une_sortie&quot;, appliquer, &quot;ns&quot;);</span>
+<span id="L200" class="line"><a href="#L200">200</a>     let mut charge = Vec::new();</span>
+<span id="L201" class="line"><a href="#L201">201</a>     let mut tout = Vec::with_capacity(sorties.len() * 90);</span>
+<span id="L202" class="line"><a href="#L202">202</a>     let lire = ns(sorties.len(), 21, || {</span>
+<span id="L203" class="line"><a href="#L203">203</a>         let mut x = 0;</span>
+<span id="L204" class="line"><a href="#L204">204</a>         for so in &amp;sorties {</span>
+<span id="L205" class="line"><a href="#L205">205</a>             so.charge(&amp;mut charge);</span>
+<span id="L206" class="line"><a href="#L206">206</a>             tout.clear();</span>
+<span id="L207" class="line"><a href="#L207">207</a>             tout.extend_from_slice(&amp;charge);</span>
+<span id="L208" class="line"><a href="#L208">208</a>             x += Sortie::lire(&amp;tout).map_or(0, |s| s.s);</span>
+<span id="L209" class="line"><a href="#L209">209</a>         }</span>
+<span id="L210" class="line"><a href="#L210">210</a>         x</span>
+<span id="L211" class="line"><a href="#L211">211</a>     });</span>
+<span id="L212" class="line"><a href="#L212">212</a>     r(&quot;ecrire_et_relire_une_charge&quot;, lire, &quot;ns&quot;);</span>
+<span id="L213" class="line"><a href="#L213">213</a>     let e = ns(1, 21, || empreinte(&amp;actif.etat)[0] as u64);</span>
+<span id="L214" class="line"><a href="#L214">214</a>     r(&quot;empreinte&quot;, e / 1_000.0, &quot;µs&quot;);</span>
+<span id="L215" class="line"><a href="#L215">215</a>     r(&quot;empreinte_blocs&quot;, crate::flux::empreintes(&amp;actif.etat).len() as f64, &quot;blocs&quot;);</span>
+<span id="L216" class="line"><a href="#L216">216</a> }</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> #[cfg(test)]</span>
+<span id="L219" class="line"><a href="#L219">219</a> mod tests {</span>
+<span id="L220" class="line"><a href="#L220">220</a>     use super::*;</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a>     #[test]</span>
+<span id="L223" class="line"><a href="#L223">223</a>     fn la_copie_par_les_sorties_est_exacte_celle_par_les_entrees_ne_l_est_pas() {</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let m = generer(1);</span>
+<span id="L225" class="line"><a href="#L225">225</a>         let b = jouer(&amp;m, 3_600, (1_500_000, 1_530_000), 23);</span>
+<span id="L226" class="line"><a href="#L226">226</a>         assert!(b.a_perdues_au_pont &gt; 0, &quot;la coupure doit perdre des sorties&quot;);</span>
+<span id="L227" class="line"><a href="#L227">227</a>         assert_eq!(b.a_trous, 1, &quot;un seul trou, comblé une fois&quot;);</span>
+<span id="L228" class="line"><a href="#L228">228</a>         assert!(b.a_identique, &quot;A doit être identique à l&#x27;actif : {:?}&quot;, b.a_differences);</span>
+<span id="L229" class="line"><a href="#L229">229</a>         assert_eq!(b.a_attentes_tenues, b.attentes);</span>
+<span id="L230" class="line"><a href="#L230">230</a>         // B : les valeurs perdues pendant la coupure restent fausses, et ses instants « changé » sont</span>
+<span id="L231" class="line"><a href="#L231">231</a>         // les siens : les attentes armées sur l&#x27;actif ne se revérifient plus.</span>
+<span id="L232" class="line"><a href="#L232">232</a>         assert!(b.b_differences.0 &gt; 0);</span>
+<span id="L233" class="line"><a href="#L233">233</a>         assert!(b.b_differences.1 &gt; 100);</span>
+<span id="L234" class="line"><a href="#L234">234</a>         assert!(b.b_attentes_tenues &lt; b.attentes / 10);</span>
+<span id="L235" class="line"><a href="#L235">235</a>     }</span>
+<span id="L236" class="line"><a href="#L236">236</a> </span>
+<span id="L237" class="line"><a href="#L237">237</a>     #[test]</span>
+<span id="L238" class="line"><a href="#L238">238</a>     fn sans_coupure_ni_decalage_b_garde_quand_meme_le_delai_du_pont() {</span>
+<span id="L239" class="line"><a href="#L239">239</a>         let m = generer(1);</span>
+<span id="L240" class="line"><a href="#L240">240</a>         let b = jouer(&amp;m, 600, (u64::MAX, u64::MAX), 0);</span>
+<span id="L241" class="line"><a href="#L241">241</a>         assert!(b.a_identique);</span>
+<span id="L242" class="line"><a href="#L242">242</a>         assert_eq!(b.b_differences.0, 0, &quot;sans perte, les valeurs sont justes&quot;);</span>
+<span id="L243" class="line"><a href="#L243">243</a>         assert!(b.b_differences.1 &gt; 0, &quot;mais « changé » porte le délai du pont&quot;);</span>
+<span id="L244" class="line"><a href="#L244">244</a>     }</span>
+<span id="L245" class="line"><a href="#L245">245</a> }</span></pre></body></html>

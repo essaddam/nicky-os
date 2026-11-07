@@ -1,0 +1,503 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-archive/src/parquet.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="parquet.rs">Code brut</a></p><h1>crates/moli-archive/src/parquet.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>a7519688f86a9dacd10a1f2fc0c8940a82a179554b9648f46510eb0516a96e7e</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Small Parquet row groups; no Arrow, analytical engine or unbounded column buffers.</span>
+<span id="L2" class="line"><a href="#L2">2</a> use crate::{protocol::Operation, receipt::sha256};</span>
+<span id="L3" class="line"><a href="#L3">3</a> use anyhow::{Context, Result, ensure};</span>
+<span id="L4" class="line"><a href="#L4">4</a> use parquet::{</span>
+<span id="L5" class="line"><a href="#L5">5</a>     basic::Compression,</span>
+<span id="L6" class="line"><a href="#L6">6</a>     data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type},</span>
+<span id="L7" class="line"><a href="#L7">7</a>     file::{</span>
+<span id="L8" class="line"><a href="#L8">8</a>         properties::{EnabledStatistics, WriterProperties},</span>
+<span id="L9" class="line"><a href="#L9">9</a>         reader::{FileReader, SerializedFileReader},</span>
+<span id="L10" class="line"><a href="#L10">10</a>         writer::SerializedFileWriter,</span>
+<span id="L11" class="line"><a href="#L11">11</a>     },</span>
+<span id="L12" class="line"><a href="#L12">12</a>     record::{Field, Row, RowAccessor},</span>
+<span id="L13" class="line"><a href="#L13">13</a>     schema::{</span>
+<span id="L14" class="line"><a href="#L14">14</a>         parser::parse_message_type,</span>
+<span id="L15" class="line"><a href="#L15">15</a>         types::{ColumnPath, Type},</span>
+<span id="L16" class="line"><a href="#L16">16</a>     },</span>
+<span id="L17" class="line"><a href="#L17">17</a> };</span>
+<span id="L18" class="line"><a href="#L18">18</a> use ring::digest::{Context as Digest, SHA256};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use serde::{Deserialize, Serialize};</span>
+<span id="L20" class="line"><a href="#L20">20</a> use std::{</span>
+<span id="L21" class="line"><a href="#L21">21</a>     fs::File,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     io::{Read, Seek, SeekFrom},</span>
+<span id="L23" class="line"><a href="#L23">23</a>     path::Path,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     sync::Arc,</span>
+<span id="L25" class="line"><a href="#L25">25</a> };</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> const SCHEMA: &amp;str = &quot;message archive_v1 { REQUIRED BINARY entity (UTF8); REQUIRED INT64 ts; REQUIRED INT64 seq; REQUIRED BINARY kind (UTF8); REQUIRED BINARY payload (UTF8); OPTIONAL DOUBLE num; OPTIONAL DOUBLE cost; REQUIRED INT64 covered_ms; }&quot;;</span>
+<span id="L28" class="line"><a href="#L28">28</a> const GROUP_ROWS: usize = 256;</span>
+<span id="L29" class="line"><a href="#L29">29</a> const GROUP_BYTES: usize = 256 * 1024;</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub const PART_ROWS: u64 = 65536;</span>
+<span id="L31" class="line"><a href="#L31">31</a> pub const PART_BYTES: usize = 32 * 1024 * 1024;</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> fn schema() -&gt; Result&lt;Arc&lt;Type&gt;&gt; {</span>
+<span id="L34" class="line"><a href="#L34">34</a>     Ok(Arc::new(parse_message_type(SCHEMA)?))</span>
+<span id="L35" class="line"><a href="#L35">35</a> }</span>
+<span id="L36" class="line"><a href="#L36">36</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub struct Record {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     pub entity: String,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     pub ts: i64,</span>
+<span id="L40" class="line"><a href="#L40">40</a>     pub seq: i64,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     pub kind: String,</span>
+<span id="L42" class="line"><a href="#L42">42</a>     pub payload: String,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     pub num: Option&lt;f64&gt;,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub cost: Option&lt;f64&gt;,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub covered_ms: i64,</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> impl Record {</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub fn key(&amp;self) -&gt; (&amp;str, i64, i64) {</span>
+<span id="L49" class="line"><a href="#L49">49</a>         (&amp;self.entity, self.ts, self.seq)</span>
+<span id="L50" class="line"><a href="#L50">50</a>     }</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub fn bytes(&amp;self) -&gt; usize {</span>
+<span id="L52" class="line"><a href="#L52">52</a>         self.entity.len() + self.payload.len() + 64</span>
+<span id="L53" class="line"><a href="#L53">53</a>     }</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub fn from_operation(op: &amp;Operation) -&gt; Result&lt;Self&gt; {</span>
+<span id="L55" class="line"><a href="#L55">55</a>         let (entity, ts, kind, num, cost) = match op {</span>
+<span id="L56" class="line"><a href="#L56">56</a>             Operation::Sample { point, ts, num, .. } =&gt; (</span>
+<span id="L57" class="line"><a href="#L57">57</a>                 point.clone(),</span>
+<span id="L58" class="line"><a href="#L58">58</a>                 *ts,</span>
+<span id="L59" class="line"><a href="#L59">59</a>                 &quot;s&quot;,</span>
+<span id="L60" class="line"><a href="#L60">60</a>                 num.as_ref().and_then(serde_json::Number::as_f64),</span>
+<span id="L61" class="line"><a href="#L61">61</a>                 None,</span>
+<span id="L62" class="line"><a href="#L62">62</a>             ),</span>
+<span id="L63" class="line"><a href="#L63">63</a>             Operation::EnergyHour {</span>
+<span id="L64" class="line"><a href="#L64">64</a>                 meter,</span>
+<span id="L65" class="line"><a href="#L65">65</a>                 hour,</span>
+<span id="L66" class="line"><a href="#L66">66</a>                 kwh,</span>
+<span id="L67" class="line"><a href="#L67">67</a>                 cost,</span>
+<span id="L68" class="line"><a href="#L68">68</a>                 ..</span>
+<span id="L69" class="line"><a href="#L69">69</a>             } =&gt; (meter.clone(), *hour, &quot;e&quot;, Some(*kwh), *cost),</span>
+<span id="L70" class="line"><a href="#L70">70</a>         };</span>
+<span id="L71" class="line"><a href="#L71">71</a>         Ok(Self {</span>
+<span id="L72" class="line"><a href="#L72">72</a>             entity,</span>
+<span id="L73" class="line"><a href="#L73">73</a>             ts,</span>
+<span id="L74" class="line"><a href="#L74">74</a>             seq: op.seq(),</span>
+<span id="L75" class="line"><a href="#L75">75</a>             kind: kind.into(),</span>
+<span id="L76" class="line"><a href="#L76">76</a>             payload: serde_json::to_string(op)?,</span>
+<span id="L77" class="line"><a href="#L77">77</a>             num,</span>
+<span id="L78" class="line"><a href="#L78">78</a>             cost,</span>
+<span id="L79" class="line"><a href="#L79">79</a>             covered_ms: 0,</span>
+<span id="L80" class="line"><a href="#L80">80</a>         })</span>
+<span id="L81" class="line"><a href="#L81">81</a>     }</span>
+<span id="L82" class="line"><a href="#L82">82</a>     fn validate(&amp;self) -&gt; Result&lt;()&gt; {</span>
+<span id="L83" class="line"><a href="#L83">83</a>         crate::protocol::identifier(&amp;self.entity)?;</span>
+<span id="L84" class="line"><a href="#L84">84</a>         ensure!(</span>
+<span id="L85" class="line"><a href="#L85">85</a>             self.ts &gt;= 0 &amp;&amp; self.seq &gt; 0 &amp;&amp; self.payload.len() &lt;= 64 * 1024 &amp;&amp; self.covered_ms &gt;= 0,</span>
+<span id="L86" class="line"><a href="#L86">86</a>             &quot;invalid_parquet_record&quot;</span>
+<span id="L87" class="line"><a href="#L87">87</a>         );</span>
+<span id="L88" class="line"><a href="#L88">88</a>         ensure!(</span>
+<span id="L89" class="line"><a href="#L89">89</a>             self.num.is_none_or(f64::is_finite) &amp;&amp; self.cost.is_none_or(f64::is_finite),</span>
+<span id="L90" class="line"><a href="#L90">90</a>             &quot;nonfinite_parquet_value&quot;</span>
+<span id="L91" class="line"><a href="#L91">91</a>         );</span>
+<span id="L92" class="line"><a href="#L92">92</a>         if matches!(self.kind.as_str(), &quot;s&quot; | &quot;e&quot;) {</span>
+<span id="L93" class="line"><a href="#L93">93</a>             let op: Operation = serde_json::from_str(&amp;self.payload)?;</span>
+<span id="L94" class="line"><a href="#L94">94</a>             op.validate()?;</span>
+<span id="L95" class="line"><a href="#L95">95</a>             ensure!(</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 Self::from_operation(&amp;op)? == *self,</span>
+<span id="L97" class="line"><a href="#L97">97</a>                 &quot;parquet_payload_mismatch&quot;</span>
+<span id="L98" class="line"><a href="#L98">98</a>             );</span>
+<span id="L99" class="line"><a href="#L99">99</a>         } else {</span>
+<span id="L100" class="line"><a href="#L100">100</a>             ensure!(</span>
+<span id="L101" class="line"><a href="#L101">101</a>                 [&quot;hour&quot;, &quot;day&quot;, &quot;month&quot;].contains(&amp;self.kind.as_str()),</span>
+<span id="L102" class="line"><a href="#L102">102</a>                 &quot;invalid_record_kind&quot;</span>
+<span id="L103" class="line"><a href="#L103">103</a>             );</span>
+<span id="L104" class="line"><a href="#L104">104</a>             serde_json::from_str::&lt;serde_json::Value&gt;(&amp;self.payload)?;</span>
+<span id="L105" class="line"><a href="#L105">105</a>         }</span>
+<span id="L106" class="line"><a href="#L106">106</a>         Ok(())</span>
+<span id="L107" class="line"><a href="#L107">107</a>     }</span>
+<span id="L108" class="line"><a href="#L108">108</a> }</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub struct Bounds {</span>
+<span id="L112" class="line"><a href="#L112">112</a>     pub rows: u64,</span>
+<span id="L113" class="line"><a href="#L113">113</a>     pub start: i64,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     pub end: i64,</span>
+<span id="L115" class="line"><a href="#L115">115</a>     pub first: String,</span>
+<span id="L116" class="line"><a href="#L116">116</a>     pub last: String,</span>
+<span id="L117" class="line"><a href="#L117">117</a>     pub min_seq: i64,</span>
+<span id="L118" class="line"><a href="#L118">118</a>     pub max_seq: i64,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     pub energy_sum: f64,</span>
+<span id="L120" class="line"><a href="#L120">120</a>     pub known_cost_sum: f64,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     pub unknown_costs: u64,</span>
+<span id="L122" class="line"><a href="#L122">122</a>     pub covered_ms: i64,</span>
+<span id="L123" class="line"><a href="#L123">123</a> }</span>
+<span id="L124" class="line"><a href="#L124">124</a> impl Default for Bounds {</span>
+<span id="L125" class="line"><a href="#L125">125</a>     fn default() -&gt; Self {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         Self {</span>
+<span id="L127" class="line"><a href="#L127">127</a>             rows: 0,</span>
+<span id="L128" class="line"><a href="#L128">128</a>             start: i64::MAX,</span>
+<span id="L129" class="line"><a href="#L129">129</a>             end: 0,</span>
+<span id="L130" class="line"><a href="#L130">130</a>             first: String::new(),</span>
+<span id="L131" class="line"><a href="#L131">131</a>             last: String::new(),</span>
+<span id="L132" class="line"><a href="#L132">132</a>             min_seq: i64::MAX,</span>
+<span id="L133" class="line"><a href="#L133">133</a>             max_seq: 0,</span>
+<span id="L134" class="line"><a href="#L134">134</a>             energy_sum: 0.0,</span>
+<span id="L135" class="line"><a href="#L135">135</a>             known_cost_sum: 0.0,</span>
+<span id="L136" class="line"><a href="#L136">136</a>             unknown_costs: 0,</span>
+<span id="L137" class="line"><a href="#L137">137</a>             covered_ms: 0,</span>
+<span id="L138" class="line"><a href="#L138">138</a>         }</span>
+<span id="L139" class="line"><a href="#L139">139</a>     }</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> impl Bounds {</span>
+<span id="L142" class="line"><a href="#L142">142</a>     fn add(&amp;mut self, r: &amp;Record) -&gt; Result&lt;()&gt; {</span>
+<span id="L143" class="line"><a href="#L143">143</a>         if self.rows == 0 {</span>
+<span id="L144" class="line"><a href="#L144">144</a>             self.first.clone_from(&amp;r.entity);</span>
+<span id="L145" class="line"><a href="#L145">145</a>         }</span>
+<span id="L146" class="line"><a href="#L146">146</a>         self.last.clone_from(&amp;r.entity);</span>
+<span id="L147" class="line"><a href="#L147">147</a>         self.rows += 1;</span>
+<span id="L148" class="line"><a href="#L148">148</a>         self.start = self.start.min(r.ts);</span>
+<span id="L149" class="line"><a href="#L149">149</a>         self.end = self</span>
+<span id="L150" class="line"><a href="#L150">150</a>             .end</span>
+<span id="L151" class="line"><a href="#L151">151</a>             .max(r.ts.checked_add(1).context(&quot;timestamp_overflow&quot;)?);</span>
+<span id="L152" class="line"><a href="#L152">152</a>         self.min_seq = self.min_seq.min(r.seq);</span>
+<span id="L153" class="line"><a href="#L153">153</a>         self.max_seq = self.max_seq.max(r.seq);</span>
+<span id="L154" class="line"><a href="#L154">154</a>         if r.kind == &quot;e&quot; {</span>
+<span id="L155" class="line"><a href="#L155">155</a>             self.energy_sum += r.num.context(&quot;missing_energy&quot;)?;</span>
+<span id="L156" class="line"><a href="#L156">156</a>             if let Some(cost) = r.cost {</span>
+<span id="L157" class="line"><a href="#L157">157</a>                 self.known_cost_sum += cost;</span>
+<span id="L158" class="line"><a href="#L158">158</a>             } else {</span>
+<span id="L159" class="line"><a href="#L159">159</a>                 self.unknown_costs += 1;</span>
+<span id="L160" class="line"><a href="#L160">160</a>             }</span>
+<span id="L161" class="line"><a href="#L161">161</a>         }</span>
+<span id="L162" class="line"><a href="#L162">162</a>         self.covered_ms = self</span>
+<span id="L163" class="line"><a href="#L163">163</a>             .covered_ms</span>
+<span id="L164" class="line"><a href="#L164">164</a>             .checked_add(r.covered_ms)</span>
+<span id="L165" class="line"><a href="#L165">165</a>             .context(&quot;coverage_overflow&quot;)?;</span>
+<span id="L166" class="line"><a href="#L166">166</a>         ensure!(</span>
+<span id="L167" class="line"><a href="#L167">167</a>             self.energy_sum.is_finite() &amp;&amp; self.known_cost_sum.is_finite(),</span>
+<span id="L168" class="line"><a href="#L168">168</a>             &quot;energy_sum_overflow&quot;</span>
+<span id="L169" class="line"><a href="#L169">169</a>         );</span>
+<span id="L170" class="line"><a href="#L170">170</a>         Ok(())</span>
+<span id="L171" class="line"><a href="#L171">171</a>     }</span>
+<span id="L172" class="line"><a href="#L172">172</a> }</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> pub struct PartWriter {</span>
+<span id="L175" class="line"><a href="#L175">175</a>     writer: SerializedFileWriter&lt;File&gt;,</span>
+<span id="L176" class="line"><a href="#L176">176</a>     chunk: Vec&lt;Record&gt;,</span>
+<span id="L177" class="line"><a href="#L177">177</a>     chunk_bytes: usize,</span>
+<span id="L178" class="line"><a href="#L178">178</a>     bounds: Bounds,</span>
+<span id="L179" class="line"><a href="#L179">179</a>     previous: Option&lt;Record&gt;,</span>
+<span id="L180" class="line"><a href="#L180">180</a> }</span>
+<span id="L181" class="line"><a href="#L181">181</a> impl std::fmt::Debug for PartWriter {</span>
+<span id="L182" class="line"><a href="#L182">182</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L183" class="line"><a href="#L183">183</a>         f.debug_struct(&quot;PartWriter&quot;)</span>
+<span id="L184" class="line"><a href="#L184">184</a>             .field(&quot;bounds&quot;, &amp;self.bounds)</span>
+<span id="L185" class="line"><a href="#L185">185</a>             .finish_non_exhaustive()</span>
+<span id="L186" class="line"><a href="#L186">186</a>     }</span>
+<span id="L187" class="line"><a href="#L187">187</a> }</span>
+<span id="L188" class="line"><a href="#L188">188</a> impl PartWriter {</span>
+<span id="L189" class="line"><a href="#L189">189</a>     pub fn new(path: &amp;Path) -&gt; Result&lt;Self&gt; {</span>
+<span id="L190" class="line"><a href="#L190">190</a>         let props = WriterProperties::builder()</span>
+<span id="L191" class="line"><a href="#L191">191</a>             .set_compression(Compression::SNAPPY)</span>
+<span id="L192" class="line"><a href="#L192">192</a>             .set_dictionary_enabled(false)</span>
+<span id="L193" class="line"><a href="#L193">193</a>             .set_column_statistics_enabled(ColumnPath::from(&quot;payload&quot;), EnabledStatistics::None)</span>
+<span id="L194" class="line"><a href="#L194">194</a>             .set_data_page_size_limit(64 * 1024)</span>
+<span id="L195" class="line"><a href="#L195">195</a>             .set_write_batch_size(GROUP_ROWS)</span>
+<span id="L196" class="line"><a href="#L196">196</a>             .build();</span>
+<span id="L197" class="line"><a href="#L197">197</a>         Ok(Self {</span>
+<span id="L198" class="line"><a href="#L198">198</a>             writer: SerializedFileWriter::new(File::create(path)?, schema()?, Arc::new(props))?,</span>
+<span id="L199" class="line"><a href="#L199">199</a>             chunk: Vec::new(),</span>
+<span id="L200" class="line"><a href="#L200">200</a>             chunk_bytes: 0,</span>
+<span id="L201" class="line"><a href="#L201">201</a>             bounds: Bounds::default(),</span>
+<span id="L202" class="line"><a href="#L202">202</a>             previous: None,</span>
+<span id="L203" class="line"><a href="#L203">203</a>         })</span>
+<span id="L204" class="line"><a href="#L204">204</a>     }</span>
+<span id="L205" class="line"><a href="#L205">205</a>     pub fn push(&amp;mut self, r: Record) -&gt; Result&lt;()&gt; {</span>
+<span id="L206" class="line"><a href="#L206">206</a>         r.validate()?;</span>
+<span id="L207" class="line"><a href="#L207">207</a>         ensure!(</span>
+<span id="L208" class="line"><a href="#L208">208</a>             self.previous.as_ref().is_none_or(|p| p.key() &lt; r.key()),</span>
+<span id="L209" class="line"><a href="#L209">209</a>             &quot;unsorted_or_duplicate_parquet_row&quot;</span>
+<span id="L210" class="line"><a href="#L210">210</a>         );</span>
+<span id="L211" class="line"><a href="#L211">211</a>         self.bounds.add(&amp;r)?;</span>
+<span id="L212" class="line"><a href="#L212">212</a>         self.previous = Some(r.clone());</span>
+<span id="L213" class="line"><a href="#L213">213</a>         self.chunk_bytes += r.bytes();</span>
+<span id="L214" class="line"><a href="#L214">214</a>         self.chunk.push(r);</span>
+<span id="L215" class="line"><a href="#L215">215</a>         if self.chunk.len() &gt;= GROUP_ROWS || self.chunk_bytes &gt;= GROUP_BYTES {</span>
+<span id="L216" class="line"><a href="#L216">216</a>             self.flush()?;</span>
+<span id="L217" class="line"><a href="#L217">217</a>         }</span>
+<span id="L218" class="line"><a href="#L218">218</a>         Ok(())</span>
+<span id="L219" class="line"><a href="#L219">219</a>     }</span>
+<span id="L220" class="line"><a href="#L220">220</a>     fn flush(&amp;mut self) -&gt; Result&lt;()&gt; {</span>
+<span id="L221" class="line"><a href="#L221">221</a>         if self.chunk.is_empty() {</span>
+<span id="L222" class="line"><a href="#L222">222</a>             return Ok(());</span>
+<span id="L223" class="line"><a href="#L223">223</a>         }</span>
+<span id="L224" class="line"><a href="#L224">224</a>         let mut group = self.writer.next_row_group()?;</span>
+<span id="L225" class="line"><a href="#L225">225</a>         macro_rules! required {</span>
+<span id="L226" class="line"><a href="#L226">226</a>             ($typ:ty,$values:expr) =&gt; {{</span>
+<span id="L227" class="line"><a href="#L227">227</a>                 let mut c = group.next_column()?.context(&quot;missing_column&quot;)?;</span>
+<span id="L228" class="line"><a href="#L228">228</a>                 c.typed::&lt;$typ&gt;().write_batch(&amp;$values, None, None)?;</span>
+<span id="L229" class="line"><a href="#L229">229</a>                 c.close()?;</span>
+<span id="L230" class="line"><a href="#L230">230</a>             }};</span>
+<span id="L231" class="line"><a href="#L231">231</a>         }</span>
+<span id="L232" class="line"><a href="#L232">232</a>         macro_rules! optional {</span>
+<span id="L233" class="line"><a href="#L233">233</a>             ($field:ident) =&gt; {{</span>
+<span id="L234" class="line"><a href="#L234">234</a>                 let defs: Vec&lt;i16&gt; = self</span>
+<span id="L235" class="line"><a href="#L235">235</a>                     .chunk</span>
+<span id="L236" class="line"><a href="#L236">236</a>                     .iter()</span>
+<span id="L237" class="line"><a href="#L237">237</a>                     .map(|r| i16::from(r.$field.is_some()))</span>
+<span id="L238" class="line"><a href="#L238">238</a>                     .collect();</span>
+<span id="L239" class="line"><a href="#L239">239</a>                 let values: Vec&lt;f64&gt; = self.chunk.iter().filter_map(|r| r.$field).collect();</span>
+<span id="L240" class="line"><a href="#L240">240</a>                 let mut c = group.next_column()?.context(&quot;missing_column&quot;)?;</span>
+<span id="L241" class="line"><a href="#L241">241</a>                 c.typed::&lt;DoubleType&gt;()</span>
+<span id="L242" class="line"><a href="#L242">242</a>                     .write_batch(&amp;values, Some(&amp;defs), None)?;</span>
+<span id="L243" class="line"><a href="#L243">243</a>                 c.close()?;</span>
+<span id="L244" class="line"><a href="#L244">244</a>             }};</span>
+<span id="L245" class="line"><a href="#L245">245</a>         }</span>
+<span id="L246" class="line"><a href="#L246">246</a>         required!(</span>
+<span id="L247" class="line"><a href="#L247">247</a>             ByteArrayType,</span>
+<span id="L248" class="line"><a href="#L248">248</a>             self.chunk</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 .iter()</span>
+<span id="L250" class="line"><a href="#L250">250</a>                 .map(|r| ByteArray::from(r.entity.as_str()))</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 .collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L252" class="line"><a href="#L252">252</a>         );</span>
+<span id="L253" class="line"><a href="#L253">253</a>         required!(</span>
+<span id="L254" class="line"><a href="#L254">254</a>             Int64Type,</span>
+<span id="L255" class="line"><a href="#L255">255</a>             self.chunk.iter().map(|r| r.ts).collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L256" class="line"><a href="#L256">256</a>         );</span>
+<span id="L257" class="line"><a href="#L257">257</a>         required!(</span>
+<span id="L258" class="line"><a href="#L258">258</a>             Int64Type,</span>
+<span id="L259" class="line"><a href="#L259">259</a>             self.chunk.iter().map(|r| r.seq).collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L260" class="line"><a href="#L260">260</a>         );</span>
+<span id="L261" class="line"><a href="#L261">261</a>         required!(</span>
+<span id="L262" class="line"><a href="#L262">262</a>             ByteArrayType,</span>
+<span id="L263" class="line"><a href="#L263">263</a>             self.chunk</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 .iter()</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 .map(|r| ByteArray::from(r.kind.as_str()))</span>
+<span id="L266" class="line"><a href="#L266">266</a>                 .collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L267" class="line"><a href="#L267">267</a>         );</span>
+<span id="L268" class="line"><a href="#L268">268</a>         required!(</span>
+<span id="L269" class="line"><a href="#L269">269</a>             ByteArrayType,</span>
+<span id="L270" class="line"><a href="#L270">270</a>             self.chunk</span>
+<span id="L271" class="line"><a href="#L271">271</a>                 .iter()</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 .map(|r| ByteArray::from(r.payload.as_str()))</span>
+<span id="L273" class="line"><a href="#L273">273</a>                 .collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L274" class="line"><a href="#L274">274</a>         );</span>
+<span id="L275" class="line"><a href="#L275">275</a>         optional!(num);</span>
+<span id="L276" class="line"><a href="#L276">276</a>         optional!(cost);</span>
+<span id="L277" class="line"><a href="#L277">277</a>         required!(</span>
+<span id="L278" class="line"><a href="#L278">278</a>             Int64Type,</span>
+<span id="L279" class="line"><a href="#L279">279</a>             self.chunk.iter().map(|r| r.covered_ms).collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L280" class="line"><a href="#L280">280</a>         );</span>
+<span id="L281" class="line"><a href="#L281">281</a>         group.close()?;</span>
+<span id="L282" class="line"><a href="#L282">282</a>         self.chunk.clear();</span>
+<span id="L283" class="line"><a href="#L283">283</a>         self.chunk_bytes = 0;</span>
+<span id="L284" class="line"><a href="#L284">284</a>         Ok(())</span>
+<span id="L285" class="line"><a href="#L285">285</a>     }</span>
+<span id="L286" class="line"><a href="#L286">286</a>     pub fn finish(mut self) -&gt; Result&lt;Bounds&gt; {</span>
+<span id="L287" class="line"><a href="#L287">287</a>         self.flush()?;</span>
+<span id="L288" class="line"><a href="#L288">288</a>         ensure!(self.bounds.rows &gt; 0, &quot;empty_part&quot;);</span>
+<span id="L289" class="line"><a href="#L289">289</a>         let f = self.writer.into_inner()?;</span>
+<span id="L290" class="line"><a href="#L290">290</a>         f.sync_all()?;</span>
+<span id="L291" class="line"><a href="#L291">291</a>         Ok(self.bounds)</span>
+<span id="L292" class="line"><a href="#L292">292</a>     }</span>
+<span id="L293" class="line"><a href="#L293">293</a> }</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a> pub type Selection = std::collections::BTreeMap&lt;String, (i64, i64)&gt;;</span>
+<span id="L296" class="line"><a href="#L296">296</a> pub struct PartReader {</span>
+<span id="L297" class="line"><a href="#L297">297</a>     reader: SerializedFileReader&lt;File&gt;,</span>
+<span id="L298" class="line"><a href="#L298">298</a>     group: usize,</span>
+<span id="L299" class="line"><a href="#L299">299</a>     rows: std::vec::IntoIter&lt;Record&gt;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>     selection: Option&lt;Arc&lt;Selection&gt;&gt;,</span>
+<span id="L301" class="line"><a href="#L301">301</a> }</span>
+<span id="L302" class="line"><a href="#L302">302</a> impl std::fmt::Debug for PartReader {</span>
+<span id="L303" class="line"><a href="#L303">303</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L304" class="line"><a href="#L304">304</a>         f.debug_struct(&quot;PartReader&quot;)</span>
+<span id="L305" class="line"><a href="#L305">305</a>             .field(&quot;group&quot;, &amp;self.group)</span>
+<span id="L306" class="line"><a href="#L306">306</a>             .finish_non_exhaustive()</span>
+<span id="L307" class="line"><a href="#L307">307</a>     }</span>
+<span id="L308" class="line"><a href="#L308">308</a> }</span>
+<span id="L309" class="line"><a href="#L309">309</a> fn record(row: &amp;Row) -&gt; Result&lt;Record&gt; {</span>
+<span id="L310" class="line"><a href="#L310">310</a>     let optional = |i| -&gt; Result&lt;Option&lt;f64&gt;&gt; {</span>
+<span id="L311" class="line"><a href="#L311">311</a>         if matches!(</span>
+<span id="L312" class="line"><a href="#L312">312</a>             row.get_column_iter().nth(i).map(|(_, f)| f),</span>
+<span id="L313" class="line"><a href="#L313">313</a>             Some(Field::Null)</span>
+<span id="L314" class="line"><a href="#L314">314</a>         ) {</span>
+<span id="L315" class="line"><a href="#L315">315</a>             Ok(None)</span>
+<span id="L316" class="line"><a href="#L316">316</a>         } else {</span>
+<span id="L317" class="line"><a href="#L317">317</a>             Ok(Some(row.get_double(i)?))</span>
+<span id="L318" class="line"><a href="#L318">318</a>         }</span>
+<span id="L319" class="line"><a href="#L319">319</a>     };</span>
+<span id="L320" class="line"><a href="#L320">320</a>     Ok(Record {</span>
+<span id="L321" class="line"><a href="#L321">321</a>         entity: row.get_string(0)?.clone(),</span>
+<span id="L322" class="line"><a href="#L322">322</a>         ts: row.get_long(1)?,</span>
+<span id="L323" class="line"><a href="#L323">323</a>         seq: row.get_long(2)?,</span>
+<span id="L324" class="line"><a href="#L324">324</a>         kind: row.get_string(3)?.clone(),</span>
+<span id="L325" class="line"><a href="#L325">325</a>         payload: row.get_string(4)?.clone(),</span>
+<span id="L326" class="line"><a href="#L326">326</a>         num: optional(5)?,</span>
+<span id="L327" class="line"><a href="#L327">327</a>         cost: optional(6)?,</span>
+<span id="L328" class="line"><a href="#L328">328</a>         covered_ms: row.get_long(7)?,</span>
+<span id="L329" class="line"><a href="#L329">329</a>     })</span>
+<span id="L330" class="line"><a href="#L330">330</a> }</span>
+<span id="L331" class="line"><a href="#L331">331</a> fn open_reader(path: &amp;Path) -&gt; Result&lt;SerializedFileReader&lt;File&gt;&gt; {</span>
+<span id="L332" class="line"><a href="#L332">332</a>     let mut file = File::open(path)?;</span>
+<span id="L333" class="line"><a href="#L333">333</a>     let len = file.metadata()?.len();</span>
+<span id="L334" class="line"><a href="#L334">334</a>     ensure!(len &gt;= 12, &quot;invalid_parquet_file&quot;);</span>
+<span id="L335" class="line"><a href="#L335">335</a>     file.seek(SeekFrom::End(-8))?;</span>
+<span id="L336" class="line"><a href="#L336">336</a>     let mut footer = [0; 8];</span>
+<span id="L337" class="line"><a href="#L337">337</a>     file.read_exact(&amp;mut footer)?;</span>
+<span id="L338" class="line"><a href="#L338">338</a>     let bytes = u64::from(u32::from_le_bytes(footer[..4].try_into()?));</span>
+<span id="L339" class="line"><a href="#L339">339</a>     ensure!(</span>
+<span id="L340" class="line"><a href="#L340">340</a>         &amp;footer[4..] == b&quot;PAR1&quot; &amp;&amp; bytes &lt;= 1024 * 1024 &amp;&amp; bytes + 8 &lt; len,</span>
+<span id="L341" class="line"><a href="#L341">341</a>         &quot;parquet_footer_limit&quot;</span>
+<span id="L342" class="line"><a href="#L342">342</a>     );</span>
+<span id="L343" class="line"><a href="#L343">343</a>     let reader = SerializedFileReader::new(file)?;</span>
+<span id="L344" class="line"><a href="#L344">344</a>     ensure!(</span>
+<span id="L345" class="line"><a href="#L345">345</a>         reader</span>
+<span id="L346" class="line"><a href="#L346">346</a>             .metadata()</span>
+<span id="L347" class="line"><a href="#L347">347</a>             .file_metadata()</span>
+<span id="L348" class="line"><a href="#L348">348</a>             .schema_descr()</span>
+<span id="L349" class="line"><a href="#L349">349</a>             .root_schema()</span>
+<span id="L350" class="line"><a href="#L350">350</a>             == schema()?.as_ref(),</span>
+<span id="L351" class="line"><a href="#L351">351</a>         &quot;parquet_schema_mismatch&quot;</span>
+<span id="L352" class="line"><a href="#L352">352</a>     );</span>
+<span id="L353" class="line"><a href="#L353">353</a>     for g in reader.metadata().row_groups() {</span>
+<span id="L354" class="line"><a href="#L354">354</a>         ensure!(</span>
+<span id="L355" class="line"><a href="#L355">355</a>             g.num_rows() &gt; 0</span>
+<span id="L356" class="line"><a href="#L356">356</a>                 &amp;&amp; g.num_rows() &lt;= i64::try_from(GROUP_ROWS)?</span>
+<span id="L357" class="line"><a href="#L357">357</a>                 &amp;&amp; g.total_byte_size() &lt;= 1024 * 1024,</span>
+<span id="L358" class="line"><a href="#L358">358</a>             &quot;parquet_group_limit&quot;</span>
+<span id="L359" class="line"><a href="#L359">359</a>         );</span>
+<span id="L360" class="line"><a href="#L360">360</a>     }</span>
+<span id="L361" class="line"><a href="#L361">361</a>     Ok(reader)</span>
+<span id="L362" class="line"><a href="#L362">362</a> }</span>
+<span id="L363" class="line"><a href="#L363">363</a> fn group_bounds(</span>
+<span id="L364" class="line"><a href="#L364">364</a>     reader: &amp;SerializedFileReader&lt;File&gt;,</span>
+<span id="L365" class="line"><a href="#L365">365</a>     g: usize,</span>
+<span id="L366" class="line"><a href="#L366">366</a> ) -&gt; Option&lt;(String, String, i64, i64)&gt; {</span>
+<span id="L367" class="line"><a href="#L367">367</a>     use parquet::file::statistics::Statistics;</span>
+<span id="L368" class="line"><a href="#L368">368</a>     let m = reader.metadata().row_group(g);</span>
+<span id="L369" class="line"><a href="#L369">369</a>     let Statistics::ByteArray(ids) = m.column(0).statistics()? else {</span>
+<span id="L370" class="line"><a href="#L370">370</a>         return None;</span>
+<span id="L371" class="line"><a href="#L371">371</a>     };</span>
+<span id="L372" class="line"><a href="#L372">372</a>     let Statistics::Int64(times) = m.column(1).statistics()? else {</span>
+<span id="L373" class="line"><a href="#L373">373</a>         return None;</span>
+<span id="L374" class="line"><a href="#L374">374</a>     };</span>
+<span id="L375" class="line"><a href="#L375">375</a>     Some((</span>
+<span id="L376" class="line"><a href="#L376">376</a>         ids.min_opt()?.as_utf8().ok()?.into(),</span>
+<span id="L377" class="line"><a href="#L377">377</a>         ids.max_opt()?.as_utf8().ok()?.into(),</span>
+<span id="L378" class="line"><a href="#L378">378</a>         *times.min_opt()?,</span>
+<span id="L379" class="line"><a href="#L379">379</a>         *times.max_opt()?,</span>
+<span id="L380" class="line"><a href="#L380">380</a>     ))</span>
+<span id="L381" class="line"><a href="#L381">381</a> }</span>
+<span id="L382" class="line"><a href="#L382">382</a> impl PartReader {</span>
+<span id="L383" class="line"><a href="#L383">383</a>     pub fn new(path: &amp;Path) -&gt; Result&lt;Self&gt; {</span>
+<span id="L384" class="line"><a href="#L384">384</a>         Self::filtered(path, None)</span>
+<span id="L385" class="line"><a href="#L385">385</a>     }</span>
+<span id="L386" class="line"><a href="#L386">386</a>     pub fn filtered(path: &amp;Path, selection: Option&lt;Arc&lt;Selection&gt;&gt;) -&gt; Result&lt;Self&gt; {</span>
+<span id="L387" class="line"><a href="#L387">387</a>         Ok(Self {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             reader: open_reader(path)?,</span>
+<span id="L389" class="line"><a href="#L389">389</a>             group: 0,</span>
+<span id="L390" class="line"><a href="#L390">390</a>             rows: Vec::new().into_iter(),</span>
+<span id="L391" class="line"><a href="#L391">391</a>             selection,</span>
+<span id="L392" class="line"><a href="#L392">392</a>         })</span>
+<span id="L393" class="line"><a href="#L393">393</a>     }</span>
+<span id="L394" class="line"><a href="#L394">394</a>     pub fn next_record(&amp;mut self) -&gt; Result&lt;Option&lt;Record&gt;&gt; {</span>
+<span id="L395" class="line"><a href="#L395">395</a>         loop {</span>
+<span id="L396" class="line"><a href="#L396">396</a>             if let Some(row) = self.rows.next() {</span>
+<span id="L397" class="line"><a href="#L397">397</a>                 if self.selection.as_ref().is_none_or(|s| {</span>
+<span id="L398" class="line"><a href="#L398">398</a>                     s.get(&amp;row.entity)</span>
+<span id="L399" class="line"><a href="#L399">399</a>                         .is_some_and(|(a, b)| row.ts &gt;= *a &amp;&amp; row.ts &lt; *b)</span>
+<span id="L400" class="line"><a href="#L400">400</a>                 }) {</span>
+<span id="L401" class="line"><a href="#L401">401</a>                     return Ok(Some(row));</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 }</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 continue;</span>
+<span id="L404" class="line"><a href="#L404">404</a>             }</span>
+<span id="L405" class="line"><a href="#L405">405</a>             if self.group &gt;= self.reader.num_row_groups() {</span>
+<span id="L406" class="line"><a href="#L406">406</a>                 return Ok(None);</span>
+<span id="L407" class="line"><a href="#L407">407</a>             }</span>
+<span id="L408" class="line"><a href="#L408">408</a>             let g = self.group;</span>
+<span id="L409" class="line"><a href="#L409">409</a>             self.group += 1;</span>
+<span id="L410" class="line"><a href="#L410">410</a>             if let (Some(selection), Some((first, last, lo, hi))) =</span>
+<span id="L411" class="line"><a href="#L411">411</a>                 (&amp;self.selection, group_bounds(&amp;self.reader, g))</span>
+<span id="L412" class="line"><a href="#L412">412</a>                 &amp;&amp; !selection</span>
+<span id="L413" class="line"><a href="#L413">413</a>                     .range(first..=last)</span>
+<span id="L414" class="line"><a href="#L414">414</a>                     .any(|(_, (a, b))| lo &lt; *b &amp;&amp; hi &gt;= *a)</span>
+<span id="L415" class="line"><a href="#L415">415</a>             {</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 continue;</span>
+<span id="L417" class="line"><a href="#L417">417</a>             }</span>
+<span id="L418" class="line"><a href="#L418">418</a>             let group = self.reader.get_row_group(g)?;</span>
+<span id="L419" class="line"><a href="#L419">419</a>             let rows = group</span>
+<span id="L420" class="line"><a href="#L420">420</a>                 .get_row_iter(None)?</span>
+<span id="L421" class="line"><a href="#L421">421</a>                 .map(|r| record(&amp;r?))</span>
+<span id="L422" class="line"><a href="#L422">422</a>                 .collect::&lt;Result&lt;Vec&lt;_&gt;&gt;&gt;()?;</span>
+<span id="L423" class="line"><a href="#L423">423</a>             self.rows = rows.into_iter();</span>
+<span id="L424" class="line"><a href="#L424">424</a>         }</span>
+<span id="L425" class="line"><a href="#L425">425</a>     }</span>
+<span id="L426" class="line"><a href="#L426">426</a> }</span>
+<span id="L427" class="line"><a href="#L427">427</a> #[derive(Debug)]</span>
+<span id="L428" class="line"><a href="#L428">428</a> pub struct Neighbors {</span>
+<span id="L429" class="line"><a href="#L429">429</a>     pub start: i64,</span>
+<span id="L430" class="line"><a href="#L430">430</a>     pub last_new: i64,</span>
+<span id="L431" class="line"><a href="#L431">431</a>     pub anchor: Option&lt;Record&gt;,</span>
+<span id="L432" class="line"><a href="#L432">432</a>     pub next: Option&lt;i64&gt;,</span>
+<span id="L433" class="line"><a href="#L433">433</a> }</span>
+<span id="L434" class="line"><a href="#L434">434</a> /// Looks up all affected points together; row-group bounds avoid N separate scans.</span>
+<span id="L435" class="line"><a href="#L435">435</a> pub fn neighbors(</span>
+<span id="L436" class="line"><a href="#L436">436</a>     paths: &amp;[std::path::PathBuf],</span>
+<span id="L437" class="line"><a href="#L437">437</a>     wanted: &amp;mut std::collections::BTreeMap&lt;String, Neighbors&gt;,</span>
+<span id="L438" class="line"><a href="#L438">438</a> ) -&gt; Result&lt;()&gt; {</span>
+<span id="L439" class="line"><a href="#L439">439</a>     for path in paths {</span>
+<span id="L440" class="line"><a href="#L440">440</a>         let reader = open_reader(path)?;</span>
+<span id="L441" class="line"><a href="#L441">441</a>         for g in (0..reader.num_row_groups()).rev() {</span>
+<span id="L442" class="line"><a href="#L442">442</a>             if let Some((first, last, lo, hi)) = group_bounds(&amp;reader, g) {</span>
+<span id="L443" class="line"><a href="#L443">443</a>                 let needed = wanted.range(first..=last).any(|(_, w)| {</span>
+<span id="L444" class="line"><a href="#L444">444</a>                     (lo &lt; w.start &amp;&amp; w.anchor.as_ref().is_none_or(|a| hi &gt;= a.ts))</span>
+<span id="L445" class="line"><a href="#L445">445</a>                         || (hi &gt; w.last_new &amp;&amp; w.next.is_none_or(|n| lo &lt;= n))</span>
+<span id="L446" class="line"><a href="#L446">446</a>                 });</span>
+<span id="L447" class="line"><a href="#L447">447</a>                 if !needed {</span>
+<span id="L448" class="line"><a href="#L448">448</a>                     continue;</span>
+<span id="L449" class="line"><a href="#L449">449</a>                 }</span>
+<span id="L450" class="line"><a href="#L450">450</a>             }</span>
+<span id="L451" class="line"><a href="#L451">451</a>             let group = reader.get_row_group(g)?;</span>
+<span id="L452" class="line"><a href="#L452">452</a>             for r in group.get_row_iter(None)? {</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 let row = record(&amp;r?)?;</span>
+<span id="L454" class="line"><a href="#L454">454</a>                 let Some(w) = wanted.get_mut(&amp;row.entity) else {</span>
+<span id="L455" class="line"><a href="#L455">455</a>                     continue;</span>
+<span id="L456" class="line"><a href="#L456">456</a>                 };</span>
+<span id="L457" class="line"><a href="#L457">457</a>                 if row.ts &lt; w.start</span>
+<span id="L458" class="line"><a href="#L458">458</a>                     &amp;&amp; w.anchor</span>
+<span id="L459" class="line"><a href="#L459">459</a>                         .as_ref()</span>
+<span id="L460" class="line"><a href="#L460">460</a>                         .is_none_or(|a| (row.ts, row.seq) &gt; (a.ts, a.seq))</span>
+<span id="L461" class="line"><a href="#L461">461</a>                 {</span>
+<span id="L462" class="line"><a href="#L462">462</a>                     w.anchor = Some(row.clone());</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 }</span>
+<span id="L464" class="line"><a href="#L464">464</a>                 if row.ts &gt; w.last_new &amp;&amp; w.next.is_none_or(|n| row.ts &lt; n) {</span>
+<span id="L465" class="line"><a href="#L465">465</a>                     w.next = Some(row.ts);</span>
+<span id="L466" class="line"><a href="#L466">466</a>                 }</span>
+<span id="L467" class="line"><a href="#L467">467</a>             }</span>
+<span id="L468" class="line"><a href="#L468">468</a>         }</span>
+<span id="L469" class="line"><a href="#L469">469</a>     }</span>
+<span id="L470" class="line"><a href="#L470">470</a>     Ok(())</span>
+<span id="L471" class="line"><a href="#L471">471</a> }</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a> pub fn hash_file(path: &amp;Path) -&gt; Result&lt;[u8; 32]&gt; {</span>
+<span id="L474" class="line"><a href="#L474">474</a>     let mut f = File::open(path)?;</span>
+<span id="L475" class="line"><a href="#L475">475</a>     let mut hash = Digest::new(&amp;SHA256);</span>
+<span id="L476" class="line"><a href="#L476">476</a>     let mut buf = vec![0; 64 * 1024];</span>
+<span id="L477" class="line"><a href="#L477">477</a>     loop {</span>
+<span id="L478" class="line"><a href="#L478">478</a>         let n = f.read(&amp;mut buf)?;</span>
+<span id="L479" class="line"><a href="#L479">479</a>         if n == 0 {</span>
+<span id="L480" class="line"><a href="#L480">480</a>             break;</span>
+<span id="L481" class="line"><a href="#L481">481</a>         }</span>
+<span id="L482" class="line"><a href="#L482">482</a>         hash.update(&amp;buf[..n]);</span>
+<span id="L483" class="line"><a href="#L483">483</a>     }</span>
+<span id="L484" class="line"><a href="#L484">484</a>     Ok(hash.finish().as_ref().try_into()?)</span>
+<span id="L485" class="line"><a href="#L485">485</a> }</span>
+<span id="L486" class="line"><a href="#L486">486</a> pub fn verify(path: &amp;Path, expected: &amp;Bounds) -&gt; Result&lt;[u8; 32]&gt; {</span>
+<span id="L487" class="line"><a href="#L487">487</a>     let mut reader = PartReader::new(path)?;</span>
+<span id="L488" class="line"><a href="#L488">488</a>     let mut bounds = Bounds::default();</span>
+<span id="L489" class="line"><a href="#L489">489</a>     let mut prev: Option&lt;Record&gt; = None;</span>
+<span id="L490" class="line"><a href="#L490">490</a>     while let Some(r) = reader.next_record()? {</span>
+<span id="L491" class="line"><a href="#L491">491</a>         r.validate()?;</span>
+<span id="L492" class="line"><a href="#L492">492</a>         ensure!(</span>
+<span id="L493" class="line"><a href="#L493">493</a>             prev.as_ref().is_none_or(|p| p.key() &lt; r.key()),</span>
+<span id="L494" class="line"><a href="#L494">494</a>             &quot;invalid_part_order&quot;</span>
+<span id="L495" class="line"><a href="#L495">495</a>         );</span>
+<span id="L496" class="line"><a href="#L496">496</a>         bounds.add(&amp;r)?;</span>
+<span id="L497" class="line"><a href="#L497">497</a>         prev = Some(r);</span>
+<span id="L498" class="line"><a href="#L498">498</a>     }</span>
+<span id="L499" class="line"><a href="#L499">499</a>     ensure!(bounds == *expected, &quot;part_bounds_mismatch&quot;);</span>
+<span id="L500" class="line"><a href="#L500">500</a>     let hash = hash_file(path)?;</span>
+<span id="L501" class="line"><a href="#L501">501</a>     ensure!(hash != sha256(&amp;[]), &quot;empty_part_hash&quot;);</span>
+<span id="L502" class="line"><a href="#L502">502</a>     Ok(hash)</span>
+<span id="L503" class="line"><a href="#L503">503</a> }</span></pre></body></html>

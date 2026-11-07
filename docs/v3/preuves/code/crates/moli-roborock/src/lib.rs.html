@@ -1,0 +1,470 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-roborock/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-roborock/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>48a19ef8278409a825136c71d7d33911e0bc45a0235a072dd2e85bf52abd9f25</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Roborock vacuums paired in Mi Home, over the local miIO protocol (UDP</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! 54321, the device&#x27;s token): state, battery, error, and the usual orders</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! (start, pause, stop, back to the dock). No cloud: the token is given by</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! a person, once.</span>
+<span id="L5" class="line"><a href="#L5">5</a> //!</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! One exchange at a time with the vacuum: a `hello` (its id and clock),</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! then `miIO.info` (it must be a Roborock vacuum), then `get_status` every</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! 30 s (5 s while it works or just after an order). Orders leave **one at</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! a time, in the order received**, from a queue of [`QUEUE`] at most;</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! each is checked right before it leaves (caller still there, before its</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! deadline) and sent **once**: an order the vacuum does not answer in</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! time is « maybe sent, not confirmed », never sent again.</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> pub mod miio;</span>
+<span id="L15" class="line"><a href="#L15">15</a> pub mod model;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> use std::collections::VecDeque;</span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::time::Duration;</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use moli_core::{Device, DeviceId, Value};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use serde::Deserialize;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use serde_json::{Value as Json, json};</span>
+<span id="L24" class="line"><a href="#L24">24</a> use tokio::net::UdpSocket;</span>
+<span id="L25" class="line"><a href="#L25">25</a> use tokio::time::{Instant, sleep_until};</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> use crate::miio::Keys;</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> /// The vault&#x27;s name for the device token.</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub const TOKEN: &amp;str = &quot;token&quot;;</span>
+<span id="L31" class="line"><a href="#L31">31</a> /// Orders waiting behind the one in flight; more are refused at once.</span>
+<span id="L32" class="line"><a href="#L32">32</a> pub const QUEUE: usize = 4;</span>
+<span id="L33" class="line"><a href="#L33">33</a> const IDLE_POLL: Duration = Duration::from_secs(30);</span>
+<span id="L34" class="line"><a href="#L34">34</a> const ACTIVE_POLL: Duration = Duration::from_secs(5);</span>
+<span id="L35" class="line"><a href="#L35">35</a> /// After an order, the state is read often for this long.</span>
+<span id="L36" class="line"><a href="#L36">36</a> const FOLLOW_FOR: Duration = Duration::from_secs(60);</span>
+<span id="L37" class="line"><a href="#L37">37</a> /// How long a hello or a reading may take.</span>
+<span id="L38" class="line"><a href="#L38">38</a> const READ_WAIT: Duration = Duration::from_secs(2);</span>
+<span id="L39" class="line"><a href="#L39">39</a> /// The answer is given this long before the hub stops waiting.</span>
+<span id="L40" class="line"><a href="#L40">40</a> const MARGIN: Duration = Duration::from_millis(400);</span>
+<span id="L41" class="line"><a href="#L41">41</a> const HELLO_RETRY_MIN: Duration = Duration::from_secs(5);</span>
+<span id="L42" class="line"><a href="#L42">42</a> const HELLO_RETRY_MAX: Duration = Duration::from_secs(60);</span>
+<span id="L43" class="line"><a href="#L43">43</a> /// Readings unanswered in a row before the vacuum is offline.</span>
+<span id="L44" class="line"><a href="#L44">44</a> const MISSES: u32 = 3;</span>
+<span id="L45" class="line"><a href="#L45">45</a> const MAX_NAME: usize = 64;</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L48" class="line"><a href="#L48">48</a> #[serde(deny_unknown_fields)]</span>
+<span id="L49" class="line"><a href="#L49">49</a> pub struct Config {</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub host: String,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     #[serde(default = &quot;default_port&quot;)]</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub port: u16,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     /// Shown until a person names it (miIO has no name).</span>
+<span id="L54" class="line"><a href="#L54">54</a>     #[serde(default)]</span>
+<span id="L55" class="line"><a href="#L55">55</a>     pub name: Option&lt;String&gt;,</span>
+<span id="L56" class="line"><a href="#L56">56</a> }</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a> fn default_port() -&gt; u16 {</span>
+<span id="L59" class="line"><a href="#L59">59</a>     miio::PORT</span>
+<span id="L60" class="line"><a href="#L60">60</a> }</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> #[derive(Debug)]</span>
+<span id="L63" class="line"><a href="#L63">63</a> pub struct Roborock {</span>
+<span id="L64" class="line"><a href="#L64">64</a>     config: Config,</span>
+<span id="L65" class="line"><a href="#L65">65</a> }</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a> impl Roborock {</span>
+<span id="L68" class="line"><a href="#L68">68</a>     #[must_use]</span>
+<span id="L69" class="line"><a href="#L69">69</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L70" class="line"><a href="#L70">70</a>         Self { config }</span>
+<span id="L71" class="line"><a href="#L71">71</a>     }</span>
+<span id="L72" class="line"><a href="#L72">72</a> }</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> impl Driver for Roborock {</span>
+<span id="L75" class="line"><a href="#L75">75</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L76" class="line"><a href="#L76">76</a>         &quot;roborock&quot;</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L80" class="line"><a href="#L80">80</a>         Box::pin(run(&amp;self.config, ctx))</span>
+<span id="L81" class="line"><a href="#L81">81</a>     }</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> /// Refuses orders until the system stops: a person must act first.</span>
+<span id="L85" class="line"><a href="#L85">85</a> async fn park(ctx: &amp;mut DriverCtx, why: &amp;str) {</span>
+<span id="L86" class="line"><a href="#L86">86</a>     while let Some(command) = ctx.next_command().await {</span>
+<span id="L87" class="line"><a href="#L87">87</a>         command.reply(Err(why.to_owned()));</span>
+<span id="L88" class="line"><a href="#L88">88</a>     }</span>
+<span id="L89" class="line"><a href="#L89">89</a> }</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> async fn run(config: &amp;Config, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L92" class="line"><a href="#L92">92</a>     let Some(token) = ctx.secret(TOKEN).as_deref().and_then(miio::token) else {</span>
+<span id="L93" class="line"><a href="#L93">93</a>         let why = moli_i18n::tr!(&quot;pilotes.roborock.jeton_manquant&quot;, instance = ctx.instance());</span>
+<span id="L94" class="line"><a href="#L94">94</a>         ctx.wait_for(why.clone());</span>
+<span id="L95" class="line"><a href="#L95">95</a>         park(ctx, &amp;why).await;</span>
+<span id="L96" class="line"><a href="#L96">96</a>         return Ok(());</span>
+<span id="L97" class="line"><a href="#L97">97</a>     };</span>
+<span id="L98" class="line"><a href="#L98">98</a>     for id in ctx.known_devices() {</span>
+<span id="L99" class="line"><a href="#L99">99</a>         ctx.set_availability(&amp;id, false);</span>
+<span id="L100" class="line"><a href="#L100">100</a>     }</span>
+<span id="L101" class="line"><a href="#L101">101</a>     let socket = UdpSocket::bind((&quot;0.0.0.0&quot;, 0)).await?;</span>
+<span id="L102" class="line"><a href="#L102">102</a>     // Connected: only the vacuum&#x27;s own address and port are heard.</span>
+<span id="L103" class="line"><a href="#L103">103</a>     socket.connect((config.host.as_str(), config.port)).await?;</span>
+<span id="L104" class="line"><a href="#L104">104</a>     let name: String = config</span>
+<span id="L105" class="line"><a href="#L105">105</a>         .name</span>
+<span id="L106" class="line"><a href="#L106">106</a>         .as_deref()</span>
+<span id="L107" class="line"><a href="#L107">107</a>         .unwrap_or_default()</span>
+<span id="L108" class="line"><a href="#L108">108</a>         .chars()</span>
+<span id="L109" class="line"><a href="#L109">109</a>         .filter(|c| !c.is_control())</span>
+<span id="L110" class="line"><a href="#L110">110</a>         .take(MAX_NAME)</span>
+<span id="L111" class="line"><a href="#L111">111</a>         .collect();</span>
+<span id="L112" class="line"><a href="#L112">112</a>     let name = if name.trim().is_empty() {</span>
+<span id="L113" class="line"><a href="#L113">113</a>         moli_i18n::tr!(&quot;pilotes.roborock.aspirateur&quot;)</span>
+<span id="L114" class="line"><a href="#L114">114</a>     } else {</span>
+<span id="L115" class="line"><a href="#L115">115</a>         name.trim().to_owned()</span>
+<span id="L116" class="line"><a href="#L116">116</a>     };</span>
+<span id="L117" class="line"><a href="#L117">117</a>     serve(ctx, &amp;socket, &amp;Keys::new(token), &amp;name).await;</span>
+<span id="L118" class="line"><a href="#L118">118</a>     Ok(())</span>
+<span id="L119" class="line"><a href="#L119">119</a> }</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a> /// The vacuum&#x27;s id and clock, from its hello.</span>
+<span id="L122" class="line"><a href="#L122">122</a> struct Peer {</span>
+<span id="L123" class="line"><a href="#L123">123</a>     device: [u8; 4],</span>
+<span id="L124" class="line"><a href="#L124">124</a>     stamp: u32,</span>
+<span id="L125" class="line"><a href="#L125">125</a>     at: Instant,</span>
+<span id="L126" class="line"><a href="#L126">126</a> }</span>
+<span id="L127" class="line"><a href="#L127">127</a> </span>
+<span id="L128" class="line"><a href="#L128">128</a> impl Peer {</span>
+<span id="L129" class="line"><a href="#L129">129</a>     /// The vacuum&#x27;s clock now, a second ahead (it refuses old stamps).</span>
+<span id="L130" class="line"><a href="#L130">130</a>     fn stamp(&amp;self) -&gt; u32 {</span>
+<span id="L131" class="line"><a href="#L131">131</a>         let elapsed = u32::try_from(self.at.elapsed().as_secs()).unwrap_or(u32::MAX);</span>
+<span id="L132" class="line"><a href="#L132">132</a>         self.stamp.wrapping_add(elapsed).wrapping_add(1)</span>
+<span id="L133" class="line"><a href="#L133">133</a>     }</span>
+<span id="L134" class="line"><a href="#L134">134</a> }</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> /// What the request in flight asked.</span>
+<span id="L137" class="line"><a href="#L137">137</a> enum Asked {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     Hello,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     Info,</span>
+<span id="L140" class="line"><a href="#L140">140</a>     Poll,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     Order(CommandRequest),</span>
+<span id="L142" class="line"><a href="#L142">142</a> }</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> struct Pending {</span>
+<span id="L145" class="line"><a href="#L145">145</a>     id: u64,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     asked: Asked,</span>
+<span id="L147" class="line"><a href="#L147">147</a>     until: Instant,</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> /// The vacuum as published.</span>
+<span id="L151" class="line"><a href="#L151">151</a> struct Published {</span>
+<span id="L152" class="line"><a href="#L152">152</a>     id: DeviceId,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     device: [u8; 4],</span>
+<span id="L154" class="line"><a href="#L154">154</a>     values: Vec&lt;(&amp;&#x27;static str, Value)&gt;,</span>
+<span id="L155" class="line"><a href="#L155">155</a>     online: bool,</span>
+<span id="L156" class="line"><a href="#L156">156</a> }</span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a> struct Link&lt;&#x27;a&gt; {</span>
+<span id="L159" class="line"><a href="#L159">159</a>     socket: &amp;&#x27;a UdpSocket,</span>
+<span id="L160" class="line"><a href="#L160">160</a>     keys: &amp;&#x27;a Keys,</span>
+<span id="L161" class="line"><a href="#L161">161</a>     peer: Option&lt;Peer&gt;,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     last_id: u64,</span>
+<span id="L163" class="line"><a href="#L163">163</a> }</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> impl Link&lt;&#x27;_&gt; {</span>
+<span id="L166" class="line"><a href="#L166">166</a>     /// Sends `method` once; its id, or why it did not leave.</span>
+<span id="L167" class="line"><a href="#L167">167</a>     fn send(&amp;mut self, method: &amp;str) -&gt; Result&lt;u64, String&gt; {</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let Some(peer) = &amp;self.peer else {</span>
+<span id="L169" class="line"><a href="#L169">169</a>             return Err(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;));</span>
+<span id="L170" class="line"><a href="#L170">170</a>         };</span>
+<span id="L171" class="line"><a href="#L171">171</a>         self.last_id = self.last_id % 999_999 + 1;</span>
+<span id="L172" class="line"><a href="#L172">172</a>         let request = json!({ &quot;id&quot;: self.last_id, &quot;method&quot;: method, &quot;params&quot;: [] });</span>
+<span id="L173" class="line"><a href="#L173">173</a>         let packet = self</span>
+<span id="L174" class="line"><a href="#L174">174</a>             .keys</span>
+<span id="L175" class="line"><a href="#L175">175</a>             .encode(peer.device, peer.stamp(), request.to_string().as_bytes());</span>
+<span id="L176" class="line"><a href="#L176">176</a>         self.socket</span>
+<span id="L177" class="line"><a href="#L177">177</a>             // Never suspend between checking an order and emitting its datagram.</span>
+<span id="L178" class="line"><a href="#L178">178</a>             // A full socket refuses the order instead of sending it later.</span>
+<span id="L179" class="line"><a href="#L179">179</a>             .try_send(&amp;packet)</span>
+<span id="L180" class="line"><a href="#L180">180</a>             .map_err(|e| moli_i18n::tr!(&quot;pilotes.roborock.non_envoye&quot;, cause = e))?;</span>
+<span id="L181" class="line"><a href="#L181">181</a>         Ok(self.last_id)</span>
+<span id="L182" class="line"><a href="#L182">182</a>     }</span>
+<span id="L183" class="line"><a href="#L183">183</a> }</span>
+<span id="L184" class="line"><a href="#L184">184</a> </span>
+<span id="L185" class="line"><a href="#L185">185</a> /// Checks a command and queues it, or refuses it at once.</span>
+<span id="L186" class="line"><a href="#L186">186</a> fn accept(</span>
+<span id="L187" class="line"><a href="#L187">187</a>     published: Option&lt;&amp;Published&gt;,</span>
+<span id="L188" class="line"><a href="#L188">188</a>     queue: &amp;mut VecDeque&lt;(CommandRequest, &amp;&#x27;static str)&gt;,</span>
+<span id="L189" class="line"><a href="#L189">189</a>     command: CommandRequest,</span>
+<span id="L190" class="line"><a href="#L190">190</a> ) {</span>
+<span id="L191" class="line"><a href="#L191">191</a>     if !published.is_some_and(|p| p.online &amp;&amp; p.id == command.device.id) {</span>
+<span id="L192" class="line"><a href="#L192">192</a>         command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;)));</span>
+<span id="L193" class="line"><a href="#L193">193</a>         return;</span>
+<span id="L194" class="line"><a href="#L194">194</a>     }</span>
+<span id="L195" class="line"><a href="#L195">195</a>     match model::order(&amp;command.key, &amp;command.value) {</span>
+<span id="L196" class="line"><a href="#L196">196</a>         Err(why) =&gt; command.reply(Err(why)),</span>
+<span id="L197" class="line"><a href="#L197">197</a>         Ok(_) if queue.len() &gt;= QUEUE =&gt; {</span>
+<span id="L198" class="line"><a href="#L198">198</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.occupe&quot;)));</span>
+<span id="L199" class="line"><a href="#L199">199</a>         }</span>
+<span id="L200" class="line"><a href="#L200">200</a>         Ok(method) =&gt; queue.push_back((command, method)),</span>
+<span id="L201" class="line"><a href="#L201">201</a>     }</span>
+<span id="L202" class="line"><a href="#L202">202</a> }</span>
+<span id="L203" class="line"><a href="#L203">203</a> </span>
+<span id="L204" class="line"><a href="#L204">204</a> /// Refuses the queued orders whose caller left or whose time ran out:</span>
+<span id="L205" class="line"><a href="#L205">205</a> /// they never leave.</span>
+<span id="L206" class="line"><a href="#L206">206</a> fn prune(queue: &amp;mut VecDeque&lt;(CommandRequest, &amp;&#x27;static str)&gt;) {</span>
+<span id="L207" class="line"><a href="#L207">207</a>     let mut kept = VecDeque::with_capacity(queue.len());</span>
+<span id="L208" class="line"><a href="#L208">208</a>     for (command, method) in queue.drain(..) {</span>
+<span id="L209" class="line"><a href="#L209">209</a>         if command.abandoned() {</span>
+<span id="L210" class="line"><a href="#L210">210</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.trop_tard&quot;)));</span>
+<span id="L211" class="line"><a href="#L211">211</a>         } else {</span>
+<span id="L212" class="line"><a href="#L212">212</a>             kept.push_back((command, method));</span>
+<span id="L213" class="line"><a href="#L213">213</a>         }</span>
+<span id="L214" class="line"><a href="#L214">214</a>     }</span>
+<span id="L215" class="line"><a href="#L215">215</a>     *queue = kept;</span>
+<span id="L216" class="line"><a href="#L216">216</a> }</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> fn set_online(ctx: &amp;DriverCtx, published: Option&lt;&amp;mut Published&gt;, online: bool) {</span>
+<span id="L219" class="line"><a href="#L219">219</a>     if let Some(p) = published</span>
+<span id="L220" class="line"><a href="#L220">220</a>         &amp;&amp; p.online != online</span>
+<span id="L221" class="line"><a href="#L221">221</a>     {</span>
+<span id="L222" class="line"><a href="#L222">222</a>         p.online = online;</span>
+<span id="L223" class="line"><a href="#L223">223</a>         ctx.set_availability(&amp;p.id, online);</span>
+<span id="L224" class="line"><a href="#L224">224</a>     }</span>
+<span id="L225" class="line"><a href="#L225">225</a> }</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> /// Serves the vacuum until the system stops.</span>
+<span id="L228" class="line"><a href="#L228">228</a> #[allow(clippy::too_many_lines)] // one loop, its cases side by side</span>
+<span id="L229" class="line"><a href="#L229">229</a> async fn serve(ctx: &amp;mut DriverCtx, socket: &amp;UdpSocket, keys: &amp;Keys, name: &amp;str) {</span>
+<span id="L230" class="line"><a href="#L230">230</a>     let mut link = Link {</span>
+<span id="L231" class="line"><a href="#L231">231</a>         socket,</span>
+<span id="L232" class="line"><a href="#L232">232</a>         keys,</span>
+<span id="L233" class="line"><a href="#L233">233</a>         peer: None,</span>
+<span id="L234" class="line"><a href="#L234">234</a>         last_id: 0,</span>
+<span id="L235" class="line"><a href="#L235">235</a>     };</span>
+<span id="L236" class="line"><a href="#L236">236</a>     let mut published: Option&lt;Published&gt; = None;</span>
+<span id="L237" class="line"><a href="#L237">237</a>     let mut pending: Option&lt;Pending&gt; = None;</span>
+<span id="L238" class="line"><a href="#L238">238</a>     let mut queue: VecDeque&lt;(CommandRequest, &amp;&#x27;static str)&gt; = VecDeque::with_capacity(QUEUE);</span>
+<span id="L239" class="line"><a href="#L239">239</a>     let mut hello_at = Instant::now();</span>
+<span id="L240" class="line"><a href="#L240">240</a>     let mut hello_retry = HELLO_RETRY_MIN;</span>
+<span id="L241" class="line"><a href="#L241">241</a>     let mut poll_at = Instant::now();</span>
+<span id="L242" class="line"><a href="#L242">242</a>     let mut fast_until = Instant::now();</span>
+<span id="L243" class="line"><a href="#L243">243</a>     let mut misses = 0u32;</span>
+<span id="L244" class="line"><a href="#L244">244</a>     let mut known_info = false;</span>
+<span id="L245" class="line"><a href="#L245">245</a>     let mut buf = vec![0u8; miio::MAX_PACKET + 1];</span>
+<span id="L246" class="line"><a href="#L246">246</a>     loop {</span>
+<span id="L247" class="line"><a href="#L247">247</a>         prune(&amp;mut queue);</span>
+<span id="L248" class="line"><a href="#L248">248</a>         let now = Instant::now();</span>
+<span id="L249" class="line"><a href="#L249">249</a>         if pending.is_none() {</span>
+<span id="L250" class="line"><a href="#L250">250</a>             if link.peer.is_none() {</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 if now &gt;= hello_at {</span>
+<span id="L252" class="line"><a href="#L252">252</a>                     match socket.send(&amp;miio::hello()).await {</span>
+<span id="L253" class="line"><a href="#L253">253</a>                         Ok(_) =&gt; {</span>
+<span id="L254" class="line"><a href="#L254">254</a>                             pending = Some(Pending {</span>
+<span id="L255" class="line"><a href="#L255">255</a>                                 id: 0,</span>
+<span id="L256" class="line"><a href="#L256">256</a>                                 asked: Asked::Hello,</span>
+<span id="L257" class="line"><a href="#L257">257</a>                                 until: now + READ_WAIT,</span>
+<span id="L258" class="line"><a href="#L258">258</a>                             });</span>
+<span id="L259" class="line"><a href="#L259">259</a>                         }</span>
+<span id="L260" class="line"><a href="#L260">260</a>                         Err(e) =&gt; {</span>
+<span id="L261" class="line"><a href="#L261">261</a>                             tracing::debug!(error = %e, &quot;roborock: hello not sent&quot;);</span>
+<span id="L262" class="line"><a href="#L262">262</a>                             hello_at = now + hello_retry;</span>
+<span id="L263" class="line"><a href="#L263">263</a>                         }</span>
+<span id="L264" class="line"><a href="#L264">264</a>                     }</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 }</span>
+<span id="L266" class="line"><a href="#L266">266</a>             } else if let Some((command, method)) = queue.pop_front() {</span>
+<span id="L267" class="line"><a href="#L267">267</a>                 if !published.as_ref().is_some_and(|p| p.online) {</span>
+<span id="L268" class="line"><a href="#L268">268</a>                     command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;)));</span>
+<span id="L269" class="line"><a href="#L269">269</a>                     continue;</span>
+<span id="L270" class="line"><a href="#L270">270</a>                 }</span>
+<span id="L271" class="line"><a href="#L271">271</a>                 // Checked right before it leaves: never late, never unwanted.</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 if command.abandoned() {</span>
+<span id="L273" class="line"><a href="#L273">273</a>                     command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.trop_tard&quot;)));</span>
+<span id="L274" class="line"><a href="#L274">274</a>                     continue;</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 }</span>
+<span id="L276" class="line"><a href="#L276">276</a>                 let until = Instant::from_std(command.deadline)</span>
+<span id="L277" class="line"><a href="#L277">277</a>                     .checked_sub(MARGIN)</span>
+<span id="L278" class="line"><a href="#L278">278</a>                     .unwrap_or(now);</span>
+<span id="L279" class="line"><a href="#L279">279</a>                 if until &lt;= now {</span>
+<span id="L280" class="line"><a href="#L280">280</a>                     // No time left to hear its answer: it stays home.</span>
+<span id="L281" class="line"><a href="#L281">281</a>                     command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.trop_tard&quot;)));</span>
+<span id="L282" class="line"><a href="#L282">282</a>                     continue;</span>
+<span id="L283" class="line"><a href="#L283">283</a>                 }</span>
+<span id="L284" class="line"><a href="#L284">284</a>                 match link.send(method) {</span>
+<span id="L285" class="line"><a href="#L285">285</a>                     Ok(id) =&gt; {</span>
+<span id="L286" class="line"><a href="#L286">286</a>                         pending = Some(Pending {</span>
+<span id="L287" class="line"><a href="#L287">287</a>                             id,</span>
+<span id="L288" class="line"><a href="#L288">288</a>                             asked: Asked::Order(command),</span>
+<span id="L289" class="line"><a href="#L289">289</a>                             until,</span>
+<span id="L290" class="line"><a href="#L290">290</a>                         });</span>
+<span id="L291" class="line"><a href="#L291">291</a>                     }</span>
+<span id="L292" class="line"><a href="#L292">292</a>                     Err(why) =&gt; command.reply(Err(why)),</span>
+<span id="L293" class="line"><a href="#L293">293</a>                 }</span>
+<span id="L294" class="line"><a href="#L294">294</a>             } else if !known_info || now &gt;= poll_at {</span>
+<span id="L295" class="line"><a href="#L295">295</a>                 let (method, asked) = if known_info {</span>
+<span id="L296" class="line"><a href="#L296">296</a>                     (&quot;get_status&quot;, Asked::Poll)</span>
+<span id="L297" class="line"><a href="#L297">297</a>                 } else {</span>
+<span id="L298" class="line"><a href="#L298">298</a>                     (&quot;miIO.info&quot;, Asked::Info)</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 };</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 match link.send(method) {</span>
+<span id="L301" class="line"><a href="#L301">301</a>                     Ok(id) =&gt; {</span>
+<span id="L302" class="line"><a href="#L302">302</a>                         pending = Some(Pending {</span>
+<span id="L303" class="line"><a href="#L303">303</a>                             id,</span>
+<span id="L304" class="line"><a href="#L304">304</a>                             asked,</span>
+<span id="L305" class="line"><a href="#L305">305</a>                             until: now + READ_WAIT,</span>
+<span id="L306" class="line"><a href="#L306">306</a>                         });</span>
+<span id="L307" class="line"><a href="#L307">307</a>                     }</span>
+<span id="L308" class="line"><a href="#L308">308</a>                     Err(_) =&gt; link.peer = None,</span>
+<span id="L309" class="line"><a href="#L309">309</a>                 }</span>
+<span id="L310" class="line"><a href="#L310">310</a>             }</span>
+<span id="L311" class="line"><a href="#L311">311</a>         }</span>
+<span id="L312" class="line"><a href="#L312">312</a>         let wake = match &amp;pending {</span>
+<span id="L313" class="line"><a href="#L313">313</a>             Some(p) =&gt; p.until,</span>
+<span id="L314" class="line"><a href="#L314">314</a>             None if link.peer.is_none() =&gt; hello_at,</span>
+<span id="L315" class="line"><a href="#L315">315</a>             None =&gt; poll_at,</span>
+<span id="L316" class="line"><a href="#L316">316</a>         };</span>
+<span id="L317" class="line"><a href="#L317">317</a>         tokio::select! {</span>
+<span id="L318" class="line"><a href="#L318">318</a>             command = ctx.next_command() =&gt; {</span>
+<span id="L319" class="line"><a href="#L319">319</a>                 let Some(command) = command else {</span>
+<span id="L320" class="line"><a href="#L320">320</a>                     if let Some(Pending { asked: Asked::Order(c), .. }) = pending.take() {</span>
+<span id="L321" class="line"><a href="#L321">321</a>                         c.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.non_confirme&quot;)));</span>
+<span id="L322" class="line"><a href="#L322">322</a>                     }</span>
+<span id="L323" class="line"><a href="#L323">323</a>                     for (c, _) in queue.drain(..) {</span>
+<span id="L324" class="line"><a href="#L324">324</a>                         c.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.trop_tard&quot;)));</span>
+<span id="L325" class="line"><a href="#L325">325</a>                     }</span>
+<span id="L326" class="line"><a href="#L326">326</a>                     return;</span>
+<span id="L327" class="line"><a href="#L327">327</a>                 };</span>
+<span id="L328" class="line"><a href="#L328">328</a>                 accept(published.as_ref(), &amp;mut queue, command);</span>
+<span id="L329" class="line"><a href="#L329">329</a>             }</span>
+<span id="L330" class="line"><a href="#L330">330</a>             received = socket.recv(&amp;mut buf) =&gt; {</span>
+<span id="L331" class="line"><a href="#L331">331</a>                 let Ok(n) = received else { continue };</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 let packet = &amp;buf[..n];</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 if matches!(pending, Some(Pending { asked: Asked::Hello, .. })) {</span>
+<span id="L334" class="line"><a href="#L334">334</a>                     let Some((device, stamp)) = miio::parse_hello(packet) else { continue };</span>
+<span id="L335" class="line"><a href="#L335">335</a>                     pending = None;</span>
+<span id="L336" class="line"><a href="#L336">336</a>                     if published.as_ref().is_some_and(|p| p.device != device) {</span>
+<span id="L337" class="line"><a href="#L337">337</a>                         // Another device answers at this address now.</span>
+<span id="L338" class="line"><a href="#L338">338</a>                         let why = moli_i18n::tr!(&quot;pilotes.roborock.autre_appareil&quot;);</span>
+<span id="L339" class="line"><a href="#L339">339</a>                         ctx.wait_for(why);</span>
+<span id="L340" class="line"><a href="#L340">340</a>                         set_online(ctx, published.as_mut(), false);</span>
+<span id="L341" class="line"><a href="#L341">341</a>                         hello_at = Instant::now() + HELLO_RETRY_MAX;</span>
+<span id="L342" class="line"><a href="#L342">342</a>                         continue;</span>
+<span id="L343" class="line"><a href="#L343">343</a>                     }</span>
+<span id="L344" class="line"><a href="#L344">344</a>                     link.peer = Some(Peer { device, stamp, at: Instant::now() });</span>
+<span id="L345" class="line"><a href="#L345">345</a>                     hello_retry = HELLO_RETRY_MIN;</span>
+<span id="L346" class="line"><a href="#L346">346</a>                     continue;</span>
+<span id="L347" class="line"><a href="#L347">347</a>                 }</span>
+<span id="L348" class="line"><a href="#L348">348</a>                 let Some(peer) = &amp;mut link.peer else { continue };</span>
+<span id="L349" class="line"><a href="#L349">349</a>                 let Ok((stamp, plain)) = keys.decode(peer.device, packet) else {</span>
+<span id="L350" class="line"><a href="#L350">350</a>                     tracing::debug!(&quot;roborock: packet refused&quot;);</span>
+<span id="L351" class="line"><a href="#L351">351</a>                     continue;</span>
+<span id="L352" class="line"><a href="#L352">352</a>                 };</span>
+<span id="L353" class="line"><a href="#L353">353</a>                 peer.stamp = stamp;</span>
+<span id="L354" class="line"><a href="#L354">354</a>                 peer.at = Instant::now();</span>
+<span id="L355" class="line"><a href="#L355">355</a>                 let Ok(answer) = serde_json::from_slice::&lt;Json&gt;(&amp;plain) else { continue };</span>
+<span id="L356" class="line"><a href="#L356">356</a>                 let matches = pending</span>
+<span id="L357" class="line"><a href="#L357">357</a>                     .as_ref()</span>
+<span id="L358" class="line"><a href="#L358">358</a>                     .is_some_and(|p| answer[&quot;id&quot;].as_u64() == Some(p.id));</span>
+<span id="L359" class="line"><a href="#L359">359</a>                 if !matches {</span>
+<span id="L360" class="line"><a href="#L360">360</a>                     // A late answer to something already given up.</span>
+<span id="L361" class="line"><a href="#L361">361</a>                     continue;</span>
+<span id="L362" class="line"><a href="#L362">362</a>                 }</span>
+<span id="L363" class="line"><a href="#L363">363</a>                 let Some(Pending { asked, .. }) = pending.take() else { continue };</span>
+<span id="L364" class="line"><a href="#L364">364</a>                 let now = Instant::now();</span>
+<span id="L365" class="line"><a href="#L365">365</a>                 match asked {</span>
+<span id="L366" class="line"><a href="#L366">366</a>                     Asked::Hello =&gt; {}</span>
+<span id="L367" class="line"><a href="#L367">367</a>                     Asked::Info =&gt; {</span>
+<span id="L368" class="line"><a href="#L368">368</a>                         let info = &amp;answer[&quot;result&quot;];</span>
+<span id="L369" class="line"><a href="#L369">369</a>                         let Some(model) = model::model(info) else {</span>
+<span id="L370" class="line"><a href="#L370">370</a>                             let why = moli_i18n::tr!(&quot;pilotes.roborock.pas_un_aspirateur&quot;);</span>
+<span id="L371" class="line"><a href="#L371">371</a>                             ctx.wait_for(why.clone());</span>
+<span id="L372" class="line"><a href="#L372">372</a>                             park(ctx, &amp;why).await;</span>
+<span id="L373" class="line"><a href="#L373">373</a>                             return;</span>
+<span id="L374" class="line"><a href="#L374">374</a>                         };</span>
+<span id="L375" class="line"><a href="#L375">375</a>                         let device = peer.device;</span>
+<span id="L376" class="line"><a href="#L376">376</a>                         let id = ctx.device_id(&amp;u32::from_be_bytes(device).to_string());</span>
+<span id="L377" class="line"><a href="#L377">377</a>                         ctx.upsert_device(Device {</span>
+<span id="L378" class="line"><a href="#L378">378</a>                             id: id.clone(),</span>
+<span id="L379" class="line"><a href="#L379">379</a>                             instance: ctx.instance().clone(),</span>
+<span id="L380" class="line"><a href="#L380">380</a>                             native_name: name.into(),</span>
+<span id="L381" class="line"><a href="#L381">381</a>                             manufacturer: Some(&quot;Roborock&quot;.into()),</span>
+<span id="L382" class="line"><a href="#L382">382</a>                             model: Some(</span>
+<span id="L383" class="line"><a href="#L383">383</a>                                 model::firmware(info)</span>
+<span id="L384" class="line"><a href="#L384">384</a>                                     .map_or_else(|| model.clone(), |f| format!(&quot;{model} · {f}&quot;))</span>
+<span id="L385" class="line"><a href="#L385">385</a>                                     .into(),</span>
+<span id="L386" class="line"><a href="#L386">386</a>                             ),</span>
+<span id="L387" class="line"><a href="#L387">387</a>                             description: Some(moli_i18n::tr!(&quot;pilotes.roborock.aspirateur&quot;).into()),</span>
+<span id="L388" class="line"><a href="#L388">388</a>                             native_room: None,</span>
+<span id="L389" class="line"><a href="#L389">389</a>                             members: Vec::new(),</span>
+<span id="L390" class="line"><a href="#L390">390</a>                             points: model::points(),</span>
+<span id="L391" class="line"><a href="#L391">391</a>                         });</span>
+<span id="L392" class="line"><a href="#L392">392</a>                         published = Some(Published {</span>
+<span id="L393" class="line"><a href="#L393">393</a>                             id,</span>
+<span id="L394" class="line"><a href="#L394">394</a>                             device,</span>
+<span id="L395" class="line"><a href="#L395">395</a>                             values: Vec::new(),</span>
+<span id="L396" class="line"><a href="#L396">396</a>                             online: false,</span>
+<span id="L397" class="line"><a href="#L397">397</a>                         });</span>
+<span id="L398" class="line"><a href="#L398">398</a>                         known_info = true;</span>
+<span id="L399" class="line"><a href="#L399">399</a>                         poll_at = now;</span>
+<span id="L400" class="line"><a href="#L400">400</a>                     }</span>
+<span id="L401" class="line"><a href="#L401">401</a>                     Asked::Poll =&gt; {</span>
+<span id="L402" class="line"><a href="#L402">402</a>                         let Some(status) = model::status(&amp;answer[&quot;result&quot;]) else {</span>
+<span id="L403" class="line"><a href="#L403">403</a>                             // A reply without a status proves no usable state.</span>
+<span id="L404" class="line"><a href="#L404">404</a>                             set_online(ctx, published.as_mut(), false);</span>
+<span id="L405" class="line"><a href="#L405">405</a>                             ctx.wait_for(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;));</span>
+<span id="L406" class="line"><a href="#L406">406</a>                             poll_at = now + IDLE_POLL;</span>
+<span id="L407" class="line"><a href="#L407">407</a>                             continue;</span>
+<span id="L408" class="line"><a href="#L408">408</a>                         };</span>
+<span id="L409" class="line"><a href="#L409">409</a>                         misses = 0;</span>
+<span id="L410" class="line"><a href="#L410">410</a>                         let Some(p) = published.as_mut() else { continue };</span>
+<span id="L411" class="line"><a href="#L411">411</a>                         {</span>
+<span id="L412" class="line"><a href="#L412">412</a>                             let values = model::values(status);</span>
+<span id="L413" class="line"><a href="#L413">413</a>                             if values != p.values {</span>
+<span id="L414" class="line"><a href="#L414">414</a>                                 for (key, value) in &amp;values {</span>
+<span id="L415" class="line"><a href="#L415">415</a>                                     ctx.set_state(&amp;p.id, key, value.clone());</span>
+<span id="L416" class="line"><a href="#L416">416</a>                                 }</span>
+<span id="L417" class="line"><a href="#L417">417</a>                                 p.values = values;</span>
+<span id="L418" class="line"><a href="#L418">418</a>                             }</span>
+<span id="L419" class="line"><a href="#L419">419</a>                             let pace = if model::active(status) || now &lt; fast_until {</span>
+<span id="L420" class="line"><a href="#L420">420</a>                                 ACTIVE_POLL</span>
+<span id="L421" class="line"><a href="#L421">421</a>                             } else {</span>
+<span id="L422" class="line"><a href="#L422">422</a>                                 IDLE_POLL</span>
+<span id="L423" class="line"><a href="#L423">423</a>                             };</span>
+<span id="L424" class="line"><a href="#L424">424</a>                             poll_at = now + pace;</span>
+<span id="L425" class="line"><a href="#L425">425</a>                         }</span>
+<span id="L426" class="line"><a href="#L426">426</a>                         set_online(ctx, published.as_mut(), true);</span>
+<span id="L427" class="line"><a href="#L427">427</a>                         ctx.ready();</span>
+<span id="L428" class="line"><a href="#L428">428</a>                     }</span>
+<span id="L429" class="line"><a href="#L429">429</a>                     Asked::Order(command) =&gt; {</span>
+<span id="L430" class="line"><a href="#L430">430</a>                         command.reply(model::outcome(&amp;answer));</span>
+<span id="L431" class="line"><a href="#L431">431</a>                         fast_until = now + FOLLOW_FOR;</span>
+<span id="L432" class="line"><a href="#L432">432</a>                         poll_at = now + Duration::from_secs(1);</span>
+<span id="L433" class="line"><a href="#L433">433</a>                     }</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 }</span>
+<span id="L435" class="line"><a href="#L435">435</a>             }</span>
+<span id="L436" class="line"><a href="#L436">436</a>             () = sleep_until(wake) =&gt; {</span>
+<span id="L437" class="line"><a href="#L437">437</a>                 let now = Instant::now();</span>
+<span id="L438" class="line"><a href="#L438">438</a>                 let Some(p) = pending.take_if(|p| p.until &lt;= now) else { continue };</span>
+<span id="L439" class="line"><a href="#L439">439</a>                 match p.asked {</span>
+<span id="L440" class="line"><a href="#L440">440</a>                     Asked::Hello =&gt; {</span>
+<span id="L441" class="line"><a href="#L441">441</a>                         hello_at = now + hello_retry;</span>
+<span id="L442" class="line"><a href="#L442">442</a>                         hello_retry = (hello_retry * 2).min(HELLO_RETRY_MAX);</span>
+<span id="L443" class="line"><a href="#L443">443</a>                         set_online(ctx, published.as_mut(), false);</span>
+<span id="L444" class="line"><a href="#L444">444</a>                         ctx.wait_for(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;));</span>
+<span id="L445" class="line"><a href="#L445">445</a>                     }</span>
+<span id="L446" class="line"><a href="#L446">446</a>                     Asked::Info | Asked::Poll =&gt; {</span>
+<span id="L447" class="line"><a href="#L447">447</a>                         // Its clock may have moved (a restart): hello again.</span>
+<span id="L448" class="line"><a href="#L448">448</a>                         misses += 1;</span>
+<span id="L449" class="line"><a href="#L449">449</a>                         link.peer = None;</span>
+<span id="L450" class="line"><a href="#L450">450</a>                         hello_at = now;</span>
+<span id="L451" class="line"><a href="#L451">451</a>                         if misses &gt;= MISSES {</span>
+<span id="L452" class="line"><a href="#L452">452</a>                             set_online(ctx, published.as_mut(), false);</span>
+<span id="L453" class="line"><a href="#L453">453</a>                             ctx.wait_for(moli_i18n::tr!(&quot;pilotes.roborock.injoignable&quot;));</span>
+<span id="L454" class="line"><a href="#L454">454</a>                         }</span>
+<span id="L455" class="line"><a href="#L455">455</a>                     }</span>
+<span id="L456" class="line"><a href="#L456">456</a>                     Asked::Order(command) =&gt; {</span>
+<span id="L457" class="line"><a href="#L457">457</a>                         // It may have left: never again.</span>
+<span id="L458" class="line"><a href="#L458">458</a>                         command.reply(Err(moli_i18n::tr!(&quot;pilotes.roborock.non_confirme&quot;)));</span>
+<span id="L459" class="line"><a href="#L459">459</a>                         link.peer = None;</span>
+<span id="L460" class="line"><a href="#L460">460</a>                         hello_at = now;</span>
+<span id="L461" class="line"><a href="#L461">461</a>                         fast_until = now + FOLLOW_FOR;</span>
+<span id="L462" class="line"><a href="#L462">462</a>                     }</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 }</span>
+<span id="L464" class="line"><a href="#L464">464</a>             }</span>
+<span id="L465" class="line"><a href="#L465">465</a>         }</span>
+<span id="L466" class="line"><a href="#L466">466</a>     }</span>
+<span id="L467" class="line"><a href="#L467">467</a> }</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a> #[cfg(test)]</span>
+<span id="L470" class="line"><a href="#L470">470</a> mod tests;</span></pre></body></html>

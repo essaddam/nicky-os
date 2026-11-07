@@ -1,0 +1,436 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-automation/src/model.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="model.rs">Code brut</a></p><h1>crates/moli-automation/src/model.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>5c7d463e534260330bff6eef7e4e84ede11ab308f42120842025c75db33e1402</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! What an automation is: a graph of steps joined by edges, like n8n.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use ring::digest::{SHA256, digest};</span>
+<span id="L4" class="line"><a href="#L4">4</a> use serde::{Deserialize, Serialize};</span>
+<span id="L5" class="line"><a href="#L5">5</a> use serde_json::Value as Json;</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L8" class="line"><a href="#L8">8</a> pub struct Automation {</span>
+<span id="L9" class="line"><a href="#L9">9</a>     /// Given by Moli on creation (from the name): may be left out.</span>
+<span id="L10" class="line"><a href="#L10">10</a>     #[serde(default)]</span>
+<span id="L11" class="line"><a href="#L11">11</a>     pub id: String,</span>
+<span id="L12" class="line"><a href="#L12">12</a>     pub name: String,</span>
+<span id="L13" class="line"><a href="#L13">13</a>     /// Off: never runs. On: runs if a human approved this very version.</span>
+<span id="L14" class="line"><a href="#L14">14</a>     #[serde(default)]</span>
+<span id="L15" class="line"><a href="#L15">15</a>     pub enabled: bool,</span>
+<span id="L16" class="line"><a href="#L16">16</a>     #[serde(default)]</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub mode: Mode,</span>
+<span id="L18" class="line"><a href="#L18">18</a>     pub graph: Graph,</span>
+<span id="L19" class="line"><a href="#L19">19</a>     #[serde(default)]</span>
+<span id="L20" class="line"><a href="#L20">20</a>     pub author: Author,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     /// Fingerprint of the version a human approved.</span>
+<span id="L22" class="line"><a href="#L22">22</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L23" class="line"><a href="#L23">23</a>     pub approved: Option&lt;String&gt;,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     /// That version itself: what « back to the approved version » restores</span>
+<span id="L25" class="line"><a href="#L25">25</a>     /// after someone else changed it.</span>
+<span id="L26" class="line"><a href="#L26">26</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub approved_version: Option&lt;Version&gt;,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     /// Server-owned lineage, persisted independently of the logical fingerprint.</span>
+<span id="L29" class="line"><a href="#L29">29</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L30" class="line"><a href="#L30">30</a>     pub activation: Option&lt;String&gt;,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// Why it stopped by itself, what an import could not translate…</span>
+<span id="L32" class="line"><a href="#L32">32</a>     #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub note: Option&lt;String&gt;,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     #[serde(default)]</span>
+<span id="L35" class="line"><a href="#L35">35</a>     pub created: u64,</span>
+<span id="L36" class="line"><a href="#L36">36</a>     #[serde(default)]</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub updated: u64,</span>
+<span id="L38" class="line"><a href="#L38">38</a> }</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> impl Automation {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     /// Approved as it is now.</span>
+<span id="L42" class="line"><a href="#L42">42</a>     pub fn is_approved(&amp;self) -&gt; bool {</span>
+<span id="L43" class="line"><a href="#L43">43</a>         self.approved.as_deref() == Some(&amp;*self.fingerprint())</span>
+<span id="L44" class="line"><a href="#L44">44</a>     }</span>
+<span id="L45" class="line"><a href="#L45">45</a> </span>
+<span id="L46" class="line"><a href="#L46">46</a>     /// Will run when triggered.</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub fn is_live(&amp;self) -&gt; bool {</span>
+<span id="L48" class="line"><a href="#L48">48</a>         self.enabled &amp;&amp; self.is_approved()</span>
+<span id="L49" class="line"><a href="#L49">49</a>     }</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a>     /// What a human approves: the graph and the mode (not the name, not the</span>
+<span id="L52" class="line"><a href="#L52">52</a>     /// layout on the canvas). Once approved, only a person changes its name</span>
+<span id="L53" class="line"><a href="#L53">53</a>     /// or its note (`Automations::save`).</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub fn fingerprint(&amp;self) -&gt; String {</span>
+<span id="L55" class="line"><a href="#L55">55</a>         let nodes: Vec&lt;Json&gt; = self</span>
+<span id="L56" class="line"><a href="#L56">56</a>             .graph</span>
+<span id="L57" class="line"><a href="#L57">57</a>             .nodes</span>
+<span id="L58" class="line"><a href="#L58">58</a>             .iter()</span>
+<span id="L59" class="line"><a href="#L59">59</a>             .map(|n| serde_json::json!({ &quot;id&quot;: n.id, &quot;step&quot;: n.step }))</span>
+<span id="L60" class="line"><a href="#L60">60</a>             .collect();</span>
+<span id="L61" class="line"><a href="#L61">61</a>         let canonical = serde_json::json!({</span>
+<span id="L62" class="line"><a href="#L62">62</a>             &quot;mode&quot;: self.mode,</span>
+<span id="L63" class="line"><a href="#L63">63</a>             &quot;nodes&quot;: nodes,</span>
+<span id="L64" class="line"><a href="#L64">64</a>             &quot;edges&quot;: self.graph.edges,</span>
+<span id="L65" class="line"><a href="#L65">65</a>         });</span>
+<span id="L66" class="line"><a href="#L66">66</a>         let hash = digest(&amp;SHA256, canonical.to_string().as_bytes());</span>
+<span id="L67" class="line"><a href="#L67">67</a>         // All 256 bits: an agent writes both graphs, a short hash could be</span>
+<span id="L68" class="line"><a href="#L68">68</a>         // made to collide.</span>
+<span id="L69" class="line"><a href="#L69">69</a>         hash.as_ref().iter().fold(String::new(), |mut s, b| {</span>
+<span id="L70" class="line"><a href="#L70">70</a>             use std::fmt::Write as _;</span>
+<span id="L71" class="line"><a href="#L71">71</a>             let _ = write!(s, &quot;{b:02x}&quot;);</span>
+<span id="L72" class="line"><a href="#L72">72</a>             s</span>
+<span id="L73" class="line"><a href="#L73">73</a>         })</span>
+<span id="L74" class="line"><a href="#L74">74</a>     }</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> /// A version a person approved.</span>
+<span id="L78" class="line"><a href="#L78">78</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L79" class="line"><a href="#L79">79</a> pub struct Version {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub mode: Mode,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     pub graph: Graph,</span>
+<span id="L82" class="line"><a href="#L82">82</a> }</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> /// What happens when it triggers while a run is still going.</span>
+<span id="L85" class="line"><a href="#L85">85</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L86" class="line"><a href="#L86">86</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L87" class="line"><a href="#L87">87</a> pub enum Mode {</span>
+<span id="L88" class="line"><a href="#L88">88</a>     /// The new run replaces the old one (« motion → light for 5 min »).</span>
+<span id="L89" class="line"><a href="#L89">89</a>     #[default]</span>
+<span id="L90" class="line"><a href="#L90">90</a>     Restart,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     /// The new trigger is ignored.</span>
+<span id="L92" class="line"><a href="#L92">92</a>     Single,</span>
+<span id="L93" class="line"><a href="#L93">93</a>     /// The new run waits for the old one.</span>
+<span id="L94" class="line"><a href="#L94">94</a>     Queued,</span>
+<span id="L95" class="line"><a href="#L95">95</a> }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L98" class="line"><a href="#L98">98</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L99" class="line"><a href="#L99">99</a> pub enum Author {</span>
+<span id="L100" class="line"><a href="#L100">100</a>     #[default]</span>
+<span id="L101" class="line"><a href="#L101">101</a>     Human,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// Moli, the assistant.</span>
+<span id="L103" class="line"><a href="#L103">103</a>     Assistant,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// An agent through MCP or the API.</span>
+<span id="L105" class="line"><a href="#L105">105</a>     Agent,</span>
+<span id="L106" class="line"><a href="#L106">106</a>     /// Imported from Home Assistant.</span>
+<span id="L107" class="line"><a href="#L107">107</a>     Import,</span>
+<span id="L108" class="line"><a href="#L108">108</a> }</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub struct Graph {</span>
+<span id="L112" class="line"><a href="#L112">112</a>     #[serde(default)]</span>
+<span id="L113" class="line"><a href="#L113">113</a>     pub nodes: Vec&lt;Node&gt;,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     #[serde(default)]</span>
+<span id="L115" class="line"><a href="#L115">115</a>     pub edges: Vec&lt;Edge&gt;,</span>
+<span id="L116" class="line"><a href="#L116">116</a> }</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> impl Graph {</span>
+<span id="L119" class="line"><a href="#L119">119</a>     pub fn node(&amp;self, id: &amp;str) -&gt; Option&lt;&amp;Node&gt; {</span>
+<span id="L120" class="line"><a href="#L120">120</a>         self.nodes.iter().find(|n| n.id == id)</span>
+<span id="L121" class="line"><a href="#L121">121</a>     }</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a>     /// Where a port leads, in the order of the edges: the order is part of</span>
+<span id="L124" class="line"><a href="#L124">124</a>     /// what a person approves (the canvas layout is not).</span>
+<span id="L125" class="line"><a href="#L125">125</a>     pub fn next(&amp;self, from: &amp;str, port: &amp;str) -&gt; Vec&lt;&amp;Node&gt; {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         self.edges</span>
+<span id="L127" class="line"><a href="#L127">127</a>             .iter()</span>
+<span id="L128" class="line"><a href="#L128">128</a>             .filter(|e| e.from == from &amp;&amp; e.port == port)</span>
+<span id="L129" class="line"><a href="#L129">129</a>             .filter_map(|e| self.node(&amp;e.to))</span>
+<span id="L130" class="line"><a href="#L130">130</a>             .collect()</span>
+<span id="L131" class="line"><a href="#L131">131</a>     }</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>     pub fn triggers(&amp;self) -&gt; impl Iterator&lt;Item = &amp;Node&gt; {</span>
+<span id="L134" class="line"><a href="#L134">134</a>         self.nodes.iter().filter(|n| n.step.is_trigger())</span>
+<span id="L135" class="line"><a href="#L135">135</a>     }</span>
+<span id="L136" class="line"><a href="#L136">136</a> }</span>
+<span id="L137" class="line"><a href="#L137">137</a> </span>
+<span id="L138" class="line"><a href="#L138">138</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L139" class="line"><a href="#L139">139</a> pub struct Node {</span>
+<span id="L140" class="line"><a href="#L140">140</a>     pub id: String,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     #[serde(flatten)]</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub step: Step,</span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// Position on the canvas.</span>
+<span id="L144" class="line"><a href="#L144">144</a>     #[serde(default)]</span>
+<span id="L145" class="line"><a href="#L145">145</a>     pub x: f64,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     #[serde(default)]</span>
+<span id="L147" class="line"><a href="#L147">147</a>     pub y: f64,</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L151" class="line"><a href="#L151">151</a> pub struct Edge {</span>
+<span id="L152" class="line"><a href="#L152">152</a>     pub from: String,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     #[serde(default = &quot;out&quot;)]</span>
+<span id="L154" class="line"><a href="#L154">154</a>     pub port: String,</span>
+<span id="L155" class="line"><a href="#L155">155</a>     pub to: String,</span>
+<span id="L156" class="line"><a href="#L156">156</a> }</span>
+<span id="L157" class="line"><a href="#L157">157</a> </span>
+<span id="L158" class="line"><a href="#L158">158</a> fn out() -&gt; String {</span>
+<span id="L159" class="line"><a href="#L159">159</a>     &quot;out&quot;.into()</span>
+<span id="L160" class="line"><a href="#L160">160</a> }</span>
+<span id="L161" class="line"><a href="#L161">161</a> </span>
+<span id="L162" class="line"><a href="#L162">162</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L163" class="line"><a href="#L163">163</a> #[serde(tag = &quot;type&quot;, rename_all = &quot;snake_case&quot;)]</span>
+<span id="L164" class="line"><a href="#L164">164</a> pub enum Step {</span>
+<span id="L165" class="line"><a href="#L165">165</a>     // ---- triggers ----</span>
+<span id="L166" class="line"><a href="#L166">166</a>     /// A published occurrence, independently of the point&#x27;s last value.</span>
+<span id="L167" class="line"><a href="#L167">167</a>     WhenOccurrence {</span>
+<span id="L168" class="line"><a href="#L168">168</a>         point: String,</span>
+<span id="L169" class="line"><a href="#L169">169</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L170" class="line"><a href="#L170">170</a>         value: Option&lt;Json&gt;,</span>
+<span id="L171" class="line"><a href="#L171">171</a>     },</span>
+<span id="L172" class="line"><a href="#L172">172</a>     /// A point changes (to a value, from a value), maybe held for a while.</span>
+<span id="L173" class="line"><a href="#L173">173</a>     WhenState {</span>
+<span id="L174" class="line"><a href="#L174">174</a>         point: String,</span>
+<span id="L175" class="line"><a href="#L175">175</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L176" class="line"><a href="#L176">176</a>         to: Option&lt;Json&gt;,</span>
+<span id="L177" class="line"><a href="#L177">177</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L178" class="line"><a href="#L178">178</a>         from: Option&lt;Json&gt;,</span>
+<span id="L179" class="line"><a href="#L179">179</a>         #[serde(default)]</span>
+<span id="L180" class="line"><a href="#L180">180</a>         for_s: u64,</span>
+<span id="L181" class="line"><a href="#L181">181</a>     },</span>
+<span id="L182" class="line"><a href="#L182">182</a>     /// A number goes above or below a threshold (on the crossing).</span>
+<span id="L183" class="line"><a href="#L183">183</a>     WhenThreshold {</span>
+<span id="L184" class="line"><a href="#L184">184</a>         point: String,</span>
+<span id="L185" class="line"><a href="#L185">185</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L186" class="line"><a href="#L186">186</a>         above: Option&lt;f64&gt;,</span>
+<span id="L187" class="line"><a href="#L187">187</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L188" class="line"><a href="#L188">188</a>         below: Option&lt;f64&gt;,</span>
+<span id="L189" class="line"><a href="#L189">189</a>         #[serde(default)]</span>
+<span id="L190" class="line"><a href="#L190">190</a>         for_s: u64,</span>
+<span id="L191" class="line"><a href="#L191">191</a>     },</span>
+<span id="L192" class="line"><a href="#L192">192</a>     /// Every day (or some days) at a time.</span>
+<span id="L193" class="line"><a href="#L193">193</a>     AtTime {</span>
+<span id="L194" class="line"><a href="#L194">194</a>         at: String,</span>
+<span id="L195" class="line"><a href="#L195">195</a>         #[serde(default)]</span>
+<span id="L196" class="line"><a href="#L196">196</a>         days: Vec&lt;u8&gt;,</span>
+<span id="L197" class="line"><a href="#L197">197</a>     },</span>
+<span id="L198" class="line"><a href="#L198">198</a>     /// At sunrise or sunset, give or take some minutes.</span>
+<span id="L199" class="line"><a href="#L199">199</a>     AtSun {</span>
+<span id="L200" class="line"><a href="#L200">200</a>         event: SunEvent,</span>
+<span id="L201" class="line"><a href="#L201">201</a>         #[serde(default)]</span>
+<span id="L202" class="line"><a href="#L202">202</a>         offset_min: i32,</span>
+<span id="L203" class="line"><a href="#L203">203</a>         #[serde(default)]</span>
+<span id="L204" class="line"><a href="#L204">204</a>         days: Vec&lt;u8&gt;,</span>
+<span id="L205" class="line"><a href="#L205">205</a>     },</span>
+<span id="L206" class="line"><a href="#L206">206</a>     /// Every N minutes (aligned on the hour).</span>
+<span id="L207" class="line"><a href="#L207">207</a>     Every {</span>
+<span id="L208" class="line"><a href="#L208">208</a>         minutes: u32,</span>
+<span id="L209" class="line"><a href="#L209">209</a>     },</span>
+<span id="L210" class="line"><a href="#L210">210</a>     /// When Moli OS starts.</span>
+<span id="L211" class="line"><a href="#L211">211</a>     OnStart,</span>
+<span id="L212" class="line"><a href="#L212">212</a>     /// Only when someone runs it.</span>
+<span id="L213" class="line"><a href="#L213">213</a>     Manual,</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a>     // ---- logic ----</span>
+<span id="L216" class="line"><a href="#L216">216</a>     /// Yes or no: all rules (`all`) or any of them.</span>
+<span id="L217" class="line"><a href="#L217">217</a>     If {</span>
+<span id="L218" class="line"><a href="#L218">218</a>         rules: Vec&lt;Rule&gt;,</span>
+<span id="L219" class="line"><a href="#L219">219</a>         #[serde(default = &quot;yes&quot;)]</span>
+<span id="L220" class="line"><a href="#L220">220</a>         all: bool,</span>
+<span id="L221" class="line"><a href="#L221">221</a>     },</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a>     // ---- actions ----</span>
+<span id="L224" class="line"><a href="#L224">224</a>     Set {</span>
+<span id="L225" class="line"><a href="#L225">225</a>         point: String,</span>
+<span id="L226" class="line"><a href="#L226">226</a>         value: Json,</span>
+<span id="L227" class="line"><a href="#L227">227</a>     },</span>
+<span id="L228" class="line"><a href="#L228">228</a>     Toggle {</span>
+<span id="L229" class="line"><a href="#L229">229</a>         point: String,</span>
+<span id="L230" class="line"><a href="#L230">230</a>     },</span>
+<span id="L231" class="line"><a href="#L231">231</a>     Scene {</span>
+<span id="L232" class="line"><a href="#L232">232</a>         scene: String,</span>
+<span id="L233" class="line"><a href="#L233">233</a>     },</span>
+<span id="L234" class="line"><a href="#L234">234</a>     Wait {</span>
+<span id="L235" class="line"><a href="#L235">235</a>         seconds: u64,</span>
+<span id="L236" class="line"><a href="#L236">236</a>     },</span>
+<span id="L237" class="line"><a href="#L237">237</a>     /// Until a rule holds (`ok`) or the time runs out (`timeout`).</span>
+<span id="L238" class="line"><a href="#L238">238</a>     WaitFor {</span>
+<span id="L239" class="line"><a href="#L239">239</a>         rule: Rule,</span>
+<span id="L240" class="line"><a href="#L240">240</a>         timeout_s: u64,</span>
+<span id="L241" class="line"><a href="#L241">241</a>     },</span>
+<span id="L242" class="line"><a href="#L242">242</a>     Notify {</span>
+<span id="L243" class="line"><a href="#L243">243</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L244" class="line"><a href="#L244">244</a>         title: Option&lt;String&gt;,</span>
+<span id="L245" class="line"><a href="#L245">245</a>         message: String,</span>
+<span id="L246" class="line"><a href="#L246">246</a>         #[serde(default = &quot;home_channel&quot;)]</span>
+<span id="L247" class="line"><a href="#L247">247</a>         channels: Vec&lt;Channel&gt;,</span>
+<span id="L248" class="line"><a href="#L248">248</a>     },</span>
+<span id="L249" class="line"><a href="#L249">249</a>     /// Moli writes a text (`{{texte}}` afterwards). Words only: never a</span>
+<span id="L250" class="line"><a href="#L250">250</a>     /// decision.</span>
+<span id="L251" class="line"><a href="#L251">251</a>     Write {</span>
+<span id="L252" class="line"><a href="#L252">252</a>         prompt: String,</span>
+<span id="L253" class="line"><a href="#L253">253</a>     },</span>
+<span id="L254" class="line"><a href="#L254">254</a> }</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> fn yes() -&gt; bool {</span>
+<span id="L257" class="line"><a href="#L257">257</a>     true</span>
+<span id="L258" class="line"><a href="#L258">258</a> }</span>
+<span id="L259" class="line"><a href="#L259">259</a> </span>
+<span id="L260" class="line"><a href="#L260">260</a> fn home_channel() -&gt; Vec&lt;Channel&gt; {</span>
+<span id="L261" class="line"><a href="#L261">261</a>     vec![Channel::Maison]</span>
+<span id="L262" class="line"><a href="#L262">262</a> }</span>
+<span id="L263" class="line"><a href="#L263">263</a> </span>
+<span id="L264" class="line"><a href="#L264">264</a> impl Step {</span>
+<span id="L265" class="line"><a href="#L265">265</a>     pub fn is_trigger(&amp;self) -&gt; bool {</span>
+<span id="L266" class="line"><a href="#L266">266</a>         matches!(</span>
+<span id="L267" class="line"><a href="#L267">267</a>             self,</span>
+<span id="L268" class="line"><a href="#L268">268</a>             Self::WhenOccurrence { .. }</span>
+<span id="L269" class="line"><a href="#L269">269</a>                 | Self::WhenState { .. }</span>
+<span id="L270" class="line"><a href="#L270">270</a>                 | Self::WhenThreshold { .. }</span>
+<span id="L271" class="line"><a href="#L271">271</a>                 | Self::AtTime { .. }</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 | Self::AtSun { .. }</span>
+<span id="L273" class="line"><a href="#L273">273</a>                 | Self::Every { .. }</span>
+<span id="L274" class="line"><a href="#L274">274</a>                 | Self::OnStart</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 | Self::Manual</span>
+<span id="L276" class="line"><a href="#L276">276</a>         )</span>
+<span id="L277" class="line"><a href="#L277">277</a>     }</span>
+<span id="L278" class="line"><a href="#L278">278</a> </span>
+<span id="L279" class="line"><a href="#L279">279</a>     /// The ports a step leads on.</span>
+<span id="L280" class="line"><a href="#L280">280</a>     pub fn ports(&amp;self) -&gt; &amp;&#x27;static [&amp;&#x27;static str] {</span>
+<span id="L281" class="line"><a href="#L281">281</a>         match self {</span>
+<span id="L282" class="line"><a href="#L282">282</a>             Self::If { .. } =&gt; &amp;[&quot;yes&quot;, &quot;no&quot;],</span>
+<span id="L283" class="line"><a href="#L283">283</a>             Self::WaitFor { .. } =&gt; &amp;[&quot;ok&quot;, &quot;timeout&quot;],</span>
+<span id="L284" class="line"><a href="#L284">284</a>             _ =&gt; &amp;[&quot;out&quot;],</span>
+<span id="L285" class="line"><a href="#L285">285</a>         }</span>
+<span id="L286" class="line"><a href="#L286">286</a>     }</span>
+<span id="L287" class="line"><a href="#L287">287</a> </span>
+<span id="L288" class="line"><a href="#L288">288</a>     pub fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L289" class="line"><a href="#L289">289</a>         match self {</span>
+<span id="L290" class="line"><a href="#L290">290</a>             Self::WhenOccurrence { .. } =&gt; &quot;when_occurrence&quot;,</span>
+<span id="L291" class="line"><a href="#L291">291</a>             Self::WhenState { .. } =&gt; &quot;when_state&quot;,</span>
+<span id="L292" class="line"><a href="#L292">292</a>             Self::WhenThreshold { .. } =&gt; &quot;when_threshold&quot;,</span>
+<span id="L293" class="line"><a href="#L293">293</a>             Self::AtTime { .. } =&gt; &quot;at_time&quot;,</span>
+<span id="L294" class="line"><a href="#L294">294</a>             Self::AtSun { .. } =&gt; &quot;at_sun&quot;,</span>
+<span id="L295" class="line"><a href="#L295">295</a>             Self::Every { .. } =&gt; &quot;every&quot;,</span>
+<span id="L296" class="line"><a href="#L296">296</a>             Self::OnStart =&gt; &quot;on_start&quot;,</span>
+<span id="L297" class="line"><a href="#L297">297</a>             Self::Manual =&gt; &quot;manual&quot;,</span>
+<span id="L298" class="line"><a href="#L298">298</a>             Self::If { .. } =&gt; &quot;if&quot;,</span>
+<span id="L299" class="line"><a href="#L299">299</a>             Self::Set { .. } =&gt; &quot;set&quot;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>             Self::Scene { .. } =&gt; &quot;scene&quot;,</span>
+<span id="L301" class="line"><a href="#L301">301</a>             Self::Toggle { .. } =&gt; &quot;toggle&quot;,</span>
+<span id="L302" class="line"><a href="#L302">302</a>             Self::Wait { .. } =&gt; &quot;wait&quot;,</span>
+<span id="L303" class="line"><a href="#L303">303</a>             Self::WaitFor { .. } =&gt; &quot;wait_for&quot;,</span>
+<span id="L304" class="line"><a href="#L304">304</a>             Self::Notify { .. } =&gt; &quot;notify&quot;,</span>
+<span id="L305" class="line"><a href="#L305">305</a>             Self::Write { .. } =&gt; &quot;write&quot;,</span>
+<span id="L306" class="line"><a href="#L306">306</a>         }</span>
+<span id="L307" class="line"><a href="#L307">307</a>     }</span>
+<span id="L308" class="line"><a href="#L308">308</a> }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L311" class="line"><a href="#L311">311</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L312" class="line"><a href="#L312">312</a> pub enum SunEvent {</span>
+<span id="L313" class="line"><a href="#L313">313</a>     Rise,</span>
+<span id="L314" class="line"><a href="#L314">314</a>     Set,</span>
+<span id="L315" class="line"><a href="#L315">315</a> }</span>
+<span id="L316" class="line"><a href="#L316">316</a> </span>
+<span id="L317" class="line"><a href="#L317">317</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L318" class="line"><a href="#L318">318</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L319" class="line"><a href="#L319">319</a> pub enum Channel {</span>
+<span id="L320" class="line"><a href="#L320">320</a>     /// The dashboards at home.</span>
+<span id="L321" class="line"><a href="#L321">321</a>     Maison,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     /// Telegram (the `telegram` driver&#x27;s bot).</span>
+<span id="L323" class="line"><a href="#L323">323</a>     Telegram,</span>
+<span id="L324" class="line"><a href="#L324">324</a>     /// Said aloud by every speaker that can announce (Sonos).</span>
+<span id="L325" class="line"><a href="#L325">325</a>     Voix,</span>
+<span id="L326" class="line"><a href="#L326">326</a>     /// A notification on the household&#x27;s phones (the Moli app).</span>
+<span id="L327" class="line"><a href="#L327">327</a>     Telephone,</span>
+<span id="L328" class="line"><a href="#L328">328</a> }</span>
+<span id="L329" class="line"><a href="#L329">329</a> </span>
+<span id="L330" class="line"><a href="#L330">330</a> #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]</span>
+<span id="L331" class="line"><a href="#L331">331</a> #[serde(tag = &quot;kind&quot;, rename_all = &quot;snake_case&quot;)]</span>
+<span id="L332" class="line"><a href="#L332">332</a> pub enum Rule {</span>
+<span id="L333" class="line"><a href="#L333">333</a>     /// A point compared to a value.</span>
+<span id="L334" class="line"><a href="#L334">334</a>     State {</span>
+<span id="L335" class="line"><a href="#L335">335</a>         point: String,</span>
+<span id="L336" class="line"><a href="#L336">336</a>         #[serde(default)]</span>
+<span id="L337" class="line"><a href="#L337">337</a>         op: Op,</span>
+<span id="L338" class="line"><a href="#L338">338</a>         value: Json,</span>
+<span id="L339" class="line"><a href="#L339">339</a>     },</span>
+<span id="L340" class="line"><a href="#L340">340</a>     /// Between two times (overnight works: 22:00 → 06:00), some days.</span>
+<span id="L341" class="line"><a href="#L341">341</a>     Time {</span>
+<span id="L342" class="line"><a href="#L342">342</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L343" class="line"><a href="#L343">343</a>         after: Option&lt;String&gt;,</span>
+<span id="L344" class="line"><a href="#L344">344</a>         #[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L345" class="line"><a href="#L345">345</a>         before: Option&lt;String&gt;,</span>
+<span id="L346" class="line"><a href="#L346">346</a>         #[serde(default)]</span>
+<span id="L347" class="line"><a href="#L347">347</a>         days: Vec&lt;u8&gt;,</span>
+<span id="L348" class="line"><a href="#L348">348</a>     },</span>
+<span id="L349" class="line"><a href="#L349">349</a>     /// Day (sun up) or night.</span>
+<span id="L350" class="line"><a href="#L350">350</a>     Sun { is: DayNight },</span>
+<span id="L351" class="line"><a href="#L351">351</a> }</span>
+<span id="L352" class="line"><a href="#L352">352</a> </span>
+<span id="L353" class="line"><a href="#L353">353</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L354" class="line"><a href="#L354">354</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L355" class="line"><a href="#L355">355</a> pub enum Op {</span>
+<span id="L356" class="line"><a href="#L356">356</a>     #[default]</span>
+<span id="L357" class="line"><a href="#L357">357</a>     Eq,</span>
+<span id="L358" class="line"><a href="#L358">358</a>     Ne,</span>
+<span id="L359" class="line"><a href="#L359">359</a>     Gt,</span>
+<span id="L360" class="line"><a href="#L360">360</a>     Ge,</span>
+<span id="L361" class="line"><a href="#L361">361</a>     Lt,</span>
+<span id="L362" class="line"><a href="#L362">362</a>     Le,</span>
+<span id="L363" class="line"><a href="#L363">363</a> }</span>
+<span id="L364" class="line"><a href="#L364">364</a> </span>
+<span id="L365" class="line"><a href="#L365">365</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L366" class="line"><a href="#L366">366</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L367" class="line"><a href="#L367">367</a> pub enum DayNight {</span>
+<span id="L368" class="line"><a href="#L368">368</a>     Day,</span>
+<span id="L369" class="line"><a href="#L369">369</a>     Night,</span>
+<span id="L370" class="line"><a href="#L370">370</a> }</span>
+<span id="L371" class="line"><a href="#L371">371</a> </span>
+<span id="L372" class="line"><a href="#L372">372</a> /// « HH:MM » → minutes since midnight.</span>
+<span id="L373" class="line"><a href="#L373">373</a> pub fn minutes_of(at: &amp;str) -&gt; Option&lt;u32&gt; {</span>
+<span id="L374" class="line"><a href="#L374">374</a>     let (h, m) = at.trim().split_once(&#x27;:&#x27;)?;</span>
+<span id="L375" class="line"><a href="#L375">375</a>     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);</span>
+<span id="L376" class="line"><a href="#L376">376</a>     (h &lt; 24 &amp;&amp; m &lt; 60).then_some(h * 60 + m)</span>
+<span id="L377" class="line"><a href="#L377">377</a> }</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a> #[cfg(test)]</span>
+<span id="L380" class="line"><a href="#L380">380</a> mod tests {</span>
+<span id="L381" class="line"><a href="#L381">381</a>     use super::*;</span>
+<span id="L382" class="line"><a href="#L382">382</a> </span>
+<span id="L383" class="line"><a href="#L383">383</a>     fn sample() -&gt; Automation {</span>
+<span id="L384" class="line"><a href="#L384">384</a>         serde_json::from_value(serde_json::json!({</span>
+<span id="L385" class="line"><a href="#L385">385</a>             &quot;id&quot;: &quot;a&quot;, &quot;name&quot;: &quot;Entrée&quot;, &quot;enabled&quot;: true,</span>
+<span id="L386" class="line"><a href="#L386">386</a>             &quot;graph&quot;: {</span>
+<span id="L387" class="line"><a href="#L387">387</a>                 &quot;nodes&quot;: [</span>
+<span id="L388" class="line"><a href="#L388">388</a>                     { &quot;id&quot;: &quot;t&quot;, &quot;type&quot;: &quot;when_state&quot;, &quot;point&quot;: &quot;z:1/contact&quot;, &quot;to&quot;: false, &quot;x&quot;: 0, &quot;y&quot;: 0 },</span>
+<span id="L389" class="line"><a href="#L389">389</a>                     { &quot;id&quot;: &quot;c&quot;, &quot;type&quot;: &quot;if&quot;, &quot;rules&quot;: [{ &quot;kind&quot;: &quot;sun&quot;, &quot;is&quot;: &quot;night&quot; }] },</span>
+<span id="L390" class="line"><a href="#L390">390</a>                     { &quot;id&quot;: &quot;s&quot;, &quot;type&quot;: &quot;set&quot;, &quot;point&quot;: &quot;hue:2/on&quot;, &quot;value&quot;: true }</span>
+<span id="L391" class="line"><a href="#L391">391</a>                 ],</span>
+<span id="L392" class="line"><a href="#L392">392</a>                 &quot;edges&quot;: [{ &quot;from&quot;: &quot;t&quot;, &quot;to&quot;: &quot;c&quot; }, { &quot;from&quot;: &quot;c&quot;, &quot;port&quot;: &quot;yes&quot;, &quot;to&quot;: &quot;s&quot; }]</span>
+<span id="L393" class="line"><a href="#L393">393</a>             }</span>
+<span id="L394" class="line"><a href="#L394">394</a>         }))</span>
+<span id="L395" class="line"><a href="#L395">395</a>         .unwrap()</span>
+<span id="L396" class="line"><a href="#L396">396</a>     }</span>
+<span id="L397" class="line"><a href="#L397">397</a> </span>
+<span id="L398" class="line"><a href="#L398">398</a>     #[test]</span>
+<span id="L399" class="line"><a href="#L399">399</a>     fn reads_the_graph_format() {</span>
+<span id="L400" class="line"><a href="#L400">400</a>         let a = sample();</span>
+<span id="L401" class="line"><a href="#L401">401</a>         assert_eq!(a.mode, Mode::Restart);</span>
+<span id="L402" class="line"><a href="#L402">402</a>         assert_eq!(a.graph.triggers().count(), 1);</span>
+<span id="L403" class="line"><a href="#L403">403</a>         assert_eq!(a.graph.next(&quot;c&quot;, &quot;yes&quot;)[0].id, &quot;s&quot;);</span>
+<span id="L404" class="line"><a href="#L404">404</a>         assert!(a.graph.next(&quot;c&quot;, &quot;no&quot;).is_empty());</span>
+<span id="L405" class="line"><a href="#L405">405</a>         assert_eq!(a.graph.edges[0].port, &quot;out&quot;);</span>
+<span id="L406" class="line"><a href="#L406">406</a>     }</span>
+<span id="L407" class="line"><a href="#L407">407</a> </span>
+<span id="L408" class="line"><a href="#L408">408</a>     #[test]</span>
+<span id="L409" class="line"><a href="#L409">409</a>     fn approval_follows_the_logic_not_the_layout() {</span>
+<span id="L410" class="line"><a href="#L410">410</a>         let mut a = sample();</span>
+<span id="L411" class="line"><a href="#L411">411</a>         assert!(!a.is_live());</span>
+<span id="L412" class="line"><a href="#L412">412</a>         a.approved = Some(a.fingerprint());</span>
+<span id="L413" class="line"><a href="#L413">413</a>         assert!(a.is_live());</span>
+<span id="L414" class="line"><a href="#L414">414</a>         a.graph.nodes[0].x = 400.0;</span>
+<span id="L415" class="line"><a href="#L415">415</a>         a.name = &quot;Autre nom&quot;.into();</span>
+<span id="L416" class="line"><a href="#L416">416</a>         assert!(</span>
+<span id="L417" class="line"><a href="#L417">417</a>             a.is_approved(),</span>
+<span id="L418" class="line"><a href="#L418">418</a>             &quot;moving a node or renaming keeps the approval&quot;</span>
+<span id="L419" class="line"><a href="#L419">419</a>         );</span>
+<span id="L420" class="line"><a href="#L420">420</a>         a.graph.nodes[2].step = Step::Set {</span>
+<span id="L421" class="line"><a href="#L421">421</a>             point: &quot;hue:2/on&quot;.into(),</span>
+<span id="L422" class="line"><a href="#L422">422</a>             value: Json::Bool(false),</span>
+<span id="L423" class="line"><a href="#L423">423</a>         };</span>
+<span id="L424" class="line"><a href="#L424">424</a>         assert!(</span>
+<span id="L425" class="line"><a href="#L425">425</a>             !a.is_approved(),</span>
+<span id="L426" class="line"><a href="#L426">426</a>             &quot;changing what it does needs a new approval&quot;</span>
+<span id="L427" class="line"><a href="#L427">427</a>         );</span>
+<span id="L428" class="line"><a href="#L428">428</a>     }</span>
+<span id="L429" class="line"><a href="#L429">429</a> </span>
+<span id="L430" class="line"><a href="#L430">430</a>     #[test]</span>
+<span id="L431" class="line"><a href="#L431">431</a>     fn times_parse() {</span>
+<span id="L432" class="line"><a href="#L432">432</a>         assert_eq!(minutes_of(&quot;07:30&quot;), Some(450));</span>
+<span id="L433" class="line"><a href="#L433">433</a>         assert_eq!(minutes_of(&quot;24:00&quot;), None);</span>
+<span id="L434" class="line"><a href="#L434">434</a>         assert_eq!(minutes_of(&quot;7h&quot;), None);</span>
+<span id="L435" class="line"><a href="#L435">435</a>     }</span>
+<span id="L436" class="line"><a href="#L436">436</a> }</span></pre></body></html>

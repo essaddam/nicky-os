@@ -1,0 +1,57 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-cast/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-cast/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>2f6cc535121830deba969fd7b645124b901cede686cbbbdc1138c0823bc1af72</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Explicitly activated Cast video receivers.</span>
+<span id="L2" class="line"><a href="#L2">2</a> mod config;</span>
+<span id="L3" class="line"><a href="#L3">3</a> pub mod discovery;</span>
+<span id="L4" class="line"><a href="#L4">4</a> mod dns;</span>
+<span id="L5" class="line"><a href="#L5">5</a> pub use config::Config;</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> pub mod gateway;</span>
+<span id="L8" class="line"><a href="#L8">8</a> pub mod ownership;</span>
+<span id="L9" class="line"><a href="#L9">9</a> </span>
+<span id="L10" class="line"><a href="#L10">10</a> mod vault;</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> mod driver;</span>
+<span id="L13" class="line"><a href="#L13">13</a> mod model;</span>
+<span id="L14" class="line"><a href="#L14">14</a> mod transport;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use moli_runtime::{BoxFuture, Driver, DriverCtx};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use std::sync::Arc;</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> pub struct Cast {</span>
+<span id="L19" class="line"><a href="#L19">19</a>     config: Config,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     gateway: gateway::Gateway,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     connector: Arc&lt;dyn transport::Connector&gt;,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     discover: Arc&lt;dyn gateway::Discover&gt;,</span>
+<span id="L23" class="line"><a href="#L23">23</a> }</span>
+<span id="L24" class="line"><a href="#L24">24</a> impl Cast {</span>
+<span id="L25" class="line"><a href="#L25">25</a>     pub fn new(config: Config) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L26" class="line"><a href="#L26">26</a>         Self::with_ownership(config, ownership::Ownership::default())</span>
+<span id="L27" class="line"><a href="#L27">27</a>     }</span>
+<span id="L28" class="line"><a href="#L28">28</a>     pub fn with_ownership(config: Config, owners: ownership::Ownership) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L29" class="line"><a href="#L29">29</a>         config.check()?;</span>
+<span id="L30" class="line"><a href="#L30">30</a>         Ok(Self {</span>
+<span id="L31" class="line"><a href="#L31">31</a>             gateway: gateway::Gateway::new(config.clone(), owners),</span>
+<span id="L32" class="line"><a href="#L32">32</a>             config,</span>
+<span id="L33" class="line"><a href="#L33">33</a>             connector: Arc::new(transport::Network::default()),</span>
+<span id="L34" class="line"><a href="#L34">34</a>             discover: Arc::new(gateway::NetworkDiscovery),</span>
+<span id="L35" class="line"><a href="#L35">35</a>         })</span>
+<span id="L36" class="line"><a href="#L36">36</a>     }</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub fn gateway(&amp;self) -&gt; gateway::Gateway {</span>
+<span id="L38" class="line"><a href="#L38">38</a>         self.gateway.clone()</span>
+<span id="L39" class="line"><a href="#L39">39</a>     }</span>
+<span id="L40" class="line"><a href="#L40">40</a> }</span>
+<span id="L41" class="line"><a href="#L41">41</a> impl std::fmt::Debug for Cast {</span>
+<span id="L42" class="line"><a href="#L42">42</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L43" class="line"><a href="#L43">43</a>         f.debug_struct(&quot;Cast&quot;)</span>
+<span id="L44" class="line"><a href="#L44">44</a>             .field(&quot;config&quot;, &amp;self.config)</span>
+<span id="L45" class="line"><a href="#L45">45</a>             .finish_non_exhaustive()</span>
+<span id="L46" class="line"><a href="#L46">46</a>     }</span>
+<span id="L47" class="line"><a href="#L47">47</a> }</span>
+<span id="L48" class="line"><a href="#L48">48</a> impl Driver for Cast {</span>
+<span id="L49" class="line"><a href="#L49">49</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L50" class="line"><a href="#L50">50</a>         &quot;cast&quot;</span>
+<span id="L51" class="line"><a href="#L51">51</a>     }</span>
+<span id="L52" class="line"><a href="#L52">52</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L53" class="line"><a href="#L53">53</a>         Box::pin(driver::run(self, ctx))</span>
+<span id="L54" class="line"><a href="#L54">54</a>     }</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> #[cfg(test)]</span>
+<span id="L57" class="line"><a href="#L57">57</a> mod driver_tests;</span></pre></body></html>

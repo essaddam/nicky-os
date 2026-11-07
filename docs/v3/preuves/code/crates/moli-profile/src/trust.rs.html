@@ -1,0 +1,158 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-profile/src/trust.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="trust.rs">Code brut</a></p><h1>crates/moli-profile/src/trust.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>f204b913ede64e85fc73a0a3f7b30d3f3007ff095d265c714ca89d129e3792a0</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Profile files a human approved.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A built-in profile ships with the binary and was reviewed with it. A file</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! (written by an agent, downloaded…) runs only once a human has read what it</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! reads and writes (`moli-os profile trust &lt;file&gt;`) and its SHA-256 is</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! recorded here. Any edit changes the hash: a new approval is needed.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> use std::io;</span>
+<span id="L9" class="line"><a href="#L9">9</a> use std::path::Path;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use ring::digest::{SHA256, digest};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use serde::{Deserialize, Serialize};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> /// File name, in the data directory.</span>
+<span id="L15" class="line"><a href="#L15">15</a> pub const TRUST_FILE: &amp;str = &quot;trusted-profiles.toml&quot;;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> const HEADER: &amp;str = &quot;# Profile files a human approved (moli-os profile trust &lt;file&gt;).\n\</span>
+<span id="L18" class="line"><a href="#L18">18</a> # A profile file runs only if its SHA-256 is listed: any edit needs a new approval.\n&quot;;</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> /// A profile file: where it was read, and the SHA-256 of its exact text.</span>
+<span id="L21" class="line"><a href="#L21">21</a> #[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span id="L22" class="line"><a href="#L22">22</a> pub struct ProfileFile {</span>
+<span id="L23" class="line"><a href="#L23">23</a>     pub path: String,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     pub sha256: String,</span>
+<span id="L25" class="line"><a href="#L25">25</a> }</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> #[derive(Debug, Default, Deserialize, Serialize)]</span>
+<span id="L28" class="line"><a href="#L28">28</a> #[serde(deny_unknown_fields)]</span>
+<span id="L29" class="line"><a href="#L29">29</a> struct Approvals {</span>
+<span id="L30" class="line"><a href="#L30">30</a>     #[serde(default)]</span>
+<span id="L31" class="line"><a href="#L31">31</a>     trusted: Vec&lt;Approval&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a> }</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]</span>
+<span id="L35" class="line"><a href="#L35">35</a> #[serde(deny_unknown_fields)]</span>
+<span id="L36" class="line"><a href="#L36">36</a> struct Approval {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     /// Where the file was when approved (for humans: the hash is what counts).</span>
+<span id="L38" class="line"><a href="#L38">38</a>     path: String,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     sha256: String,</span>
+<span id="L40" class="line"><a href="#L40">40</a> }</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> /// Lowercase hex SHA-256 of a profile&#x27;s text.</span>
+<span id="L43" class="line"><a href="#L43">43</a> #[must_use]</span>
+<span id="L44" class="line"><a href="#L44">44</a> pub fn sha256(text: &amp;str) -&gt; String {</span>
+<span id="L45" class="line"><a href="#L45">45</a>     use std::fmt::Write as _;</span>
+<span id="L46" class="line"><a href="#L46">46</a>     digest(&amp;SHA256, text.as_bytes())</span>
+<span id="L47" class="line"><a href="#L47">47</a>         .as_ref()</span>
+<span id="L48" class="line"><a href="#L48">48</a>         .iter()</span>
+<span id="L49" class="line"><a href="#L49">49</a>         .fold(String::with_capacity(64), |mut s, b| {</span>
+<span id="L50" class="line"><a href="#L50">50</a>             let _ = write!(s, &quot;{b:02x}&quot;);</span>
+<span id="L51" class="line"><a href="#L51">51</a>             s</span>
+<span id="L52" class="line"><a href="#L52">52</a>         })</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> fn parse(text: &amp;str) -&gt; io::Result&lt;Approvals&gt; {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     toml::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> /// Whether a human approved this text (by its hash). No file: nothing is.</span>
+<span id="L60" class="line"><a href="#L60">60</a> pub async fn is_trusted(trust_file: &amp;Path, sha256: &amp;str) -&gt; io::Result&lt;bool&gt; {</span>
+<span id="L61" class="line"><a href="#L61">61</a>     let text = match tokio::fs::read_to_string(trust_file).await {</span>
+<span id="L62" class="line"><a href="#L62">62</a>         Ok(text) =&gt; text,</span>
+<span id="L63" class="line"><a href="#L63">63</a>         Err(e) if e.kind() == io::ErrorKind::NotFound =&gt; return Ok(false),</span>
+<span id="L64" class="line"><a href="#L64">64</a>         Err(e) =&gt; return Err(e),</span>
+<span id="L65" class="line"><a href="#L65">65</a>     };</span>
+<span id="L66" class="line"><a href="#L66">66</a>     Ok(parse(&amp;text)?.trusted.iter().any(|a| a.sha256 == sha256))</span>
+<span id="L67" class="line"><a href="#L67">67</a> }</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> /// What [`record`] did.</span>
+<span id="L70" class="line"><a href="#L70">70</a> #[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span id="L71" class="line"><a href="#L71">71</a> pub enum Recorded {</span>
+<span id="L72" class="line"><a href="#L72">72</a>     Added,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     /// The same path had another version: that one is no longer approved.</span>
+<span id="L74" class="line"><a href="#L74">74</a>     Replaced,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     AlreadyTrusted,</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> /// Records a human&#x27;s approval. Approving a new version of a file withdraws</span>
+<span id="L79" class="line"><a href="#L79">79</a> /// the old one.</span>
+<span id="L80" class="line"><a href="#L80">80</a> pub fn record(trust_file: &amp;Path, file: &amp;ProfileFile) -&gt; io::Result&lt;Recorded&gt; {</span>
+<span id="L81" class="line"><a href="#L81">81</a>     let mut approvals = match std::fs::read_to_string(trust_file) {</span>
+<span id="L82" class="line"><a href="#L82">82</a>         Ok(text) =&gt; parse(&amp;text)?,</span>
+<span id="L83" class="line"><a href="#L83">83</a>         Err(e) if e.kind() == io::ErrorKind::NotFound =&gt; Approvals::default(),</span>
+<span id="L84" class="line"><a href="#L84">84</a>         Err(e) =&gt; return Err(e),</span>
+<span id="L85" class="line"><a href="#L85">85</a>     };</span>
+<span id="L86" class="line"><a href="#L86">86</a>     let approval = Approval {</span>
+<span id="L87" class="line"><a href="#L87">87</a>         path: file.path.clone(),</span>
+<span id="L88" class="line"><a href="#L88">88</a>         sha256: file.sha256.clone(),</span>
+<span id="L89" class="line"><a href="#L89">89</a>     };</span>
+<span id="L90" class="line"><a href="#L90">90</a>     if approvals.trusted.contains(&amp;approval) {</span>
+<span id="L91" class="line"><a href="#L91">91</a>         return Ok(Recorded::AlreadyTrusted);</span>
+<span id="L92" class="line"><a href="#L92">92</a>     }</span>
+<span id="L93" class="line"><a href="#L93">93</a>     let before = approvals.trusted.len();</span>
+<span id="L94" class="line"><a href="#L94">94</a>     approvals.trusted.retain(|a| a.path != file.path);</span>
+<span id="L95" class="line"><a href="#L95">95</a>     let recorded = if approvals.trusted.len() &lt; before {</span>
+<span id="L96" class="line"><a href="#L96">96</a>         Recorded::Replaced</span>
+<span id="L97" class="line"><a href="#L97">97</a>     } else {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         Recorded::Added</span>
+<span id="L99" class="line"><a href="#L99">99</a>     };</span>
+<span id="L100" class="line"><a href="#L100">100</a>     approvals.trusted.push(approval);</span>
+<span id="L101" class="line"><a href="#L101">101</a>     let text = toml::to_string(&amp;approvals).map_err(io::Error::other)?;</span>
+<span id="L102" class="line"><a href="#L102">102</a>     if let Some(dir) = trust_file.parent().filter(|d| !d.as_os_str().is_empty()) {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         std::fs::create_dir_all(dir)?;</span>
+<span id="L104" class="line"><a href="#L104">104</a>     }</span>
+<span id="L105" class="line"><a href="#L105">105</a>     // Written aside then renamed: a crash never leaves half a list.</span>
+<span id="L106" class="line"><a href="#L106">106</a>     let tmp = trust_file.with_extension(&quot;toml.tmp&quot;);</span>
+<span id="L107" class="line"><a href="#L107">107</a>     std::fs::write(&amp;tmp, format!(&quot;{HEADER}\n{text}&quot;))?;</span>
+<span id="L108" class="line"><a href="#L108">108</a>     std::fs::rename(&amp;tmp, trust_file)?;</span>
+<span id="L109" class="line"><a href="#L109">109</a>     Ok(recorded)</span>
+<span id="L110" class="line"><a href="#L110">110</a> }</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> #[cfg(test)]</span>
+<span id="L113" class="line"><a href="#L113">113</a> mod tests {</span>
+<span id="L114" class="line"><a href="#L114">114</a>     use super::*;</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a>     #[tokio::test]</span>
+<span id="L117" class="line"><a href="#L117">117</a>     async fn approvals_follow_the_exact_text() {</span>
+<span id="L118" class="line"><a href="#L118">118</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-trust-{}&quot;, std::process::id()));</span>
+<span id="L119" class="line"><a href="#L119">119</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L120" class="line"><a href="#L120">120</a>         let trust_file = dir.join(TRUST_FILE);</span>
+<span id="L121" class="line"><a href="#L121">121</a>         let v1 = ProfileFile {</span>
+<span id="L122" class="line"><a href="#L122">122</a>             path: &quot;/data/profiles/x.toml&quot;.into(),</span>
+<span id="L123" class="line"><a href="#L123">123</a>             sha256: sha256(&quot;version 1&quot;),</span>
+<span id="L124" class="line"><a href="#L124">124</a>         };</span>
+<span id="L125" class="line"><a href="#L125">125</a>         assert!(</span>
+<span id="L126" class="line"><a href="#L126">126</a>             !is_trusted(&amp;trust_file, &amp;v1.sha256).await.unwrap(),</span>
+<span id="L127" class="line"><a href="#L127">127</a>             &quot;no file&quot;</span>
+<span id="L128" class="line"><a href="#L128">128</a>         );</span>
+<span id="L129" class="line"><a href="#L129">129</a>         assert_eq!(record(&amp;trust_file, &amp;v1).unwrap(), Recorded::Added);</span>
+<span id="L130" class="line"><a href="#L130">130</a>         assert_eq!(record(&amp;trust_file, &amp;v1).unwrap(), Recorded::AlreadyTrusted);</span>
+<span id="L131" class="line"><a href="#L131">131</a>         assert!(is_trusted(&amp;trust_file, &amp;v1.sha256).await.unwrap());</span>
+<span id="L132" class="line"><a href="#L132">132</a> </span>
+<span id="L133" class="line"><a href="#L133">133</a>         // An edit is a new text: not approved until a human says so, and</span>
+<span id="L134" class="line"><a href="#L134">134</a>         // approving it withdraws the old version.</span>
+<span id="L135" class="line"><a href="#L135">135</a>         let v2 = ProfileFile {</span>
+<span id="L136" class="line"><a href="#L136">136</a>             sha256: sha256(&quot;version 2&quot;),</span>
+<span id="L137" class="line"><a href="#L137">137</a>             ..v1.clone()</span>
+<span id="L138" class="line"><a href="#L138">138</a>         };</span>
+<span id="L139" class="line"><a href="#L139">139</a>         assert!(!is_trusted(&amp;trust_file, &amp;v2.sha256).await.unwrap());</span>
+<span id="L140" class="line"><a href="#L140">140</a>         assert_eq!(record(&amp;trust_file, &amp;v2).unwrap(), Recorded::Replaced);</span>
+<span id="L141" class="line"><a href="#L141">141</a>         assert!(is_trusted(&amp;trust_file, &amp;v2.sha256).await.unwrap());</span>
+<span id="L142" class="line"><a href="#L142">142</a>         assert!(!is_trusted(&amp;trust_file, &amp;v1.sha256).await.unwrap());</span>
+<span id="L143" class="line"><a href="#L143">143</a>         let text = std::fs::read_to_string(&amp;trust_file).unwrap();</span>
+<span id="L144" class="line"><a href="#L144">144</a>         assert!(text.starts_with(&quot;# Profile files&quot;) &amp;&amp; text.contains(&quot;[[trusted]]&quot;));</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a>         std::fs::write(&amp;trust_file, &quot;nonsense = [&quot;).unwrap();</span>
+<span id="L147" class="line"><a href="#L147">147</a>         assert!(is_trusted(&amp;trust_file, &amp;v2.sha256).await.is_err());</span>
+<span id="L148" class="line"><a href="#L148">148</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L149" class="line"><a href="#L149">149</a>     }</span>
+<span id="L150" class="line"><a href="#L150">150</a> </span>
+<span id="L151" class="line"><a href="#L151">151</a>     #[test]</span>
+<span id="L152" class="line"><a href="#L152">152</a>     fn hashes_are_lowercase_hex() {</span>
+<span id="L153" class="line"><a href="#L153">153</a>         assert_eq!(</span>
+<span id="L154" class="line"><a href="#L154">154</a>             sha256(&quot;&quot;),</span>
+<span id="L155" class="line"><a href="#L155">155</a>             &quot;e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&quot;</span>
+<span id="L156" class="line"><a href="#L156">156</a>         );</span>
+<span id="L157" class="line"><a href="#L157">157</a>     }</span>
+<span id="L158" class="line"><a href="#L158">158</a> }</span></pre></body></html>

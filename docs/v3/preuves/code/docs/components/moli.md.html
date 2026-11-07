@@ -1,0 +1,199 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/moli.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="moli.md">Code brut</a></p><h1>docs/components/moli.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>47794c11a07d31a2f9c3e7a6b83c284efdfdeb72b39b6cdc7a2bc3131ab30e26</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Moli, l&#x27;assistant (`crates/moli-assistant`)</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Une conversation (écrite, ou parlée en HTTPS) avec un modèle **compatible OpenAI** (OpenAI,</span>
+<span id="L4" class="line"><a href="#L4">4</a> Mistral, un Ollama local en `http://`…). Moli lit l&#x27;inventaire de la maison, agit sous la</span>
+<span id="L5" class="line"><a href="#L5">5</a> garde, **choisit ce que l&#x27;écran montre**, crée des automatismes en brouillon et rédige les</span>
+<span id="L6" class="line"><a href="#L6">6</a> messages des automatismes. Il ne voit jamais d&#x27;image de caméra ni de secret, ni où est quelqu&#x27;un</span>
+<span id="L7" class="line"><a href="#L7">7</a> au mètre près : la position d&#x27;un téléphone (`latitude`, `longitude`, `accuracy`) et son Wi-Fi</span>
+<span id="L8" class="line"><a href="#L8">8</a> (`wifi`) ne sont ni dans l&#x27;inventaire, ni dans `get_device`, ni dans `history`, ni dans la</span>
+<span id="L9" class="line"><a href="#L9">9</a> consigne d&#x27;un nœud « Moli écrit » (`house::private`) ; il lit `home`, `zone` et la batterie.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> ## Configuration</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ```toml</span>
+<span id="L14" class="line"><a href="#L14">14</a> [assistant]</span>
+<span id="L15" class="line"><a href="#L15">15</a> model = &quot;gpt-4.1-mini&quot;                 # la conversation</span>
+<span id="L16" class="line"><a href="#L16">16</a> builder_model = &quot;gpt-4.1&quot;              # dessiner des automatismes (rare, donc un modèle plus fort)</span>
+<span id="L17" class="line"><a href="#L17">17</a> transcribe_model = &quot;gpt-4o-mini-transcribe&quot;   # voix → texte ; &quot;&quot; = pas de voix</span>
+<span id="L18" class="line"><a href="#L18">18</a> # base_url = &quot;https://api.openai.com/v1&quot;      # http://… pour un modèle local (pas de clé exigée)</span>
+<span id="L19" class="line"><a href="#L19">19</a> # timezone = &quot;Europe/Paris&quot;</span>
+<span id="L20" class="line"><a href="#L20">20</a> ```</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> Clé : `moli-os secrets set assistant api_key` (une clé déjà donnée à l&#x27;intégration</span>
+<span id="L23" class="line"><a href="#L23">23</a> `openai_conversation` de HA peut être reprise, toujours par tube). Elle ne part qu&#x27;en</span>
+<span id="L24" class="line"><a href="#L24">24</a> https : un `base_url` en `http://` ne la reçoit jamais, même rangée dans le coffre. Les modèles « à</span>
+<span id="L25" class="line"><a href="#L25">25</a> raisonnement » (gpt-5…, o…) sont reconnus (`max_completion_tokens`, `reasoning_effort: low`, pas de température).</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> ### Pourquoi ces modèles (mesuré le 3 oct.)</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> | Modèle | Verdict |</span>
+<span id="L30" class="line"><a href="#L30">30</a> |---|---|</span>
+<span id="L31" class="line"><a href="#L31">31</a> | gpt-4o-mini | ❌ inventait des refus (« cette pièce est protégée ») **sans appeler `set`** |</span>
+<span id="L32" class="line"><a href="#L32">32</a> | **gpt-4.1-mini** | ✅ conversation : 2 à 5 s, bons appels d&#x27;outils, ~0,5 centime la question |</span>
+<span id="L33" class="line"><a href="#L33">33</a> | gpt-5-mini | plus précis mais 5 à 7 s et sec : trop lent pour la famille |</span>
+<span id="L34" class="line"><a href="#L34">34</a> | **gpt-4.1** | ✅ conception d&#x27;automatismes : 5 à 9 s ; gpt-4.1-mini inversait le sens des capteurs de porte et oubliait des liens |</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> ## Une question, côté serveur (`turn`)</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> 1. Prompt système en français : style (2 phrases, 40 mots, pas de jargon, pas de relance),</span>
+<span id="L39" class="line"><a href="#L39">39</a>    règles d&#x27;action, garde-fous, date, **électricité en direct par circuit**, pièces,</span>
+<span id="L40" class="line"><a href="#L40">40</a>    **inventaire** (pièce → appareils : `id · nom · clé✎=valeur unité [choix]` ; pièces</span>
+<span id="L41" class="line"><a href="#L41">41</a>    protégées marquées ; un appareil injoignable n&#x27;a pas de valeurs : « état inconnu »).</span>
+<span id="L42" class="line"><a href="#L42">42</a> 2. Boucle d&#x27;outils (6 tours maxi, le dernier sans outil) :</span>
+<span id="L43" class="line"><a href="#L43">43</a>    - `show(cards)` : ce que l&#x27;écran affiche (`device`, `room`, `energy`, `weather`,</span>
+<span id="L44" class="line"><a href="#L44">44</a>      `remote`, `cameras`, `history`) ; cartes inventées ou masquées refusées.</span>
+<span id="L45" class="line"><a href="#L45">45</a>    - `set(point, value)` : agit en `Origin::Assistant` → la garde s&#x27;applique comme à tout</span>
+<span id="L46" class="line"><a href="#L46">46</a>      agent ; un ordre retenu revient à l&#x27;écran avec un bouton « Autoriser » (code PIN si</span>
+<span id="L47" class="line"><a href="#L47">47</a>      besoin).</span>
+<span id="L48" class="line"><a href="#L48">48</a>    - `get_device`, `energy`, `history` (le passé se vérifie : « personne n&#x27;a sonné » sans</span>
+<span id="L49" class="line"><a href="#L49">49</a>      l&#x27;avoir lu est interdit ; un mouvement n&#x27;est jamais un coup de sonnette).</span>
+<span id="L50" class="line"><a href="#L50">50</a>    - `automation(request)` : crée un **brouillon** d&#x27;automatisme et montre une carte</span>
+<span id="L51" class="line"><a href="#L51">51</a>      « Valider ».</span>
+<span id="L52" class="line"><a href="#L52">52</a> 3. Filets de sécurité, tous testés (`lib.rs`) : cartes évidentes ajoutées si le modèle n&#x27;en</span>
+<span id="L53" class="line"><a href="#L53">53</a>    montre aucune (conso, météo, caméras) ; **appel d&#x27;outil écrit en clair supprimé**</span>
+<span id="L54" class="line"><a href="#L54">54</a>    (`show({…})`, `show [ … ]`) ; réponse répétée dite une fois ; relances (« tu veux… ? ») et</span>
+<span id="L55" class="line"><a href="#L55">55</a>    « voici… » retirés quand des cartes sont là ; découpage des phrases qui respecte les</span>
+<span id="L56" class="line"><a href="#L56">56</a>    nombres (« 22.9 »).</span>
+<span id="L57" class="line"><a href="#L57">57</a> 4. Limites : 60 tours / 10 min et 2 en même temps (tous clients confondus), 14 messages</span>
+<span id="L58" class="line"><a href="#L58">58</a>    d&#x27;historique, 2 000 caractères par message. Les messages des automatismes ne comptent pas</span>
+<span id="L59" class="line"><a href="#L59">59</a>    dans cette limite (ils ont la leur : 20 lancements par minute). Dans un tour, les appels</span>
+<span id="L60" class="line"><a href="#L60">60</a>    payants sont comptés, quoi que demande le modèle : 2 `web_search` et 1 `automation` au</span>
+<span id="L61" class="line"><a href="#L61">61</a>    plus ; au-delà, l&#x27;outil répond « limite atteinte » et le tour continue. Le coût d&#x27;un</span>
+<span id="L62" class="line"><a href="#L62">62</a>    brouillon (modèle `builder_model`) compte dans celui de l&#x27;échange.</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> ## Créer un automatisme (`auto.rs`)</span>
+<span id="L65" class="line"><a href="#L65">65</a> </span>
+<span id="L66" class="line"><a href="#L66">66</a> - Une phrase → un graphe par **sortie JSON à schéma strict** (tous les champs listés, `null`</span>
+<span id="L67" class="line"><a href="#L67">67</a>   pour ceux qui ne servent pas), converti au format du moteur, **vérifié par le vrai</span>
+<span id="L68" class="line"><a href="#L68">68</a>   vérificateur**, un tour de correction si erreur ou nœud jamais atteint.</span>
+<span id="L69" class="line"><a href="#L69">69</a> - Consigne : catalogue des nœuds, sens des capteurs (`contact` false = ouverte ;</span>
+<span id="L70" class="line"><a href="#L70">70</a>   `doorcontact_state` true = ouverte), « allume 5 min » = set → wait → set (mode restart),</span>
+<span id="L71" class="line"><a href="#L71">71</a>   « la nuit » = règle soleil, deux exemples complets, champs obligatoires, ne jamais viser de</span>
+<span id="L72" class="line"><a href="#L72">72</a>   soi-même une pièce protégée.</span>
+<span id="L73" class="line"><a href="#L73">73</a> - Inventaire « constructeur » : **tous** les appareils et leurs valeurs, joignables ou non (un</span>
+<span id="L74" class="line"><a href="#L74">74</a>   automatisme agit plus tard), et les compteurs électriques par leur sens (« la</span>
+<span id="L75" class="line"><a href="#L75">75</a>   consommation » = le compteur général).</span>
+<span id="L76" class="line"><a href="#L76">76</a> - Modifier un automatisme existant : le graphe actuel est donné, les positions des nœuds</span>
+<span id="L77" class="line"><a href="#L77">77</a>   conservées sont gardées.</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> ## Importer les automatisations de Home Assistant (`import.rs`)</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a> `tools/home-assistant/ha-automations-export.py` (dans le conteneur HA, lecture seule ; adresses,</span>
+<span id="L82" class="line"><a href="#L82">82</a> webhooks et jetons masqués ; entités et appareils cités avec nom et pièce ; identifiant HA</span>
+<span id="L83" class="line"><a href="#L83">83</a> de chaque automatisation dans `ha_id`, hors du YAML) → `POST /api/automations/import` →</span>
+<span id="L84" class="line"><a href="#L84">84</a> traduction en tâche de fond, une à la fois, en brouillons coupés (auteur `import`). Essai</span>
+<span id="L85" class="line"><a href="#L85">85</a> sur un HA réel (90 automatisations) : **86 traduites, 61 sans erreur**, ~3-4 $. Ce que Moli</span>
+<span id="L86" class="line"><a href="#L86">86</a> ne sait pas encore faire (une intégration absente, une fonction de HA sans équivalent) est</span>
+<span id="L87" class="line"><a href="#L87">87</a> adapté ou omis et dit dans la note du brouillon.</span>
+<span id="L88" class="line"><a href="#L88">88</a> </span>
+<span id="L89" class="line"><a href="#L89">89</a> Garde-fous de l&#x27;import :</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> - **Geste d&#x27;humain** : sans session PIN du client qui appelle, `403` avant même de lire le</span>
+<span id="L92" class="line"><a href="#L92">92</a>   corps. L&#x27;export se poste donc depuis l&#x27;ordinateur où le tableau de bord est ouvert, avec</span>
+<span id="L93" class="line"><a href="#L93">93</a>   son cookie `moli_session` (mode d&#x27;emploi en tête du script) ; depuis l&#x27;hôte sans session,</span>
+<span id="L94" class="line"><a href="#L94">94</a>   refusé.</span>
+<span id="L95" class="line"><a href="#L95">95</a> - **Même sas que la conversation** : chaque traduction prend un tour de `admit()` (2 en même</span>
+<span id="L96" class="line"><a href="#L96">96</a>   temps, 60 par 10 min, tous clients confondus) en laissant **10 tours de la fenêtre** à la</span>
+<span id="L97" class="line"><a href="#L97">97</a>   famille. Faute de tour, l&#x27;import attend (5 s entre deux essais) ; s&#x27;il n&#x27;en obtient aucun</span>
+<span id="L98" class="line"><a href="#L98">98</a>   pendant une fenêtre entière, il s&#x27;arrête et le message de fin dit combien restent</span>
+<span id="L99" class="line"><a href="#L99">99</a>   (relancer l&#x27;import reprend là : les déjà importés sont sautés).</span>
+<span id="L100" class="line"><a href="#L100">100</a> - **Rien n&#x27;est dépensé pour rien** : dédoublonnage par nom tel qu&#x27;il est enregistré</span>
+<span id="L101" class="line"><a href="#L101">101</a>   (l&#x27;alias coupé à 80 caractères, comme `save` le coupe : `moli_automation::tidy_name`) et</span>
+<span id="L102" class="line"><a href="#L102">102</a>   par **SHA-256 du YAML**, dans le lot et contre les YAML déjà traduits depuis le démarrage</span>
+<span id="L103" class="line"><a href="#L103">103</a>   (un brouillon renommé n&#x27;est pas retraduit) ; puis `automatismes existants + à traduire ≤</span>
+<span id="L104" class="line"><a href="#L104">104</a>   400` vérifié **avant** de lancer quoi que ce soit (sinon `400`, rien n&#x27;est traduit).</span>
+<span id="L105" class="line"><a href="#L105">105</a> - Un seul import à la fois (`429` sinon) ; le drapeau est rendu par un garde `Drop`, même si</span>
+<span id="L106" class="line"><a href="#L106">106</a>   la tâche panique.</span>
+<span id="L107" class="line"><a href="#L107">107</a> - **Lien avec HA** : la note du brouillon commence par « Importé de Home Assistant</span>
+<span id="L108" class="line"><a href="#L108">108</a>   (automation « &lt;alias&gt; », id &lt;ha_id&gt;). Quand tu valides celui-ci, désactive l&#x27;original dans</span>
+<span id="L109" class="line"><a href="#L109">109</a>   HA, sinon les deux agiront. » (sans `ha_id` : sans « , id … »). Le tableau de bord en fait</span>
+<span id="L110" class="line"><a href="#L110">110</a>   un avertissement à la validation (voir [automatismes.md](automatismes.md)).</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> Limite connue : les empreintes de YAML sont gardées en mémoire, pas sur disque ; après un</span>
+<span id="L113" class="line"><a href="#L113">113</a> redémarrage, seul le nom protège d&#x27;un doublon. La note est effacée à la validation (comme</span>
+<span id="L114" class="line"><a href="#L114">114</a> toute note) : le lien vers HA ne survit pas à la validation. Un champ de provenance</span>
+<span id="L115" class="line"><a href="#L115">115</a> `{ha_id, yaml_sha256}` propriété du serveur sur `Automation` réglerait les deux (et</span>
+<span id="L116" class="line"><a href="#L116">116</a> servirait au futur bouton « couper l&#x27;original dans HA »).</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> Les brouillons demandés par mots (`/api/automations/draft`) passent aussi par `admit()` ;</span>
+<span id="L119" class="line"><a href="#L119">119</a> la demande est coupée à 2 000 caractères et la version en cours d&#x27;édition (`current`)</span>
+<span id="L120" class="line"><a href="#L120">120</a> passe par les mêmes bornes que l&#x27;enregistrement (`tidy_name`, `tidy` : 60 nœuds, 120 liens,</span>
+<span id="L121" class="line"><a href="#L121">121</a> textes de 2 000 caractères) avant d&#x27;entrer dans le prompt (`400` si elle les dépasse).</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a> ## Écrire pour un automatisme (`compose`, trait `Writer`)</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> Le nœud « Moli écrit » : un texte chaleureux de 80 mots maxi à partir de l&#x27;état de la maison</span>
+<span id="L126" class="line"><a href="#L126">126</a> (`{{texte}}` pour l&#x27;étape suivante). Des mots, jamais une décision. Un échec arrête la branche</span>
+<span id="L127" class="line"><a href="#L127">127</a> (aucun message vide n&#x27;est envoyé).</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> ## Voix (conversation, 7 oct.)</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a> Un appui sur « Parler avec Moli » (bulle ou page Moli), puis on discute : Moli écoute, répond</span>
+<span id="L132" class="line"><a href="#L132">132</a> avec une vraie voix, se remet à écouter, se tait si on lui coupe la parole, et raccroche après</span>
+<span id="L133" class="line"><a href="#L133">133</a> 8 s de silence, au bouton, sur une phrase de fin seule (« merci », « c&#x27;est tout », « stop »,</span>
+<span id="L134" class="line"><a href="#L134">134</a> « au revoir », « ça ira », « bonne nuit ») ou après deux incompréhensions de suite. Le micro</span>
+<span id="L135" class="line"><a href="#L135">135</a> exige HTTPS (par exemple `https://maison.example.org` derrière Cloudflare Access) ; l&#x27;onglet</span>
+<span id="L136" class="line"><a href="#L136">136</a> masqué raccroche.</span>
+<span id="L137" class="line"><a href="#L137">137</a> </span>
+<span id="L138" class="line"><a href="#L138">138</a> ### Serveur</span>
+<span id="L139" class="line"><a href="#L139">139</a> </span>
+<span id="L140" class="line"><a href="#L140">140</a> - `POST /api/assistant/speak` `{ &quot;text&quot;: &quot;…&quot;, &quot;voice&quot;?: &quot;coral&quot; }` (1 à 300 caractères ; `voice` = une voix OpenAI pour essayer, sinon `speech_voice`) → `audio/mpeg` (voix</span>
+<span id="L141" class="line"><a href="#L141">141</a>   OpenAI `speech_model`, au débit `speech_speed`, 1,2 par défaut, de 0,25 à 4) ou `audio/wav`</span>
+<span id="L142" class="line"><a href="#L142">142</a>   (Piper `local_speech`), en-tête `x-moli-voice:</span>
+<span id="L143" class="line"><a href="#L143">143</a>   cloud|local`. Le texte passe par `speakable()` (« 22.9 °C » → « 22,9 degrés », W, kWh, €,</span>
+<span id="L144" class="line"><a href="#L144">144</a>   %, « 21h05 »). Budget à part de la conversation : 150 phrases / 10 min, 3 à la fois.</span>
+<span id="L145" class="line"><a href="#L145">145</a>   Avec `accept: audio/pcm` (ce que fait le tableau de bord), la voix OpenAI arrive **pendant**</span>
+<span id="L146" class="line"><a href="#L146">146</a>   qu&#x27;elle est faite : PCM 16 bits, `audio/pcm;rate=24000`, relayé morceau par morceau (coupé après</span>
+<span id="L147" class="line"><a href="#L147">147</a>   10 s sans rien ou 4 Mo), joué au fil de l&#x27;eau par `player.playSpeech` : le premier mot environ</span>
+<span id="L148" class="line"><a href="#L148">148</a>   une seconde plus tôt. La compression des réponses ne touche jamais `audio/*` (elle retiendrait</span>
+<span id="L149" class="line"><a href="#L149">149</a>   le son). Piper reste entier (WAV).</span>
+<span id="L150" class="line"><a href="#L150">150</a> - `POST /api/assistant/listen` : WAV 16 kHz mono (ce que le tableau de bord envoie) ou tout</span>
+<span id="L151" class="line"><a href="#L151">151</a>   format audio accepté par OpenAI → `{ text, engine }`. Cloud d&#x27;abord, **Whisper local**</span>
+<span id="L152" class="line"><a href="#L152">152</a>   (`local_listen`) si le cloud échoue ou est coupé (WAV seulement).</span>
+<span id="L153" class="line"><a href="#L153">153</a> - `POST /api/assistant` avec `spoken: true` : consigne orale ajoutée au prompt (une phrase</span>
+<span id="L154" class="line"><a href="#L154">154</a>   d&#x27;une quinzaine de mots, rien que la réponse, pas de symbole, nombres comme on les dit,</span>
+<span id="L155" class="line"><a href="#L155">155</a>   « il faut valider à l&#x27;écran » si un ordre attend).</span>
+<span id="L156" class="line"><a href="#L156">156</a> - En conversation, `show` n&#x27;est pas proposé au modèle : un aller-retour de moins (environ une</span>
+<span id="L157" class="line"><a href="#L157">157</a>   seconde). L&#x27;écran reçoit les cartes que la question appelle (`guess_cards`) et celles des</span>
+<span id="L158" class="line"><a href="#L158">158</a>   appareils commandés. Hors conversation, un tour s&#x27;arrête aussi dès que le modèle écrit sa</span>
+<span id="L159" class="line"><a href="#L159">159</a>   réponse avec son appel à `show` (les cartes ne renvoient rien d&#x27;utile).</span>
+<span id="L160" class="line"><a href="#L160">160</a> - Le journal `assistant turn` donne les outils appelés dans l&#x27;ordre (`tools=get_device,show`) :</span>
+<span id="L161" class="line"><a href="#L161">161</a>   c&#x27;est là qu&#x27;on voit où un tour lent a passé son temps.</span>
+<span id="L162" class="line"><a href="#L162">162</a> - `GET /api/assistant` : `listen`, `speak`, `voices: { cloud, local }`.</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a> | Panne | Comportement |</span>
+<span id="L165" class="line"><a href="#L165">165</a> |---|---|</span>
+<span id="L166" class="line"><a href="#L166">166</a> | Voix OpenAI KO | Piper (`x-moli-voice: local`) |</span>
+<span id="L167" class="line"><a href="#L167">167</a> | Piper KO aussi | voix du navigateur |</span>
+<span id="L168" class="line"><a href="#L168">168</a> | Écoute cloud KO | Whisper local ; les deux KO → « je n&#x27;ai pas compris », réécoute ; 2× → fin |</span>
+<span id="L169" class="line"><a href="#L169">169</a> | 429 / Moli injoignable | Moli raccroche |</span>
+<span id="L170" class="line"><a href="#L170">170</a> </span>
+<span id="L171" class="line"><a href="#L171">171</a> ### Réglages depuis le tableau de bord (page Système → « Moli, l&#x27;assistant »)</span>
+<span id="L172" class="line"><a href="#L172">172</a> </span>
+<span id="L173" class="line"><a href="#L173">173</a> - **Clé OpenAI** : `PUT /api/assistant/key` `{api_key}` (**humain**, code demandé) → vérifiée</span>
+<span id="L174" class="line"><a href="#L174">174</a>   par `GET /v1/models` (refusée = 400 avec la raison ; refusée d&#x27;emblée, sans rien envoyer,</span>
+<span id="L175" class="line"><a href="#L175">175</a>   si `base_url` est en `http://`), puis rangée chiffrée dans le coffre</span>
+<span id="L176" class="line"><a href="#L176">176</a>   (`assistant/api_key`), jamais renvoyée. Tuto pas à pas dans la carte (compte, crédit,</span>
+<span id="L177" class="line"><a href="#L177">177</a>   limite de dépense, création de la clé). Prise en compte immédiatement.</span>
+<span id="L178" class="line"><a href="#L178">178</a> - **Voix, ton et débit** : `GET|PUT /api/assistant/settings` `{voice?, style?, pace?}` (sans code :</span>
+<span id="L179" class="line"><a href="#L179">179</a>   un goût, pas un pouvoir). Tons : `enjoue` (défaut), `pose`, `doux`. Débits : `normal` (1),</span>
+<span id="L180" class="line"><a href="#L180">180</a>   `rapide` (1,2, le défaut de `speech_speed`), `tres_rapide` (1,4). Gardés dans</span>
+<span id="L181" class="line"><a href="#L181">181</a>   `data/assistant.json` ; sans ce fichier, `speech_voice`/`speech_style` de `moli.toml`.</span>
+<span id="L182" class="line"><a href="#L182">182</a>   ▶ à côté de chaque voix pour l&#x27;écouter.</span>
+<span id="L183" class="line"><a href="#L183">183</a> - **Moli toujours présent** : sans `[assistant]` dans `moli.toml`, il démarre avec ses</span>
+<span id="L184" class="line"><a href="#L184">184</a>   défauts et attend une clé (nouvelle installation).</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> ### Navigateur (`web/src/maison/lib/voice/`)</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> `capture.js` (micro → AudioWorklet → trames de 20 ms à 16 kHz), `vad.js` (énergie contre un</span>
+<span id="L189" class="line"><a href="#L189">189</a> plancher de bruit appris : début après 150 ms au-dessus de 3× le plancher, fin après 700 ms</span>
+<span id="L190" class="line"><a href="#L190">190</a> de silence ; pendant que Moli parle, seuil ×2 et 300 ms, plancher figé pour ne pas apprendre</span>
+<span id="L191" class="line"><a href="#L191">191</a> l&#x27;écho), `pcm.js` (rééchantillonnage, WAV), `speech.js` (phrases : la 1re part seule pour que</span>
+<span id="L192" class="line"><a href="#L192">192</a> la voix démarre vite ; phrases de fin), `player.js` (un seul `AudioContext` débloqué au</span>
+<span id="L193" class="line"><a href="#L193">193</a> toucher, indispensable sur iOS), `conversation.svelte.js` (états `listening → hearing →</span>
+<span id="L194" class="line"><a href="#L194">194</a> thinking → speaking`). Le bouton micro (une seule question) enregistre aussi en WAV.</span>
+<span id="L195" class="line"><a href="#L195">195</a> Tests : `cd web &amp;&amp; npm test`.</span>
+<span id="L196" class="line"><a href="#L196">196</a> ## Côté dashboard</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> Bulle sur toutes les pages (réponse courte, 2 à 4 cartes) et page Moli (l&#x27;écran se compose à</span>
+<span id="L199" class="line"><a href="#L199">199</a> droite, chaque réponse « revoyable »). Voir [dashboard.md](dashboard.md).</span></pre></body></html>

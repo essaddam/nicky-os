@@ -1,0 +1,1032 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/pilotes.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="pilotes.md">Code brut</a></p><h1>docs/components/pilotes.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>331c77cd496c556502bb4a66094a225c63766b11f62bb497d0a50be015a4d8cb</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Les pilotes</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Un pilote relie un système extérieur (pont Zigbee, box, caméra, télé…) au hub. Chaque</span>
+<span id="L4" class="line"><a href="#L4">4</a> pilote est une crate `crates/moli-&lt;nom&gt;` et un paquet du catalogue `integrations/&lt;kind&gt;/`</span>
+<span id="L5" class="line"><a href="#L5">5</a> (manifeste, onboarding, fixtures : voir [profils.md](profils.md#le-catalogue-dintégrations)).</span>
+<span id="L6" class="line"><a href="#L6">6</a> Les appareils HTTP simples n&#x27;ont pas besoin de pilote : ils passent par un</span>
+<span id="L7" class="line"><a href="#L7">7</a> [profil déclaratif](profils.md).</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> ## Comment un pilote marche</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> ### Le contrat (`crates/moli-runtime/src/driver.rs`)</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ```rust</span>
+<span id="L14" class="line"><a href="#L14">14</a> pub trait Driver: Send + Sync + &#x27;static {</span>
+<span id="L15" class="line"><a href="#L15">15</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str;</span>
+<span id="L16" class="line"><a href="#L16">16</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt;;</span>
+<span id="L17" class="line"><a href="#L17">17</a> }</span>
+<span id="L18" class="line"><a href="#L18">18</a> ```</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> `run` est censé tourner pour toujours. S&#x27;il rend la main (`Ok` ou `Err`) ou panique, le</span>
+<span id="L21" class="line"><a href="#L21">21</a> superviseur (`crates/moli-runtime/src/supervisor.rs`) le relance :</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> - attente de 1 s, doublée à chaque échec, plafonnée à 60 s ;</span>
+<span id="L24" class="line"><a href="#L24">24</a> - remise à 1 s si l&#x27;exécution précédente a duré au moins 60 s ;</span>
+<span id="L25" class="line"><a href="#L25">25</a> - statut public : `starting`, `running`, `waiting{reason}`, `backoff{error, retry_in_ms}`, `stopped` ;</span>
+<span id="L26" class="line"><a href="#L26">26</a> - à chaque échec, la file de commandes est **vidée** (chaque ordre en attente reçoit le refus</span>
+<span id="L27" class="line"><a href="#L27">27</a>   `driver restarting`) et les appareils de l&#x27;instance passent **hors ligne** : rien ne part</span>
+<span id="L28" class="line"><a href="#L28">28</a>   plus tard par surprise, et un automatisme ne raisonne pas sur des valeurs périmées.</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> ### `DriverCtx` : ce qu&#x27;un pilote peut faire</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> Le contexte est limité à **sa** instance : un appareil d&#x27;une autre instance est refusé.</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> | Méthode | Rôle |</span>
+<span id="L35" class="line"><a href="#L35">35</a> |---|---|</span>
+<span id="L36" class="line"><a href="#L36">36</a> | `instance()`, `device_id(native)` | identité de l&#x27;instance, fabrique `&lt;instance&gt;:&lt;native&gt;` |</span>
+<span id="L37" class="line"><a href="#L37">37</a> | `upsert_device(Device)` / `remove_device(id)` / `devices()` | publier, retirer, lister ses appareils |</span>
+<span id="L38" class="line"><a href="#L38">38</a> | `known_devices()` / `known_point_keys(device)` | retrouver les identités et clés déclarées ou mises en cache de sa seule instance, sans en déduire leur fraîcheur |</span>
+<span id="L39" class="line"><a href="#L39">39</a> | `set_state(device, key, value)` | enregistrer une valeur ; diffusée seulement si elle change ; clé inconnue ignorée |</span>
+<span id="L40" class="line"><a href="#L40">40</a> | `pulse_state(...)` | idem mais toujours diffusée (appui de bouton : deux appuis = deux événements) |</span>
+<span id="L41" class="line"><a href="#L41">41</a> | `set_availability(device, online)` | en ligne / hors ligne |</span>
+<span id="L42" class="line"><a href="#L42">42</a> | `next_command()` | prochaine commande (annulable) ; `None` à l&#x27;arrêt |</span>
+<span id="L43" class="line"><a href="#L43">43</a> | `ready()` / `wait_for(reason)` | « opérationnel » / « bloqué sur une action humaine » (affiché partout) |</span>
+<span id="L44" class="line"><a href="#L44">44</a> | `secret(name)`, `store_secret`, `forget_secret`, `can_store_secrets()`, `secrets_problem()` | coffre chiffré, rangé par instance |</span>
+<span id="L45" class="line"><a href="#L45">45</a> | `scoped_secrets()` | même espace de coffre, possédé par une tâche de fond ; aucune autre instance accessible |</span>
+<span id="L46" class="line"><a href="#L46">46</a> | `provide_snapshots(device, source)` | l&#x27;appareil sait produire une image à la demande (caméras) |</span>
+<span id="L47" class="line"><a href="#L47">47</a> | `cancelled()` | se résout à l&#x27;arrêt du système |</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> **Commandes.** Le hub valide avant le pilote : point existant, `access.write`, valeur</span>
+<span id="L50" class="line"><a href="#L50">50</a> conforme au `kind`. Puis il pose un `CommandRequest { point, device, key, value }` dans une</span>
+<span id="L51" class="line"><a href="#L51">51</a> file de 64 par instance (pleine : `Busy`). Le pilote répond `reply(Ok|Err)` dès que l&#x27;ordre</span>
+<span id="L52" class="line"><a href="#L52">52</a> est remis à l&#x27;appareil. Le hub attend 5 s au plus ; chaque ordre porte cette **échéance**</span>
+<span id="L53" class="line"><a href="#L53">53</a> (`CommandRequest::deadline`) : `next_command()` refuse lui-même (`expired`) un ordre que</span>
+<span id="L54" class="line"><a href="#L54">54</a> personne n&#x27;attend plus, il n&#x27;atteint jamais le pilote (une lampe de chambre allumée des</span>
+<span id="L55" class="line"><a href="#L55">55</a> heures après « échec », c&#x27;est pire qu&#x27;un refus). Un pilote dont l&#x27;envoi peut attendre</span>
+<span id="L56" class="line"><a href="#L56">56</a> (connexion, file d&#x27;un pont) vérifie `CommandRequest::abandoned()` juste avant chaque étape qui</span>
+<span id="L57" class="line"><a href="#L57">57</a> envoie : échéance passée **ou appelant parti** = l&#x27;ordre ne part plus. Une fois parti, sa</span>
+<span id="L58" class="line"><a href="#L58">58</a> réponse est attendue et gardée (absence de réponse = non confirmé, pas « non envoyé »), sans</span>
+<span id="L59" class="line"><a href="#L59">59</a> rejeu. En HTTP : `moli_net::plain_if` (exemple : `moli-nuki`). Derrière un cloud (une connexion par requête, des</span>
+<span id="L60" class="line"><a href="#L60">60</a> secondes de latence), `moli_runtime::orders` tient la discipline commune : `OrderLine` (un</span>
+<span id="L61" class="line"><a href="#L61">61</a> ordre en vol, dans l&#x27;ordre reçu, file bornée, instant limite absolu, au moins une seconde</span>
+<span id="L62" class="line"><a href="#L62">62</a> devant soi pour partir, « non envoyé » / « peut-être parti, jamais renvoyé ») et</span>
+<span id="L63" class="line"><a href="#L63">63</a> `Confirmations` (la valeur demandée doit se relire avant une limite, sinon la maison est</span>
+<span id="L64" class="line"><a href="#L64">64</a> prévenue) ; le pilote ne fait que le réseau, à côté de sa boucle (`moli-ariston`,</span>
+<span id="L65" class="line"><a href="#L65">65</a> `moli-voltalis`). La confirmation arrive ensuite comme une</span>
+<span id="L66" class="line"><a href="#L66">66</a> mise à jour d&#x27;état normale (Sonos et Tapo publient la valeur dès le succès).</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> **Images.** Une caméra déclare une `SnapshotSource` (`crates/moli-runtime/src/media.rs`).</span>
+<span id="L69" class="line"><a href="#L69">69</a> Le hub l&#x27;appelle quand une surface demande une image : rien n&#x27;est récupéré pour rien.</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> ### Identité et étiquettes</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> - `DeviceId` = `&lt;instance&gt;:&lt;identifiant natif stable&gt;` (adresse IEEE, UUID, numéro de série,</span>
+<span id="L74" class="line"><a href="#L74">74</a>   MAC…). **Jamais dérivé d&#x27;un nom.** Un `/` dans l&#x27;identifiant natif devient `_`</span>
+<span id="L75" class="line"><a href="#L75">75</a>   (`/` sépare l&#x27;appareil de la clé dans un `PointId` = `&lt;device&gt;/&lt;clé&gt;`).</span>
+<span id="L76" class="line"><a href="#L76">76</a> - L&#x27;id d&#x27;instance (`[[driver]] id`) préfixe tous ses appareils **et** range ses secrets</span>
+<span id="L77" class="line"><a href="#L77">77</a>   (`&lt;instance&gt;/&lt;nom&gt;`) : ne jamais le renommer.</span>
+<span id="L78" class="line"><a href="#L78">78</a> - `native_name` et `native_room` sont des suggestions du système d&#x27;origine. Le nom et la</span>
+<span id="L79" class="line"><a href="#L79">79</a>   pièce choisis par l&#x27;humain sont des **étiquettes** (`data/labels.toml`), qui gagnent</span>
+<span id="L80" class="line"><a href="#L80">80</a>   toujours et ne changent jamais une identité.</span>
+<span id="L81" class="line"><a href="#L81">81</a> </span>
+<span id="L82" class="line"><a href="#L82">82</a> ### Déclarer un pilote (`crates/moli-os/src/config.rs`, `main.rs`)</span>
+<span id="L83" class="line"><a href="#L83">83</a> </span>
+<span id="L84" class="line"><a href="#L84">84</a> ```toml</span>
+<span id="L85" class="line"><a href="#L85">85</a> [[driver]]</span>
+<span id="L86" class="line"><a href="#L86">86</a> id = &quot;enceinte&quot;         # non vide, sans &#x27;:&#x27; ni &#x27;/&#x27;, unique ; réservés : core, assistant, automations</span>
+<span id="L87" class="line"><a href="#L87">87</a> kind = &quot;sonos&quot;          # z2m, hue, tuya, reolink, sonos, philips, frigate, bambu, tapo, igd, nuki, helpers, profile</span>
+<span id="L88" class="line"><a href="#L88">88</a> # enabled = false       # désactive l&#x27;instance sans la supprimer</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> [driver.options]        # s&#x27;applique au [[driver]] qui précède ; clés inconnues refusées</span>
+<span id="L91" class="line"><a href="#L91">91</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L92" class="line"><a href="#L92">92</a> ```</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> `moli-os check-config` construit chaque pilote (donc valide ses options) sans le lancer.</span>
+<span id="L95" class="line"><a href="#L95">95</a> Les `kind` connus sont la liste `KINDS` à côté de `build_driver` (`crates/moli-os/src/main.rs`) :</span>
+<span id="L96" class="line"><a href="#L96">96</a> un `kind` absent de la liste est inconnu, et un test vérifie que chacun est bien construit.</span>
+<span id="L97" class="line"><a href="#L97">97</a> Ajouter un pilote = une crate, une branche du `match`, une entrée de `KINDS` et un paquet</span>
+<span id="L98" class="line"><a href="#L98">98</a> `integrations/&lt;kind&gt;/` (le test `the_catalogue_describes_every_driver_and_built_in_profile`</span>
+<span id="L99" class="line"><a href="#L99">99</a> l&#x27;exige).</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a> ### Secrets</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a> - Coffre chiffré `data/secrets.enc` (ChaCha20-Poly1305). La clé maître vient uniquement de</span>
+<span id="L104" class="line"><a href="#L104">104</a>   l&#x27;environnement : `MOLI_MASTER_KEY_FILE` (de préférence) ou `MOLI_MASTER_KEY`</span>
+<span id="L105" class="line"><a href="#L105">105</a>   (fournie par un gestionnaire de secrets). Détails : [coeur.md](coeur.md).</span>
+<span id="L106" class="line"><a href="#L106">106</a> - Un humain y range une valeur par un tube, jamais au clavier :</span>
+<span id="L107" class="line"><a href="#L107">107</a>   `printf %s &quot;$V&quot; | moli-os secrets set &lt;instance&gt; &lt;nom&gt;` ; `moli-os secrets forget &lt;instance&gt; &lt;nom&gt;`.</span>
+<span id="L108" class="line"><a href="#L108">108</a>   Redémarrer moli-os ensuite (les pilotes lisent leurs secrets au démarrage).</span>
+<span id="L109" class="line"><a href="#L109">109</a> - Seuls `z2m` (`password_env`) et, en option, `hue` (`app_key_env`) lisent un secret dans une</span>
+<span id="L110" class="line"><a href="#L110">110</a>   variable d&#x27;environnement ; la config ne contient que le **nom** de la variable.</span>
+<span id="L111" class="line"><a href="#L111">111</a> - Aucune surface ne sert jamais un secret.</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a> ## Briques réseau partagées : `moli-net`</span>
+<span id="L114" class="line"><a href="#L114">114</a> </span>
+<span id="L115" class="line"><a href="#L115">115</a> `crates/moli-net/src/lib.rs`, `upnp.rs`, `legacy.rs`.</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> | Brique | Usage |</span>
+<span id="L118" class="line"><a href="#L118">118</a> |---|---|</span>
+<span id="L119" class="line"><a href="#L119">119</a> | `PinnedHttps` | HTTPS vers un appareil du LAN au certificat auto-signé : empreinte SHA-256 **épinglée au premier contact** (TOFU), puis exigée. Construit sans empreinte, l&#x27;objet adopte celle de la première poignée de main (sous un seul verrou) et refuse ensuite toute autre (`PIN_MISMATCH`) ; une empreinte fournie est normalisée (minuscules, sans `:`) ; `pinned_fingerprint()` la donne. Délai 4 s par étape, keepalive TCP (60 s / 15 s), une connexion réutilisée avec un seul nouvel essai pour les requêtes rejouables. `send_once` (connexion, appui de touche : jamais rejoué), `send_slow` (caméra sur batterie), `stream` (SSE), `handshake` (épingle avant tout envoi de secret : le pilote stocke l&#x27;empreinte, puis construit l&#x27;objet qui porte le secret). En-tête `Host` **avec le port** sauf 443. **Corps bornés** : 4 Mio (`MAX_BODY`), 16 Mio pour `send_slow` (`MAX_SLOW_BODY`, images) ; au-delà, erreur `body too large`, jamais rejouée. `stream` n&#x27;a pas de fin par nature : l&#x27;appelant borne ce qu&#x27;il accumule. |</span>
+<span id="L120" class="line"><a href="#L120">120</a> | `PinnedTls` | même épinglage pour un autre transport TLS (MQTT de Bambu) |</span>
+<span id="L121" class="line"><a href="#L121">121</a> | `legacy.rs` | webpki ne sait pas lire un certificat **X.509 v1** (station Reolink). Le certificat est accepté sur son empreinte ; la signature de la poignée de main est vérifiée à la main avec la clé RSA, P-256 ou P-384 extraite du DER. |</span>
+<span id="L122" class="line"><a href="#L122">122</a> | `public_tls()` | TLS vérifié contre les autorités publiques (liste Mozilla embarquée : l&#x27;image n&#x27;a pas de magasin système) |</span>
+<span id="L123" class="line"><a href="#L123">123</a> | `plain()` / `plain_with_headers()` | HTTP en clair, une connexion par requête (UPnP, API JSON locales), corps borné à 4 Mio |</span>
+<span id="L124" class="line"><a href="#L124">124</a> | `plain_if(…, wanted)` + `NotSent` | comme `plain`, pour un ordre : `wanted` est demandé avant de se connecter, une fois connecté et avant d&#x27;écrire ; non voulu = `NotSent` (rien n&#x27;est parti). Après l&#x27;écriture, la réponse est attendue quoi que dise `wanted` |</span>
+<span id="L125" class="line"><a href="#L125">125</a> | `web(host, port, tls, req, limit, max_body)` + `WebUrl::parse` | une requête vers une API web, délai global et taille de réponse bornés ; `WebUrl` n&#x27;accepte que `http(s)://` et refuse `user@host`. Utilisé par l&#x27;assistant et les webhooks des automatismes. |</span>
+<span id="L126" class="line"><a href="#L126">126</a> | `web_once(host, port, tls, req, limit, max_body)` | un seul envoi sans redirection ni retry, délai global et corps bornés ; `OnceError::BeforeSend` garantit que rien n&#x27;a été remis à HTTP, `AfterSend` est ambigu. Le pilote décide du retour à l&#x27;humain pour un renouvellement OAuth ambigu. La tâche de connexion est abandonnée avec la requête. |</span>
+<span id="L127" class="line"><a href="#L127">127</a> | `upnp` | `discover` (SSDP `M-SEARCH` vers 239.255.255.250:1900), `fetch` (description), `soap` (action), `control_url`, lecture XML minimale par nom de balise |</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> En cas d&#x27;empreinte différente, l&#x27;erreur contient `PIN_MISMATCH` : les pilotes passent alors</span>
+<span id="L130" class="line"><a href="#L130">130</a> en `waiting` avec la commande `moli-os secrets forget &lt;instance&gt; cert` (ou `cert_sha256`).</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> ## `wyoming` : supervision des services vocaux locaux (`crates/moli-wyoming`)</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> - **Périmètre** : surveiller Piper, Whisper et openWakeWord, sans posséder le</span>
+<span id="L135" class="line"><a href="#L135">135</a>   pipeline voix. L&#x27;assistant et les annonces Sonos gardent `moli-net::wyoming` ;</span>
+<span id="L136" class="line"><a href="#L136">136</a>   HA conserve l&#x27;usage voix jusqu&#x27;à validation.</span>
+<span id="L137" class="line"><a href="#L137">137</a> - **Configuration** : une instance par service, `host` et `port` obligatoires</span>
+<span id="L138" class="line"><a href="#L138">138</a>   fournis par le propriétaire (D5) ; `every = 60` secondes (10–3600),</span>
+<span id="L139" class="line"><a href="#L139">139</a>   `timeout = 4` secondes (1–10). Aucun secret ni découverte automatique.</span>
+<span id="L140" class="line"><a href="#L140">140</a> - **Identité** : `&lt;instance&gt;:service`, indépendante de l&#x27;adresse, du port et</span>
+<span id="L141" class="line"><a href="#L141">141</a>   du programme annoncé.</span>
+<span id="L142" class="line"><a href="#L142">142</a> - **Protocole** : une requête `describe`, une réponse `info`, fermeture ;</span>
+<span id="L143" class="line"><a href="#L143">143</a>   en-tête et bloc JSON limités à 64 Kio chacun, longueurs typées, objets exigés,</span>
+<span id="L144" class="line"><a href="#L144">144</a>   aucune charge binaire acceptée. Délai global et annulation de la sonde.</span>
+<span id="L145" class="line"><a href="#L145">145</a> - **Points RO** : `available` (OnOff), `last_error` (message local traduit et</span>
+<span id="L146" class="line"><a href="#L146">146</a>   expurgé), `models`, `program`, `version`, `voices` (textes bornés). Les listes</span>
+<span id="L147" class="line"><a href="#L147">147</a>   sont triées et dédupliquées. Disponibilité de l&#x27;appareil = résultat valide</span>
+<span id="L148" class="line"><a href="#L148">148</a>   de la sonde ; après échec ou arrêt, hors ligne et métadonnées effacées.</span>
+<span id="L149" class="line"><a href="#L149">149</a> - **Rythme** : première sonde immédiate, puis période complète après chaque</span>
+<span id="L150" class="line"><a href="#L150">150</a>   résultat ; aucun nouvel essai immédiat ni rafale de rattrapage.</span>
+<span id="L151" class="line"><a href="#L151">151</a> - **Tests et état** : [contrat Wyoming](wyoming.md), fixtures synthétiques et</span>
+<span id="L152" class="line"><a href="#L152">152</a>   faux serveur TCP. Garde-fou complet réussi (735 tests, formatage, Clippy,</span>
+<span id="L153" class="line"><a href="#L153">153</a>   catalogue et fuites génériques) ; aucune qualification réelle avant H1.</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> ## `z2m` : Zigbee via Zigbee2MQTT (`crates/moli-z2m`)</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> - **Couvre** : tous les appareils Zigbee que Zigbee2MQTT sait décrire (~4 000), sans code par marque.</span>
+<span id="L158" class="line"><a href="#L158">158</a> - **Protocole** : MQTT local (1883 par défaut), abonnement à `{base}/#`. Commandes publiées sur `{base}/{friendly_name}/set`.</span>
+<span id="L159" class="line"><a href="#L159">159</a> - **Configuration** :</span>
+<span id="L160" class="line"><a href="#L160">160</a> </span>
+<span id="L161" class="line"><a href="#L161">161</a> ```toml</span>
+<span id="L162" class="line"><a href="#L162">162</a> [[driver]]</span>
+<span id="L163" class="line"><a href="#L163">163</a> id = &quot;z2m&quot;</span>
+<span id="L164" class="line"><a href="#L164">164</a> kind = &quot;z2m&quot;</span>
+<span id="L165" class="line"><a href="#L165">165</a> [driver.options]</span>
+<span id="L166" class="line"><a href="#L166">166</a> host = &quot;127.0.0.1&quot;          # défaut</span>
+<span id="L167" class="line"><a href="#L167">167</a> port = 1883                 # défaut</span>
+<span id="L168" class="line"><a href="#L168">168</a> base_topic = &quot;zigbee2mqtt&quot;  # défaut</span>
+<span id="L169" class="line"><a href="#L169">169</a> # username = &quot;moli-os&quot;</span>
+<span id="L170" class="line"><a href="#L170">170</a> # password_env = &quot;MOLI_Z2M_PASSWORD&quot;   # NOM de la variable, jamais le mot de passe</span>
+<span id="L171" class="line"><a href="#L171">171</a> # client_id = &quot;…&quot;                      # défaut : moli-os-&lt;instance&gt;</span>
+<span id="L172" class="line"><a href="#L172">172</a> ```</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> - **Secrets** : mot de passe MQTT éventuel dans la variable d&#x27;environnement nommée par `password_env`.</span>
+<span id="L175" class="line"><a href="#L175">175</a> - **Points** : construits depuis les `exposes` du message retenu `bridge/devices` (`src/catalog.rs`). Clé = propriété Z2M ; les composites sont aplatis (`color.x`). Écriture si le bit `set` de Z2M est présent, **sauf** membres d&#x27;un composite (Z2M refuse un membre seul). Une exposition de catégorie `config` a la sémantique `config`. Les énumérations numériques sont exposées en texte et reconverties en nombre à l&#x27;envoi.</span>
+<span id="L176" class="line"><a href="#L176">176</a> - **Identité** : adresse IEEE. Le `friendly_name` ne sert qu&#x27;au routage des sujets.</span>
+<span id="L177" class="line"><a href="#L177">177</a> - **Découverte** : chaque nouveau `bridge/devices` recharge le catalogue (appareils disparus retirés ; coordinateur et appareils désactivés exclus). Disponibilité via `&lt;nom&gt;/availability` (`{&quot;state&quot;:&quot;online&quot;}` ou `online`).</span>
+<span id="L178" class="line"><a href="#L178">178</a> - **Pièges** : Z2M ne rejoue pas les états aux nouveaux abonnés. Les appareils sur secteur (routeurs) sont donc interrogés une fois par exécution via `/get`, un toutes les 500 ms pour ne pas saturer le réseau ; les appareils endormis restent couverts par le cache d&#x27;état du hub. Taille de paquet portée à 4 Mio (`bridge/devices` grossit avec le réseau). Les propres `/set` et `/get` de Moli reviennent par `#` : ignorés. Une commande reçue avant que le broker ait accepté la connexion (`ConnAck`) est **refusée** (`broker injoignable`) au lieu d&#x27;être acquittée puis perdue ; toute erreur de connexion termine l&#x27;exécution (le superviseur vide la file et reconnecte).</span>
+<span id="L179" class="line"><a href="#L179">179</a> - **Tests** : `src/catalog.rs` sur des fixtures réelles `integrations/z2m/fixtures/bridge_devices.json` (7 appareils) et `state.json` : typage, décodage, encodage des commandes, composites, lectures à la demande.</span>
+<span id="L180" class="line"><a href="#L180">180</a> </span>
+<span id="L181" class="line"><a href="#L181">181</a> ## `huawei-lte` : lecture HiLink (`crates/moli-huawei-lte`)</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a> Client XML natif à routes fixes, sessions/jetons bornés, seul POST de login type4</span>
+<span id="L184" class="line"><a href="#L184">184</a> explicitement choisi. TLS épinglé avant secrets ; pas d&#x27;autre variante tentée,</span>
+<span id="L185" class="line"><a href="#L185">185</a> administration, SMS ou présence. Au plus11 points RO, tous en famille Diagnostic</span>
+<span id="L186" class="line"><a href="#L186">186</a> (B1), signaux dBm/dB, compteurs B/débits B/s et durée s, grands entiers protégés.</span>
+<span id="L187" class="line"><a href="#L187">187</a> Corps1 Mio, échange5 s/cycle30 s/16 requêtes, un rétablissement. La SIM absente et</span>
+<span id="L188" class="line"><a href="#L188">188</a> la connexion non prouvée ne produisent pas de trafic frais. [Contrat et limites](../../integrations/huawei-lte/README.md),</span>
+<span id="L189" class="line"><a href="#L189">189</a> [onboarding](../../integrations/huawei-lte/onboarding.md). Qualification réelle après H1.</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> ## `hue` : Philips Hue (`crates/moli-hue`)</span>
+<span id="L192" class="line"><a href="#L192">192</a> </span>
+<span id="L193" class="line"><a href="#L193">193</a> - **Couvre** : lumières, interrupteurs (boutons), détecteurs (mouvement, température, luminosité, contact), batteries, pièces et zones Hue.</span>
+<span id="L194" class="line"><a href="#L194">194</a> - **Protocole** : HTTPS CLIP v2 local (443), certificat épinglé. Chargement complet `GET /clip/v2/resource`, puis flux d&#x27;événements SSE `/eventstream/clip/v2`. Commandes en `PUT /clip/v2/resource/light/&lt;id&gt;` (ou `grouped_light/&lt;id&gt;`).</span>
+<span id="L195" class="line"><a href="#L195">195</a> - **Configuration** :</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a> ```toml</span>
+<span id="L198" class="line"><a href="#L198">198</a> [[driver]]</span>
+<span id="L199" class="line"><a href="#L199">199</a> id = &quot;hue&quot;</span>
+<span id="L200" class="line"><a href="#L200">200</a> kind = &quot;hue&quot;</span>
+<span id="L201" class="line"><a href="#L201">201</a> [driver.options]</span>
+<span id="L202" class="line"><a href="#L202">202</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L203" class="line"><a href="#L203">203</a> # app_key_env = &quot;MOLI_HUE_KEY&quot;   # optionnel : clé fournie par l&#x27;environnement au lieu de l&#x27;appairage</span>
+<span id="L204" class="line"><a href="#L204">204</a> # cert_sha256 = &quot;…&quot;              # optionnel : empreinte du pont si le coffre est indisponible</span>
+<span id="L205" class="line"><a href="#L205">205</a> ```</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> - **Secrets** (instance) : `app_key`, `client_key`, `cert_sha256`, écrits par le pilote lui-même lors de l&#x27;appairage. Il faut donc une clé maître.</span>
+<span id="L208" class="line"><a href="#L208">208</a> - **Appairage** : statut `waiting` « Appuie sur le bouton du pont Hue » ; le pilote redemande toutes les 2 s (erreur Hue 101) jusqu&#x27;à l&#x27;appui. L&#x27;empreinte est stockée **avant** la clé, sur tous les chemins : sans empreinte connue (ni coffre, ni `cert_sha256`), poignée de main nue et `cert_sha256` stocké avant l&#x27;appairage comme avant l&#x27;usage d&#x27;une clé `app_key_env`. Clé révoquée (401/403) : la clé est oubliée et l&#x27;appairage recommence (sauf clé venue de `app_key_env` : `waiting`).</span>
+<span id="L209" class="line"><a href="#L209">209</a> - **Points** : appareil Moli = `device` Hue, points issus de ses services. Lumière : `on`, `brightness` (%), `color_temp` (mired), `color` (« #rrggbb », envoyé au pont en CIE xy, `moli_core::color`) **écrivables** ; `color.x`, `color.y` en lecture (historique). En mode couleur le pont rend `mirek: null` : `color_temp` vaut alors `null`. `effect` (enum, écrivable) sur les ampoules qui ont des animations (gen 3 : `fire`, `candle`, `prism`, `sparkle`, `underwater`, `cosmos`…, `no_effect` pour arrêter). `button&lt;N&gt;` (enum des événements, en `pulse`), `battery`, `motion`, `temperature`, `illuminance` (lux, converti depuis `10000·log10(lux)+1`), `contact`. Un second service du même type est préfixé (`light2.on`). Disponibilité via `zigbee_connectivity`.</span>
+<span id="L210" class="line"><a href="#L210">210</a> - **Pièces et zones** : publiées comme appareils avec `on` et `brightness`. **Pièces écrivables**, **zones en lecture seule** (une zone peut chevaucher une chambre protégée). Les `members` permettent à la garde de vérifier la pièce de chaque lampe.</span>
+<span id="L211" class="line"><a href="#L211">211</a> - **Identité** : UUID du `device` Hue (ou de la pièce/zone). Le pont lui-même n&#x27;est pas publié.</span>
+<span id="L212" class="line"><a href="#L212">212</a> - **Pièges** : un renommage ou un changement de pièce/zone déclenche un rechargement complet. Flux muet 10 min : réouverture et rechargement. Un message SSE (ou une ligne) qui dépasse 1 Mio sans fin : flux fermé, rouvert et rechargement complet. Les commandes tournent à côté du flux avec un budget de 4,5 s (sous les 5 s du hub). Le message « certificat changé » donne la commande `secrets forget &lt;instance&gt; cert_sha256` avec l&#x27;identifiant réel de l&#x27;instance. `Bridge` n&#x27;affiche jamais la clé en `Debug`.</span>
+<span id="L213" class="line"><a href="#L213">213</a> - **Tests** : `src/model.rs` sur `integrations/hue/fixtures/resources.json` (pont réel) : pièces commandables, zones jamais, boutons, capteurs, événements partiels, encodage ; `src/bridge.rs` : parseur SSE découpé en morceaux, plafond de 1 Mio (ligne sans fin, `data:` sans ligne vide).</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a> ## `tuya` : Tuya Wi-Fi en local (`crates/moli-tuya`)</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> - **Couvre** : interrupteurs, prises, volets et tout appareil Tuya Wi-Fi joignable directement. **Par le cloud** (`src/cloud.rs`, lecture seule), quand les clés du projet cloud du foyer sont là : les capteurs **sur pile** sans adresse (catégories `mcs` porte, `sj` fuite, `ywbj` fumée, `pir`, `wsdcg`, `rqbj`, `cobj`, `sos`), qui ne parlent jamais sur le réseau local, et les **sous-appareils derrière une passerelle** Tuya. Mêmes identifiants Moli qu&#x27;en local (historique, étiquettes, portes de l&#x27;Accueil inchangés).</span>
+<span id="L218" class="line"><a href="#L218">218</a> - **Cloud** : clés dans `/run/secrets/tuya-cloud` (Access ID puis Access Secret, une ligne chacun ; écrit par le lanceur du conteneur depuis un gestionnaire de secrets ; vide = pas de cloud), **ou** données par une personne dans Système → « Cloud Tuya » (code demandé, `PUT /api/integrations/tuya-cloud`), rangées chiffrées dans le coffre de Moli (`tuya/cloud_access_id`, `tuya/cloud_access_secret`), jamais renvoyées ; sans clés au démarrage, le pilote regarde toutes les 20 s et redémarre quand elles arrivent. Mise en place conseillée : un projet cloud Tuya, les appareils liés **un par un** en lecture (capteurs sur pile, sous-appareils des passerelles, passerelles), les prises restant locales (quota de messages) ; règle de messages de production : `devicePropertyMessage`, `deviceOnline`, `deviceOffline`, chiffrement AES-GCM. Région `cloud_region` (`eu` = Central Europe, défaut ; `eu-west`, `us`, `us-east`, `in`, `cn`). OpenAPI signée (HMAC-SHA256 : `client_id` + jeton + `t` + `nonce` + méthode, empreinte du corps, chemin) : jeton renouvelé 5 min avant ses 2 h, états `iot-03/devices/status` (20 par appel) et présence au démarrage puis **toutes les 30 min**. En direct : **service de messages** (Pulsar sur websocket `wss://mqe…:8285`, mot de passe `md5(id + md5(secret))[8..24]`, chaque message acquitté), contenu chiffré avec `secret[8..24]` (AES-128-ECB, ou AES-128-GCM quand la propriété `em` vaut `aes_gcm`), messages d&#x27;état (`devId` + `status`) et métier (`bizCode` `online` / `offline` / propriétés). Quota de l&#x27;essai gratuit : ~1 500 appels par mois sur 26 000. Commandes refusées (« lecture seule : vu par le cloud »).</span>
+<span id="L219" class="line"><a href="#L219">219</a> - **Protocole** : 100 % local après import. TCP **6668** par appareil, connexion gardée ouverte. Versions **3.3** (trames `0x55AA`, CRC32, AES-128-ECB), **3.4** (HMAC-SHA256, clé de session négociée), **3.5** (trames `0x6699`, AES-128-GCM, même négociation). « 3.2 » est traité comme 3.3 ; **3.1 n&#x27;est pas géré**.</span>
+<span id="L220" class="line"><a href="#L220">220</a> - **Configuration** :</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a> ```toml</span>
+<span id="L223" class="line"><a href="#L223">223</a> [[driver]]</span>
+<span id="L224" class="line"><a href="#L224">224</a> id = &quot;tuya&quot;</span>
+<span id="L225" class="line"><a href="#L225">225</a> kind = &quot;tuya&quot;</span>
+<span id="L226" class="line"><a href="#L226">226</a> [driver.options]</span>
+<span id="L227" class="line"><a href="#L227">227</a> devices_file = &quot;/data/tuya.json&quot;   # défaut : data/tuya.json</span>
+<span id="L228" class="line"><a href="#L228">228</a> # discovery = true                 # défaut : écoute des diffusions UDP</span>
+<span id="L229" class="line"><a href="#L229">229</a> ```</span>
+<span id="L230" class="line"><a href="#L230">230</a> </span>
+<span id="L231" class="line"><a href="#L231">231</a> - **Secrets** : une clé locale par appareil, `key-&lt;device_id&gt;` (16 caractères), rangée par l&#x27;import.</span>
+<span id="L232" class="line"><a href="#L232">232</a> - **Import** (une fois, puis à chaque nouvel appareil) : `tools/home-assistant/tuya-export.py` tourne **dans le conteneur Home Assistant** et lit, via le compte Tuya déjà lié à HA, la liste des appareils, leurs DP et leurs clés locales.</span>
+<span id="L233" class="line"><a href="#L233">233</a> </span>
+<span id="L234" class="line"><a href="#L234">234</a> ```sh</span>
+<span id="L235" class="line"><a href="#L235">235</a> docker exec -i homeassistant python3 - --summary &lt; tuya-export.py      # contrôle, sans secret</span>
+<span id="L236" class="line"><a href="#L236">236</a> docker exec -i homeassistant python3 - &lt; tuya-export.py \</span>
+<span id="L237" class="line"><a href="#L237">237</a>   | docker exec -i moli-os /moli-os tuya import                        # clés jamais affichées</span>
+<span id="L238" class="line"><a href="#L238">238</a> ```</span>
+<span id="L239" class="line"><a href="#L239">239</a> </span>
+<span id="L240" class="line"><a href="#L240">240</a>   Le script ne rafraîchit jamais le jeton de HA (cela révoquerait celui de HA) et refuse de tourner s&#x27;il expire dans moins de 15 min. `moli-os tuya import [--instance tuya] [--devices-file …]` refuse un terminal, range les clés dans le coffre et écrit `tuya.json` **sans clé**. Les champs `ip`, `version` et `room` modifiés à la main sont conservés. Redémarrer ensuite.</span>
+<span id="L241" class="line"><a href="#L241">241</a> - **`tuya.json`** : `id`, `name`, `category`, `product`, `ip`, `version` (`&quot;3.3&quot;`, `&quot;3.4&quot;`, `&quot;3.5&quot;`), `room`, `gateway`, `dps[]` (`id`, `code`, `type`, `writable`, `unit`, `scale`, `min`, `max`, `step`, `range`).</span>
+<span id="L242" class="line"><a href="#L242">242</a> - **Points** : clé = code du DP (`switch_1`, `cur_power`). Booléen → binaire ; entier → numérique divisé par `10^scale` ; enum → enum ; texte → texte ; `Json`, `Raw`, `Bitmap` ignorés. Unités : `mA` affiché en A, `℃` en °C, `度` en kWh. Écrivable si `writable` **et** type booléen, entier ou enum (jamais le texte libre). À l&#x27;envoi, un entier est arrondi au pas de l&#x27;appareil (si `step` &gt; 1).</span>
+<span id="L243" class="line"><a href="#L243">243</a> - **Découverte** : écoute UDP **6666, 6667** (jusqu&#x27;à 3.3) et **7000** (3.4+), sockets partagées (`SO_REUSEPORT`) avec localtuya de HA. L&#x27;adresse retenue est celle d&#x27;où vient la diffusion. Un appareil avec `ip` **et** `version` dans le fichier n&#x27;est pas modifié par la découverte. Sans `ip`, version par défaut 3.3. Une diffusion (n&#x27;importe qui peut en envoyer) ne fait jamais redescendre la version : quand le fichier dit 3.4/3.5, ou après une session 3.4/3.5 négociée (preuve que l&#x27;appareil a sa clé, gardée en mémoire jusqu&#x27;au redémarrage), seule l&#x27;adresse suit, et une version plus ancienne annoncée est dite une fois dans le journal.</span>
+<span id="L244" class="line"><a href="#L244">244</a> - **Recherche par clé** (`src/seek.rs`, `seek = true` par défaut) : quand HA tourne sur la même machine, il tient 6666/6667 sous un autre utilisateur, donc `SO_REUSEPORT` ne partage rien et la découverte n&#x27;entend rien. Pour chaque appareil sans `ip`, Moli cherche qui écoute sur 6668 dans le /24 des appareils connus (adresses déjà prises exclues), puis demande à chaque adresse, avec la clé de l&#x27;appareil : en 3.3 un état chiffré par cette clé (`dps` lisible), en 3.4/3.5 la preuve de la négociation. Seule la bonne clé ouvre la conversation : aucune adresse n&#x27;est devinée. Au démarrage puis toutes les 15 min pour ceux qui manquent ; une paire adresse/appareil déjà essayée n&#x27;est jamais redemandée. Les capteurs Wi-Fi sur pile (portes `mcs`) n&#x27;écoutent jamais : jamais trouvés, c&#x27;est normal (ils ne parlent qu&#x27;au cloud).</span>
+<span id="L245" class="line"><a href="#L245">245</a> - **Pièges** : heartbeat toutes les 10 s, connexion jugée morte après 35 s de silence, reconnexion avec attente jusqu&#x27;à 5 min. Les prises ne publient la puissance que sur demande : DP 18/19/20 redemandés toutes les 30 s. Un ordre de plus de 5 s n&#x27;est jamais envoyé (« un radiateur allumé des heures plus tard est pire qu&#x27;un refus ») ; un ordre non acquitté en 5 s est signalé. Appareil sans clé : ignoré avec un avertissement (relancer l&#x27;import).</span>
+<span id="L246" class="line"><a href="#L246">246</a> - **Tests** : `src/protocol.rs` vérifié **octet par octet** contre pytuya (localtuya) pour les trois versions, négociation contre un appareil simulé, trames tronquées ou altérées ; `src/model.rs` (unités, échelle, écriture) ; `src/lib.rs` (fusion d&#x27;import sans clé dans le fichier) ; `src/device.rs` (jamais une version plus ancienne que celle prouvée ou que celle du fichier).</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a> ## `reolink` : caméras Reolink (`crates/moli-reolink`)</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> - **Couvre** : caméras et sonnette derrière un Home Hub (ou une caméra / un NVR seul). **Lecture seule** + images. Un canal hors ligne est gardé s&#x27;il a un nom **ou** l&#x27;identifiant d&#x27;une caméra (une caméra sur pile endormie) ; seul un emplacement vide est ignoré. Au premier inventaire, chaque canal est décrit dans le journal (`reolink channel` : en ligne, endormi, nommé, caméra), pour expliquer une caméra absente.</span>
+<span id="L251" class="line"><a href="#L251">251</a> - **Protocole** : API HTTPS locale (443 par défaut), `POST /api.cgi?cmd=…` en lots JSON. Événements interrogés **chaque seconde** sur une connexion gardée ; liste des canaux rafraîchie toutes les 5 min.</span>
+<span id="L252" class="line"><a href="#L252">252</a> - **Configuration** :</span>
+<span id="L253" class="line"><a href="#L253">253</a> </span>
+<span id="L254" class="line"><a href="#L254">254</a> ```toml</span>
+<span id="L255" class="line"><a href="#L255">255</a> [[driver]]</span>
+<span id="L256" class="line"><a href="#L256">256</a> id = &quot;reolink&quot;</span>
+<span id="L257" class="line"><a href="#L257">257</a> kind = &quot;reolink&quot;</span>
+<span id="L258" class="line"><a href="#L258">258</a> [driver.options]</span>
+<span id="L259" class="line"><a href="#L259">259</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L260" class="line"><a href="#L260">260</a> # port = 443</span>
+<span id="L261" class="line"><a href="#L261">261</a> ```</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> - **Secrets** : `username`, `password` posés par l&#x27;humain (`moli-os secrets set reolink username`, puis `password`), et `cert` (empreinte) écrit par le pilote.</span>
+<span id="L264" class="line"><a href="#L264">264</a> - **Points** (binaires, par canal, selon ce que le canal annonce) : `motion`, `person`, `vehicle`, `animal`, `package`, `doorbell`. Images JPEG via `cmd=Snap`.</span>
+<span id="L265" class="line"><a href="#L265">265</a> - **Identité** : UID de la caméra (stable même si elle change de canal) ; à défaut `ch&lt;N&gt;` (numéro de canal, moins stable).</span>
+<span id="L266" class="line"><a href="#L266">266</a> - **Pièges** : le certificat est épinglé par une poignée de main nue **avant** tout envoi d&#x27;identifiants ; c&#x27;est un **X.509 v1**, vérifié à la main par `moli-net`. Une seule session (jeton) est gardée même à travers les redémarrages du pilote : les stations limitent les sessions simultanées. Codes `-6`/`-7` : nouvelle connexion. Le jeton voyage dans l&#x27;URL : aucune erreur ne cite l&#x27;URL. Une caméra sur batterie peut mettre ~10 s à se réveiller (14 s accordées à l&#x27;image). Station injoignable : toutes les détections passent à `null` (jamais de « personne vue » périmée).</span>
+<span id="L267" class="line"><a href="#L267">267</a> - **Tests** : `src/lib.rs` (événements lus aux deux niveaux `md`/`visitor` et `ai`, erreurs par commande, jeton masqué au débogage) ; `crates/moli-net/src/legacy.rs` sur le certificat public réel du Home Hub (`integrations/reolink/fixtures/home-hub-cert.b64`).</span>
+<span id="L268" class="line"><a href="#L268">268</a> </span>
+<span id="L269" class="line"><a href="#L269">269</a> ## `roborock` : aspirateurs Roborock en Mi Home (`crates/moli-roborock`)</span>
+<span id="L270" class="line"><a href="#L270">270</a> </span>
+<span id="L271" class="line"><a href="#L271">271</a> - **Couvre** : les aspirateurs Roborock **appairés dans Mi Home** (S6 et voisins : modèles</span>
+<span id="L272" class="line"><a href="#L272">272</a>   `roborock.vacuum.*`, `rockrobo.vacuum.*`). Appairés dans l&#x27;appli Roborock, ils parlent un</span>
+<span id="L273" class="line"><a href="#L273">273</a>   autre protocole (TCP 58867, clé du compte) : pas ce pilote. Paquet `integrations/roborock`.</span>
+<span id="L274" class="line"><a href="#L274">274</a> - **Protocole** : **miIO local**, UDP 54321, aucun cloud. `hello` (identifiant et horloge de</span>
+<span id="L275" class="line"><a href="#L275">275</a>   l&#x27;appareil), puis requêtes JSON chiffrées en AES-128-CBC (clé = MD5(jeton), IV =</span>
+<span id="L276" class="line"><a href="#L276">276</a>   MD5(clé ‖ jeton)) et signées (MD5 de l&#x27;en-tête, du jeton et des données) ; une réponse est</span>
+<span id="L277" class="line"><a href="#L277">277</a>   vérifiée (longueur, identifiant, somme) avant d&#x27;être déchiffrée. Socket UDP « connectée » :</span>
+<span id="L278" class="line"><a href="#L278">278</a>   seul l&#x27;aspirateur est entendu. `miIO.info` d&#x27;abord : un appareil qui n&#x27;est pas un aspirateur</span>
+<span id="L279" class="line"><a href="#L279">279</a>   Roborock n&#x27;est jamais piloté. Puis `get_status` toutes les 30 s, 5 s quand il travaille ou</span>
+<span id="L280" class="line"><a href="#L280">280</a>   pendant la minute qui suit un ordre.</span>
+<span id="L281" class="line"><a href="#L281">281</a> - **Configuration** :</span>
+<span id="L282" class="line"><a href="#L282">282</a> </span>
+<span id="L283" class="line"><a href="#L283">283</a> ```toml</span>
+<span id="L284" class="line"><a href="#L284">284</a> [[driver]]</span>
+<span id="L285" class="line"><a href="#L285">285</a> id = &quot;aspirateur&quot;</span>
+<span id="L286" class="line"><a href="#L286">286</a> kind = &quot;roborock&quot;</span>
+<span id="L287" class="line"><a href="#L287">287</a> [driver.options]</span>
+<span id="L288" class="line"><a href="#L288">288</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L289" class="line"><a href="#L289">289</a> # port = 54321</span>
+<span id="L290" class="line"><a href="#L290">290</a> # name = &quot;Aspirateur&quot;</span>
+<span id="L291" class="line"><a href="#L291">291</a> ```</span>
+<span id="L292" class="line"><a href="#L292">292</a> </span>
+<span id="L293" class="line"><a href="#L293">293</a> - **Secrets** : `token` (32 chiffres hexadécimaux, posé par l&#x27;humain). Manquant ou illisible :</span>
+<span id="L294" class="line"><a href="#L294">294</a>   statut `waiting`. Un mauvais jeton se voit comme un silence (l&#x27;appareil ne répond pas).</span>
+<span id="L295" class="line"><a href="#L295">295</a> - **Points** : `control` (écriture seule, `start`, `pause`, `stop`, `home`, sémantique</span>
+<span id="L296" class="line"><a href="#L296">296</a>   `control`), `state`, `error`, `battery` (%), `cleaning`, `fan_power`, `clean_time` (min),</span>
+<span id="L297" class="line"><a href="#L297">297</a>   `clean_area` (m²).</span>
+<span id="L298" class="line"><a href="#L298">298</a> - **Ordres** : un seul échange à la fois avec l&#x27;aspirateur ; file de 4 au plus, dans l&#x27;ordre</span>
+<span id="L299" class="line"><a href="#L299">299</a>   reçu ; revérifié juste avant de partir (appelant présent, avant l&#x27;échéance absolue) ; envoyé</span>
+<span id="L300" class="line"><a href="#L300">300</a>   **une fois**, jamais réessayé (python-miio réessaie : Moli non). `[&quot;ok&quot;]` → fait ; refus →</span>
+<span id="L301" class="line"><a href="#L301">301</a>   sa raison (bornée) ; pas de réponse 400 ms avant l&#x27;échéance du hub → « peut-être parti, non</span>
+<span id="L302" class="line"><a href="#L302">302</a>   confirmé », puis nouveau `hello`. Sans liaison, un ordre est refusé tout de suite.</span>
+<span id="L303" class="line"><a href="#L303">303</a> - **Identité** : identifiant miIO (`did`) donné par le `hello`. Un autre `did` à la même</span>
+<span id="L304" class="line"><a href="#L304">304</a>   adresse : statut `waiting`, appareil hors ligne, rien n&#x27;est envoyé.</span>
+<span id="L305" class="line"><a href="#L305">305</a> - **Pièges** : l&#x27;horloge de l&#x27;appareil sert d&#x27;horodatage (sa valeur + le temps écoulé + 1 s) ;</span>
+<span id="L306" class="line"><a href="#L306">306</a>   après une lecture sans réponse, nouveau `hello` (il a pu redémarrer). Trois lectures sans</span>
+<span id="L307" class="line"><a href="#L307">307</a>   réponse : hors ligne.</span>
+<span id="L308" class="line"><a href="#L308">308</a> - **Tests** : `src/miio.rs` contre un paquet calculé à part (OpenSSL, `hashlib`), paquets</span>
+<span id="L309" class="line"><a href="#L309">309</a>   hostiles refusés avant déchiffrement ; `src/model.rs` sur les fixtures reconstruites ;</span>
+<span id="L310" class="line"><a href="#L310">310</a>   `src/tests.rs` : la vraie boucle avec le vrai hub contre un aspirateur simulé en UDP local</span>
+<span id="L311" class="line"><a href="#L311">311</a>   (ordre unique, ordre sans réponse jamais renvoyé, file dans l&#x27;ordre, ordre abandonné jamais</span>
+<span id="L312" class="line"><a href="#L312">312</a>   parti, autre appareil jamais piloté, garde).</span>
+<span id="L313" class="line"><a href="#L313">313</a> </span>
+<span id="L314" class="line"><a href="#L314">314</a> ## `samsung` : télé Tizen (`crates/moli-samsung`)</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a> - **Transports** : WebSocket TLS local 8002 pour les touches et les applications ;</span>
+<span id="L317" class="line"><a href="#L317">317</a>   SOAP UPnP RenderingControl sur l&#x27;hôte déclaré (9197) pour volume/sourdine absolus.</span>
+<span id="L318" class="line"><a href="#L318">318</a>   Aucun SSDP, aucune destination issue d&#x27;une réponse ; WoL pour allumer (MAC requise),</span>
+<span id="L319" class="line"><a href="#L319">319</a>   `KEY_POWEROFF` pour éteindre sans bascule.</span>
+<span id="L320" class="line"><a href="#L320">320</a> - **Configuration** : `host` obligatoire ; `mac` facultative, `port = 8002`,</span>
+<span id="L321" class="line"><a href="#L321">321</a>   `upnp_port = 9197`, `every = 30` secondes (10–3600). Options inconnues refusées.</span>
+<span id="L322" class="line"><a href="#L322">322</a> - **Appairage** : coffre obligatoire. Première poignée TLS nue, empreinte `cert`</span>
+<span id="L323" class="line"><a href="#L323">323</a>   persistée avant tout jeton, puis acceptation de Moli à l&#x27;écran et enregistrement</span>
+<span id="L324" class="line"><a href="#L324">324</a>   de `token`. Certificat différent : refus ; vérifier la télé avant d&#x27;oublier</span>
+<span id="L325" class="line"><a href="#L325">325</a>   `cert`. Jeton révoqué : oublier `token`, redémarrer et réaccepter Moli.</span>
+<span id="L326" class="line"><a href="#L326">326</a> - **Identité** : `device.id` natif, persisté dans le coffre (`native_id`), indépendant</span>
+<span id="L327" class="line"><a href="#L327">327</a>   du nom et de l&#x27;adresse ; une télé appairée peut redémarrer en veille.</span>
+<span id="L328" class="line"><a href="#L328">328</a> - **Points** : `power`, `volume` (0–100), `mute`, `key` (touches compatibles Philips),</span>
+<span id="L329" class="line"><a href="#L329">329</a>   `app` (identifiant Tizen en écriture seule). Pas de texte, URL, touche brute,</span>
+<span id="L330" class="line"><a href="#L330">330</a>   touche de maintenance, ni application courante inventée après un lancement.</span>
+<span id="L331" class="line"><a href="#L331">331</a> - **Ordres** : FIFO de quatre en attente, un en vol, échéance absolue, abandon</span>
+<span id="L332" class="line"><a href="#L332">332</a>   vérifié avant émission et après connexion ; aucun rejeu. Après émission, réponse</span>
+<span id="L333" class="line"><a href="#L333">333</a>   bornée et journal conservés même si l&#x27;appelant part ; échec ambigu signalé comme</span>
+<span id="L334" class="line"><a href="#L334">334</a>   non confirmé. Les relevés ne bloquent pas la réception des commandes.</span>
+<span id="L335" class="line"><a href="#L335">335</a> - **État** : observations seulement, `PowerState` explicite ; absence de réponse</span>
+<span id="L336" class="line"><a href="#L336">336</a>   signifie hors ligne, jamais « éteinte ». UPnP absent : audio inconnu. Arrêt :</span>
+<span id="L337" class="line"><a href="#L337">337</a>   tâches terminées, appareil hors ligne. Relevé toutes les 30 s sans rattrapage.</span>
+<span id="L338" class="line"><a href="#L338">338</a> - **Preuves et limites** : fixtures synthétiques, serveurs TLS/SOAP sur boucle locale</span>
+<span id="L339" class="line"><a href="#L339">339</a>   et contrats via le vrai hub ; aucune qualification matérielle avant H1.</span>
+<span id="L340" class="line"><a href="#L340">340</a>   [Détails, bornes et références](../../integrations/samsung/README.md).</span>
+<span id="L341" class="line"><a href="#L341">341</a> </span>
+<span id="L342" class="line"><a href="#L342">342</a> ## `sonos` : enceintes Sonos (`crates/moli-sonos`)</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> - **Couvre** : un lecteur Sonos par instance.</span>
+<span id="L345" class="line"><a href="#L345">345</a> - **Protocole** : UPnP/SOAP en HTTP local, port **1400** (`AVTransport`, `RenderingControl`). Description lue sur `/xml/device_description.xml`. Interrogation toutes les 2 s (4 appels SOAP).</span>
+<span id="L346" class="line"><a href="#L346">346</a> - **Configuration** : `host` seul (pas de découverte SSDP).</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a> ```toml</span>
+<span id="L349" class="line"><a href="#L349">349</a> [[driver]]</span>
+<span id="L350" class="line"><a href="#L350">350</a> id = &quot;sonos&quot;</span>
+<span id="L351" class="line"><a href="#L351">351</a> kind = &quot;sonos&quot;</span>
+<span id="L352" class="line"><a href="#L352">352</a> [driver.options]</span>
+<span id="L353" class="line"><a href="#L353">353</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L354" class="line"><a href="#L354">354</a> ```</span>
+<span id="L355" class="line"><a href="#L355">355</a> </span>
+<span id="L356" class="line"><a href="#L356">356</a> - **Secrets** : aucun.</span>
+<span id="L357" class="line"><a href="#L357">357</a> - **Points** : `playing` (lecture/pause), `volume` (0-100 %), `mute` **écrivables** ; `state`, `title`, `artist` en lecture (métadonnées DIDL échappées).</span>
+<span id="L358" class="line"><a href="#L358">358</a> - **Identité** : UDN UPnP. Nom et pièce natifs = `roomName` Sonos.</span>
+<span id="L359" class="line"><a href="#L359">359</a> - **Annonces vocales** (`[driver.options.announce]` : `media_base`, `tts`, `voice`, `volume`) :</span>
+<span id="L360" class="line"><a href="#L360">360</a>   un point `announce` (texte, écriture seule). Une annonce est une commande comme une autre</span>
+<span id="L361" class="line"><a href="#L361">361</a>   (garde et journal ; un agent ne parle pas la nuit sans accord). Le texte (500 caractères au</span>
+<span id="L362" class="line"><a href="#L362">362</a>   plus) est dit par **Piper en local** (protocole Wyoming, `moli-net::wyoming`), le son est</span>
+<span id="L363" class="line"><a href="#L363">363</a>   publié 5 minutes sous un nom imprévisible (`GET /api/media/&lt;128 bits&gt;.wav`), puis joué en</span>
+<span id="L364" class="line"><a href="#L364">364</a>   **clip audio** par l&#x27;API locale du Sonos (WebSocket TLS sur 1443, `moli-net::ws`) : la</span>
+<span id="L365" class="line"><a href="#L365">365</a>   musique baisse, l&#x27;annonce passe, la musique revient d&#x27;elle-même, comme le script HA</span>
+<span id="L366" class="line"><a href="#L366">366</a>   `announce_sonos`. Le certificat du Sonos est épinglé au premier contact (secret</span>
+<span id="L367" class="line"><a href="#L367">367</a>   `sonos/ws_cert`). Une annonce à la fois, dans l&#x27;ordre ; la commande répond tout de suite,</span>
+<span id="L368" class="line"><a href="#L368">368</a>   un échec est journalisé dans les logs.</span>
+<span id="L369" class="line"><a href="#L369">369</a> - **Pièges** : description injoignable au démarrage = échec du pilote, relancé par le superviseur. Pas de gestion des groupes Sonos.</span>
+<span id="L370" class="line"><a href="#L370">370</a> - **Tests** : lecture du SOAP et du DIDL doublement échappé.</span>
+<span id="L371" class="line"><a href="#L371">371</a> </span>
+<span id="L372" class="line"><a href="#L372">372</a> ## `philips` : télé Philips Android (`crates/moli-philips`)</span>
+<span id="L373" class="line"><a href="#L373">373</a> </span>
+<span id="L374" class="line"><a href="#L374">374</a> - **Couvre** : alimentation, volume, sourdine, Ambilight, application en cours, touches de télécommande ; côté Android : **ouvrir une appli** et **ce qui se joue** (titre, image, lecture/pause).</span>
+<span id="L375" class="line"><a href="#L375">375</a> - **Protocole** : API JointSpace en HTTPS local, port **1926**, authentification **digest** MD5 avec les identifiants d&#x27;appairage, certificat épinglé. Interrogation toutes les 5 s. Wake-on-LAN (UDP broadcast, port 9) pour allumer.</span>
+<span id="L376" class="line"><a href="#L376">376</a> - **Configuration** :</span>
+<span id="L377" class="line"><a href="#L377">377</a> </span>
+<span id="L378" class="line"><a href="#L378">378</a> ```toml</span>
+<span id="L379" class="line"><a href="#L379">379</a> [[driver]]</span>
+<span id="L380" class="line"><a href="#L380">380</a> id = &quot;tele&quot;</span>
+<span id="L381" class="line"><a href="#L381">381</a> kind = &quot;philips&quot;</span>
+<span id="L382" class="line"><a href="#L382">382</a> [driver.options]</span>
+<span id="L383" class="line"><a href="#L383">383</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L384" class="line"><a href="#L384">384</a> mac = &quot;aa:bb:cc:dd:ee:ff&quot;   # pour le Wake-on-LAN</span>
+<span id="L385" class="line"><a href="#L385">385</a> # api_version = 6           # défaut</span>
+<span id="L386" class="line"><a href="#L386">386</a> ```</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> - **Côté Android** (`crates/moli-androidtv`, réutilisable pour toute Google TV) : Android TV Remote v2 (TLS **6466**, certificat client, messages protobuf préfixés d&#x27;un varint ; la télé parle d&#x27;abord, ping toutes les 5 s, connexion morte après 16 s de silence) et Google Cast (TLS **8009**, enveloppe protobuf autour de JSON : état du récepteur puis canal média de l&#x27;appli). Deux connexions tenues par le pilote, reprises de 5 s à 60 s (veille profonde = ports fermés). Un ordre donné pendant une coupure est refusé, jamais rejoué.</span>
+<span id="L389" class="line"><a href="#L389">389</a> - **Secrets** : `username`, `password` (identifiants d&#x27;appairage JointSpace, posés par l&#x27;humain), `cert` écrit par le pilote ; `atv_cert` / `atv_key` (PEM, l&#x27;appairage Android TV Remote **repris de HA**, `.storage/androidtv_remote_*.pem`, par tube) ; `atv_pin`, `cast_pin` écrits par le pilote. Le pilote ne fait **pas** l&#x27;appairage lui-même (provenance des identifiants : à vérifier, probablement repris de HA).</span>
+<span id="L390" class="line"><a href="#L390">390</a> - **Points** : `power`, `volume` (0 à max lu sur la télé, 60 par défaut), `mute`, `ambilight` **écrivables** ; `app` : l&#x27;appli au premier plan (paquet Android, dit par Android TV Remote : JointSpace ne la connaît pas sur une Google TV), **écrire** un paquet, un lien ou le nom d&#x27;une appli connue (Netflix, YouTube, Disney+, Prime Video, Jellyfin, Moonlight) l&#x27;ouvre : son lien web d&#x27;abord (une Google TV peut refuser `market://launch?id=…`, vu sur une Philips le 9 oct.), puis celui du Store (`moli_androidtv::remote::app_links`). L&#x27;ordre attend la réponse de la télé : l&#x27;appli à l&#x27;écran ou 1 s sans refus = ouverte ; tous les liens refusés = erreur « la télé a refusé d&#x27;ouvrir … », dite à qui a demandé ; `media_app`, `media_state` (`playing`, `paused`, `buffering`, `idle`), `media_title`, `media_subtitle`, `media_image` (URL), `media_duration`, `media_position` (s) en lecture (Cast) ; `media_control` (`play`, `pause`, `stop`) en écriture seule ; `key` en **écriture seule** (enum de 24 touches : curseurs, `Confirm`, `Back`, `Home`, lecture, volume, chaînes, `Source`, `WatchTV`…).</span>
+<span id="L391" class="line"><a href="#L391">391</a> - **Pièges** : la télé route sur l&#x27;en-tête `Host` **complet** : sans le port, elle répond 404 (d&#x27;où le `Host` avec port de `PinnedHttps`). Allumage : WoL puis 5 essais espacés de 2 s (l&#x27;API se réveille après). Extinction : `powerstate = Standby`, sinon touche `Standby` **seulement si** la télé est allumée (la touche bascule). Un appui de touche n&#x27;est jamais rejoué. En veille profonde l&#x27;API dort : appareil hors ligne et `power = false`.</span>
+<span id="L392" class="line"><a href="#L392">392</a> - **Identité** : ⚠️ l&#x27;id natif est **l&#x27;adresse `host`** (`ctx.device_id(&amp;config.host)`), pas un identifiant de l&#x27;appareil : un changement d&#x27;IP créerait un nouvel appareil.</span>
+<span id="L393" class="line"><a href="#L393">393</a> - **Tests** : digest vérifié sur l&#x27;exemple de la RFC 2617.</span>
+<span id="L394" class="line"><a href="#L394">394</a> </span>
+<span id="L395" class="line"><a href="#L395">395</a> ## `frigate` : NVR Frigate (`crates/moli-frigate`)</span>
+<span id="L396" class="line"><a href="#L396">396</a> </span>
+<span id="L397" class="line"><a href="#L397">397</a> - **Couvre** : caméras de Frigate : mouvement, objets vus, interrupteurs de Frigate, images. Et le **serveur** (appareil « Serveur Frigate », `&lt;instance&gt;:frigate-server`, déclaré au premier `frigate/stats`) : `running`, `version`, `uptime` (h), `inference_speed` (ms, premier détecteur), `detection_fps`, `gpu_load` et `cpu_load` (%).</span>
+<span id="L398" class="line"><a href="#L398">398</a> - **Protocole** : sujets MQTT publiés par Frigate (`frigate/&lt;caméra&gt;/…`), sur le même broker que Z2M. Images par l&#x27;API HTTP interne de Frigate (`/api/&lt;caméra&gt;/latest.jpg?h=720`, port interne non authentifié).</span>
+<span id="L399" class="line"><a href="#L399">399</a> - **Configuration** (tout a une valeur par défaut) :</span>
+<span id="L400" class="line"><a href="#L400">400</a> </span>
+<span id="L401" class="line"><a href="#L401">401</a> ```toml</span>
+<span id="L402" class="line"><a href="#L402">402</a> [[driver]]</span>
+<span id="L403" class="line"><a href="#L403">403</a> id = &quot;frigate&quot;</span>
+<span id="L404" class="line"><a href="#L404">404</a> kind = &quot;frigate&quot;</span>
+<span id="L405" class="line"><a href="#L405">405</a> # [driver.options]</span>
+<span id="L406" class="line"><a href="#L406">406</a> # host = &quot;127.0.0.1&quot;</span>
+<span id="L407" class="line"><a href="#L407">407</a> # port = 1883</span>
+<span id="L408" class="line"><a href="#L408">408</a> # base_topic = &quot;frigate&quot;</span>
+<span id="L409" class="line"><a href="#L409">409</a> # api = &quot;http://127.0.0.1:5000&quot;</span>
+<span id="L410" class="line"><a href="#L410">410</a> ```</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a> - **Secrets** : aucun. ⚠️ Pas d&#x27;option d&#x27;identifiants MQTT (contrairement à `z2m`).</span>
+<span id="L413" class="line"><a href="#L413">413</a> - **Points** : `motion`, `status` (texte), compteurs `person`, `car`, `dog`, `cat`, `bird`, `all` ; `detection`, `recording`, `snapshots` **écrivables** (publiés sur `…/&lt;switch&gt;/set` en `ON`/`OFF`).</span>
+<span id="L414" class="line"><a href="#L414">414</a> - **Découverte** : une caméra apparaît quand elle publie `motion` ou l&#x27;état de `detect` (les zones publient aussi des comptes : elles sont ignorées). Disponibilité globale via `frigate/available`.</span>
+<span id="L415" class="line"><a href="#L415">415</a> - **Identité** : nom de la caméra dans la config Frigate (c&#x27;est l&#x27;identifiant de Frigate).</span>
+<span id="L416" class="line"><a href="#L416">416</a> - **Pièges** : abonnements ciblés, jamais les JPEG retenus (`…/snapshot`) ni `stats`. Broker injoignable : commandes refusées (pas mises en file), nouvel essai après 5 s.</span>
+<span id="L417" class="line"><a href="#L417">417</a> - **Tests** : correspondance sujets → points.</span>
+<span id="L418" class="line"><a href="#L418">418</a> </span>
+<span id="L419" class="line"><a href="#L419">419</a> ## `ariston` : chauffe-eau Ariston Velis (`crates/moli-ariston`)</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a> - **Couvre** : les chauffe-eau d&#x27;un compte **Ariston NET** servis par `medPlantData` : Velis</span>
+<span id="L422" class="line"><a href="#L422">422</a>   Evo 2 et Andris 2 (au plus 4). Les autres modèles et les chaudières sont ignorés. Paquet</span>
+<span id="L423" class="line"><a href="#L423">423</a>   `integrations/ariston`.</span>
+<span id="L424" class="line"><a href="#L424">424</a> - **Protocole** : cloud Ariston NET (`www.ariston-net.remotethermo.com/api/v2/`, adresse fixée</span>
+<span id="L425" class="line"><a href="#L425">425</a>   dans le pilote), jeton de session dans l&#x27;en-tête `ar.authToken`. État toutes les 3 min</span>
+<span id="L426" class="line"><a href="#L426">426</a>   (20 s pendant une confirmation), réglages et erreurs toutes les 30 min.</span>
+<span id="L427" class="line"><a href="#L427">427</a> - **Configuration** : aucune option. **Secrets** : `username`, `password` du compte (humain).</span>
+<span id="L428" class="line"><a href="#L428">428</a> - **Points** : `on` (`control`), `mode` (`manuel`, `programme`), `setpoint` (40 à 80 °C, jamais</span>
+<span id="L429" class="line"><a href="#L429">429</a>   au-dessus du plafond réglé sur l&#x27;appareil), `eco`, `max_setpoint`, `antilegionella`</span>
+<span id="L430" class="line"><a href="#L430">430</a>   (`control`) ; en lecture `temperature`, `effective_setpoint`, `heating`, `showers`,</span>
+<span id="L431" class="line"><a href="#L431">431</a>   `remaining` (min), `antilegionella_cycle`, `errors`.</span>
+<span id="L432" class="line"><a href="#L432">432</a> - **Ordres** : file commune `moli_runtime::orders` (ci-dessus) : une seule fois, un à la fois,</span>
+<span id="L433" class="line"><a href="#L433">433</a>   jamais en retard ; « fait » = le cloud a pris l&#x27;ordre, puis la valeur doit se relire dans</span>
+<span id="L434" class="line"><a href="#L434">434</a>   les 3 min, sinon notice. Jeton refusé (401, 405) : renouvelé, jamais rejoué ; trois</span>
+<span id="L435" class="line"><a href="#L435">435</a>   sessions refusées ou identifiants refusés : `waiting`. Quota (429) : pause de 15 min.</span>
+<span id="L436" class="line"><a href="#L436">436</a> - **Tests** : fixtures reconstruites (aucune capture avant H1) ; la boucle contre un cloud</span>
+<span id="L437" class="line"><a href="#L437">437</a>   simulé et le vrai hub (`src/tests.rs`) : relecture, ordre jamais confirmé, cloud lent,</span>
+<span id="L438" class="line"><a href="#L438">438</a>   session expirée sans rejeu, identifiants refusés, plafond de consigne.</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> ## `asuswrt` : diagnostic réseau authentifié (`crates/moli-asuswrt`)</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> Client JSON de lecture : `/login.cgi` puis trois hooks fixes `/appGet.cgi`, TLS</span>
+<span id="L443" class="line"><a href="#L443">443</a> épinglé avant secrets, sélection vide par défaut et &lt;=32 clients. Aucun hook libre,</span>
+<span id="L444" class="line"><a href="#L444">444</a> administration, SSH/Telnet, scan ou présence. Corps1 Mio, JSON strict, inventaire512,</span>
+<span id="L445" class="line"><a href="#L445">445</a> 5 s/échange, cycle30 s/16 échanges, un rafraîchissement de session. Au plus139 points</span>
+<span id="L446" class="line"><a href="#L446">446</a> RO, santé propre classée diagnostic. [Contrat, unités et limites](../../integrations/asuswrt/README.md),</span>
+<span id="L447" class="line"><a href="#L447">447</a> [onboarding](../../integrations/asuswrt/onboarding.md). Qualification réelle après H1.</span>
+<span id="L448" class="line"><a href="#L448">448</a> </span>
+<span id="L449" class="line"><a href="#L449">449</a> ## `bambu` : imprimante Bambu Lab (`crates/moli-bambu`)</span>
+<span id="L450" class="line"><a href="#L450">450</a> </span>
+<span id="L451" class="line"><a href="#L451">451</a> - **Couvre** : A1, P1, X1. Écritures : la lumière et `control` (`pause`, `resume`, `stop`, envoyés comme ha-bambulab : `{&quot;print&quot;: {&quot;command&quot;: …}}`), de sémantique `control` : **un agent qui les demande attend un humain** (garde du hub). Pas encore vu en vrai.</span>
+<span id="L452" class="line"><a href="#L452">452</a> - **Protocole** : MQTT local en **TLS 8883**, utilisateur `bblp`, mot de passe = code d&#x27;accès. Sujets `device/&lt;série&gt;/report` et `device/&lt;série&gt;/request`.</span>
+<span id="L453" class="line"><a href="#L453">453</a> - **Filament** (`src/ams.rs`) : chaque unité AMS devient un appareil `&lt;série&gt;_AMS_&lt;n&gt;` (emplacements 1 à 4 en clair, « PLA Basic · #FF6A13 · 85 % » ou « vide », indice d&#x27;humidité, température, en cours d&#x27;utilisation) et la bobine externe `&lt;série&gt;_ExternalSpool` (bobine, en cours d&#x27;utilisation), déclarés au premier rapport qui les cite. Les rapports partiels sont fusionnés clé par clé (un delta de l&#x27;AMS n&#x27;efface pas le reste). Format d&#x27;après le rapport MQTT documenté que lit ha-bambulab ; **pas encore vu en vrai**.</span>
+<span id="L454" class="line"><a href="#L454">454</a> - **Configuration** :</span>
+<span id="L455" class="line"><a href="#L455">455</a> </span>
+<span id="L456" class="line"><a href="#L456">456</a> ```toml</span>
+<span id="L457" class="line"><a href="#L457">457</a> [[driver]]</span>
+<span id="L458" class="line"><a href="#L458">458</a> id = &quot;bambu&quot;</span>
+<span id="L459" class="line"><a href="#L459">459</a> kind = &quot;bambu&quot;</span>
+<span id="L460" class="line"><a href="#L460">460</a> [driver.options]</span>
+<span id="L461" class="line"><a href="#L461">461</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L462" class="line"><a href="#L462">462</a> serial = &quot;&lt;numéro de série&gt;&quot;   # affiché sur l&#x27;imprimante et dans Bambu Studio</span>
+<span id="L463" class="line"><a href="#L463">463</a> name = &quot;Bambu A1&quot;              # optionnel</span>
+<span id="L464" class="line"><a href="#L464">464</a> ```</span>
+<span id="L465" class="line"><a href="#L465">465</a> </span>
+<span id="L466" class="line"><a href="#L466">466</a> - **Secrets** : `access_code` (code affiché sur l&#x27;imprimante, posé par l&#x27;humain), `cert` écrit par le pilote.</span>
+<span id="L467" class="line"><a href="#L467">467</a> - **Points** : `state`, `progress` (%), `remaining` (min), `nozzle_temperature`, `nozzle_target`, `bed_temperature`, `bed_target`, `job`, `layer`, `total_layers`, `error`, `wifi_signal` (dBm), `printing` ; `light` (lumière de chambre) **écrivable**.</span>
+<span id="L468" class="line"><a href="#L468">468</a> - **Identité** : numéro de série.</span>
+<span id="L469" class="line"><a href="#L469">469</a> - **Pièges** : certificat épinglé au premier contact, **avant** l&#x27;envoi du code ; imprimante souvent éteinte (prise connectée) : nouvel essai d&#x27;épinglage chaque minute, puis pause de 30 s entre reconnexions. Les rapports sont des **deltas** fusionnés dans le dernier état ; rapport complet (`pushall`) demandé toutes les 5 min. Ne jamais journaliser les `MqttOptions` (le `Debug` affiche le mot de passe).</span>
+<span id="L470" class="line"><a href="#L470">470</a> - **Tests** : rapport fusionné → points.</span>
+<span id="L471" class="line"><a href="#L471">471</a> </span>
+<span id="L472" class="line"><a href="#L472">472</a> ## `landroid` : tondeuses Worx Landroid (`crates/moli-landroid`)</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> - **Couvre** : les tondeuses Landroid **filaires** (protocole 0 du cloud Worx, dont la L1000</span>
+<span id="L475" class="line"><a href="#L475">475</a>   WR147E.1). Les modèles Vision (protocole 1) sont ignorés. Paquet `integrations/landroid`.</span>
+<span id="L476" class="line"><a href="#L476">476</a> - **Protocole** : cloud Worx seulement (la tondeuse n&#x27;a pas d&#x27;API locale). Session OAuth du</span>
+<span id="L477" class="line"><a href="#L477">477</a>   compte (`id.worx.com`, client public de l&#x27;appli), liste des tondeuses</span>
+<span id="L478" class="line"><a href="#L478">478</a>   (`api.worxlandroid.com/api/v2/product-items`) à la connexion seulement (30 min au moins</span>
+<span id="L479" class="line"><a href="#L479">479</a>   entre deux lectures), puis **MQTT 3.1.1 sur websocket** (`moli-net::ws`, messages binaires)</span>
+<span id="L480" class="line"><a href="#L480">480</a>   vers le broker que nomme le compte, accepté seulement sous `worxlandroid.com` ; le jeton</span>
+<span id="L481" class="line"><a href="#L481">481</a>   d&#x27;accès voyage dans le nom d&#x27;utilisateur (autorisation personnalisée AWS IoT). État en</span>
+<span id="L482" class="line"><a href="#L482">482</a>   direct sur le sujet `commandOut` de chaque tondeuse (sujets vérifiés : sans joker), ordres</span>
+<span id="L483" class="line"><a href="#L483">483</a>   sur `commandIn`. Paquets codés par le codec de `rumqttc` (aucune dépendance nouvelle).</span>
+<span id="L484" class="line"><a href="#L484">484</a> - **Configuration** : aucune option.</span>
+<span id="L485" class="line"><a href="#L485">485</a> </span>
+<span id="L486" class="line"><a href="#L486">486</a> ```toml</span>
+<span id="L487" class="line"><a href="#L487">487</a> [[driver]]</span>
+<span id="L488" class="line"><a href="#L488">488</a> id = &quot;tondeuse&quot;</span>
+<span id="L489" class="line"><a href="#L489">489</a> kind = &quot;landroid&quot;</span>
+<span id="L490" class="line"><a href="#L490">490</a> ```</span>
+<span id="L491" class="line"><a href="#L491">491</a> </span>
+<span id="L492" class="line"><a href="#L492">492</a> - **Secrets** : `username`, `password` (le compte Worx, posés par l&#x27;humain). Refusés : statut</span>
+<span id="L493" class="line"><a href="#L493">493</a>   `waiting`, et plus aucun essai avant un redémarrage (Worx bloque les comptes qui insistent).</span>
+<span id="L494" class="line"><a href="#L494">494</a>   « Trop d&#x27;appels » (429) : une heure d&#x27;attente. La session survit aux redémarrages du pilote</span>
+<span id="L495" class="line"><a href="#L495">495</a>   et se renouvelle par son jeton de rafraîchissement 5 min avant sa fin, puis le pilote se</span>
+<span id="L496" class="line"><a href="#L496">496</a>   reconnecte au broker avec le nouveau jeton (entre deux ordres).</span>
+<span id="L497" class="line"><a href="#L497">497</a> - **Points** : `control` (écriture seule, `start`, `pause`, `home`, sémantique `control`),</span>
+<span id="L498" class="line"><a href="#L498">498</a>   `state`, `error`, `battery` (%), `charging`, `battery_temperature`, `rain_delay` (0 à</span>
+<span id="L499" class="line"><a href="#L499">499</a>   1 440 min, écrivable, sémantique `config`), `rain`, `rain_remaining`, `schedule` (`active`,</span>
+<span id="L500" class="line"><a href="#L500">500</a>   `off`, `party`, écrivable, sémantique `control` : un planning rallumé fait partir la</span>
+<span id="L501" class="line"><a href="#L501">501</a>   tondeuse plus tard), `schedule_week` (texte : les tontes de la semaine), `wifi_signal`,</span>
+<span id="L502" class="line"><a href="#L502">502</a>   `blade_hours`, `mowing_hours`.</span>
+<span id="L503" class="line"><a href="#L503">503</a> - **Ordres** : file de 4 au plus derrière un seul ordre en vol, dans l&#x27;ordre reçu ; revérifié</span>
+<span id="L504" class="line"><a href="#L504">504</a>   juste avant de partir (appelant présent, avant l&#x27;échéance absolue) ; publié **une fois** en</span>
+<span id="L505" class="line"><a href="#L505">505</a>   QoS 1 (jamais rejoué, session MQTT propre : rien ne repart après une reconnexion). Accusé du</span>
+<span id="L506" class="line"><a href="#L506">506</a>   broker → fait ; pas d&#x27;accusé 400 ms avant l&#x27;échéance du hub → « peut-être parti, non</span>
+<span id="L507" class="line"><a href="#L507">507</a>   confirmé » ; liaison perdue → « peut-être parti » (ordre en vol) ou « non envoyé » (file).</span>
+<span id="L508" class="line"><a href="#L508">508</a>   Sans liaison, un ordre est refusé tout de suite. L&#x27;effet est suivi : sans état de la</span>
+<span id="L509" class="line"><a href="#L509">509</a>   tondeuse dans la minute, une notice prévient la maison.</span>
+<span id="L510" class="line"><a href="#L510">510</a> - **Identité** : numéro de série. Nom = nom Worx, borné à 64 caractères. Au plus 8 tondeuses</span>
+<span id="L511" class="line"><a href="#L511">511</a>   par compte.</span>
+<span id="L512" class="line"><a href="#L512">512</a> - **Pièges** : le broker coupe la connexion à l&#x27;expiration du jeton ; le pilote se reconnecte</span>
+<span id="L513" class="line"><a href="#L513">513</a>   avant. Deux clients au même identifiant se chassent l&#x27;un l&#x27;autre : suffixe aléatoire à</span>
+<span id="L514" class="line"><a href="#L514">514</a>   chaque connexion. Un statut qui nomme un autre numéro de série est ignoré.</span>
+<span id="L515" class="line"><a href="#L515">515</a> - **Tests** : `src/model.rs` sur les fixtures reconstruites (inventaire, réponses hostiles,</span>
+<span id="L516" class="line"><a href="#L516">516</a>   états, planning, ordres, nom d&#x27;utilisateur) ; `src/mqtt.rs` contre un broker en mémoire ;</span>
+<span id="L517" class="line"><a href="#L517">517</a>   `src/tests.rs` : la vraie boucle avec le vrai hub (ordre unique et accusé, file dans</span>
+<span id="L518" class="line"><a href="#L518">518</a>   l&#x27;ordre, ordre abandonné jamais parti, file pleine, liaison perdue sans rejeu, accusé absent</span>
+<span id="L519" class="line"><a href="#L519">519</a>   répondu à temps, garde) ; `src/cloud.rs` : session, refus, reconnexion.</span>
+<span id="L520" class="line"><a href="#L520">520</a> </span>
+<span id="L521" class="line"><a href="#L521">521</a> ## `moonraker` : imprimantes 3D Klipper (`crates/moli-moonraker`)</span>
+<span id="L522" class="line"><a href="#L522">522</a> </span>
+<span id="L523" class="line"><a href="#L523">523</a> - **Couvre** : toute imprimante Klipper avec l&#x27;API Moonraker (vue sur un Snapmaker U1 ; Voron, Prusa sous Klipper…). Paquet `integrations/klipper` ; le profil `moonraker` (lecture seule) reste pour qui n&#x27;a besoin que de l&#x27;état.</span>
+<span id="L524" class="line"><a href="#L524">524</a> - **Protocole** : HTTP local, sans authentification (port 7125). Au premier contact : `printer/info` (nom d&#x27;hôte = identité), `printer/objects/list` (la **forme** : têtes `extruder…`, plateau, capteur d&#x27;enceinte `temperature_sensor cavity|chamber`, lumière `led …`/`neopixel …`, table de filaments Snapmaker `print_task_config`), `machine/system_info` (modèle, s&#x27;il le dit). Puis une seule requête `objects/query` toutes les **5 s en impression, 15 s sinon, 30 s éteinte** ; métadonnées du fichier à chaque nouveau travail (estimation du trancheur, vignette) ; totaux de l&#x27;historique toutes les 10 min.</span>
+<span id="L525" class="line"><a href="#L525">525</a> - **Configuration** : `host`, `port` (7125), `name` (par défaut le modèle annoncé, sinon le nom d&#x27;hôte).</span>
+<span id="L526" class="line"><a href="#L526">526</a> - **Points** : `state` (`standby`, `printing`, `paused`, `complete`, `cancelled`, `error` ; Klipper arrêté = `error` avec sa raison dans `message`), `printing`, `progress` (%), `remaining` (min : moyenne de l&#x27;estimation du trancheur et de l&#x27;avancée du fichier), `job`, `layer`, `total_layers`, `print_duration` (min), `filament_used` (m), `nozzle_temperature`/`nozzle_target` (tête active), `active_tool`, `tool&lt;N&gt;_temperature`/`_target`/`_filament` (« PLA Basic · Snapmaker », « vide »)/`_color` (`#rrggbb`), `bed_*`, `chamber_temperature`, `message`, `jobs_total`, `print_hours_total`, `filament_total` (m). **Écrivables** : `light` (`SET_LED … RED/GREEN/BLUE/WHITE`), `control` (`pause`, `resume`, `cancel` → `POST /printer/print/&lt;ordre&gt;`), de sémantique `control` : un agent attend un humain.</span>
+<span id="L527" class="line"><a href="#L527">527</a> - **Image** : la vignette du travail (la plus grande que le trancheur a mise dans le G-code) sert d&#x27;image de l&#x27;appareil (`/api/devices/{id}/snapshot`).</span>
+<span id="L528" class="line"><a href="#L528">528</a> - **Pas fait** : lancer une impression (le plateau doit être libre : un humain sur place), la caméra (le flux du U1 ne répond pas en HTTP local), le flux en direct par websocket (le relevé toutes les 5 s suffit).</span>
+<span id="L529" class="line"><a href="#L529">529</a> - **Tests** : réponses réelles du U1 (`integrations/klipper/fixtures/u1.json`) → forme, points, valeurs ; estimation du temps restant ; Klipper arrêté ; ordres → requêtes.</span>
+<span id="L530" class="line"><a href="#L530">530</a> </span>
+<span id="L531" class="line"><a href="#L531">531</a> ## `netatmo` : station météo et modules (`crates/moli-netatmo`)</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a> Lecture HTTPS de `NAMain`, `NAModule1` et `NAModule3`, après consentement humain</span>
+<span id="L534" class="line"><a href="#L534">534</a> `read_station`. Un profil déclaratif ne porte ni la session OAuth renouvelable,</span>
+<span id="L535" class="line"><a href="#L535">535</a> ni sa rotation durable, ni l&#x27;expiration indépendante des mesures : pilote natif (D2).</span>
+<span id="L536" class="line"><a href="#L536">536</a> Origine de retour choisie par l&#x27;humain ; fournisseur et chemins fixés dans le code,</span>
+<span id="L537" class="line"><a href="#L537">537</a> sans découverte ni URL libre. Secrets d&#x27;application au coffre, couple de jetons écrit</span>
+<span id="L538" class="line"><a href="#L538">538</a> ensemble via le hub avant activation. Un envoi de renouvellement ambigu attend une</span>
+<span id="L539" class="line"><a href="#L539">539</a> nouvelle autorisation humaine et n&#x27;est pas rejoué.</span>
+<span id="L540" class="line"><a href="#L540">540</a> </span>
+<span id="L541" class="line"><a href="#L541">541</a> Un module absent/inaccessible/périmé passe hors ligne et ses valeurs à inconnu,</span>
+<span id="L542" class="line"><a href="#L542">542</a> y compris pendant une requête fournisseur en attente. Une date source répétée ne</span>
+<span id="L543" class="line"><a href="#L543">543</a> prolonge pas la fraîcheur ; seuls les changements de valeur alimentent l&#x27;historique.</span>
+<span id="L544" class="line"><a href="#L544">544</a> Familles B1 : `climate` pour température/humidité/CO₂/pression, `diagnostic` pour batterie,</span>
+<span id="L545" class="line"><a href="#L545">545</a> `other` pour bruit/pluie. Ni écriture sur appareil, ni caméra, ni chauffage.</span>
+<span id="L546" class="line"><a href="#L546">546</a> </span>
+<span id="L547" class="line"><a href="#L547">547</a> Paquet, bornes, limites et onboarding : [Netatmo](../../integrations/netatmo/README.md).</span>
+<span id="L548" class="line"><a href="#L548">548</a> Tests sur données synthétiques uniquement ; qualification réelle après H1.</span>
+<span id="L549" class="line"><a href="#L549">549</a> </span>
+<span id="L550" class="line"><a href="#L550">550</a> ## `netgear` : équipement réseau Netgear SOAP (`crates/moli-netgear`)</span>
+<span id="L551" class="line"><a href="#L551">551</a> </span>
+<span id="L552" class="line"><a href="#L552">552</a> Lectures SOAP figées, session v1 ou v2 explicitement choisie et aucun scan de ports.</span>
+<span id="L553" class="line"><a href="#L553">553</a> HTTPS épinglé avant envoi d&#x27;identifiants ; HTTP uniquement avec consentement humain</span>
+<span id="L554" class="line"><a href="#L554">554</a> `allow_plain_auth`. Secrets `username`, `password`, `cert_sha256` et `device_identity`</span>
+<span id="L555" class="line"><a href="#L555">555</a> au coffre. Identité par numéro de série ; clients uniquement sélectionnés (32 au plus,</span>
+<span id="L556" class="line"><a href="#L556">556</a> aucun par défaut), inventaire borné à 512 et validé en entier. Aucun point de présence,</span>
+<span id="L557" class="line"><a href="#L557">557</a> nom, IP, MAC ou SSID ; aucune connexion aux clients découverts. La liste attachée ne</span>
+<span id="L558" class="line"><a href="#L558">558</a> prouve pas l&#x27;association actuelle. Mesures sans unité qualifiée laissées inconnues,</span>
+<span id="L559" class="line"><a href="#L559">559</a> jamais de zéro pour un compteur inactif ; aucune activation de Traffic Meter.</span>
+<span id="L560" class="line"><a href="#L560">560</a> </span>
+<span id="L561" class="line"><a href="#L561">561</a> Paquet et limites : [Netgear](netgear.md), [README](../../integrations/netgear/README.md)</span>
+<span id="L562" class="line"><a href="#L562">562</a> et [onboarding](../../integrations/netgear/onboarding.md). Contrats synthétiques seulement,</span>
+<span id="L563" class="line"><a href="#L563">563</a> aucun firmware réel qualifié ni reprise d&#x27;usage HA avant la porte humaine H1.</span>
+<span id="L564" class="line"><a href="#L564">564</a> </span>
+<span id="L565" class="line"><a href="#L565">565</a> ## `nuki` : serrures Nuki (`crates/moli-nuki`)</span>
+<span id="L566" class="line"><a href="#L566">566</a> </span>
+<span id="L567" class="line"><a href="#L567">567</a> - **Couvre** : les serrures appairées à un **pont Nuki matériel** (Smart Lock 1.0/2.0/3.0, Smart Door). L&#x27;Opener (interphone) est ignoré. Paquet `integrations/nuki`.</span>
+<span id="L568" class="line"><a href="#L568">568</a> - **Protocole** : API HTTP locale du pont (port 8080), **jeton haché** (`ts`, `rnr`, `hash` = SHA-256 de `ts,rnr,jeton` : le jeton ne circule jamais ; le pont refuse une heure à plus d&#x27;une minute de la sienne). Lecture de `/list` (l&#x27;état gardé par le pont : interroger la serrure viderait ses piles) toutes les **30 s**, toutes les **3 s pendant 30 s** après un ordre. Ordres : `/lockAction` avec `nowait=1`, l&#x27;état réel suit à la lecture suivante ; jusqu&#x27;à son émission, l&#x27;ordre n&#x27;est envoyé que s&#x27;il est encore attendu (échéance de 5 s non passée, appelant présent : `plain_if`) ; une fois émis, la réponse du pont est gardée et l&#x27;effet suivi de près, même si l&#x27;appelant est parti. Jamais de rejeu. Le pont ne sert **qu&#x27;une requête à la fois** (503 sinon) : le pilote n&#x27;en envoie jamais deux.</span>
+<span id="L569" class="line"><a href="#L569">569</a> - **Configuration** : `host`, `port` (8080).</span>
+<span id="L570" class="line"><a href="#L570">570</a> - **Secrets** : `token`, le jeton de l&#x27;API que montre l&#x27;appli Nuki. `moli-os secrets set &lt;instance&gt; token`.</span>
+<span id="L571" class="line"><a href="#L571">571</a> - **Points** : `locked` (sémantique `lock`, vrai = verrouillée ; une serrure qui bouge ou bloquée n&#x27;est pas « verrouillée »), `state` (`locked`, `unlocking`, `unlocked`, `locking`, `unlatched`, `unlocked_lock_n_go`, `unlatching`, `motor_blocked`, `uncalibrated`, `undefined`), `unlatch` (écriture seule, sémantique `lock` : tire le pêne), `battery_low`, `observed` (quand le pont a entendu la serrure pour la dernière fois, UTC : les valeurs sont la mémoire du pont, elles ne sont republiées que si le pont a vu du nouveau, leur heure ne ment donc pas sur leur fraîcheur), et selon la serrure `battery` (%), `charging`, `door` (contact, vrai = fermée), `keypad_battery_low`.</span>
+<span id="L572" class="line"><a href="#L572">572</a> - **Garde** : verrouiller passe ; **déverrouiller et tirer le pêne sont retenus pour un humain, dans toutes les pièces**, pour un agent comme pour le dashboard sans code (voir [coeur.md](coeur.md#la-garde-moli-runtimesrcguardrs)). Tout est au journal.</span>
+<span id="L573" class="line"><a href="#L573">573</a> - **Identité** : le numéro Nuki (`nukiId`, en hexadécimal, comme l&#x27;appli l&#x27;affiche). Nom = nom Nuki, borné à 64 caractères. Au plus 32 serrures par instance, sur toute sa vie (celles d&#x27;avant un redémarrage comptent) : au-delà, ignorées avec un avertissement.</span>
+<span id="L574" class="line"><a href="#L574">574</a> - **Pièges** : 401 avec le bon jeton = horloges décalées (ou API désactivée : 403). Le jeton haché est déclaré « déprécié » par Nuki au profit d&#x27;un jeton chiffré (XSalsa20-Poly1305), pas encore implémenté.</span>
+<span id="L575" class="line"><a href="#L575">575</a> - **Tests** : `/list` d&#x27;après la doc (fixture anonymisée : trois appareils dont un Opener ignoré), réponses hostiles (100 serrures, noms trop longs, états inconnus, dates illisibles), listes successives de serrures différentes (le hub reste à 32), même état relu deux fois (son heure ne bouge pas), ordre en retard jamais envoyé, ordres → actions, jeton haché identique à l&#x27;exemple de la doc.</span>
+<span id="L576" class="line"><a href="#L576">576</a> </span>
+<span id="L577" class="line"><a href="#L577">577</a> ## `overkiz` : Somfy TaHoma et Connectivity Kit (`crates/moli-overkiz`)</span>
+<span id="L578" class="line"><a href="#L578">578</a> </span>
+<span id="L579" class="line"><a href="#L579">579</a> - **Couvre** : seulement les classes vues dans les maisons de référence : volets et portail</span>
+<span id="L580" class="line"><a href="#L580">580</a>   Somfy **RTS** (`rts:RollerShutterRTSComponent`, `rts:GateOpenerRTSComponent`), portail,</span>
+<span id="L581" class="line"><a href="#L581">581</a>   lumière et prise **OGP** d&#x27;un Connectivity Kit (`ogp:Gate`, `ogp:Light`, `ogp:Outlet`). Le</span>
+<span id="L582" class="line"><a href="#L582">582</a>   reste de ce que la box connaît est ignoré (journalisé une fois par chargement).</span>
+<span id="L583" class="line"><a href="#L583">583</a> - **Protocole** : API Overkiz, par l&#x27;une de deux routes. `transport = &quot;local&quot;` : API locale</span>
+<span id="L584" class="line"><a href="#L584">584</a>   officielle d&#x27;une TaHoma en mode développeur, HTTPS 8443, certificat épinglé au premier</span>
+<span id="L585" class="line"><a href="#L585">585</a>   contact, jeton porteur. `transport = &quot;cloud&quot;` : serveur Somfy Europe (`ha101-1.overkiz.com`,</span>
+<span id="L586" class="line"><a href="#L586">586</a>   adresse fixée dans le pilote), session OAuth du compte Somfy (`accounts.somfy.com`). Le</span>
+<span id="L587" class="line"><a href="#L587">587</a>   Connectivity Kit n&#x27;a pas d&#x27;API locale.</span>
+<span id="L588" class="line"><a href="#L588">588</a> - **Configuration** :</span>
+<span id="L589" class="line"><a href="#L589">589</a> </span>
+<span id="L590" class="line"><a href="#L590">590</a> ```toml</span>
+<span id="L591" class="line"><a href="#L591">591</a> [[driver]]</span>
+<span id="L592" class="line"><a href="#L592">592</a> id = &quot;volets&quot;</span>
+<span id="L593" class="line"><a href="#L593">593</a> kind = &quot;overkiz&quot;</span>
+<span id="L594" class="line"><a href="#L594">594</a> [driver.options]</span>
+<span id="L595" class="line"><a href="#L595">595</a> transport = &quot;local&quot;         # ou &quot;cloud&quot; (sans host)</span>
+<span id="L596" class="line"><a href="#L596">596</a> host = &quot;192.168.1.x&quot;        # local seulement</span>
+<span id="L597" class="line"><a href="#L597">597</a> # port = 8443</span>
+<span id="L598" class="line"><a href="#L598">598</a> ```</span>
+<span id="L599" class="line"><a href="#L599">599</a> </span>
+<span id="L600" class="line"><a href="#L600">600</a> - **Secrets** : local : `token` (humain), `cert_sha256` (écrit par le pilote avant tout envoi</span>
+<span id="L601" class="line"><a href="#L601">601</a>   du jeton) ; cloud : `username`, `password` (humain). Manquants ou refusés : statut `waiting`</span>
+<span id="L602" class="line"><a href="#L602">602</a>   qui dit la commande à lancer.</span>
+<span id="L603" class="line"><a href="#L603">603</a> - **Points** : volet et portail : `control` (`open`, `stop`, `my` = position favorite du moteur,</span>
+<span id="L604" class="line"><a href="#L604">604</a>   `close`, selon ce que l&#x27;appareil déclare), **écriture seule** : un moteur RTS ne dit jamais</span>
+<span id="L605" class="line"><a href="#L605">605</a>   où il est, Moli n&#x27;affiche aucune position supposée ; portail OGP : `opening` (`open`,</span>
+<span id="L606" class="line"><a href="#L606">606</a>   `closed`, `pedestrian`, `unknown`) en lecture s&#x27;il l&#x27;annonce. Lumière : `on`, `brightness`</span>
+<span id="L607" class="line"><a href="#L607">607</a>   (%). Prise : `on`. Disponibilité de chaque appareil (champ `available`, événements).</span>
+<span id="L608" class="line"><a href="#L608">608</a> - **Identité** : `deviceURL` de la box (`rts://&lt;box&gt;/&lt;adresse&gt;`), stable.</span>
+<span id="L609" class="line"><a href="#L609">609</a> - **Ordres** : `POST /exec/apply`, **une seule fois** (jamais rejoué, ni par `moli-net` ni</span>
+<span id="L610" class="line"><a href="#L610">610</a>   après une reconnexion), dans l&#x27;échéance du hub. Suivi par les événements d&#x27;exécution :</span>
+<span id="L611" class="line"><a href="#L611">611</a>   « fait » à `COMPLETED`, l&#x27;échec et sa cause à `FAILED`, « accepté » si la box travaille</span>
+<span id="L612" class="line"><a href="#L612">612</a>   encore quand le hub cesse d&#x27;attendre (un échec ensuite est dit à la maison) ; liaison perdue :</span>
+<span id="L613" class="line"><a href="#L613">613</a>   « peut-être parti, non confirmé ». Toute attente réseau (relevés, ordres) tourne à côté de</span>
+<span id="L614" class="line"><a href="#L614">614</a>   la boucle : un relevé ou un ordre lent ne retarde jamais une réponse. Les ordres partent</span>
+<span id="L615" class="line"><a href="#L615">615</a>   **un à la fois, dans l&#x27;ordre reçu** (ouvrir puis stop n&#x27;arrivent jamais inversés), depuis une</span>
+<span id="L616" class="line"><a href="#L616">616</a>   file de 8 au plus, et 16 appelants au plus en attente d&#x27;une réponse, confirmations comprises</span>
+<span id="L617" class="line"><a href="#L617">617</a>   (au-delà : refus immédiat) ; juste avant de partir, chacun est revérifié (appelant toujours</span>
+<span id="L618" class="line"><a href="#L618">618</a>   là, box pas en pause, avant son instant limite absolu) : un ordre hors délai ou dont</span>
+<span id="L619" class="line"><a href="#L619">619</a>   l&#x27;appelant a renoncé reste à la maison, jamais envoyé en retard ; déjà parti, il reste suivi</span>
+<span id="L620" class="line"><a href="#L620">620</a>   (son échec éventuel est dit à la maison). En local, ordres et relevés ont</span>
+<span id="L621" class="line"><a href="#L621">621</a>   chacun leur connexion. La logique est pure et testée (`src/follow.rs`), la</span>
+<span id="L622" class="line"><a href="#L622">622</a>   boucle aussi, contre une box simulée et le vrai hub (`src/tests.rs`).</span>
+<span id="L623" class="line"><a href="#L623">623</a> - **Événements** : auditeur enregistré avant le chargement, relevé toutes les 10 s (local) ou</span>
+<span id="L624" class="line"><a href="#L624">624</a>   30 s (cloud), chaque seconde (2 s cloud) pendant un suivi ; un relevé est envoyé **une seule</span>
+<span id="L625" class="line"><a href="#L625">625</a>   fois** (il vide le tampon de la box : une réponse perdue relancerait à vide) et sa perte</span>
+<span id="L626" class="line"><a href="#L626">626</a>   relance la liaison ; expiré : réenregistré et tout rechargé ; appareils ajoutés ou retirés,</span>
+<span id="L627" class="line"><a href="#L627">627</a>   box revenue : rechargement ; une box hors ligne (`GatewayDownEvent`) : seulement ses appareils</span>
+<span id="L628" class="line"><a href="#L628">628</a>   hors ligne (un même compte peut en avoir plusieurs). Les nombres du cloud envoyés en texte</span>
+<span id="L629" class="line"><a href="#L629">629</a>   (`&quot;42&quot;`) sont lus.</span>
+<span id="L630" class="line"><a href="#L630">630</a> - **Pièges** : quota, file d&#x27;exécution pleine, maintenance : pause de 60 s pour les relevés</span>
+<span id="L631" class="line"><a href="#L631">631</a>   **et** les ordres (refusés aussitôt pendant la pause). La session cloud survit aux</span>
+<span id="L632" class="line"><a href="#L632">632</a>   redémarrages du pilote (Somfy bloque les comptes qui se reconnectent trop) et se renouvelle</span>
+<span id="L633" class="line"><a href="#L633">633</a>   2 min avant sa fin ; un jeton de session refusé (« Invalid token », « Not such token ») la</span>
+<span id="L634" class="line"><a href="#L634">634</a>   fait renouveler. Chaque session porte un numéro : un refus n&#x27;efface que la session qu&#x27;il</span>
+<span id="L635" class="line"><a href="#L635">635</a>   vise (jamais sa remplaçante), et trois **sessions** refusées de suite (pas trois réponses)</span>
+<span id="L636" class="line"><a href="#L636">636</a>   deviennent « identifiants refusés » ; le verrou de la session ne couvre jamais le réseau (une</span>
+<span id="L637" class="line"><a href="#L637">637</a>   réponse reçue n&#x27;attend pas une connexion en cours ailleurs) ; en local, c&#x27;est</span>
+<span id="L638" class="line"><a href="#L638">638</a>   un jeton révoqué. Stationné (jeton ou identifiants refusés, certificat changé) : appareils</span>
+<span id="L639" class="line"><a href="#L639">639</a>   hors ligne. Un refus d&#x27;authentification n&#x27;est jamais cité (il peut recopier le jeton) : seul</span>
+<span id="L640" class="line"><a href="#L640">640</a>   son code est montré, et tout mot de plus de 16 caractères d&#x27;un message de la box devient</span>
+<span id="L641" class="line"><a href="#L641">641</a>   `…`. Réponses bornées à 2 Mio, noms à 64 caractères, identifiants de la box vérifiés avant</span>
+<span id="L642" class="line"><a href="#L642">642</a>   d&#x27;entrer dans un chemin.</span>
+<span id="L643" class="line"><a href="#L643">643</a> - **Tests** : `src/model.rs` sur `integrations/overkiz/fixtures/` (reconstruites d&#x27;après la</span>
+<span id="L644" class="line"><a href="#L644">644</a>   spécification, identifiants fictifs) : classes publiées, aucun état RTS, ordres, événements,</span>
+<span id="L645" class="line"><a href="#L645">645</a>   refus ; `src/follow.rs` : réponse unique, « accepté » puis échec dit, rien de rejoué ;</span>
+<span id="L646" class="line"><a href="#L646">646</a>   `src/api.rs` : session Somfy, formulaire, identifiants.</span>
+<span id="L647" class="line"><a href="#L647">647</a> </span>
+<span id="L648" class="line"><a href="#L648">648</a> ## `tapo` : ampoules et prises TP-Link Tapo (`crates/moli-tapo`)</span>
+<span id="L649" class="line"><a href="#L649">649</a> </span>
+<span id="L650" class="line"><a href="#L650">650</a> - **Couvre** : marche/arrêt, luminosité, température de couleur, couleur.</span>
+<span id="L651" class="line"><a href="#L651">651</a> - **Protocole** : 100 % local, HTTP (port 80) avec le chiffrement **KLAP v2** : `handshake1` / `handshake2`, cookie `TP_SESSIONID`, AES-128-CBC + signature SHA-256. Interrogation toutes les 5 s.</span>
+<span id="L652" class="line"><a href="#L652">652</a> - **Configuration** : `host`, `port` (80 par défaut), `mac` (facultative : pour retrouver l&#x27;ampoule si la box lui donne une autre adresse avant que Moli ait appris sa MAC).</span>
+<span id="L653" class="line"><a href="#L653">653</a> - **Secrets** : `auth_hash` = `sha256(sha1(utilisateur) + sha1(mot de passe))` en base64, comme HA le garde ; jamais le mot de passe. `moli-os secrets set &lt;instance&gt; auth_hash`.</span>
+<span id="L654" class="line"><a href="#L654">654</a> - **Points** (selon ce que l&#x27;appareil annonce), **tous écrivables** : `on`, `brightness` (1-100 %), `color_temp` (2500-6500 K), `hue` (0-360), `saturation` (%).</span>
+<span id="L655" class="line"><a href="#L655">655</a> - **Identité** : `device_id` renvoyé par l&#x27;appareil (à défaut : l&#x27;adresse `host`). Nom = `nickname` décodé.</span>
+<span id="L656" class="line"><a href="#L656">656</a> - **Adresse qui change** : comme les profils (`profils.md`, « Une adresse qui change », même `moli_net::lan::relocate`, même `data/addresses.json`) : injoignable (3 relevés en marche, ou au démarrage), l&#x27;ampoule est cherchée par sa MAC (retenue, sinon celle de `mac`) ; une candidate n&#x27;est prise que si elle réussit la poignée de main KLAP avec la clé du compte (`handshake1` prouve que l&#x27;appareil la connaît avant que Moli envoie quoi que ce soit) **et** donne le même `device_id`. Journal « retrouvé à une nouvelle adresse ». Une autre ampoule à une adresse apprise n&#x27;est jamais prise ; à l&#x27;adresse de la config, jamais seule quand la MAC de la sienne est connue (coupée au mur des heures, c&#x27;est normal, et toutes les ampoules du compte réussissent la poignée de main) : pour remplacer une ampoule à la même adresse, donner sa MAC dans `mac`. Une adresse ou une MAC changée par une personne est obéie. Tant qu&#x27;elle est introuvable, chaque minute : l&#x27;adresse où elle a répondu la dernière fois, puis celle de la config. En marche, un autre `device_id` à l&#x27;adresse arrête le pilote (relancé, il cherche).</span>
+<span id="L657" class="line"><a href="#L657">657</a> - **Pièges** : ampoule coupée au mur : statut `waiting` et nouvel essai chaque minute. Session expirée : une nouvelle poignée de main, une fois. Un changement de teinte/saturation remet `color_temp` à 0 (et inversement côté appareil).</span>
+<span id="L658" class="line"><a href="#L658">658</a> - **Tests** : session KLAP identique **octet par octet** à python-kasa ; lecture de `get_device_info`.</span>
+<span id="L659" class="line"><a href="#L659">659</a> </span>
+<span id="L660" class="line"><a href="#L660">660</a> ## `voltalis` : chauffage Voltalis (`crates/moli-voltalis`)</span>
+<span id="L661" class="line"><a href="#L661">661</a> </span>
+<span id="L662" class="line"><a href="#L662">662</a> - **Couvre** : les radiateurs sur fil pilote (`VX_WIRE`) d&#x27;un compte Voltalis, le relais de</span>
+<span id="L663" class="line"><a href="#L663">663</a>   chauffe-eau (`VX_RELAY`) **en lecture seule**, et les programmes du compte. Paquet</span>
+<span id="L664" class="line"><a href="#L664">664</a>   `integrations/voltalis`.</span>
+<span id="L665" class="line"><a href="#L665">665</a> - **Protocole** : cloud Voltalis (`api.myvoltalis.com`, adresse fixée dans le pilote), jeton</span>
+<span id="L666" class="line"><a href="#L666">666</a>   porteur. Appareils et programmes toutes les 2 min (10 s pendant une confirmation),</span>
+<span id="L667" class="line"><a href="#L667">667</a>   joignabilité (`autodiag`) toutes les 10 min, tout toutes les 30 min.</span>
+<span id="L668" class="line"><a href="#L668">668</a> - **Configuration** : aucune option. **Secrets** : `username`, `password` du compte (humain).</span>
+<span id="L669" class="line"><a href="#L669">669</a> - **Points** : radiateur : `mode` (`programme`, `manuel`, `arret` ; `control`), `preset`</span>
+<span id="L670" class="line"><a href="#L670">670</a>   (`eco`, `confort`, `temperature`, `hors_gel`, `normal` ; `control`), `setpoint` (7 à 24 °C ; `control`), `heating`,</span>
+<span id="L671" class="line"><a href="#L671">671</a>   `program` ; chauffe-eau : `setpoint`, `heating`, `program` (aucune écriture : le client HA</span>
+<span id="L672" class="line"><a href="#L672">672</a>   n&#x27;en implémente aucune) ; programme : `enabled` (`control`).</span>
+<span id="L673" class="line"><a href="#L673">673</a> - **Ordres** : le réglage manuel entier (`PUT manualsetting/{id}`), par la file commune</span>
+<span id="L674" class="line"><a href="#L674">674</a>   `moli_runtime::orders` ; « fait » = le cloud a pris l&#x27;ordre, puis la valeur doit se relire</span>
+<span id="L675" class="line"><a href="#L675">675</a>   dans les 2 min, sinon notice. 401 : session renouvelée, jamais rejouée ; trois sessions</span>
+<span id="L676" class="line"><a href="#L676">676</a>   refusées ou identifiants refusés : `waiting`. Quota ou service indisponible : pause de</span>
+<span id="L677" class="line"><a href="#L677">677</a>   10 min.</span>
+<span id="L678" class="line"><a href="#L678">678</a> - **Tests** : fixtures reconstruites (aucune capture avant H1) ; la boucle contre un cloud</span>
+<span id="L679" class="line"><a href="#L679">679</a>   simulé et le vrai hub (`src/tests.rs`).</span>
+<span id="L680" class="line"><a href="#L680">680</a> </span>
+<span id="L681" class="line"><a href="#L681">681</a> ## `igd` : box internet (`crates/moli-igd`)</span>
+<span id="L682" class="line"><a href="#L682">682</a> </span>
+<span id="L683" class="line"><a href="#L683">683</a> - **Couvre** : toute passerelle UPnP IGD (Livebox, Freebox…) : connexion, IP publique, durée, débit de ligne. **Lecture seule.**</span>
+<span id="L684" class="line"><a href="#L684">684</a> - **Protocole** : UPnP local : SSDP puis SOAP (`WANIPConnection`, `WANCommonInterfaceConfig`). Interrogation toutes les 10 s.</span>
+<span id="L685" class="line"><a href="#L685">685</a> - **Configuration** :</span>
+<span id="L686" class="line"><a href="#L686">686</a> </span>
+<span id="L687" class="line"><a href="#L687">687</a> ```toml</span>
+<span id="L688" class="line"><a href="#L688">688</a> [[driver]]</span>
+<span id="L689" class="line"><a href="#L689">689</a> id = &quot;box&quot;</span>
+<span id="L690" class="line"><a href="#L690">690</a> kind = &quot;igd&quot;</span>
+<span id="L691" class="line"><a href="#L691">691</a> [driver.options]</span>
+<span id="L692" class="line"><a href="#L692">692</a> location = &quot;http://&lt;box&gt;:&lt;port&gt;/&lt;chemin&gt;/gatedesc.xml&quot;   # optionnel : saute la découverte</span>
+<span id="L693" class="line"><a href="#L693">693</a> ```</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> - **Secrets** : aucun.</span>
+<span id="L696" class="line"><a href="#L696">696</a> - **Points** : `connected`, `external_ip`, `uptime` (s), `line`, `line_down` et `line_up` (Mbit/s). **Aucun débit instantané** : les compteurs UPnP des box sont faux (une Livebox annonce des Go/s).</span>
+<span id="L697" class="line"><a href="#L697">697</a> - **Identité** : numéro de série de la box (`serialNumber`), à défaut son UDN, à défaut l&#x27;adresse. Une Livebox tire un nouvel UDN à chaque redémarrage : l&#x27;UDN seul coupait la box en deux. Changé le 14 oct. 2026 (avant : l&#x27;UDN) : l&#x27;appareil de la box change d&#x27;identifiant une fois à la mise à jour (étiquette, pièce et historique de la box à reprendre).</span>
+<span id="L698" class="line"><a href="#L698">698</a> - **Découverte** : dans l&#x27;ordre, la description où la box a été trouvée la dernière fois (`data/addresses.json`, tant que `location` n&#x27;a pas changé), l&#x27;URL configurée, tout ce qui répond à `upnp:rootdevice` (3 s). Si une box est déjà connue, seule celle qui a le même numéro de série est prise pendant environ une heure, puis une autre (box remplacée) ; l&#x27;URL configurée reste la parole d&#x27;une personne. Introuvable : le pilote **écoute les annonces SSDP** (`NOTIFY ssdp:alive`, port 1900 partagé avec les autres logiciels de la machine, socket lié au groupe SSDP et gardé ouvert tant qu&#x27;elle est introuvable : rien n&#x27;est manqué entre deux essais) et recommence chaque minute ; une box qui redémarre annonce sa nouvelle description. Seules les annonces d&#x27;un appareil du réseau privé, dont la description est sur lui-même, sont retenues. En marche, après 6 échecs (1 min) : nouvelle recherche, sinon le pilote repart en écoute.</span>
+<span id="L699" class="line"><a href="#L699">699</a> - **Retrouvée ailleurs** : une ligne au journal (« retrouvé à une nouvelle adresse », ancienne → nouvelle description) ; `location` n&#x27;est jamais réécrite.</span>
+<span id="L700" class="line"><a href="#L700">700</a> - **Pièges** : la Livebox ne répond aux recherches SSDP que pour un autre de ses services (`WFADevice`, port 1990), jamais pour sa passerelle (port 60000, chemin tiré au redémarrage) : elle n&#x27;est connue que par ses annonces, peu fréquentes hors redémarrage. Fixer `location` accélère le premier démarrage.</span>
+<span id="L701" class="line"><a href="#L701">701</a> - **Tests** : conversion en Mbit/s, identité (numéro de série, UDN, adresse), annonces retenues ; parsing UPnP et annonces dans `crates/moli-net/src/upnp.rs`.</span>
+<span id="L702" class="line"><a href="#L702">702</a> ## `ipp` : imprimante réseau (`crates/moli-ipp`)</span>
+<span id="L703" class="line"><a href="#L703">703</a> </span>
+<span id="L704" class="line"><a href="#L704">704</a> - **Couvre** : toute imprimante IPP Everywhere / AirPrint (Canon, Epson, HP, Brother depuis ~2013) : état en mots, niveau de chaque cartouche, file, dernière impression ; **imprimer depuis Moli** (photo, pages d&#x27;un PDF rendues par le tableau de bord), « Faire clignoter », « Annuler ».</span>
+<span id="L705" class="line"><a href="#L705">705</a> - **Protocole** : IPP 2.0 en HTTP sur 631 (`/ipp/print`), codé dans le crate (RFC 8010, collections ignorées entières). État toutes les 30 s, 4 s pendant une impression.</span>
+<span id="L706" class="line"><a href="#L706">706</a> - **Configuration** : `host` ; `port` (631) et `path` (`/ipp/print`) facultatifs.</span>
+<span id="L707" class="line"><a href="#L707">707</a> - **Secrets** : aucun.</span>
+<span id="L708" class="line"><a href="#L708">708</a> - **Points** : `state` (`idle`/`processing`/`stopped`), `status` (texte), `ink_N` (%, `null` = inconnu), `ink_low`, `jobs`, `job` ; boutons `identify`, `cancel` (Control : un agent passe par un humain).</span>
+<span id="L709" class="line"><a href="#L709">709</a> - **Impression** : `POST /api/devices/&lt;id&gt;/print` (JPEG, 16 Mo par page), tableau de bord de la maison seulement, vérifié avant de lire le corps, 40 pages / 10 s. File en mémoire bornée à 32 Mo (Moli vit dans 128 Mo), envoyée page par page par une tâche à part ; « Annuler » vide la file (époque) et annule la page en cours ; la file attend quand le papier manque ou bourre.</span>
+<span id="L710" class="line"><a href="#L710">710</a> - **Pièges** : une jet d&#x27;encre lit le document en imprimant (envoi jusqu&#x27;à 15 min) ; une Canon dont les cartouches sont rechargées annonce 0 % ; éteinte au bouton = hors ligne (normal), sauf « Auto power on ».</span>
+<span id="L711" class="line"><a href="#L711">711</a> - **Tests** : réponse réelle d&#x27;une Canon MG3600 (`integrations/ipp/fixtures/`), file bornée, annulation, pause sans papier.</span>
+<span id="L712" class="line"><a href="#L712">712</a> </span>
+<span id="L713" class="line"><a href="#L713">713</a> ## `host` : la machine de Moli et les ordinateurs (`crates/moli-host`)</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a> - **Couvre** : la machine où tourne Moli (l&#x27;hôte) par `/proc` et `/sys`, sans privilège : processeur, charge, mémoire, échange, températures (paquet CPU, NVMe), réseau, durée ; et les **ordinateurs de la maison** : allumés (port, ou adresse retrouvée par la MAC dans `/proc/net/arp`), réveillés par Wake-on-LAN (`moli_net::wol`), et avec l&#x27;**agent Moli** (`agent/windows/`) tout ce qu&#x27;ils font et des ordres en retour.</span>
+<span id="L716" class="line"><a href="#L716">716</a> - **Configuration** :</span>
+<span id="L717" class="line"><a href="#L717">717</a> </span>
+<span id="L718" class="line"><a href="#L718">718</a> ```toml</span>
+<span id="L719" class="line"><a href="#L719">719</a> [[driver]]</span>
+<span id="L720" class="line"><a href="#L720">720</a> id = &quot;machines&quot;</span>
+<span id="L721" class="line"><a href="#L721">721</a> kind = &quot;host&quot;</span>
+<span id="L722" class="line"><a href="#L722">722</a> [driver.options]</span>
+<span id="L723" class="line"><a href="#L723">723</a> name = &quot;serveur&quot;</span>
+<span id="L724" class="line"><a href="#L724">724</a> [[driver.options.machines]]</span>
+<span id="L725" class="line"><a href="#L725">725</a> id = &quot;pc-bureau&quot;</span>
+<span id="L726" class="line"><a href="#L726">726</a> name = &quot;PC de bureau&quot;</span>
+<span id="L727" class="line"><a href="#L727">727</a> host = &quot;192.168.1.x&quot;</span>
+<span id="L728" class="line"><a href="#L728">728</a> mac = &quot;aa:bb:cc:dd:ee:ff&quot;</span>
+<span id="L729" class="line"><a href="#L729">729</a> agent_sha256 = &quot;&lt;sha256 du jeton de l&#x27;agent : le jeton reste sur le PC&gt;&quot;</span>
+<span id="L730" class="line"><a href="#L730">730</a> ```</span>
+<span id="L731" class="line"><a href="#L731">731</a> </span>
+<span id="L732" class="line"><a href="#L732">732</a> - **Agent** (`agent/windows/`) : `POST /api/machines/&lt;id&gt;/report` toutes les 5 s (jeton porteur) → `{ orders, every }` ; rien n&#x27;écoute sur le PC. Ordres : `shutdown` (30 s d&#x27;avis), `restart`, `sleep`, `remote` : l&#x27;appli Claude (Remote Control) et l&#x27;appli Codex (exec-server vers Codex Cloud) ouvertes pour le téléphone, aussi à chaque ouverture de session. Le détail (processus, disques) : `GET /api/machines/&lt;device&gt;` ; le mode à distance : `POST /api/machines/&lt;device&gt;/remote`, **code PIN à chaque fois**, la machine réveillée d&#x27;abord si elle dort (après un arrêt, pas de session Windows : la mettre en veille).</span>
+<span id="L733" class="line"><a href="#L733">733</a> - **Points** : serveur : `cpu`, `load`, `ram`, `ram_used`, `ram_total`, `swap`, `cpu_temperature`, `disk_temperature`, `net_down`, `net_up`, `uptime`, `cores`. Ordinateur : `power` (Control) et, avec l&#x27;agent, `agent`, `cpu`, `cpu_temperature`, `ram…`, `gpu_load`, `gpu_temperature`, `gpu_memory…`, `gpu_power`, `disk`, `net…`, `uptime`, `claude_app`, `codex_app` ; boutons `restart`, `sleep` (Control).</span>
+<span id="L734" class="line"><a href="#L734">734</a> - **Disques et conteneurs de l&#x27;hôte** : un script côté hôte (non fourni ici, lancé chaque minute par cron) écrit `data/infra.json`, servi par `/api/infra`. Moli ne tient pas le socket Docker.</span>
+<span id="L735" class="line"><a href="#L735">735</a> - **Tests** : `/proc` et `hwmon` sur fichiers écrits par les tests, table ARP, jeton et ordres de l&#x27;agent (`agents.rs`).</span>
+<span id="L736" class="line"><a href="#L736">736</a> </span>
+<span id="L737" class="line"><a href="#L737">737</a> ## `helpers` : aides de la maison (`crates/moli-helpers`)</span>
+<span id="L738" class="line"><a href="#L738">738</a> </span>
+<span id="L739" class="line"><a href="#L739">739</a> Le type `counter` ajoute un entier en lecture seule et les opérations atomiques</span>
+<span id="L740" class="line"><a href="#L740">740</a> `increment` / `reset` à null, persistées avec leurs reçus avant acquittement.</span>
+<span id="L741" class="line"><a href="#L741">741</a> Configuration, plafonds et reprise : [compteurs](compteurs.md). Il réutilise la garde</span>
+<span id="L742" class="line"><a href="#L742">742</a> et le journal ; les aides ci-dessous restent compatibles.</span>
+<span id="L743" class="line"><a href="#L743">743</a> </span>
+<span id="L744" class="line"><a href="#L744">744</a> - **Couvre** : les valeurs que la maison garde pour elle, comme les `input_select` /</span>
+<span id="L745" class="line"><a href="#L745">745</a>   `input_boolean` / `input_number` / `input_text` de HA : mode de la maison, alarme active,</span>
+<span id="L746" class="line"><a href="#L746">746</a>   budget… Chaque aide est un appareil `&lt;instance&gt;:&lt;id&gt;` avec un point inscriptible :</span>
+<span id="L747" class="line"><a href="#L747">747</a>   `state` (choix, `select`), `on` (interrupteur, `switch`), `value` (`number`, `text`).</span>
+<span id="L748" class="line"><a href="#L748">748</a> - **Bouton événementiel** (`kind = &quot;button&quot;`, AUTO-H4) : point `press`, type</span>
+<span id="L749" class="line"><a href="#L749">749</a>   `button`, écriture seule ; une commande de valeur JSON `null` est un appui.</span>
+<span id="L750" class="line"><a href="#L750">750</a>   Deux commandes identiques sont deux occurrences, même à la même milliseconde.</span>
+<span id="L751" class="line"><a href="#L751">751</a>   Ni `initial`, ni options, ni bornes : un bouton n&#x27;a aucune valeur à restaurer.</span>
+<span id="L752" class="line"><a href="#L752">752</a>   Au plus 128 boutons par instance. Exemple :</span>
+<span id="L753" class="line"><a href="#L753">753</a> </span>
+<span id="L754" class="line"><a href="#L754">754</a>   ```toml</span>
+<span id="L755" class="line"><a href="#L755">755</a>   [[driver.options.helper]]</span>
+<span id="L756" class="line"><a href="#L756">756</a>   id = &quot;depart&quot;</span>
+<span id="L757" class="line"><a href="#L757">757</a>   name = &quot;Départ&quot;</span>
+<span id="L758" class="line"><a href="#L758">758</a>   kind = &quot;button&quot;</span>
+<span id="L759" class="line"><a href="#L759">759</a>   room = &quot;Entrée&quot;</span>
+<span id="L760" class="line"><a href="#L760">760</a>   ```</span>
+<span id="L761" class="line"><a href="#L761">761</a> </span>
+<span id="L762" class="line"><a href="#L762">762</a>   L&#x27;appui utilise la garde et le journal habituels. `when_occurrence` écoute ce</span>
+<span id="L763" class="line"><a href="#L763">763</a>   point ; `when_state` et les conditions d&#x27;état refusent un bouton. Les quatre</span>
+<span id="L764" class="line"><a href="#L764">764</a>   aides à valeur conservent leur cache et leur comportement existants.</span>
+<span id="L765" class="line"><a href="#L765">765</a> - **Configuration** : `[[driver.options.helper]]` avec `id` (jamais renommé), `name`,</span>
+<span id="L766" class="line"><a href="#L766">766</a>   `kind`, `options` (choix), `min`/`max`/`step` (nombre), `initial`, `room` (facultatif).</span>
+<span id="L767" class="line"><a href="#L767">767</a> - Une commande devient la nouvelle valeur (garde et journal comme pour tout appareil) ; la</span>
+<span id="L768" class="line"><a href="#L768">768</a>   valeur survit aux redémarrages (cache d&#x27;état) ; une aide à valeur jamais vue démarre à `initial`.</span>
+<span id="L769" class="line"><a href="#L769">769</a> - Exemple : une instance `maison` avec `mode_maison` (Normal, Absent, Nuit, Vacances),</span>
+<span id="L770" class="line"><a href="#L770">770</a>   `alarme_active`, `budget_elec_mensuel`, aux mêmes noms et valeurs que les `input_*` de HA</span>
+<span id="L771" class="line"><a href="#L771">771</a>   qu&#x27;elles remplacent.</span>
+<span id="L772" class="line"><a href="#L772">772</a> </span>
+<span id="L773" class="line"><a href="#L773">773</a> ## `lumieres` : luminaires (`crates/moli-lights`, D12)</span>
+<span id="L774" class="line"><a href="#L774">774</a> </span>
+<span id="L775" class="line"><a href="#L775">775</a> Pilote interne, lancé par Moli dès que `moli.toml` déclare un `[[fixture]]` (pas de</span>
+<span id="L776" class="line"><a href="#L776">776</a> `[[driver]]`, l&#x27;id `lumieres` est réservé). Un luminaire réunit des ampoules (`bulbs`, ids</span>
+<span id="L777" class="line"><a href="#L777">777</a> d&#x27;appareils) et/ou le relais qui les alimente (`power`, point `appareil/clé`) en un appareil</span>
+<span id="L778" class="line"><a href="#L778">778</a> `lumieres:&lt;id&gt;` : `on` ✎, `powered` (sous tension : relais allumé et au moins une ampoule qui</span>
+<span id="L779" class="line"><a href="#L779">779</a> répond), `brightness` ✎ (%), `color_temp` ✎ (mireds, ce que toutes les ampoules acceptent),</span>
+<span id="L780" class="line"><a href="#L780">780</a> `color` ✎. Ses `members` = ampoules + relais : la garde juge un ordre au luminaire sur leurs</span>
+<span id="L781" class="line"><a href="#L781">781</a> pièces ; il commande ensuite les membres en origine `system` (journal : `luminaire « Nom »`).</span>
+<span id="L782" class="line"><a href="#L782">782</a> </span>
+<span id="L783" class="line"><a href="#L783">783</a> - **Lecture** : chaque événement d&#x27;un membre recalcule l&#x27;état (une ampoule injoignable n&#x27;est</span>
+<span id="L784" class="line"><a href="#L784">784</a>   jamais allumée ; le luminaire est allumé si une ampoule joignable l&#x27;est et que le relais</span>
+<span id="L785" class="line"><a href="#L785">785</a>   n&#x27;est pas coupé). Membres de toute marque, par sens (`OnOff`, `Brightness` en % ou sur 254,</span>
+<span id="L786" class="line"><a href="#L786">786</a>   `ColorTemp`, `Color` texte ; « ON »/« OFF » ou booléen).</span>
+<span id="L787" class="line"><a href="#L787">787</a> - **Ordres** (fonction pure `plan`, testée) : éteindre → les ampoules joignables, le relais</span>
+<span id="L788" class="line"><a href="#L788">788</a>   seulement si aucune ne répond ; allumer ou régler → le relais d&#x27;abord s&#x27;il est coupé</span>
+<span id="L789" class="line"><a href="#L789">789</a>   (réponse dès qu&#x27;il a obéi, puis les ampoules réglées en tâche de fond quand elles</span>
+<span id="L790" class="line"><a href="#L790">790</a>   reviennent, 15 s au plus), sinon les ampoules (allumées puis réglées) ; aucune ampoule</span>
+<span id="L791" class="line"><a href="#L791">791</a>   joignable sans relais → refus « coupée à l&#x27;interrupteur ».</span>
+<span id="L792" class="line"><a href="#L792">792</a> </span>
+<span id="L793" class="line"><a href="#L793">793</a> ## `presence` : qui est à la maison (`crates/moli-presence`)</span>
+<span id="L794" class="line"><a href="#L794">794</a> </span>
+<span id="L795" class="line"><a href="#L795">795</a> - **Couvre** : la présence de chaque personne d&#x27;après le Wi-Fi de son téléphone, en local</span>
+<span id="L796" class="line"><a href="#L796">796</a>   (sans appli ni cloud), comme les trackers `ping`/`nmap` de HA.</span>
+<span id="L797" class="line"><a href="#L797">797</a> - **Protocole** : toutes les `every` s (60), un datagramme UDP vers chaque adresse du réseau</span>
+<span id="L798" class="line"><a href="#L798">798</a>   (`network`, /24 à /30), puis lecture de `/proc/net/arp` (table des voisins de l&#x27;hôte :</span>
+<span id="L799" class="line"><a href="#L799">799</a>   Moli est en réseau `host`) ; présent dès qu&#x27;une adresse Wi-Fi de la personne répond, absent</span>
+<span id="L800" class="line"><a href="#L800">800</a>   après `away_after` min (10) sans signe. Rien n&#x27;est déclaré absent pendant ce délai au</span>
+<span id="L801" class="line"><a href="#L801">801</a>   démarrage.</span>
+<span id="L802" class="line"><a href="#L802">802</a> - **Configuration** : `[[driver.options.person]]` avec `id`, `name`, `macs` (adresses Wi-Fi</span>
+<span id="L803" class="line"><a href="#L803">803</a>   des téléphones ; iPhone : adresse privée « Fixe » pour le réseau de la maison).</span>
+<span id="L804" class="line"><a href="#L804">804</a> - **Points** : `home` (binaire, sémantique occupation), lecture seule.</span>
+<span id="L805" class="line"><a href="#L805">805</a> - **Machines** : `[[driver.options.machine]]` avec `id`, `name`, `ip` (sur le réseau déclaré) : appareil « Machine » (`description` = son adresse), point `online` (allumée tant qu&#x27;elle répond, éteinte après deux relevés sans réponse). C&#x27;est l&#x27;équivalent de l&#x27;intégration `ping` de HA pour un ordinateur.</span>
+<span id="L806" class="line"><a href="#L806">806</a> </span>
+<span id="L807" class="line"><a href="#L807">807</a> ## `profile` : profils déclaratifs (`crates/moli-profile`)</span>
+<span id="L808" class="line"><a href="#L808">808</a> </span>
+<span id="L809" class="line"><a href="#L809">809</a> Un seul pilote générique pour tout appareil HTTP décrit en TOML. Voir [profils.md](profils.md).</span>
+<span id="L810" class="line"><a href="#L810">810</a> </span>
+<span id="L811" class="line"><a href="#L811">811</a> ## Twinkly locale (`moli-twinkly`)</span>
+<span id="L812" class="line"><a href="#L812">812</a> </span>
+<span id="L813" class="line"><a href="#L813">813</a> Un appareil par instance, HTTP API v1 sur une IPv4 locale et une MAC validées par</span>
+<span id="L814" class="line"><a href="#L814">814</a> l&#x27;humain : `on`, luminosité 0–100 %, couleur statique `#rrggbb` seulement si profil</span>
+<span id="L815" class="line"><a href="#L815">815</a> RGB et firmware compatible avec la route directe. Ni film monochrome de repli,</span>
+<span id="L816" class="line"><a href="#L816">816</a> ni effets, sélection de playlist, synchronisation ou temps réel. L&#x27;allumage reprend</span>
+<span id="L817" class="line"><a href="#L817">817</a> un mode compatible observé ou explicitement choisi ; sans cela il est refusé.</span>
+<span id="L818" class="line"><a href="#L818">818</a> </span>
+<span id="L819" class="line"><a href="#L819">819</a> Le client utilise login/verify, un challenge aléatoire et un jeton temporaire RAM,</span>
+<span id="L820" class="line"><a href="#L820">820</a> avec limites de taille/durée et réponse applicative vérifiée. Une seule opération</span>
+<span id="L821" class="line"><a href="#L821">821</a> réseau en vol, FIFO bornée à huit ordres, échéance absolue et abandon avant chaque</span>
+<span id="L822" class="line"><a href="#L822">822</a> émission ; aucun rejeu d&#x27;écriture. Après acquittement, seule la relecture alimente</span>
+<span id="L823" class="line"><a href="#L823">823</a> les points, leur fraîcheur et la disponibilité ; les valeurs demandées ne sont pas</span>
+<span id="L824" class="line"><a href="#L824">824</a> publiées comme observations. Les trois points relèvent de la famille `states`.</span>
+<span id="L825" class="line"><a href="#L825">825</a> Un jeton auparavant confirmé puis refusé est remplacé au relevé suivant, sans</span>
+<span id="L826" class="line"><a href="#L826">826</a> rejouer d&#x27;écriture. Un jeton neuf refusé avant sa première lecture complète ou</span>
+<span id="L827" class="line"><a href="#L827">827</a> un dépassement des trois récupérations par heure demande une intervention humaine.</span>
+<span id="L828" class="line"><a href="#L828">828</a> Le nettoyage d&#x27;arrêt est local à Twinkly, même si sa future est détruite.</span>
+<span id="L829" class="line"><a href="#L829">829</a> </span>
+<span id="L830" class="line"><a href="#L830">830</a> Le [paquet](../../integrations/twinkly/README.md) documente versions/licences des</span>
+<span id="L831" class="line"><a href="#L831">831</a> références communautaires, bornes, fixtures synthétiques et limites. Les contrats</span>
+<span id="L832" class="line"><a href="#L832">832</a> simulés ne qualifient aucun matériel : même login/interview réel attend **H1**, un</span>
+<span id="L833" class="line"><a href="#L833">833</a> responsable d&#x27;exécution unique, un humain présent et une cible neutre. Configuration</span>
+<span id="L834" class="line"><a href="#L834">834</a> et démarche dans [onboarding.md](../../integrations/twinkly/onboarding.md).</span>
+<span id="L835" class="line"><a href="#L835">835</a> </span>
+<span id="L836" class="line"><a href="#L836">836</a> ## Tests : où et comment</span>
+<span id="L837" class="line"><a href="#L837">837</a> </span>
+<span id="L838" class="line"><a href="#L838">838</a> - Tout passe par `.\scripts\dev.ps1 sh scripts/check.sh` (fmt, clippy `-D warnings`, `cargo test --workspace`, dans Docker ; voir [exploitation.md](exploitation.md)). Une crate seule : `.\scripts\dev.ps1 cargo test -p moli-tuya`.</span>
+<span id="L839" class="line"><a href="#L839">839</a> - Les tests de pilotes sont des tests unitaires purs (sans réseau), souvent sur des captures réelles : fixtures Z2M et Hue, réponses Reolink, Meross, Daikin, Moonraker.</span>
+<span id="L840" class="line"><a href="#L840">840</a> - `crates/moli-net` : épinglage (premier certificat adopté puis exigé, empreinte `AB:CD…` normalisée ; le vérificateur ne fait que hacher les octets, aucun vrai certificat nécessaire) et corps bornés.</span>
+<span id="L841" class="line"><a href="#L841">841</a> - `crates/moli-runtime/tests/hub.rs` couvre le contrat côté cœur : aller-retour de commande, refus, clés inconnues ignorées, pilote qui panique relancé, appareils étrangers refusés.</span>
+<span id="L842" class="line"><a href="#L842">842</a> - `crates/moli-os/src/config.rs` vérifie que `moli.example.toml` est valide.</span>
+<span id="L843" class="line"><a href="#L843">843</a> - Sur du vrai matériel : propriétés inoffensives, jamais dans une pièce protégée, état initial remis (voir `AGENTS.md`).</span>
+<span id="L844" class="line"><a href="#L844">844</a> </span>
+<span id="L845" class="line"><a href="#L845">845</a> ## Outil annexe : pièces depuis Home Assistant</span>
+<span id="L846" class="line"><a href="#L846">846</a> </span>
+<span id="L847" class="line"><a href="#L847">847</a> `tools/home-assistant/ha-areas-import.py` lit (en lecture seule) les registres de pièces et</span>
+<span id="L848" class="line"><a href="#L848">848</a> d&#x27;appareils de HA, retrouve chaque appareil Moli par identité (identifiants Z2M, Hue,</span>
+<span id="L849" class="line"><a href="#L849">849</a> Tuya…, ou MAC), et propose `room = &lt;pièce HA&gt;` pour les appareils **sans pièce** (ni étiquette,</span>
+<span id="L850" class="line"><a href="#L850">850</a> ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `--apply` :</span>
+<span id="L851" class="line"><a href="#L851">851</a> écrit les étiquettes via `PUT /api/labels/&lt;id&gt;` (origine `cli`) sur `127.0.0.1:8790`.</span>
+<span id="L852" class="line"><a href="#L852">852</a> </span>
+<span id="L853" class="line"><a href="#L853">853</a> ## Tableau récapitulatif</span>
+<span id="L854" class="line"><a href="#L854">854</a> </span>
+<span id="L855" class="line"><a href="#L855">855</a> « Vérifié » = le pilote a tourné contre ce modèle réel (au moins en lecture) ; « pas encore »</span>
+<span id="L856" class="line"><a href="#L856">856</a> = écrit d&#x27;après le protocole documenté, jamais vu répondre.</span>
+<span id="L857" class="line"><a href="#L857">857</a> </span>
+<span id="L858" class="line"><a href="#L858">858</a> | Pilote | Crate | Protocole | Écriture possible | Vérifié sur du vrai matériel |</span>
+<span id="L859" class="line"><a href="#L859">859</a> |---|---|---|---|---|</span>
+<span id="L860" class="line"><a href="#L860">860</a> | `ariston` | `moli-ariston` | cloud Ariston NET (HTTPS, jeton de session) | oui : marche, mode, consigne, éco, plafond, anti-légionelle | pas encore (cible : Velis Evo 2) |</span>
+<span id="L861" class="line"><a href="#L861">861</a> | `asuswrt` | `moli-asuswrt` | HTTP(S) JSON authentifié, TLS épinglé | non | pas encore : contrats synthétiques, qualification après H1 |</span>
+<span id="L862" class="line"><a href="#L862">862</a> | `bambu` | `moli-bambu` | MQTT TLS 8883, épinglé | lumière, `control` (humain pour un agent) | pas encore (cible : Bambu Lab A1) |</span>
+<span id="L863" class="line"><a href="#L863">863</a> | `cast` | `moli-cast` | mDNS privé, TLS Cast 8009 épinglé | lecture/pause/arrêt, volume récepteur et sourdine après activation explicite | contrats synthétiques ; H1 requis |</span>
+<span id="L864" class="line"><a href="#L864">864</a> | `frigate` | `moli-frigate` | MQTT + HTTP interne 5000 | oui : détection, enregistrement, instantanés | Frigate |</span>
+<span id="L865" class="line"><a href="#L865">865</a> | `helpers` | `moli-helpers` | aucun (valeurs gardées par Moli) | oui | sans objet |</span>
+<span id="L866" class="line"><a href="#L866">866</a> | `host` | `moli-host` | /proc, /sys ; WoL ; agent HTTP sortant | allumer, éteindre, veille, Claude et Codex pour le téléphone (PIN) | hôte Linux ; PC Windows avec l&#x27;agent |</span>
+<span id="L867" class="line"><a href="#L867">867</a> | `huawei-lte` | `moli-huawei-lte` | HTTP(S) XML HiLink, TLS épinglé | non | pas encore : contrats synthétiques, H1 requis |</span>
+<span id="L868" class="line"><a href="#L868">868</a> | `hue` | `moli-hue` | HTTPS CLIP v2 + SSE, local, épinglé | oui : lumières, pièces ; zones non | pont Philips Hue (CLIP v2) |</span>
+<span id="L869" class="line"><a href="#L869">869</a> | `igd` | `moli-igd` | UPnP IGD (SSDP + SOAP) | non | Livebox |</span>
+<span id="L870" class="line"><a href="#L870">870</a> | `ipp` | `moli-ipp` | IPP 2.0 HTTP 631 | identifier, annuler, imprimer (tableau de bord) | Canon MG3600 |</span>
+<span id="L871" class="line"><a href="#L871">871</a> | `landroid` | `moli-landroid` | cloud Worx : OAuth + MQTT sur websocket | `control` (humain pour un agent), délai de pluie, planning | pas encore (cible : Landroid L1000) |</span>
+<span id="L872" class="line"><a href="#L872">872</a> | `lumieres` (interne) | `moli-lights` | aucun (lit et commande d&#x27;autres appareils via le hub) | oui | ampoules Hue derrière un relais |</span>
+<span id="L873" class="line"><a href="#L873">873</a> | `moonraker` | `moli-moonraker` | HTTP local 7125 | lumière, `control` (humain pour un agent) | Snapmaker U1 |</span>
+<span id="L874" class="line"><a href="#L874">874</a> | `netatmo` | `moli-netatmo` | HTTPS fournisseur, OAuth humain `read_station` | non | pas encore ; contrats synthétiques seulement, qualification après H1 |</span>
+<span id="L875" class="line"><a href="#L875">875</a> | `nuki` | `moli-nuki` | HTTP local 8080, jeton haché | verrouiller ; déverrouiller et ouvrir (humain pour un agent et le dashboard sans code) | pas encore (pont Nuki + Smart Lock) |</span>
+<span id="L876" class="line"><a href="#L876">876</a> | `overkiz` | `moli-overkiz` | API Overkiz : HTTPS local 8443 épinglé, ou cloud Somfy (OAuth) | oui : volets, portails (`open`, `stop`, `my`, `close`), lumière, prise | pas encore (cible : TaHoma en local, Connectivity Kit en cloud) |</span>
+<span id="L877" class="line"><a href="#L877">877</a> | `philips` | `moli-philips` | JointSpace HTTPS 1926, digest, WoL ; Android TV Remote, Cast | oui : alimentation, volume, sourdine, Ambilight, touches, appli | Philips Google TV (lecture) |</span>
+<span id="L878" class="line"><a href="#L878">878</a> | `phones` | `moli-phones` | rapports HTTP de l&#x27;appli (jeton) | `notify` (notification) | iPhone (appli Moli) |</span>
+<span id="L879" class="line"><a href="#L879">879</a> | `presence` | `moli-presence` | UDP + table ARP de l&#x27;hôte | non | téléphones sur le Wi-Fi |</span>
+<span id="L880" class="line"><a href="#L880">880</a> | `profile` | `moli-profile` | HTTP/HTTPS GET, Meross signé | oui si le profil déclare `[[write]]` (Daikin) | Daikin BRP069 (lecture), iopool EcO, Meross EM06, Open-Meteo, SMLIGHT (supervision publique), Tempo (voir [profils.md](profils.md#les-profils-du-catalogue)) |</span>
+<span id="L881" class="line"><a href="#L881">881</a> | `reolink` | `moli-reolink` | HTTPS API locale, épinglé (X.509 v1) | non (+ images) | Reolink Home Hub (caméras, sonnette) |</span>
+<span id="L882" class="line"><a href="#L882">882</a> | `roborock` | `moli-roborock` | miIO local, UDP 54321, jeton | `control` (humain pour un agent) | pas encore (cible : Roborock S6 en Mi Home) |</span>
+<span id="L883" class="line"><a href="#L883">883</a> | `sonos` | `moli-sonos` | UPnP/SOAP HTTP 1400 ; annonces en WebSocket TLS 1443 | oui : lecture, volume, sourdine, annonces | Sonos Beam |</span>
+<span id="L884" class="line"><a href="#L884">884</a> | `tapo` | `moli-tapo` | HTTP 80 + KLAP v2 | oui : tout | pas encore (cible : Tapo L530) |</span>
+<span id="L885" class="line"><a href="#L885">885</a> | `telegram` | `moli-telegram` | HTTPS, API des bots | `notify` (message) | oui (API des bots) |</span>
+<span id="L886" class="line"><a href="#L886">886</a> | `tuya` | `moli-tuya` | TCP 6668 chiffré 3.3/3.4/3.5, UDP 6666/6667/7000 ; cloud en lecture | oui : DP booléens, entiers, enum (local seulement) | prises Tuya (local, écriture comprise) ; capteurs sur pile et passerelles (cloud) |</span>
+<span id="L887" class="line"><a href="#L887">887</a> | `twinkly` | `moli-twinkly` | HTTP local v1, login/verify transitoires | marche, luminosité, RGB statique direct si supporté | pas encore : contrats synthétiques, H1 requis |</span>
+<span id="L888" class="line"><a href="#L888">888</a> | `voltalis` | `moli-voltalis` | cloud Voltalis (HTTPS, jeton porteur) | radiateurs : régime, préréglage, consigne ; programmes ; chauffe-eau non | pas encore (cible : radiateurs fil pilote) |</span>
+<span id="L889" class="line"><a href="#L889">889</a> | `z2m` | `moli-z2m` | MQTT local (Zigbee2MQTT) | oui, selon les `exposes` | Zigbee2MQTT (appareils variés) |</span>
+<span id="L890" class="line"><a href="#L890">890</a> </span>
+<span id="L891" class="line"><a href="#L891">891</a> </span>
+<span id="L892" class="line"><a href="#L892">892</a> ## Entrées privées des claviers et serrures Z2M</span>
+<span id="L893" class="line"><a href="#L893">893</a> </span>
+<span id="L894" class="line"><a href="#L894">894</a> Les propriétés qui portent un code restent hors du modèle public : ni point,</span>
+<span id="L895" class="line"><a href="#L895">895</a> état, cache, historique, SSE, REST ou outil MCP. `moli_core::privacy` définit la</span>
+<span id="L896" class="line"><a href="#L896">896</a> liste de namespaces réservés, compare leurs formes de casse/séparateurs et couvre</span>
+<span id="L897" class="line"><a href="#L897">897</a> chaque segment de chemin composite (`settings.pin`, par exemple),</span>
+<span id="L898" class="line"><a href="#L898">898</a> les composites `pin_code.*`, les PIN temporaires et les commandes `unlock_door`</span>
+<span id="L899" class="line"><a href="#L899">899</a> qui reçoivent un mot de passe. Les noms ordinaires `battery`, `error_code`,</span>
+<span id="L900" class="line"><a href="#L900">900</a> `date_code`, `action_transaction` et `lock_state` restent publics. Une valeur JSON</span>
+<span id="L901" class="line"><a href="#L901">901</a> imbriquant un champ privé n’est pas convertie en texte public. Une nouvelle</span>
+<span id="L902" class="line"><a href="#L902">902</a> propriété de credential exige une extension de cette liste et de ses tests.</span>
+<span id="L903" class="line"><a href="#L903">903</a> </span>
+<span id="L904" class="line"><a href="#L904">904</a> Un texte commençant par `{`, `[` ou un guillemet après les espaces est aussi</span>
+<span id="L905" class="line"><a href="#L905">905</a> refusé si son analyse JSON complète échoue : syntaxe malformée, nombre non</span>
+<span id="L906" class="line"><a href="#L906">906</a> représentable ou données supplémentaires. Une erreur, même avant un champ</span>
+<span id="L907" class="line"><a href="#L907">907</a> privé, ne prouve pas l’absence de code. Cette règle s’applique aussi aux copies</span>
+<span id="L908" class="line"><a href="#L908">908</a> persistées au redémarrage. Les textes ordinaires et les JSON valides sans champ</span>
+<span id="L909" class="line"><a href="#L909">909</a> privé restent publics.</span>
+<span id="L910" class="line"><a href="#L910">910</a> </span>
+<span id="L911" class="line"><a href="#L911">911</a> Un message de clavier valide est remis par `DriverCtx::submit_keypad_input` au</span>
+<span id="L912" class="line"><a href="#L912">912</a> seul consommateur interne inscrit avec `Hub::take_keypad_inputs`. Ce chemin n’a</span>
+<span id="L913" class="line"><a href="#L913">913</a> aucune route REST/MCP. Sa file contient au plus 16 entrées, code et action sont</span>
+<span id="L914" class="line"><a href="#L914">914</a> bornés à 64 octets ; le type de code n’est ni sérialisable ni clonable et son</span>
+<span id="L915" class="line"><a href="#L915">915</a> `Debug` est masqué. Sans consommateur ou si la file est pleine, l’entrée est</span>
+<span id="L916" class="line"><a href="#L916">916</a> rejetée et comptée par `rejected_keypad_inputs`, sans garder de contenu. La chute</span>
+<span id="L917" class="line"><a href="#L917">917</a> d’un consommateur jette sa file ; sa réinscription commence vide. Aucun message</span>
+<span id="L918" class="line"><a href="#L918">918</a> retenu MQTT ne devient une saisie privée. Une ambiguïté, un objet à la place du</span>
+<span id="L919" class="line"><a href="#L919">919</a> code ou une transaction invalide est rejeté ; aucune valeur n’est tronquée.</span>
+<span id="L920" class="line"><a href="#L920">920</a> L’événement public d’audit ne contient que l’identité du clavier (« code saisi au</span>
+<span id="L921" class="line"><a href="#L921">921</a> clavier »), jamais le code, l’action brute ou la transaction. Ce canal ne commande</span>
+<span id="L922" class="line"><a href="#L922">922</a> aucun appareil et n’implémente pas la centrale d’alarme.</span>
+<span id="L923" class="line"><a href="#L923">923</a> </span>
+<span id="L924" class="line"><a href="#L924">924</a> Avant d’ouvrir les surfaces, le démarrage nettoie le cache, le journal et sa</span>
+<span id="L925" class="line"><a href="#L925">925</a> rotation, les temporaires abandonnés et l’historique SQLite. Les points de code</span>
+<span id="L926" class="line"><a href="#L926">926</a> sont identifiés par leur clé ; les anciennes valeurs JSON contenant un champ de</span>
+<span id="L927" class="line"><a href="#L927">927</a> code sont également retirées. Les suppressions SQLite utilisent `secure_delete`</span>
+<span id="L928" class="line"><a href="#L928">928</a> et un checkpoint WAL avec troncature, vérifié avant l’ouverture des lecteurs.</span>
+<span id="L929" class="line"><a href="#L929">929</a> Les scans de métadonnées se font par lots bornés ; un index partiel ne retient</span>
+<span id="L930" class="line"><a href="#L930">930</a> que les identités et temps des valeurs texte. Leur taille est vérifiée avec</span>
+<span id="L931" class="line"><a href="#L931">931</a> `octet_length` avant chargement ; une seule valeur empruntée est analysée à la</span>
+<span id="L932" class="line"><a href="#L932">932</a> fois, sans construire d’arbre JSON. Un ancien texte de plus de 4 Mio fait</span>
+<span id="L933" class="line"><a href="#L933">933</a> échouer l’ouverture avec `private_history_text_too_large`, sans supprimer cette</span>
+<span id="L934" class="line"><a href="#L934">934</a> donnée ordinaire : sa mise à l’écart doit être décidée hors ligne avant reprise.</span>
+<span id="L935" class="line"><a href="#L935">935</a> L’historique refuse aussi une nouvelle écriture texte de plus de 4 Mio, afin</span>
+<span id="L936" class="line"><a href="#L936">936</a> qu’une valeur acceptée ne rende pas le prochain démarrage impossible.</span>
+<span id="L937" class="line"><a href="#L937">937</a> Le temporaire du journal suit aussi son nom historique pour les chemins</span>
+<span id="L938" class="line"><a href="#L938">938</a> personnalisés (`audit.log` → `audit.jsonl.tmp`). Une erreur de nettoyage ou un WAL occupé fait</span>
+<span id="L939" class="line"><a href="#L939">939</a> échouer le démarrage, afin de retenter avant toute publication. Les données</span>
+<span id="L940" class="line"><a href="#L940">940</a> ordinaires sont conservées. Cette réparation concerne les fichiers actifs ; elle</span>
+<span id="L941" class="line"><a href="#L941">941</a> ne modifie pas les anciennes sauvegardes ni un broker ou une instance extérieure.</span>
+<span id="L942" class="line"><a href="#L942">942</a> </span>
+<span id="L943" class="line"><a href="#L943">943</a> </span>
+<span id="L944" class="line"><a href="#L944">944</a> ## Android TV / Google TV (`moli-androidtv-driver`)</span>
+<span id="L945" class="line"><a href="#L945">945</a> </span>
+<span id="L946" class="line"><a href="#L946">946</a> Le pilote natif `androidtv` réutilise la bibliothèque `moli-androidtv` et garde</span>
+<span id="L947" class="line"><a href="#L947">947</a> son propre appairage Polo v2, sans import de l’identité Philips. Le paquet</span>
+<span id="L948" class="line"><a href="#L948">948</a> [`integrations/androidtv`](../../integrations/androidtv/README.md) décrit les</span>
+<span id="L949" class="line"><a href="#L949">949</a> ports, les points, les limites des services et la procédure humaine. Options :</span>
+<span id="L950" class="line"><a href="#L950">950</a> `host` uniquement. Le constructeur ne fait pas de réseau ; une instance</span>
+<span id="L951" class="line"><a href="#L951">951</a> désactivée ne possède ni tâche ni passerelle d’appairage. L’identité stable</span>
+<span id="L952" class="line"><a href="#L952">952</a> est `&lt;instance&gt;:tv`, quelle que soit l’adresse configurée.</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a> Remote v2 donne la disponibilité et les états observés. Une liaison perdue</span>
+<span id="L955" class="line"><a href="#L955">955</a> rend alimentation, application et volume inconnus, sans présumer la veille.</span>
+<span id="L956" class="line"><a href="#L956">956</a> Cast perdu vide les métadonnées tout en conservant la disponibilité Remote.</span>
+<span id="L957" class="line"><a href="#L957">957</a> Pas d’Ambilight sur ce pilote générique ; l’interface vérifie les points</span>
+<span id="L958" class="line"><a href="#L958">958</a> présents sur la télé sélectionnée. Les chemins Philips restent distincts.</span>
+<span id="L959" class="line"><a href="#L959">959</a> </span>
+<span id="L960" class="line"><a href="#L960">960</a> Les ordres passent dans une FIFO de quatre requêtes, confirmations comprises,</span>
+<span id="L961" class="line"><a href="#L961">961</a> un seul en vol pour Remote et Cast. L’abandon et l’échéance absolue suivent</span>
+<span id="L962" class="line"><a href="#L962">962</a> l’ordre jusqu’au dernier réveil d’écriture ; aucun ordre n’est rejoué à la</span>
+<span id="L963" class="line"><a href="#L963">963</a> reconnexion. Volume absolu : une touche, une nouvelle observation, puis</span>
+<span id="L964" class="line"><a href="#L964">964</a> recalcul de l’écart. Un réglage interrompu peut être partiel et est signalé.</span>
+<span id="L965" class="line"><a href="#L965">965</a> </span>
+<span id="L966" class="line"><a href="#L966">966</a> L’appairage est demandé explicitement par l’humain dans Système, avec le PIN</span>
+<span id="L967" class="line"><a href="#L967">967</a> Moli et le code de six caractères affiché par la télé. Une tentative par</span>
+<span id="L968" class="line"><a href="#L968">968</a> instance, 120 s au total. Identité RSA et empreinte Remote sont conservées</span>
+<span id="L969" class="line"><a href="#L969">969</a> dans une entrée atomique du coffre ; l’épinglage Cast est séparé. La</span>
+<span id="L970" class="line"><a href="#L970">970</a> passerelle n’expose que phase, génération, échéance et erreur contrôlée.</span>
+<span id="L971" class="line"><a href="#L971">971</a> L’[API](api.md#appairage-android-tv) documente les routes et leur audit.</span>
+<span id="L972" class="line"><a href="#L972">972</a> </span>
+<span id="L973" class="line"><a href="#L973">973</a> Le point `play_media` transmet une cible explicite du contrat partagé, sans</span>
+<span id="L974" class="line"><a href="#L974">974</a> recherche réseau. Netflix, Crunchyroll, Free TV (direct et lien de programme</span>
+<span id="L975" class="line"><a href="#L975">975</a> replay), Prime Video, Disney+, Molotov (application) et Apple TV sont proposés.</span>
+<span id="L976" class="line"><a href="#L976">976</a> Le résolveur refuse une cible précise non reconnue sans repli sur l’accueil.</span>
+<span id="L977" class="line"><a href="#L977">977</a> La recherche et le guide TV sont un domaine transverse indépendant du pilote.</span>
+<span id="L978" class="line"><a href="#L978">978</a> La qualification sur appareil réel reste soumise à H1 ; aucun succès réseau</span>
+<span id="L979" class="line"><a href="#L979">979</a> simulé ne la remplace.</span>
+<span id="L980" class="line"><a href="#L980">980</a> </span>
+<span id="L981" class="line"><a href="#L981">981</a> ## Réservations ICS</span>
+<span id="L982" class="line"><a href="#L982">982</a> </span>
+<span id="L983" class="line"><a href="#L983">983</a> `moli-reservations` : calendrier HTTPS en lecture seule, URL au coffre fournie par un humain,</span>
+<span id="L984" class="line"><a href="#L984">984</a> cinq prochaines fenêtres, cycle planifié et occurrences sans rejeu au démarrage.</span>
+<span id="L985" class="line"><a href="#L985">985</a> Le hub garde des fenêtres éphémères ; les invités peuvent y être liés par un humain.</span>
+<span id="L986" class="line"><a href="#L986">986</a> Aucun chemin direct vers une serrure. [Contrat et bornes](reservations.md).</span>
+<span id="L987" class="line"><a href="#L987">987</a> </span>
+<span id="L988" class="line"><a href="#L988">988</a> ### Aides minuteur</span>
+<span id="L989" class="line"><a href="#L989">989</a> </span>
+<span id="L990" class="line"><a href="#L990">990</a> `kind = &quot;timer&quot;`, `duration_s = 300` par défaut. Démarrer avec une durée entière ou</span>
+<span id="L991" class="line"><a href="#L991">991</a> annuler via le hub ; état et reçu sont durables, le restant est une projection monotone.</span>
+<span id="L992" class="line"><a href="#L992">992</a> La terminaison utilise une identité de génération, pas une bascule artificielle.</span>
+<span id="L993" class="line"><a href="#L993">993</a> Configuration, limites et livraison au moteur : [minuteurs](minuteurs.md).</span>
+<span id="L994" class="line"><a href="#L994">994</a> </span>
+<span id="L995" class="line"><a href="#L995">995</a> ### Permis vivant des commandes</span>
+<span id="L996" class="line"><a href="#L996">996</a> </span>
+<span id="L997" class="line"><a href="#L997">997</a> `CommandRequest::abandoned()` inclut un éventuel `CommandPermit` serveur : le pilote</span>
+<span id="L998" class="line"><a href="#L998">998</a> le contrôle avant chaque envoi, même après prise dans sa file. Le hub peut joindre</span>
+<span id="L999" class="line"><a href="#L999">999</a> ce permis par `command_with_permit` ou `command_correlated_with_permit` ; il ne</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> provient jamais du corps REST/MCP. L&#x27;arrêt d&#x27;une activation ou génération ne doit</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> pas laisser partir un ordre encore retenu. `member_permit()` limite la délégation</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> aux membres déclarés et réévalue le parent ; une continuation composite bornée</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a> peut le conserver après réponse du parent. Préserver aussi origine et corrélation.</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a> Le permis n&#x27;annule pas rétroactivement un envoi de transport déjà engagé.</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a> </span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> ### Aides temporelles</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> </span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> `helpers` accepte `date`, `time`, `datetime`, avec `initial` explicite. Seul datetime</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> porte `timezone`, obligatoire. Le propriétaire partagé dans le hub conserve format,</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> fuseau et valeur dans `helper-datetimes.json` avant confirmation ; les aides ne</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a> créent aucun ordonnanceur. Changer le format/fuseau d&#x27;une valeur restaurée est un</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> refus visible. Voir [dates et heures](dates-heures.md).</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> </span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> ## Récepteurs vidéo Google Cast (`moli-cast`)</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a> </span>
+<span id="L1016" class="line"><a href="#L1016">1016</a> Le pilote `cast` réutilise `moli-androidtv::cast` et conserve les API Philips et</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a> Android TV. Chaque instance gère un récepteur IPv4 privé, validé explicitement</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a> dans **Système**. La découverte mDNS ne publie aucun appareil et ne lance aucune</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a> connexion TLS. Sélection et pin sont durables au coffre avant émission.</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> </span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> Après validation : volume récepteur, sourdine absolue, play/pause/stop pour la</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a> session média observée, métadonnées en lecture et disponibilité réelle. Sans</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a> observation ou après perte, les valeurs restent inconnues. FIFO quatre, un ordre</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a> en vol, génération capturée dès admission et aucun rejeu après coupure. La</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a> révocation retire l’appareil du hub et bloque les ordres non partis.</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a> </span>
+<span id="L1027" class="line"><a href="#L1027">1027</a> Les instances partagent une propriété exclusive ; les hôtes TV activés sont</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a> réservés avant leur démarrage. Les enceintes restent dans Music Assistant,</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> leurs IDs peuvent être exclus explicitement. Aucun arbitrage automatique de</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a> propriété. [Paquet et limites](../../integrations/cast/README.md),</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a> [configuration](../../integrations/cast/onboarding.md). Contrats synthétiques</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a> uniquement ; aucun appareil réel qualifié.</span></pre></body></html>

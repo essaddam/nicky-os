@@ -1,0 +1,79 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-21-alarm-profiles.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-21-alarm-profiles.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-21-alarm-profiles.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>76f8871283424d7431409a85bfa19f52079228662fb7779854af2ab57c4052ad</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Codes et profils d’alarme — plan d’implémentation</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; Exécution directe par l’auteur avec superpowers:executing-plans ; tests d’abord, sans délégation supplémentaire.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> **Objectif :** livrer le service privé de profils et de vérification des codes du lot 3/9, réutilisable par le pilote 4/9 et les surfaces 7/9.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> **Architecture :** `moli-alarm` reste pur. Une crate `moli-alarm-access` porte profils, HMAC, coffre et verrous ; `Household` fournit les personnes et la suppression synchronisée de leurs profils. Aucun endpoint, pilote actif ou effet physique nouveau.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> **Pile :** Rust, ring HMAC-SHA256, serde, Tokio, coffre existant du runtime.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> **Spécification :** `docs/components/alarme.md`, § 6/12/20, validée ; disponible sur `integ-alarme` avant son intégration documentaire. Ticket `c6547d42`.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ## Contraintes</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> - Code : 4 à 8 chiffres ; aucun Serialize/Debug du contenu, aucune valeur réelle de code utilisée par l’auteur.</span>
+<span id="L16" class="line"><a href="#L16">16</a> - `alarm/code_key` et les HMAC restent au coffre ; profils publics sans code ni empreinte, fichier privé 0600 et écriture atomique.</span>
+<span id="L17" class="line"><a href="#L17">17</a> - Propriétaire en session humaine pour toute gestion, contrôle réévalué après attente. Les routes appartiennent au lot 7/9.</span>
+<span id="L18" class="line"><a href="#L18">18</a> - Désarmer toujours avec code, PIN ou non ; le moteur pur décide des commandes sans code et des sources autorisées.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - 5 refus en 10 minutes : verrou 15 minutes, doublement jusqu’à 24 heures, par source ; état dans `alarm.json`, réponse publique uniforme.</span>
+<span id="L20" class="line"><a href="#L20">20</a> - Aucun effet matériel avant H1. Tests natifs Rust 1.99.1/-j2 ; complet seulement à la fusion après revue.</span>
+<span id="L21" class="line"><a href="#L21">21</a> </span>
+<span id="L22" class="line"><a href="#L22">22</a> ## Fichiers et frontières</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> - `crates/moli-alarm-access/src/model.rs` : métadonnées, code opaque emprunté, droits, source et limites.</span>
+<span id="L25" class="line"><a href="#L25">25</a> - `crypto.rs` : clé et HMAC privés, vérification constante par ring et unicité.</span>
+<span id="L26" class="line"><a href="#L26">26</a> - `lockouts.rs` : refus/fenêtres/escalade, horloge fournie, capacités bornées.</span>
+<span id="L27" class="line"><a href="#L27">27</a> - `storage.rs` : JSON privé borné, temporaire/fsync/rename/fsync répertoire ; erreur après renommage fermée.</span>
+<span id="L28" class="line"><a href="#L28">28</a> - `lib.rs`, `service.rs`, `authorization.rs` : coffre, transactions, gestion, reçus liés à la demande interne et adaptateur `moli_alarm::Profiles` avec revalidation vivante.</span>
+<span id="L29" class="line"><a href="#L29">29</a> - `crates/moli-api/src/alarm_access.rs`, `people.rs` : annuaire humain/invité et garde de suppression ; pas de routes.</span>
+<span id="L30" class="line"><a href="#L30">30</a> - Tests séparés : modèles/crypto, service et redémarrage, politiques du moteur, liaison réelle People.</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> ## Points de revue et tests</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> - [x] Transactions coffre/profils interrompues : un HMAC orphelin ne donne aucun droit ; incertitude après renommage ferme le service.</span>
+<span id="L35" class="line"><a href="#L35">35</a> - [x] Deux gestions concurrentes avec le même code : un seul profil admis ; code refusé sans echo.</span>
+<span id="L36" class="line"><a href="#L36">36</a> - [x] Révocation et retrait de personne : les reçus déjà préparés deviennent invalides ; aucune création ne se glisse entre révocation et suppression.</span>
+<span id="L37" class="line"><a href="#L37">37</a> - [x] Horloge reculée, addition saturée, capacité de sources : aucun contournement du verrou ni éviction d’une source verrouillée.</span>
+<span id="L38" class="line"><a href="#L38">38</a> - [x] État existant corrompu ou clé absente : refus, jamais de régénération silencieuse ni remise à zéro.</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> ## Séquence</span>
+<span id="L41" class="line"><a href="#L41">41</a> </span>
+<span id="L42" class="line"><a href="#L42">42</a> 1. [x] Baseline du moteur pur ; tests rouges des codes, droits et verrous, puis implémentation minimale.</span>
+<span id="L43" class="line"><a href="#L43">43</a> 2. [x] Tests rouges des fichiers/coffre, redémarrages et concurrence ; service transactionnel, fichiers privés et reçus vivants.</span>
+<span id="L44" class="line"><a href="#L44">44</a> 3. [x] Tests rouges des personnes/propriétaires/suppression ; adaptateur Household et crochet atomique de retrait.</span>
+<span id="L45" class="line"><a href="#L45">45</a> 4. [x] Tests de politique via le moteur pur : armer sans code, code fourni obligatoire à vérifier, changement/désarmement toujours codés ; preuve d’absence de code dans toutes les projections.</span>
+<span id="L46" class="line"><a href="#L46">46</a> 5. [x] Fmt/Clippy workspace, ciblage des crates touchées, documentation et soumission à la revue Rust ; aucun complet anticipé.</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> ## Éléments de vérification</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> Les tests normaux et dégradés vivent dans `tests/service.rs`, `tests/degraded.rs`,</span>
+<span id="L51" class="line"><a href="#L51">51</a> `tests/concurrency.rs` et `tests/engine.rs`. Les tests de liaison réelle sont dans</span>
+<span id="L52" class="line"><a href="#L52">52</a> `moli-api/src/alarm_access.rs` ; la réservation du namespace est testée dans</span>
+<span id="L53" class="line"><a href="#L53">53</a> `moli-os/src/config.rs`.</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> La fermeture sur erreur d’écriture est provoquée par un chemin devenu répertoire ;</span>
+<span id="L56" class="line"><a href="#L56">56</a> la même branche traite les erreurs de synchronisation après renommage. Cette dernière</span>
+<span id="L57" class="line"><a href="#L57">57</a> panne n’est pas injectée séparément. La reprise du moteur et ses sauvegardes appartiennent</span>
+<span id="L58" class="line"><a href="#L58">58</a> au lot 4/9 ; les routes et le branchement au journal sont le lot 7/9.</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> Validation avant soumission : fmt et Clippy workspace stricts ; 189 tests ciblés</span>
+<span id="L61" class="line"><a href="#L61">61</a> (`moli-alarm-access`, `moli-api`, `moli-os`) sans exclusion ; i18n et fuites propres.</span>
+<span id="L62" class="line"><a href="#L62">62</a> Les 22 tests du moteur pur étaient verts avant le travail ; ses sources sont inchangées.</span>
+<span id="L63" class="line"><a href="#L63">63</a> Le contrôle complet et la fusion restent soumis à l’approbation indépendante.</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> ## Correction de revue ALARM3-R1-001</span>
+<span id="L66" class="line"><a href="#L66">66</a> </span>
+<span id="L67" class="line"><a href="#L67">67</a> - L’affichage n’appelle plus le validateur d’un nouveau brouillon. Il projette une</span>
+<span id="L68" class="line"><a href="#L68">68</a>   intersection devenue vide sur `[t, t)` sans modifier les droits enregistrés ni</span>
+<span id="L69" class="line"><a href="#L69">69</a>   bloquer la liste des profils, y compris les profils révoqués.</span>
+<span id="L70" class="line"><a href="#L70">70</a> - La publication de l’état durable et la levée de la barrière transitoire précèdent</span>
+<span id="L71" class="line"><a href="#L71">71</a>   la lecture du séjour pour l’affichage. Les vraies erreurs de stockage ferment</span>
+<span id="L72" class="line"><a href="#L72">72</a>   toujours le service.</span>
+<span id="L73" class="line"><a href="#L73">73</a> - `tests/stay_changes.rs` couvre le témoin stable, le séjour disjoint, le profil</span>
+<span id="L74" class="line"><a href="#L74">74</a>   révoqué, le déplacement entre les lectures pendant publication et le passage</span>
+<span id="L75" class="line"><a href="#L75">75</a>   membre → invité sans fin définie. Les nouveaux brouillons invalides restent refusés.</span>
+<span id="L76" class="line"><a href="#L76">76</a> - Régression reproduite avant correction : un témoin vert et trois échecs. Après</span>
+<span id="L77" class="line"><a href="#L77">77</a>   correction : 163 tests ciblés accès/API sans filtre, fmt et Clippy workspace verts,</span>
+<span id="L78" class="line"><a href="#L78">78</a>   traductions et fuites propres. Les scénarios originaux de la sonde Rust restent</span>
+<span id="L79" class="line"><a href="#L79">79</a>   inchangés et passent en contre-épreuve auteur ; leur avis indépendant reste requis.</span></pre></body></html>

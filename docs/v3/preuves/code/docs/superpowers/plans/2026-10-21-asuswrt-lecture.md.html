@@ -1,0 +1,68 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-21-asuswrt-lecture.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-21-asuswrt-lecture.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-21-asuswrt-lecture.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>c9459f04ebb765b852a6464137f60a6b6bfe44688aaab3b2a611c241851e2c0d</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # ASUSWRT : client JSON authentifié de lecture</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Exécution directe dans la session Réseau ; revue finale par Database, sans étape de</span>
+<span id="L4" class="line"><a href="#L4">4</a> relecture par l&#x27;architecte (consigne du chef : mêmes règles que Netgear).</span>
+<span id="L5" class="line"><a href="#L5">5</a> Base : main local `87691c54e560b4cb4a9db524dc47f96bff048201` ; aucun contenu non commité</span>
+<span id="L6" class="line"><a href="#L6">6</a> du checkout principal n&#x27;est repris. Netgear demeure indépendant et ses corrections</span>
+<span id="L7" class="line"><a href="#L7">7</a> passent en priorité.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> ## Contrat retenu</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> Crate `moli-asuswrt`, paquet `integrations/asuswrt/`, dépendances standards du workspace.</span>
+<span id="L12" class="line"><a href="#L12">12</a> Source publique figée : AsusRouter a897f28e1e07229a16f3fb553035575fbf2b2328,</span>
+<span id="L13" class="line"><a href="#L13">13</a> Apache-2.0 ; connaissance du protocole seulement, aucun code tiers copié.</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> - Hôte/port/transport fournis par l&#x27;humain, HTTP authentifié uniquement sur choix explicite.</span>
+<span id="L16" class="line"><a href="#L16">16</a>   TLS épinglé et persistance au coffre avant l&#x27;envoi d&#x27;identifiants. Pas de redirection,</span>
+<span id="L17" class="line"><a href="#L17">17</a>   détection, variante automatique, SSH/Telnet, administration ou déconnexion humaine.</span>
+<span id="L18" class="line"><a href="#L18">18</a> - POST `/login.cgi`, login_authorization en base64, puis cookie asus_token issu du JSON.</span>
+<span id="L19" class="line"><a href="#L19">19</a>   Token ASCII borné à 1 Kio ; pas de cookie jar ni adoption des attributs Set-Cookie.</span>
+<span id="L20" class="line"><a href="#L20">20</a>   Le format de corps suit l&#x27;encodage de la bibliothèque amont ; aucune valeur de secret</span>
+<span id="L21" class="line"><a href="#L21">21</a>   ne figure dans les fixtures, messages ou journaux.</span>
+<span id="L22" class="line"><a href="#L22">22</a> - POST `/appGet.cgi` seulement, trois corps fixes : identité (label_mac, productid et</span>
+<span id="L23" class="line"><a href="#L23">23</a>   firmware par nvram_get), télémétrie (cpu_usage(appobj), memory_usage(appobj),</span>
+<span id="L24" class="line"><a href="#L24">24</a>   netdev(appobj)), inventaire vivant (get_clientlist). Aucun hook fourni par la config.</span>
+<span id="L25" class="line"><a href="#L25">25</a> - L&#x27;identité label_mac doit être présente et stable ; elle est conservée au coffre.</span>
+<span id="L26" class="line"><a href="#L26">26</a>   Aucun repli IP/nom ni publication de métadonnées personnelles comme points.</span>
+<span id="L27" class="line"><a href="#L27">27</a> - JSON strict uniquement : 1 Mio avant parsing, profondeur 16, 10 000 valeurs,</span>
+<span id="L28" class="line"><a href="#L28">28</a>   textes/clefs 4 Kio, doublons refusés (dont interfaces WAN ambiguës). HTML/JS refusés.</span>
+<span id="L29" class="line"><a href="#L29">29</a> - Un échange en vol, 5 s par échange, 30 s et 16 échanges par cycle. Un relogin au plus</span>
+<span id="L30" class="line"><a href="#L30">30</a>   par cycle avec rejeu de la seule lecture expirée. Refus/captcha/verrouillage en attente</span>
+<span id="L31" class="line"><a href="#L31">31</a>   humaine ; panne de transport au superviseur. Annulation et refus des commandes.</span>
+<span id="L32" class="line"><a href="#L32">32</a> - Cadences 60 s/300 s/3600 s (min 30 s), sans rattrapage. Inventaire &lt;=512 entrées,</span>
+<span id="L33" class="line"><a href="#L33">33</a>   sélection &lt;=32 vide par défaut, 16 points routeur et 4 par client au maximum.</span>
+<span id="L34" class="line"><a href="#L34">34</a> - CPU dérivé des compteurs ticks entre relevés compatibles ; mémoire KiB vers octets,</span>
+<span id="L35" class="line"><a href="#L35">35</a>   compteur WAN INTERNET en octets, débits B/s par delta monotone. Réinitialisation ou</span>
+<span id="L36" class="line"><a href="#L36">36</a>   changement de session =&gt; pas de débit inventé. Les conversions suivent les schémas</span>
+<span id="L37" class="line"><a href="#L37">37</a>   amont ; un autre schéma reste non qualifié. Clients : type de lien, signal brut,</span>
+<span id="L38" class="line"><a href="#L38">38</a>   taux de lien selon la convention amont explicitée. Aucune présence ou association</span>
+<span id="L39" class="line"><a href="#L39">39</a>   déduite de isOnline/isWL. Clients absents =&gt; inconnu, jamais faux par simple absence.</span>
+<span id="L40" class="line"><a href="#L40">40</a> - Température non exposée dans ce premier contrat JSON : les routes amont connues</span>
+<span id="L41" class="line"><a href="#L41">41</a>   renvoient du JavaScript. Pas d&#x27;interpréteur ni de conversion supposée.</span>
+<span id="L42" class="line"><a href="#L42">42</a> - Publication atomique du cycle, points fixes en lecture seule, Diagnostic/SignalStrength,</span>
+<span id="L43" class="line"><a href="#L43">43</a>   valeurs absentes en Null et valeurs inchangées sans nouvel événement. HA garde ses usages.</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> ## Séquence TDD</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> 1. Config/JSON/modèles : fixtures synthétiques et assertions des bornes, identité,</span>
+<span id="L48" class="line"><a href="#L48">48</a>    compteurs/réinitialisations, inventaire vide/duplication/513 entrées, unités et champs</span>
+<span id="L49" class="line"><a href="#L49">49</a>    absents. Observer le rouge, implémenter le contrat, puis vert.</span>
+<span id="L50" class="line"><a href="#L50">50</a> 2. Protocole/session et réseau : requêtes figées, encodage, token hostile, erreur JSON</span>
+<span id="L51" class="line"><a href="#L51">51</a>    dans HTTP 200, un seul relogin, erreur d&#x27;identité/capacités, budgets, taille/délai,</span>
+<span id="L52" class="line"><a href="#L52">52</a>    annulation et TLS avant secrets ; serveurs locaux éphémères, clés générées en mémoire.</span>
+<span id="L53" class="line"><a href="#L53">53</a> 3. Runtime/hub : secrets absents sans réseau, panne initiale récupérable, cadences,</span>
+<span id="L54" class="line"><a href="#L54">54</a>    atomicité/Null, clients sélectionnés seulement, absence de présence et de commandes,</span>
+<span id="L55" class="line"><a href="#L55">55</a>    stabilité sans événements supplémentaires.</span>
+<span id="L56" class="line"><a href="#L56">56</a> 4. Enregistrement alphabétique dans le binaire/workspace/catalogue, documentation,</span>
+<span id="L57" class="line"><a href="#L57">57</a>    onboarding et textes fr/en. Pas de nouveau point d&#x27;accès REST ni modification web.</span>
+<span id="L58" class="line"><a href="#L58">58</a> 5. Validation native Rust 1.99.1, deux jobs : fmt, Clippy workspace strict, tests ciblés</span>
+<span id="L59" class="line"><a href="#L59">59</a>    des crates modifiées, catalogue, i18n, fuites. Commit puis soumission à Database.</span>
+<span id="L60" class="line"><a href="#L60">60</a>    Aucun contrôle complet avant approbation ; pas de Docker ni appareil réel.</span>
+<span id="L61" class="line"><a href="#L61">61</a>    La fusion attend le tour explicite ; aucune publication distante.</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> ## Risques de revue</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> Distinguer expiration et refus/captcha ; traiter une liste invalide comme une erreur,</span>
+<span id="L66" class="line"><a href="#L66">66</a> jamais une déconnexion ; refuser les clefs JSON dupliquées ; ne pas calculer de débit</span>
+<span id="L67" class="line"><a href="#L67">67</a> sur un changement d&#x27;identité/session ou un compteur en baisse ; garder l&#x27;identité hors</span>
+<span id="L68" class="line"><a href="#L68">68</a> points et logs. Les fixtures ne qualifient aucun matériel, firmware ou budget physique.</span></pre></body></html>

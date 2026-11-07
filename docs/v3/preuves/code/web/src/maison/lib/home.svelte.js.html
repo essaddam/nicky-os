@@ -1,0 +1,448 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : web/src/maison/lib/home.svelte.js</title><link rel="stylesheet" href="../../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../../tests/README.html">Tests et preuves</a> · <a href="home.svelte.js">Code brut</a></p><h1>web/src/maison/lib/home.svelte.js</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>73e4b77e20555600064b7f153b05c3c1e54981224798dc2f1f678375bc5e5089</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> // The family dashboard&#x27;s model: the hub&#x27;s live state (SSE, shared with the</span>
+<span id="L2" class="line"><a href="#L2">2</a> // Atelier), the home layout (/api/home), and gentle helpers on top.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> import { hub, connect, login, decide, refreshSession } from &#x27;../../lib/hub.svelte.js&#x27;;</span>
+<span id="L5" class="line"><a href="#L5">5</a> import { t, locale } from &#x27;../../lib/i18n.svelte.js&#x27;;</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> export { hub };</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> export const home = $state({</span>
+<span id="L10" class="line"><a href="#L10">10</a>   /** @type {any} layout from /api/home ({} = automatic) */</span>
+<span id="L11" class="line"><a href="#L11">11</a>   config: null,</span>
+<span id="L12" class="line"><a href="#L12">12</a>   /** an order the guard held, waiting for « c&#x27;est moi » */</span>
+<span id="L13" class="line"><a href="#L13">13</a>   held: null,</span>
+<span id="L14" class="line"><a href="#L14">14</a>   /** the installation, put off for now (a house already in use) */</span>
+<span id="L15" class="line"><a href="#L15">15</a>   setupLater: false,</span>
+<span id="L16" class="line"><a href="#L16">16</a>   /** short messages (« Envoi… », errors) */</span>
+<span id="L17" class="line"><a href="#L17">17</a>   notes: [],</span>
+<span id="L18" class="line"><a href="#L18">18</a>   /** theme preference: &#x27;auto&#x27; follows daylight */</span>
+<span id="L19" class="line"><a href="#L19">19</a>   theme: readPref(&#x27;maison-theme&#x27;, &#x27;auto&#x27;),</span>
+<span id="L20" class="line"><a href="#L20">20</a>   now: Date.now(),</span>
+<span id="L21" class="line"><a href="#L21">21</a> });</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> function readPref(key, fallback) {</span>
+<span id="L24" class="line"><a href="#L24">24</a>   try {</span>
+<span id="L25" class="line"><a href="#L25">25</a>     return localStorage.getItem(key) ?? fallback;</span>
+<span id="L26" class="line"><a href="#L26">26</a>   } catch {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     return fallback;</span>
+<span id="L28" class="line"><a href="#L28">28</a>   }</span>
+<span id="L29" class="line"><a href="#L29">29</a> }</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> export function savePref(key, value) {</span>
+<span id="L32" class="line"><a href="#L32">32</a>   try {</span>
+<span id="L33" class="line"><a href="#L33">33</a>     localStorage.setItem(key, value);</span>
+<span id="L34" class="line"><a href="#L34">34</a>   } catch {</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /* private mode: keep it for this visit */</span>
+<span id="L36" class="line"><a href="#L36">36</a>   }</span>
+<span id="L37" class="line"><a href="#L37">37</a> }</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> let started = false;</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> /** Starts the live link (once) and loads the layout. */</span>
+<span id="L42" class="line"><a href="#L42">42</a> export async function start() {</span>
+<span id="L43" class="line"><a href="#L43">43</a>   if (started) return;</span>
+<span id="L44" class="line"><a href="#L44">44</a>   started = true;</span>
+<span id="L45" class="line"><a href="#L45">45</a>   connect();</span>
+<span id="L46" class="line"><a href="#L46">46</a>   setInterval(() =&gt; (home.now = Date.now()), 15_000);</span>
+<span id="L47" class="line"><a href="#L47">47</a>   try {</span>
+<span id="L48" class="line"><a href="#L48">48</a>     const res = await fetch(&#x27;/api/home&#x27;);</span>
+<span id="L49" class="line"><a href="#L49">49</a>     home.config = res.ok ? await res.json() : {};</span>
+<span id="L50" class="line"><a href="#L50">50</a>   } catch {</span>
+<span id="L51" class="line"><a href="#L51">51</a>     home.config = {};</span>
+<span id="L52" class="line"><a href="#L52">52</a>   }</span>
+<span id="L53" class="line"><a href="#L53">53</a> }</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> export function note(text, tone = &#x27;info&#x27;) {</span>
+<span id="L56" class="line"><a href="#L56">56</a>   const id = Date.now() + Math.random();</span>
+<span id="L57" class="line"><a href="#L57">57</a>   home.notes = [...home.notes, { id, text, tone }];</span>
+<span id="L58" class="line"><a href="#L58">58</a>   setTimeout(() =&gt; (home.notes = home.notes.filter((n) =&gt; n.id !== id)), 4500);</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> // ---- reading -------------------------------------------------------------------</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> export const device = (id) =&gt; (id ? (hub.devices[id] ?? null) : null);</span>
+<span id="L64" class="line"><a href="#L64">64</a> </span>
+<span id="L65" class="line"><a href="#L65">65</a> export function value(id, key) {</span>
+<span id="L66" class="line"><a href="#L66">66</a>   const v = hub.devices[id]?.state?.[key]?.value;</span>
+<span id="L67" class="line"><a href="#L67">67</a>   return v === undefined ? null : v;</span>
+<span id="L68" class="line"><a href="#L68">68</a> }</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> export function since(id, key) {</span>
+<span id="L71" class="line"><a href="#L71">71</a>   return hub.devices[id]?.state?.[key]?.ts ?? null;</span>
+<span id="L72" class="line"><a href="#L72">72</a> }</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> // What a sensor says, whatever its brand: Zigbee (`contact` true when</span>
+<span id="L75" class="line"><a href="#L75">75</a> // closed, `water_leak`), Tuya (`doorcontact_state` true when open,</span>
+<span id="L76" class="line"><a href="#L76">76</a> // `watersensor_state` « alarm », `pir` « pir », `battery_state` « low »).</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> /** true: open, false: closed, null: not a door, no report yet, or a</span>
+<span id="L79" class="line"><a href="#L79">79</a>  *  sensor gone silent (dead battery: its last word stays « open »). */</span>
+<span id="L80" class="line"><a href="#L80">80</a> export function doorOpen(id) {</span>
+<span id="L81" class="line"><a href="#L81">81</a>   if (device(id)?.online === false) return null;</span>
+<span id="L82" class="line"><a href="#L82">82</a>   const c = value(id, &#x27;contact&#x27;);</span>
+<span id="L83" class="line"><a href="#L83">83</a>   if (typeof c === &#x27;boolean&#x27;) return !c;</span>
+<span id="L84" class="line"><a href="#L84">84</a>   const tuya = value(id, &#x27;doorcontact_state&#x27;);</span>
+<span id="L85" class="line"><a href="#L85">85</a>   return typeof tuya === &#x27;boolean&#x27; ? tuya : null;</span>
+<span id="L86" class="line"><a href="#L86">86</a> }</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> export const leak = (id) =&gt; value(id, &#x27;water_leak&#x27;) === true || value(id, &#x27;watersensor_state&#x27;) === &#x27;alarm&#x27;;</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> export const motion = (id) =&gt; value(id, &#x27;occupancy&#x27;) === true || value(id, &#x27;pir&#x27;) === &#x27;pir&#x27;;</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> /** A sensor&#x27;s battery (not a phone&#x27;s: it charges). */</span>
+<span id="L93" class="line"><a href="#L93">93</a> export function lowBattery(id) {</span>
+<span id="L94" class="line"><a href="#L94">94</a>   if (device(id)?.points.some((p) =&gt; p.key === &#x27;charging&#x27;)) return false;</span>
+<span id="L95" class="line"><a href="#L95">95</a>   if (value(id, &#x27;battery_low&#x27;) === true || value(id, &#x27;battery_state&#x27;) === &#x27;low&#x27;) return true;</span>
+<span id="L96" class="line"><a href="#L96">96</a>   const pct = value(id, &#x27;battery_percentage&#x27;) ?? value(id, &#x27;battery&#x27;);</span>
+<span id="L97" class="line"><a href="#L97">97</a>   return typeof pct === &#x27;number&#x27; &amp;&amp; pct &lt;= 15;</span>
+<span id="L98" class="line"><a href="#L98">98</a> }</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> /** Unreachable devices are said so; unknown (no report yet) counts as fine. */</span>
+<span id="L101" class="line"><a href="#L101">101</a> export const reachable = (id) =&gt; device(id) != null &amp;&amp; device(id).online !== false;</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a> export function nameOf(id, fallback) {</span>
+<span id="L104" class="line"><a href="#L104">104</a>   const d = device(id);</span>
+<span id="L105" class="line"><a href="#L105">105</a>   return fallback || d?.label?.name || d?.native_name || t(&#x27;commun.appareil&#x27;);</span>
+<span id="L106" class="line"><a href="#L106">106</a> }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a> /** The point that switches the device on and off. */</span>
+<span id="L109" class="line"><a href="#L109">109</a> export function powerKey(d) {</span>
+<span id="L110" class="line"><a href="#L110">110</a>   if (!d) return null;</span>
+<span id="L111" class="line"><a href="#L111">111</a>   const writable = d.points.filter((p) =&gt; p.access?.write);</span>
+<span id="L112" class="line"><a href="#L112">112</a>   const p =</span>
+<span id="L113" class="line"><a href="#L113">113</a>     writable.find((p) =&gt; p.semantic === &#x27;on_off&#x27; &amp;&amp; p.kind.type === &#x27;binary&#x27;) ??</span>
+<span id="L114" class="line"><a href="#L114">114</a>     writable.find((p) =&gt; [&#x27;on&#x27;, &#x27;switch_1&#x27;, &#x27;switch&#x27;, &#x27;state&#x27;].includes(p.key));</span>
+<span id="L115" class="line"><a href="#L115">115</a>   return p?.key ?? null;</span>
+<span id="L116" class="line"><a href="#L116">116</a> }</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> const truthy = (v) =&gt; v === true || v === &#x27;ON&#x27; || v === &#x27;on&#x27; || v === 1;</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> /** Really on, now. An unreachable device is not (a bulb cut at the wall</span>
+<span id="L121" class="line"><a href="#L121">121</a>  *  switch keeps its last « on » on the bridge); a group (a Hue room) is on</span>
+<span id="L122" class="line"><a href="#L122">122</a>  *  when one of its lamps that answers is (D12). */</span>
+<span id="L123" class="line"><a href="#L123">123</a> export function isOn(id, point = null) {</span>
+<span id="L124" class="line"><a href="#L124">124</a>   const d = device(id);</span>
+<span id="L125" class="line"><a href="#L125">125</a>   if (!d || d.online === false) return false;</span>
+<span id="L126" class="line"><a href="#L126">126</a>   if (!point &amp;&amp; isGroup(d) &amp;&amp; d.members?.length) return d.members.some((m) =&gt; m !== id &amp;&amp; isOn(m));</span>
+<span id="L127" class="line"><a href="#L127">127</a>   const key = point ?? powerKey(d);</span>
+<span id="L128" class="line"><a href="#L128">128</a>   return key ? truthy(value(id, key)) : false;</span>
+<span id="L129" class="line"><a href="#L129">129</a> }</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a> /** A light fixture (D12): bulbs and the relay that feeds them as one light. */</span>
+<span id="L132" class="line"><a href="#L132">132</a> export const isFixture = (d) =&gt; d?.model === &#x27;Luminaire&#x27;;</span>
+<span id="L133" class="line"><a href="#L133">133</a> /** A Hue room or zone: « toute la pièce », not a lamp. */</span>
+<span id="L134" class="line"><a href="#L134">134</a> export const isGroup = (d) =&gt; d?.model === &#x27;room&#x27; || d?.model === &#x27;zone&#x27;;</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> /** The fixture a device belongs to (its bulbs, its relay), if any. */</span>
+<span id="L137" class="line"><a href="#L137">137</a> export function fixtureOf(id) {</span>
+<span id="L138" class="line"><a href="#L138">138</a>   for (const d of Object.values(hub.devices)) if (isFixture(d) &amp;&amp; d.members?.includes(id)) return d;</span>
+<span id="L139" class="line"><a href="#L139">139</a>   return null;</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> /** A lamp without power: cut at the wall switch (or at its relay). */</span>
+<span id="L143" class="line"><a href="#L143">143</a> export function unpowered(id) {</span>
+<span id="L144" class="line"><a href="#L144">144</a>   const d = device(id);</span>
+<span id="L145" class="line"><a href="#L145">145</a>   if (!d) return false;</span>
+<span id="L146" class="line"><a href="#L146">146</a>   if (isFixture(d)) return value(id, &#x27;powered&#x27;) === false;</span>
+<span id="L147" class="line"><a href="#L147">147</a>   return d.online === false &amp;&amp; [&#x27;light&#x27;, &#x27;group&#x27;].includes(deviceKind(d));</span>
+<span id="L148" class="line"><a href="#L148">148</a> }</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> export function pending(id, point = null) {</span>
+<span id="L151" class="line"><a href="#L151">151</a>   const key = point ?? powerKey(device(id));</span>
+<span id="L152" class="line"><a href="#L152">152</a>   return key ? `${id}/${key}` in hub.pending : false;</span>
+<span id="L153" class="line"><a href="#L153">153</a> }</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> // ---- rooms ---------------------------------------------------------------------</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> const norm = (s) =&gt;</span>
+<span id="L158" class="line"><a href="#L158">158</a>   String(s ?? &#x27;&#x27;)</span>
+<span id="L159" class="line"><a href="#L159">159</a>     .normalize(&#x27;NFD&#x27;)</span>
+<span id="L160" class="line"><a href="#L160">160</a>     .replace(/\p{M}/gu, &#x27;&#x27;)</span>
+<span id="L161" class="line"><a href="#L161">161</a>     .trim()</span>
+<span id="L162" class="line"><a href="#L162">162</a>     .replace(/\s+/g, &#x27; &#x27;)</span>
+<span id="L163" class="line"><a href="#L163">163</a>     .toLowerCase();</span>
+<span id="L164" class="line"><a href="#L164">164</a> </span>
+<span id="L165" class="line"><a href="#L165">165</a> /** The layout&#x27;s name for a room called `raw` somewhere (a bridge, the plan). */</span>
+<span id="L166" class="line"><a href="#L166">166</a> export function roomNamed(raw) {</span>
+<span id="L167" class="line"><a href="#L167">167</a>   for (const room of home.config?.rooms ?? []) {</span>
+<span id="L168" class="line"><a href="#L168">168</a>     if ([room.name, ...(room.aliases ?? [])].some((n) =&gt; norm(n) === norm(raw))) return room.name;</span>
+<span id="L169" class="line"><a href="#L169">169</a>   }</span>
+<span id="L170" class="line"><a href="#L170">170</a>   return raw;</span>
+<span id="L171" class="line"><a href="#L171">171</a> }</span>
+<span id="L172" class="line"><a href="#L172">172</a> </span>
+<span id="L173" class="line"><a href="#L173">173</a> /** The room a device is in, by the layout&#x27;s names and aliases. */</span>
+<span id="L174" class="line"><a href="#L174">174</a> export function roomOf(d) {</span>
+<span id="L175" class="line"><a href="#L175">175</a>   const raw = d?.label?.room || d?.native_room;</span>
+<span id="L176" class="line"><a href="#L176">176</a>   return raw ? roomNamed(raw) : null;</span>
+<span id="L177" class="line"><a href="#L177">177</a> }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> export const protectedRoom = (name) =&gt;</span>
+<span id="L180" class="line"><a href="#L180">180</a>   (hub.guard?.protected_rooms ?? []).some((p) =&gt;</span>
+<span id="L181" class="line"><a href="#L181">181</a>     [name, ...((home.config?.rooms ?? []).find((r) =&gt; r.name === name)?.aliases ?? [])].some(</span>
+<span id="L182" class="line"><a href="#L182">182</a>       (n) =&gt; norm(n) === norm(p),</span>
+<span id="L183" class="line"><a href="#L183">183</a>     ),</span>
+<span id="L184" class="line"><a href="#L184">184</a>   );</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> export function hidden(id) {</span>
+<span id="L187" class="line"><a href="#L187">187</a>   return (home.config?.hidden ?? []).includes(id);</span>
+<span id="L188" class="line"><a href="#L188">188</a> }</span>
+<span id="L189" class="line"><a href="#L189">189</a> </span>
+<span id="L190" class="line"><a href="#L190">190</a> /** In its room but never a button (a dishwasher, a car charger): a chip</span>
+<span id="L191" class="line"><a href="#L191">191</a>  *  that says what it draws. `home.json` `quiet`. */</span>
+<span id="L192" class="line"><a href="#L192">192</a> export function quiet(id) {</span>
+<span id="L193" class="line"><a href="#L193">193</a>   return (home.config?.quiet ?? []).includes(id);</span>
+<span id="L194" class="line"><a href="#L194">194</a> }</span>
+<span id="L195" class="line"><a href="#L195">195</a> </span>
+<span id="L196" class="line"><a href="#L196">196</a> /** A power strip&#x27;s outlets, each its own pad: `home.json` `outlets`</span>
+<span id="L197" class="line"><a href="#L197">197</a>  *  `{ &quot;&lt;id&gt;&quot;: { &quot;switch_1&quot;: &quot;Écran&quot;, … } }`, in that order. */</span>
+<span id="L198" class="line"><a href="#L198">198</a> export function outletsOf(id) {</span>
+<span id="L199" class="line"><a href="#L199">199</a>   const names = home.config?.outlets?.[id];</span>
+<span id="L200" class="line"><a href="#L200">200</a>   const d = device(id);</span>
+<span id="L201" class="line"><a href="#L201">201</a>   if (!names || !d) return [];</span>
+<span id="L202" class="line"><a href="#L202">202</a>   return Object.entries(names)</span>
+<span id="L203" class="line"><a href="#L203">203</a>     .filter(([key]) =&gt; d.points.some((p) =&gt; p.key === key &amp;&amp; p.access?.write))</span>
+<span id="L204" class="line"><a href="#L204">204</a>     .map(([key, name]) =&gt; ({ key, name }));</span>
+<span id="L205" class="line"><a href="#L205">205</a> }</span>
+<span id="L206" class="line"><a href="#L206">206</a> </span>
+<span id="L207" class="line"><a href="#L207">207</a> const LIGHTISH = /lumi|lamp|light|spot|plafon|applique|ampoule|globe|suspension|bureau|salon|cuisine|couloir|studio|véranda|veranda|entrée|chambre|toilette|combles|meuble|bulb|ceiling|desk|kitchen|hallway|bedroom|attic|fixture|lounge/i;</span>
+<span id="L208" class="line"><a href="#L208">208</a> /** On/off things that are not lights, whatever their bridge calls them. */</span>
+<span id="L209" class="line"><a href="#L209">209</a> const NOT_LIGHT = /vmc|ventil|pompe|prise|chauffe|\bfan\b|pump|heater|outlet|socket/i;</span>
+<span id="L210" class="line"><a href="#L210">210</a> const has = (d, key, write = false) =&gt; d.points.some((p) =&gt; p.key === key &amp;&amp; (!write || p.access?.write));</span>
+<span id="L211" class="line"><a href="#L211">211</a> </span>
+<span id="L212" class="line"><a href="#L212">212</a> /** What a device is, for choosing how to show it. */</span>
+<span id="L213" class="line"><a href="#L213">213</a> export function deviceKind(d) {</span>
+<span id="L214" class="line"><a href="#L214">214</a>   if (!d) return &#x27;unknown&#x27;;</span>
+<span id="L215" class="line"><a href="#L215">215</a>   if (has(d, &#x27;progress&#x27;) &amp;&amp; has(d, &#x27;nozzle_temperature&#x27;)) return &#x27;printer&#x27;;</span>
+<span id="L216" class="line"><a href="#L216">216</a>   if (d.camera) return &#x27;camera&#x27;;</span>
+<span id="L217" class="line"><a href="#L217">217</a>   if (has(d, &#x27;target_temperature&#x27;)) return &#x27;climate&#x27;;</span>
+<span id="L218" class="line"><a href="#L218">218</a>   if (has(d, &#x27;key&#x27;, true)) return &#x27;tv&#x27;;</span>
+<span id="L219" class="line"><a href="#L219">219</a>   if (has(d, &#x27;playing&#x27;, true) &amp;&amp; has(d, &#x27;volume&#x27;)) return &#x27;speaker&#x27;;</span>
+<span id="L220" class="line"><a href="#L220">220</a>   if (has(d, &#x27;percent_control&#x27;) || (has(d, &#x27;control&#x27;, true) &amp;&amp; d.points.find((p) =&gt; p.key === &#x27;control&#x27;)?.kind.values?.includes(&#x27;open&#x27;)))</span>
+<span id="L221" class="line"><a href="#L221">221</a>     return &#x27;cover&#x27;;</span>
+<span id="L222" class="line"><a href="#L222">222</a>   if (powerKey(d)) {</span>
+<span id="L223" class="line"><a href="#L223">223</a>     if (isGroup(d)) return &#x27;group&#x27;;</span>
+<span id="L224" class="line"><a href="#L224">224</a>     if (isFixture(d)) return &#x27;light&#x27;;</span>
+<span id="L225" class="line"><a href="#L225">225</a>     const name = d.label?.name || d.native_name;</span>
+<span id="L226" class="line"><a href="#L226">226</a>     if (NOT_LIGHT.test(name) || /plug/i.test(d.model ?? &#x27;&#x27;)) return &#x27;plug&#x27;;</span>
+<span id="L227" class="line"><a href="#L227">227</a>     if (d.id.startsWith(&#x27;hue:&#x27;) || LIGHTISH.test(name)) return &#x27;light&#x27;;</span>
+<span id="L228" class="line"><a href="#L228">228</a>     return &#x27;plug&#x27;;</span>
+<span id="L229" class="line"><a href="#L229">229</a>   }</span>
+<span id="L230" class="line"><a href="#L230">230</a>   return &#x27;sensor&#x27;;</span>
+<span id="L231" class="line"><a href="#L231">231</a> }</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> /** Rooms with their devices sorted by kind, the layout&#x27;s order first. */</span>
+<span id="L234" class="line"><a href="#L234">234</a> export function roomList() {</span>
+<span id="L235" class="line"><a href="#L235">235</a>   const defs = home.config?.rooms ?? [];</span>
+<span id="L236" class="line"><a href="#L236">236</a>   const map = new Map(defs.map((r) =&gt; [r.name, []]));</span>
+<span id="L237" class="line"><a href="#L237">237</a>   // A fixture&#x27;s bulbs and relay show inside it, not beside it.</span>
+<span id="L238" class="line"><a href="#L238">238</a>   const inFixture = new Set(Object.values(hub.devices).filter(isFixture).flatMap((d) =&gt; d.members ?? []));</span>
+<span id="L239" class="line"><a href="#L239">239</a>   for (const d of Object.values(hub.devices)) {</span>
+<span id="L240" class="line"><a href="#L240">240</a>     if (hidden(d.id) || inFixture.has(d.id)) continue;</span>
+<span id="L241" class="line"><a href="#L241">241</a>     const room = roomOf(d);</span>
+<span id="L242" class="line"><a href="#L242">242</a>     if (!room) continue;</span>
+<span id="L243" class="line"><a href="#L243">243</a>     if (!map.has(room)) map.set(room, []);</span>
+<span id="L244" class="line"><a href="#L244">244</a>     map.get(room).push(d);</span>
+<span id="L245" class="line"><a href="#L245">245</a>   }</span>
+<span id="L246" class="line"><a href="#L246">246</a>   return [...map.entries()]</span>
+<span id="L247" class="line"><a href="#L247">247</a>     .filter(([, list]) =&gt; list.length)</span>
+<span id="L248" class="line"><a href="#L248">248</a>     .map(([name, list]) =&gt; {</span>
+<span id="L249" class="line"><a href="#L249">249</a>       const by = (...kinds) =&gt; list.filter((d) =&gt; kinds.includes(deviceKind(d)));</span>
+<span id="L250" class="line"><a href="#L250">250</a>       return {</span>
+<span id="L251" class="line"><a href="#L251">251</a>         name,</span>
+<span id="L252" class="line"><a href="#L252">252</a>         icon: defs.find((r) =&gt; r.name === name)?.icon ?? &#x27;home&#x27;,</span>
+<span id="L253" class="line"><a href="#L253">253</a>         group: by(&#x27;group&#x27;)[0] ?? null,</span>
+<span id="L254" class="line"><a href="#L254">254</a>         lights: by(&#x27;light&#x27;),</span>
+<span id="L255" class="line"><a href="#L255">255</a>         plugs: by(&#x27;plug&#x27;).filter((d) =&gt; !quiet(d.id)),</span>
+<span id="L256" class="line"><a href="#L256">256</a>         covers: by(&#x27;cover&#x27;),</span>
+<span id="L257" class="line"><a href="#L257">257</a>         climates: by(&#x27;climate&#x27;),</span>
+<span id="L258" class="line"><a href="#L258">258</a>         media: by(&#x27;tv&#x27;, &#x27;speaker&#x27;),</span>
+<span id="L259" class="line"><a href="#L259">259</a>         sensors: [...by(&#x27;sensor&#x27;, &#x27;camera&#x27;, &#x27;printer&#x27;), ...by(&#x27;plug&#x27;).filter((d) =&gt; quiet(d.id))],</span>
+<span id="L260" class="line"><a href="#L260">260</a>         lit: by(&#x27;light&#x27;).filter((d) =&gt; isOn(d.id)).length,</span>
+<span id="L261" class="line"><a href="#L261">261</a>       };</span>
+<span id="L262" class="line"><a href="#L262">262</a>     });</span>
+<span id="L263" class="line"><a href="#L263">263</a> }</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> /** The lamps of a room an ambiance can reach: those that dim, tint or warm,</span>
+<span id="L266" class="line"><a href="#L266">266</a>  *  and the members of its group (a Hue room). */</span>
+<span id="L267" class="line"><a href="#L267">267</a> export function lampsOf(room) {</span>
+<span id="L268" class="line"><a href="#L268">268</a>   const can = (d) =&gt; d?.points.some((p) =&gt; [&#x27;brightness&#x27;, &#x27;color&#x27;, &#x27;color_temp&#x27;].includes(p.key) &amp;&amp; p.access?.write);</span>
+<span id="L269" class="line"><a href="#L269">269</a>   const ids = [];</span>
+<span id="L270" class="line"><a href="#L270">270</a>   const add = (id) =&gt; !ids.includes(id) &amp;&amp; ids.push(id);</span>
+<span id="L271" class="line"><a href="#L271">271</a>   for (const d of room.lights) {</span>
+<span id="L272" class="line"><a href="#L272">272</a>     // A fixture&#x27;s bulbs take the look one by one (a colour each).</span>
+<span id="L273" class="line"><a href="#L273">273</a>     if (isFixture(d)) (d.members ?? []).filter((m) =&gt; can(device(m))).forEach(add);</span>
+<span id="L274" class="line"><a href="#L274">274</a>     else if (can(d)) add(d.id);</span>
+<span id="L275" class="line"><a href="#L275">275</a>   }</span>
+<span id="L276" class="line"><a href="#L276">276</a>   for (const m of room.group?.members ?? []) add(m);</span>
+<span id="L277" class="line"><a href="#L277">277</a>   return ids;</span>
+<span id="L278" class="line"><a href="#L278">278</a> }</span>
+<span id="L279" class="line"><a href="#L279">279</a> </span>
+<span id="L280" class="line"><a href="#L280">280</a> // ---- acting --------------------------------------------------------------------</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> const headers = { &#x27;content-type&#x27;: &#x27;application/json&#x27;, &#x27;x-moli-origin&#x27;: &#x27;ui&#x27; };</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a> /** Sends an order. Held by the guard (protected room, quiet hours): asks</span>
+<span id="L285" class="line"><a href="#L285">285</a>  *  « c&#x27;est moi » through the PIN sheet, then approves it. */</span>
+<span id="L286" class="line"><a href="#L286">286</a> export async function act(point, val, label) {</span>
+<span id="L287" class="line"><a href="#L287">287</a>   hub.pending[point] = val;</span>
+<span id="L288" class="line"><a href="#L288">288</a>   try {</span>
+<span id="L289" class="line"><a href="#L289">289</a>     const res = await fetch(&#x27;/api/command&#x27;, {</span>
+<span id="L290" class="line"><a href="#L290">290</a>       method: &#x27;POST&#x27;,</span>
+<span id="L291" class="line"><a href="#L291">291</a>       headers,</span>
+<span id="L292" class="line"><a href="#L292">292</a>       body: JSON.stringify({ point, value: val }),</span>
+<span id="L293" class="line"><a href="#L293">293</a>     });</span>
+<span id="L294" class="line"><a href="#L294">294</a>     const body = await res.json().catch(() =&gt; ({}));</span>
+<span id="L295" class="line"><a href="#L295">295</a>     if (res.status === 202) {</span>
+<span id="L296" class="line"><a href="#L296">296</a>       delete hub.pending[point];</span>
+<span id="L297" class="line"><a href="#L297">297</a>       home.held = { id: body.pending, point, reason: body.reason, label };</span>
+<span id="L298" class="line"><a href="#L298">298</a>       return &#x27;held&#x27;;</span>
+<span id="L299" class="line"><a href="#L299">299</a>     }</span>
+<span id="L300" class="line"><a href="#L300">300</a>     if (!res.ok) throw new Error(body.error ?? res.statusText);</span>
+<span id="L301" class="line"><a href="#L301">301</a>     setTimeout(() =&gt; {</span>
+<span id="L302" class="line"><a href="#L302">302</a>       if (hub.pending[point] === val) delete hub.pending[point];</span>
+<span id="L303" class="line"><a href="#L303">303</a>     }, 8000);</span>
+<span id="L304" class="line"><a href="#L304">304</a>     return &#x27;ok&#x27;;</span>
+<span id="L305" class="line"><a href="#L305">305</a>   } catch (err) {</span>
+<span id="L306" class="line"><a href="#L306">306</a>     delete hub.pending[point];</span>
+<span id="L307" class="line"><a href="#L307">307</a>     note(t(&#x27;commun.echec&#x27;, { label: label ?? t(&#x27;commun.commande&#x27;), error: humanError(err.message) }), &#x27;error&#x27;);</span>
+<span id="L308" class="line"><a href="#L308">308</a>     return &#x27;error&#x27;;</span>
+<span id="L309" class="line"><a href="#L309">309</a>   }</span>
+<span id="L310" class="line"><a href="#L310">310</a> }</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> // ---- ambiances -----------------------------------------------------------------</span>
+<span id="L313" class="line"><a href="#L313">313</a> </span>
+<span id="L314" class="line"><a href="#L314">314</a> export const looks = $state({ list: null, busy: null });</span>
+<span id="L315" class="line"><a href="#L315">315</a> </span>
+<span id="L316" class="line"><a href="#L316">316</a> /** The ambiances Moli knows (`GET /api/ambiances`), fetched once. */</span>
+<span id="L317" class="line"><a href="#L317">317</a> export async function loadAmbiances() {</span>
+<span id="L318" class="line"><a href="#L318">318</a>   if (looks.list) return;</span>
+<span id="L319" class="line"><a href="#L319">319</a>   try {</span>
+<span id="L320" class="line"><a href="#L320">320</a>     const res = await fetch(&#x27;/api/ambiances&#x27;);</span>
+<span id="L321" class="line"><a href="#L321">321</a>     if (res.ok) looks.list = await res.json();</span>
+<span id="L322" class="line"><a href="#L322">322</a>   } catch {</span>
+<span id="L323" class="line"><a href="#L323">323</a>     /* next time */</span>
+<span id="L324" class="line"><a href="#L324">324</a>   }</span>
+<span id="L325" class="line"><a href="#L325">325</a> }</span>
+<span id="L326" class="line"><a href="#L326">326</a> </span>
+<span id="L327" class="line"><a href="#L327">327</a> /** Several lights at once: `{ ambiance }`, `{ color }` or `{ white }`.</span>
+<span id="L328" class="line"><a href="#L328">328</a>  *  A protected room asks for the code, then tries again as a human. */</span>
+<span id="L329" class="line"><a href="#L329">329</a> export async function setLook(lights, look, label) {</span>
+<span id="L330" class="line"><a href="#L330">330</a>   const key = JSON.stringify(look);</span>
+<span id="L331" class="line"><a href="#L331">331</a>   looks.busy = key;</span>
+<span id="L332" class="line"><a href="#L332">332</a>   try {</span>
+<span id="L333" class="line"><a href="#L333">333</a>     const res = await fetch(&#x27;/api/ambiance&#x27;, { method: &#x27;POST&#x27;, headers, body: JSON.stringify({ lights, ...look }) });</span>
+<span id="L334" class="line"><a href="#L334">334</a>     const body = await res.json().catch(() =&gt; ({}));</span>
+<span id="L335" class="line"><a href="#L335">335</a>     if (!res.ok) throw new Error(body.error ?? res.statusText);</span>
+<span id="L336" class="line"><a href="#L336">336</a>     if (body.held?.length) {</span>
+<span id="L337" class="line"><a href="#L337">337</a>       home.held = { label, reason: body.held[0].reason, custom: () =&gt; setLook(lights, look, label) };</span>
+<span id="L338" class="line"><a href="#L338">338</a>       return &#x27;held&#x27;;</span>
+<span id="L339" class="line"><a href="#L339">339</a>     }</span>
+<span id="L340" class="line"><a href="#L340">340</a>     if (body.failed?.length) {</span>
+<span id="L341" class="line"><a href="#L341">341</a>       const n = body.failed.length;</span>
+<span id="L342" class="line"><a href="#L342">342</a>       note(t(&#x27;commun.lampes_pas_suivi&#x27;, { label, count: n, error: humanError(body.failed[0].error) }), &#x27;error&#x27;);</span>
+<span id="L343" class="line"><a href="#L343">343</a>     } else if (!body.done?.length) {</span>
+<span id="L344" class="line"><a href="#L344">344</a>       note(t(&#x27;commun.aucune_lampe&#x27;, { label }), &#x27;info&#x27;);</span>
+<span id="L345" class="line"><a href="#L345">345</a>     }</span>
+<span id="L346" class="line"><a href="#L346">346</a>     return &#x27;ok&#x27;;</span>
+<span id="L347" class="line"><a href="#L347">347</a>   } catch (err) {</span>
+<span id="L348" class="line"><a href="#L348">348</a>     note(t(&#x27;commun.echec&#x27;, { label, error: humanError(err.message) }), &#x27;error&#x27;);</span>
+<span id="L349" class="line"><a href="#L349">349</a>     return &#x27;error&#x27;;</span>
+<span id="L350" class="line"><a href="#L350">350</a>   } finally {</span>
+<span id="L351" class="line"><a href="#L351">351</a>     if (looks.busy === key) looks.busy = null;</span>
+<span id="L352" class="line"><a href="#L352">352</a>   }</span>
+<span id="L353" class="line"><a href="#L353">353</a> }</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a> function humanError(message) {</span>
+<span id="L356" class="line"><a href="#L356">356</a>   if (/unreachable|injoignable|did not answer|no answer/i.test(message)) return t(&#x27;commun.appareil_injoignable&#x27;);</span>
+<span id="L357" class="line"><a href="#L357">357</a>   if (/read-only|lecture seule|cannot be set/i.test(message)) return t(&#x27;commun.non_pilotable&#x27;);</span>
+<span id="L358" class="line"><a href="#L358">358</a>   return message;</span>
+<span id="L359" class="line"><a href="#L359">359</a> }</span>
+<span id="L360" class="line"><a href="#L360">360</a> </span>
+<span id="L361" class="line"><a href="#L361">361</a> export function toggle(id, label, point = null) {</span>
+<span id="L362" class="line"><a href="#L362">362</a>   const d = device(id);</span>
+<span id="L363" class="line"><a href="#L363">363</a>   const key = point ?? powerKey(d);</span>
+<span id="L364" class="line"><a href="#L364">364</a>   if (!key) return;</span>
+<span id="L365" class="line"><a href="#L365">365</a>   const current = value(id, key);</span>
+<span id="L366" class="line"><a href="#L366">366</a>   const next = typeof current === &#x27;string&#x27; ? (truthy(current) ? &#x27;OFF&#x27; : &#x27;ON&#x27;) : !truthy(current);</span>
+<span id="L367" class="line"><a href="#L367">367</a>   return act(`${id}/${key}`, next, label ?? nameOf(id));</span>
+<span id="L368" class="line"><a href="#L368">368</a> }</span>
+<span id="L369" class="line"><a href="#L369">369</a> </span>
+<span id="L370" class="line"><a href="#L370">370</a> /** « C&#x27;est moi » : opens a human session with the code, then lets the</span>
+<span id="L371" class="line"><a href="#L371">371</a>  *  held order through. Returns an error message or null. */</span>
+<span id="L372" class="line"><a href="#L372">372</a> export async function confirmHeld(pin) {</span>
+<span id="L373" class="line"><a href="#L373">373</a>   const held = home.held;</span>
+<span id="L374" class="line"><a href="#L374">374</a>   if (!held) return null;</span>
+<span id="L375" class="line"><a href="#L375">375</a>   const error = await login(pin);</span>
+<span id="L376" class="line"><a href="#L376">376</a>   if (error) return /verrou|locked/i.test(error) ? t(&#x27;commun.trop_d_essais&#x27;) : t(&#x27;commun.code_incorrect&#x27;);</span>
+<span id="L377" class="line"><a href="#L377">377</a>   if (held.custom) {</span>
+<span id="L378" class="line"><a href="#L378">378</a>     home.held = null;</span>
+<span id="L379" class="line"><a href="#L379">379</a>     await held.custom();</span>
+<span id="L380" class="line"><a href="#L380">380</a>     return null;</span>
+<span id="L381" class="line"><a href="#L381">381</a>   }</span>
+<span id="L382" class="line"><a href="#L382">382</a>   await decide({ id: held.id, point: held.point }, true);</span>
+<span id="L383" class="line"><a href="#L383">383</a>   held.onApproved?.();</span>
+<span id="L384" class="line"><a href="#L384">384</a>   home.held = null;</span>
+<span id="L385" class="line"><a href="#L385">385</a>   return null;</span>
+<span id="L386" class="line"><a href="#L386">386</a> }</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> export async function dismissHeld() {</span>
+<span id="L389" class="line"><a href="#L389">389</a>   const held = home.held;</span>
+<span id="L390" class="line"><a href="#L390">390</a>   home.held = null;</span>
+<span id="L391" class="line"><a href="#L391">391</a>   if (held?.custom) held.onCancel?.();</span>
+<span id="L392" class="line"><a href="#L392">392</a>   else if (held) await decide({ id: held.id, point: held.point }, false);</span>
+<span id="L393" class="line"><a href="#L393">393</a> }</span>
+<span id="L394" class="line"><a href="#L394">394</a> </span>
+<span id="L395" class="line"><a href="#L395">395</a> export { refreshSession };</span>
+<span id="L396" class="line"><a href="#L396">396</a> </span>
+<span id="L397" class="line"><a href="#L397">397</a> // ---- formatting ----------------------------------------------------------------</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a> export function num(v, digits = 0) {</span>
+<span id="L400" class="line"><a href="#L400">400</a>   if (v == null || !Number.isFinite(Number(v))) return &#x27;—&#x27;;</span>
+<span id="L401" class="line"><a href="#L401">401</a>   return Number(v).toLocaleString(locale(), { maximumFractionDigits: digits, minimumFractionDigits: digits });</span>
+<span id="L402" class="line"><a href="#L402">402</a> }</span>
+<span id="L403" class="line"><a href="#L403">403</a> </span>
+<span id="L404" class="line"><a href="#L404">404</a> export function clock(ts) {</span>
+<span id="L405" class="line"><a href="#L405">405</a>   return new Date(ts).toLocaleTimeString(locale(), { hour: &#x27;2-digit&#x27;, minute: &#x27;2-digit&#x27; });</span>
+<span id="L406" class="line"><a href="#L406">406</a> }</span>
+<span id="L407" class="line"><a href="#L407">407</a> </span>
+<span id="L408" class="line"><a href="#L408">408</a> /** « Samedi 3 octobre »: only the first letter up. */</span>
+<span id="L409" class="line"><a href="#L409">409</a> export function longDate(ts) {</span>
+<span id="L410" class="line"><a href="#L410">410</a>   const s = new Date(ts).toLocaleDateString(locale(), { weekday: &#x27;long&#x27;, day: &#x27;numeric&#x27;, month: &#x27;long&#x27; });</span>
+<span id="L411" class="line"><a href="#L411">411</a>   return s.charAt(0).toUpperCase() + s.slice(1);</span>
+<span id="L412" class="line"><a href="#L412">412</a> }</span>
+<span id="L413" class="line"><a href="#L413">413</a> </span>
+<span id="L414" class="line"><a href="#L414">414</a> /** When a camera last saw someone (or someone rang), from the history:</span>
+<span id="L415" class="line"><a href="#L415">415</a>  *  the reported value refreshes all the time, the event does not. */</span>
+<span id="L416" class="line"><a href="#L416">416</a> export async function lastSeen(id, keys = [&#x27;person&#x27;, &#x27;doorbell&#x27;], hours = 48) {</span>
+<span id="L417" class="line"><a href="#L417">417</a>   const times = await Promise.all(</span>
+<span id="L418" class="line"><a href="#L418">418</a>     keys.map((k) =&gt;</span>
+<span id="L419" class="line"><a href="#L419">419</a>       fetch(`/api/history?point=${encodeURIComponent(`${id}/${k}`)}&amp;hours=${hours}&amp;points=2000`)</span>
+<span id="L420" class="line"><a href="#L420">420</a>         .then((r) =&gt; (r.ok ? r.json() : null))</span>
+<span id="L421" class="line"><a href="#L421">421</a>         .then((s) =&gt; {</span>
+<span id="L422" class="line"><a href="#L422">422</a>           const on = (v) =&gt; v === true || (typeof v === &#x27;number&#x27; &amp;&amp; v &gt; 0);</span>
+<span id="L423" class="line"><a href="#L423">423</a>           const hits = (s?.raw ?? []).filter(([, v]) =&gt; on(v));</span>
+<span id="L424" class="line"><a href="#L424">424</a>           return hits.length ? hits.at(-1)[0] : null;</span>
+<span id="L425" class="line"><a href="#L425">425</a>         })</span>
+<span id="L426" class="line"><a href="#L426">426</a>         .catch(() =&gt; null),</span>
+<span id="L427" class="line"><a href="#L427">427</a>     ),</span>
+<span id="L428" class="line"><a href="#L428">428</a>   );</span>
+<span id="L429" class="line"><a href="#L429">429</a>   const found = times.filter(Boolean);</span>
+<span id="L430" class="line"><a href="#L430">430</a>   return found.length ? Math.max(...found) : null;</span>
+<span id="L431" class="line"><a href="#L431">431</a> }</span>
+<span id="L432" class="line"><a href="#L432">432</a> </span>
+<span id="L433" class="line"><a href="#L433">433</a> export function greeting(ts) {</span>
+<span id="L434" class="line"><a href="#L434">434</a>   const h = new Date(ts).getHours();</span>
+<span id="L435" class="line"><a href="#L435">435</a>   if (h &lt; 5) return t(&#x27;commun.salut.nuit&#x27;);</span>
+<span id="L436" class="line"><a href="#L436">436</a>   if (h &lt; 12) return t(&#x27;commun.salut.matin&#x27;);</span>
+<span id="L437" class="line"><a href="#L437">437</a>   if (h &lt; 18) return t(&#x27;commun.salut.apres_midi&#x27;);</span>
+<span id="L438" class="line"><a href="#L438">438</a>   return t(&#x27;commun.salut.soir&#x27;);</span>
+<span id="L439" class="line"><a href="#L439">439</a> }</span>
+<span id="L440" class="line"><a href="#L440">440</a> </span>
+<span id="L441" class="line"><a href="#L441">441</a> export function relative(ts, now = Date.now()) {</span>
+<span id="L442" class="line"><a href="#L442">442</a>   if (!ts) return &#x27;&#x27;;</span>
+<span id="L443" class="line"><a href="#L443">443</a>   const s = Math.max(0, Math.round((now - ts) / 1000));</span>
+<span id="L444" class="line"><a href="#L444">444</a>   if (s &lt; 60) return t(&#x27;commun.relatif.instant&#x27;);</span>
+<span id="L445" class="line"><a href="#L445">445</a>   if (s &lt; 3600) return t(&#x27;commun.relatif.minutes&#x27;, { n: Math.round(s / 60) });</span>
+<span id="L446" class="line"><a href="#L446">446</a>   if (s &lt; 86400) return t(&#x27;commun.relatif.heures&#x27;, { n: Math.round(s / 3600) });</span>
+<span id="L447" class="line"><a href="#L447">447</a>   return t(&#x27;commun.relatif.jours&#x27;, { n: Math.round(s / 86400) });</span>
+<span id="L448" class="line"><a href="#L448">448</a> }</span></pre></body></html>

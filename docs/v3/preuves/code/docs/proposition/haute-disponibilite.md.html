@@ -1,0 +1,1425 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/haute-disponibilite.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="haute-disponibilite.md">Code brut</a></p><h1>docs/proposition/haute-disponibilite.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>17215b8e424c1eab523efda7b52123ab53280228f9ff77cbf95f09006bdd72ff</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Haute disponibilité — Sarah Home : une maison en double, tenue par MQTT</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> **Version remplacée.** Cette v1 est remplacée par la [v2](haute-disponibilite-v2.md), du même jour : plus</span>
+<span id="L4" class="line"><a href="#L4">4</a> de journal sur disque (une file en mémoire, l&#x27;état complet par MQTT, un pont fait maison), trois classes</span>
+<span id="L5" class="line"><a href="#L5">5</a> de données, les workflows par MQTT, les modes et leurs passages. Elle reste pour l&#x27;historique ; ses</span>
+<span id="L6" class="line"><a href="#L6">6</a> chiffres viennent de la première série du banc, gardée dans `tools/haute-dispo-banc/sorties/linux-v1/`.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> Date : 23 octobre 2026. Statut : **proposition, aucune modification du code**. Base analysée :</span>
+<span id="L9" class="line"><a href="#L9">9</a> `main` au commit `a835893`. Proposition à part : elle ne modifie ni l&#x27;[analyse</span>
+<span id="L10" class="line"><a href="#L10">10</a> V7](isolation-reactivite-runtime-v7.md) ni l&#x27;[étude mémoire v2](memoire-v2.md). Elle s&#x27;appuie sur</span>
+<span id="L11" class="line"><a href="#L11">11</a> elles, et dit à la fin ce qu&#x27;elle leur changerait si elle est retenue (§ 14).</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> Ton idée, en six phrases :</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> 1. **Un pont MQTT entre le principal et le secours.** Le secours reçoit les mêmes informations et</span>
+<span id="L16" class="line"><a href="#L16">16</a>    garde en mémoire une copie quasi parfaite de la maison.</span>
+<span id="L17" class="line"><a href="#L17">17</a> 2. **Plusieurs stockages**, éventuellement déportés : le principal répond aux questions ; un</span>
+<span id="L18" class="line"><a href="#L18">18</a>    secondaire enregistre de son côté, puisqu&#x27;il reçoit les mêmes messages.</span>
+<span id="L19" class="line"><a href="#L19">19</a> 3. **Des intégrations qu&#x27;on ne peut pas doubler, d&#x27;autres en actif et passif**, comme Thread : actif</span>
+<span id="L20" class="line"><a href="#L20">20</a>    sur le principal, passif sur le secours, prêt à basculer.</span>
+<span id="L21" class="line"><a href="#L21">21</a> 4. **Les API à authentification forte** (les mails, par exemple) : deux clients qui tournent, ou un</span>
+<span id="L22" class="line"><a href="#L22">22</a>    qui attend sur le secours.</span>
+<span id="L23" class="line"><a href="#L23">23</a> 5. **Les sessions** : chaque nouveau jeton est transmis en direct au secours, et rangé en base pour</span>
+<span id="L24" class="line"><a href="#L24">24</a>    une reprise à froid, si on l&#x27;accepte.</span>
+<span id="L25" class="line"><a href="#L25">25</a> 6. **Un arrêt qui fige la mémoire** à un état précis, sur disque, pour la ressortir plus tard.</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> Tu as ajouté, en chemin, deux remarques et deux décisions :</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> - **Le secours distant** : un pont MQTT ne va pas de lui-même hors du réseau local. Pour un secours</span>
+<span id="L30" class="line"><a href="#L30">30</a>   distant, il faut un pont par WebSocket, ou par un tunnel WireGuard du genre NetBird, et penser au</span>
+<span id="L31" class="line"><a href="#L31">31</a>   tampon, parce que le lien peut être instable.</span>
+<span id="L32" class="line"><a href="#L32">32</a> - **Les dates** : quand deux documents se contredisent, le plus récent l&#x27;emporte ; la mémoire a</span>
+<span id="L33" class="line"><a href="#L33">33</a>   beaucoup évolué en v2 (§ 2).</span>
+<span id="L34" class="line"><a href="#L34">34</a> - **Décidé le 23 octobre : le secours distant fait la copie, l&#x27;alerte et le cloud.** Il tient la</span>
+<span id="L35" class="line"><a href="#L35">35</a>   mémoire et l&#x27;historique, prévient si la maison se tait, et peut reprendre les intégrations cloud</span>
+<span id="L36" class="line"><a href="#L36">36</a>   sur décision humaine ; il reçoit pour cela leurs jetons, chiffrés.</span>
+<span id="L37" class="line"><a href="#L37">37</a> - **Décidé le 23 octobre : les jetons et les sessions vont au coffre, et en direct au secours.** Ils</span>
+<span id="L38" class="line"><a href="#L38">38</a>   sont chiffrés sur disque pour une reprise à froid et transmis aussitôt ; « mémoire seule » reste</span>
+<span id="L39" class="line"><a href="#L39">39</a>   possible, intégration par intégration.</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> Les six questions, reformulées pour être tranchables (« comment pourrait-on… ») :</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> | # | Comment pourrait-on… | § |</span>
+<span id="L44" class="line"><a href="#L44">44</a> |---|---|---|</span>
+<span id="L45" class="line"><a href="#L45">45</a> | 1 | tenir sur une autre machine une copie **exacte** de la mémoire, sans qu&#x27;elle agisse ? | 3, 4, 5 |</span>
+<span id="L46" class="line"><a href="#L46">46</a> | 2 | avoir plusieurs stockages qui enregistrent la même chose, et dont un puisse **reprendre** ? | 6 |</span>
+<span id="L47" class="line"><a href="#L47">47</a> | 3 | reprendre chaque intégration **sans jamais la faire tourner deux fois** ? | 7 |</span>
+<span id="L48" class="line"><a href="#L48">48</a> | 4 | garder les sessions vivantes d&#x27;une machine à l&#x27;autre, rangées ou non ? | 8 |</span>
+<span id="L49" class="line"><a href="#L49">49</a> | 5 | figer la mémoire à un instant précis, et la **ressortir** plus tard, ailleurs, ou après une mise à jour ? | 9 |</span>
+<span id="L50" class="line"><a href="#L50">50</a> | 6 | tenir un secours **loin de la maison**, sur un lien qui tombe ? | 10 |</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> Méthode, et techniques employées, nommées au fil du texte :</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> - **premiers principes** : qu&#x27;est-ce qu&#x27;un état, d&#x27;où vient-il, qui a le droit de l&#x27;écrire ;</span>
+<span id="L55" class="line"><a href="#L55">55</a> - **inversion** (le pré-mortem) : « comment avoir deux maîtres ? », « comment perdre une</span>
+<span id="L56" class="line"><a href="#L56">56</a>   session ? », « comment faire partir deux fois la même heure ? » ; chaque réponse devient une règle</span>
+<span id="L57" class="line"><a href="#L57">57</a>   ou un test ;</span>
+<span id="L58" class="line"><a href="#L58">58</a> - **analyse morphologique** : pour chaque question, les options côte à côte ;</span>
+<span id="L59" class="line"><a href="#L59">59</a> - **analogies** : la réplication de PostgreSQL (le secours rejoue le journal du principal, il ne</span>
+<span id="L60" class="line"><a href="#L60">60</a>   rejoue pas les requêtes), les rangs de lecture de Kafka, le contrat cœur–archive de D13 (lots</span>
+<span id="L61" class="line"><a href="#L61">61</a>   rejouables, accusés), les jetons de clôture des systèmes distribués (*fencing tokens*), le cache</span>
+<span id="L62" class="line"><a href="#L62">62</a>   hors ligne du pont de NanoMQ ;</span>
+<span id="L63" class="line"><a href="#L63">63</a> - **sélection à critères visibles** : exactitude, perte, simplicité, sécurité, coût ;</span>
+<span id="L64" class="line"><a href="#L64">64</a> - **un inventaire du code** : les 50 crates relues pour savoir ce que chaque intégration supporte</span>
+<span id="L65" class="line"><a href="#L65">65</a>   d&#x27;une seconde instance (§ 7) ;</span>
+<span id="L66" class="line"><a href="#L66">66</a> - **un banc** : deux vrais courtiers `rumqttd` 0.20 (celui de la V7), un relais qui imite le lien</span>
+<span id="L67" class="line"><a href="#L67">67</a>   (coupures, délai, gigue, débit), la mémoire des valeurs de la v2 reprise telle quelle, Linux musl</span>
+<span id="L68" class="line"><a href="#L68">68</a>   dans des conteneurs de 2 CPU et 128 Mio, trois essais par mesure ; 13 tests. Il est rangé dans le</span>
+<span id="L69" class="line"><a href="#L69">69</a>   dépôt : `tools/haute-dispo-banc/` (annexe A).</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> Vocabulaire :</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> - l&#x27;**actif** (le principal) est la machine qui porte l&#x27;**époque** : la seule qui agit ;</span>
+<span id="L74" class="line"><a href="#L74">74</a> - le **secours local** est dans la maison, sur le même réseau ; il peut tout reprendre, radios</span>
+<span id="L75" class="line"><a href="#L75">75</a>   comprises (avec le second boîtier de la V7, § 18.1) ;</span>
+<span id="L76" class="line"><a href="#L76">76</a> - le **secours distant** est hors de la maison, relié par NetBird ; il copie, alerte, et peut</span>
+<span id="L77" class="line"><a href="#L77">77</a>   reprendre le cloud ;</span>
+<span id="L78" class="line"><a href="#L78">78</a> - une **sortie** est ce que le hub publie (`val/`, `avail/`, `meta/`, `evt/`) ; son **rang** `s` est</span>
+<span id="L79" class="line"><a href="#L79">79</a>   son numéro dans le flux du hub, sans trou ;</span>
+<span id="L80" class="line"><a href="#L80">80</a> - le **journal** range les sorties et ce qui ne passe pas par MQTT ; un **tronçon** en est un</span>
+<span id="L81" class="line"><a href="#L81">81</a>   morceau, demandé pour combler un trou ;</span>
+<span id="L82" class="line"><a href="#L82">82</a> - le **pont** recopie sur le courtier du secours ce que publie l&#x27;actif ;</span>
+<span id="L83" class="line"><a href="#L83">83</a> - un **instantané** est toute la mémoire, figée à un rang ;</span>
+<span id="L84" class="line"><a href="#L84">84</a> - **sceller** un secret, c&#x27;est le chiffrer pour une machine précise.</span>
+<span id="L85" class="line"><a href="#L85">85</a> </span>
+<span id="L86" class="line"><a href="#L86">86</a> ## 1. Le verdict en bref</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> - **Ton idée tient, à une condition : le secours recopie les sorties du hub, pas ses entrées.**</span>
+<span id="L89" class="line"><a href="#L89">89</a>   Recevoir les mêmes messages des modules et les traiter soi-même donne une copie fausse : le hub</span>
+<span id="L90" class="line"><a href="#L90">90</a>   date tout avec son horloge, et le secours avec la sienne. Le banc le montre sur une heure de la</span>
+<span id="L91" class="line"><a href="#L91">91</a>   maison : copiée par les sorties, la mémoire est identique à l&#x27;octet près, et ses 86 attentes</span>
+<span id="L92" class="line"><a href="#L92">92</a>   « depuis 10 min » se revérifient toutes ; copiée par les entrées, elle diffère sur 1 480 fiches,</span>
+<span id="L93" class="line"><a href="#L93">93</a>   et **aucune** de ces attentes ne se revérifie après une bascule (§ 4.1).</span>
+<span id="L94" class="line"><a href="#L94">94</a> - **Copiée ainsi, la mémoire n&#x27;est pas « quasi » parfaite : elle est exacte**, et une empreinte de</span>
+<span id="L95" class="line"><a href="#L95">95</a>   29 µs le prouve à tout moment (§ 4.7). Le « quasi » vient seulement du lien : ce qui manque</span>
+<span id="L96" class="line"><a href="#L96">96</a>   pendant une coupure se voit au rang `s` et se comble par le journal.</span>
+<span id="L97" class="line"><a href="#L97">97</a> - **Le pont de `rumqttd` ne suffit pas, il faut un pont à reprise.** Celui de `rumqttd` 0.20 prend</span>
+<span id="L98" class="line"><a href="#L98">98</a>   un seul filtre, ouvre une session propre codée en dur et ne garde rien pendant une coupure : sur</span>
+<span id="L99" class="line"><a href="#L99">99</a>   8 000 messages et deux coupures, il en perd 3 009. Le pont à reprise n&#x27;en perd aucun, rattrape en</span>
+<span id="L100" class="line"><a href="#L100">100</a>   191 ms au plus et garde 35,4 ms de délai au 99e centile (§ 4).</span>
+<span id="L101" class="line"><a href="#L101">101</a> - **Le tampon, c&#x27;est le journal de l&#x27;actif, sur disque, pas le courtier.** Une journée entière de la</span>
+<span id="L102" class="line"><a href="#L102">102</a>   maison se rattrape en 1,1 s sur le réseau local, 13 s à 10 Mbit/s, 69 s à 1 Mbit/s, pour 7,7 Mo</span>
+<span id="L103" class="line"><a href="#L103">103</a>   (§ 10.3).</span>
+<span id="L104" class="line"><a href="#L104">104</a> - **Ce qui ne passe pas par MQTT** (exécutions, attentes, état des horaires, minuteries, baux,</span>
+<span id="L105" class="line"><a href="#L105">105</a>   approbations, agendas, coffre, fichiers métier) va par le **journal de réplication**, dans le même</span>
+<span id="L106" class="line"><a href="#L106">106</a>   pont, avec un second rang `j` ; chaque enregistrement dit le rang `s` dont il dépend (§ 5).</span>
+<span id="L107" class="line"><a href="#L107">107</a> - **Plusieurs stockages : oui pour l&#x27;état courant, non tel quel pour l&#x27;historique.** Une base qui</span>
+<span id="L108" class="line"><a href="#L108">108</a>   dérive son historique du flux numérote ses opérations autrement que celle de l&#x27;actif ; après une</span>
+<span id="L109" class="line"><a href="#L109">109</a>   bascule, l&#x27;archive de D13 refuserait la suite. Sur une heure, les rangs divergent dès le 1 974e.</span>
+<span id="L110" class="line"><a href="#L110">110</a>   Une base qui doit pouvoir reprendre l&#x27;export reçoit les opérations de l&#x27;actif, avec leur rang</span>
+<span id="L111" class="line"><a href="#L111">111</a>   (§ 6).</span>
+<span id="L112" class="line"><a href="#L112">112</a> - **Les intégrations : une seule instance active, toujours ; le secours est prêt, pas branché.**</span>
+<span id="L113" class="line"><a href="#L113">113</a>   L&#x27;inventaire du code le confirme : un jeton qui tourne (Netatmo), des comptes qui bannissent les</span>
+<span id="L114" class="line"><a href="#L114">114</a>   connexions répétées (Somfy, Worx), des identifiants MQTT fixes (Bambu, Frigate, Zigbee2MQTT), des</span>
+<span id="L115" class="line"><a href="#L115">115</a>   effets visibles en double (Telegram, notifications, récap de 21 h). Et le secours a déjà les</span>
+<span id="L116" class="line"><a href="#L116">116</a>   valeurs, par le pont (§ 7).</span>
+<span id="L117" class="line"><a href="#L117">117</a> - **Thread n&#x27;est pas un cas d&#x27;actif et passif : il est actif des deux côtés**, nativement (un</span>
+<span id="L118" class="line"><a href="#L118">118</a>   routeur de bordure sur chaque boîtier radio, un même jeu de données, V7 § 18.1). C&#x27;est le</span>
+<span id="L119" class="line"><a href="#L119">119</a>   contrôleur Matter qui n&#x27;a qu&#x27;un écrivain.</span>
+<span id="L120" class="line"><a href="#L120">120</a> - **Les jetons qui tournent ne supportent qu&#x27;un renouveleur.** Deux machines qui renouvellent</span>
+<span id="L121" class="line"><a href="#L121">121</a>   chacune le même compte se font révoquer 1 000 fois sur 1 000, en 6 h au plus (RFC 9700 § 4.14.2).</span>
+<span id="L122" class="line"><a href="#L122">122</a>   L&#x27;actif seul renouvelle, range au coffre, puis scelle le nouveau jeton pour le secours : 0 échec</span>
+<span id="L123" class="line"><a href="#L123">123</a>   sur 10 000 bascules (§ 8).</span>
+<span id="L124" class="line"><a href="#L124">124</a> - **L&#x27;arrêt fige toute la mémoire en 0,1 ms**, l&#x27;écrit en 2,0 ms et la reprend à l&#x27;identique en</span>
+<span id="L125" class="line"><a href="#L125">125</a>   0,3 ms, sur une horloge neuve : 233 Kio pour la maison. Les règles de la v2 suffisent pour la</span>
+<span id="L126" class="line"><a href="#L126">126</a>   ressortir des jours plus tard (§ 9).</span>
+<span id="L127" class="line"><a href="#L127">127</a> - **Le secours distant passe par NetBird, avec le même pont** : quand l&#x27;UDP est bloqué, NetBird</span>
+<span id="L128" class="line"><a href="#L128">128</a>   relaie déjà par WebSocket sur le port 443 ; il n&#x27;y a pas de MQTT sur WebSocket à écrire. Sur un</span>
+<span id="L129" class="line"><a href="#L129">129</a>   lien de 40 ms qui tombe 3 s toutes les 15 s, aucune perte, 53 ms de délai médian (§ 10).</span>
+<span id="L130" class="line"><a href="#L130">130</a> - **Deux époques, pas une** : « maison » et « cloud ». Le secours local prend les deux ; le distant,</span>
+<span id="L131" class="line"><a href="#L131">131</a>   seulement le cloud, et seulement sur un geste humain (§ 11).</span>
+<span id="L132" class="line"><a href="#L132">132</a> - **Le code d&#x27;aujourd&#x27;hui n&#x27;a pas de mode passif** : toute instance lancée agit. C&#x27;est la première</span>
+<span id="L133" class="line"><a href="#L133">133</a>   marche, utile même sans secours (§ 2.4, § 15).</span>
+<span id="L134" class="line"><a href="#L134">134</a> </span>
+<span id="L135" class="line"><a href="#L135">135</a> ![La maison en double, vue d&#x27;ensemble](haute-disponibilite/ensemble.svg)</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a> ## 2. Ce qui existe déjà, et ce qui fait foi</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a> ### 2.1 Les documents, par date</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> Quand deux documents se contredisent, le plus récent l&#x27;emporte. Ceux qui comptent ici :</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> | Document | Date | Ce qu&#x27;il apporte à la haute dispo |</span>
+<span id="L144" class="line"><a href="#L144">144</a> |---|---|---|</span>
+<span id="L145" class="line"><a href="#L145">145</a> | [Étude mémoire v2](memoire-v2.md) | 23 octobre | numéros fixes (`n` dans `meta/`, `i` dans `val/`), deux horloges, exécutions de 64 o, attentes de 24 o, moteur du temps, agendas ; ce qui survit à un redémarrage (§ 11) |</span>
+<span id="L146" class="line"><a href="#L146">146</a> | [Analyse V7](isolation-reactivite-runtime-v7.md) | 22 octobre | le courtier `rumqttd` embarqué, l&#x27;arbre `moli/v1/`, le rang `s`, la secours abonnée, l&#x27;époque, le bail, le témoin, les radios, 19 tests de reprise (§ 6, § 7, § 10.3, § 18, § 20) |</span>
+<span id="L147" class="line"><a href="#L147">147</a> | [Analyses V4 et V5](isolation-reactivite-runtime-v4.md) | 22 octobre | la bascule jouée de bout en bout (RPO 0, reprise en ~1 s), le journal et l&#x27;instantané (V4 § 6, § 7.6) |</span>
+<span id="L148" class="line"><a href="#L148">148</a> | [Stockage V3](valeurs-appareils-stockage-v3.md) | 21 octobre | quatre étages : mémoire, `maison.db`, `moli.db`, archive Parquet |</span>
+<span id="L149" class="line"><a href="#L149">149</a> | D13 ([ARCHITECTURE](../ARCHITECTURE.md)) | 17 octobre, approuvée le 18 | le journal d&#x27;export immuable, son rang `seq`, l&#x27;archive et ses accusés |</span>
+<span id="L150" class="line"><a href="#L150">150</a> | Inventaire de la persistance (mémoire du projet) | 21 octobre | les fichiers de `data/`, le coffre, ce que la sauvegarde oublie |</span>
+<span id="L151" class="line"><a href="#L151">151</a> </span>
+<span id="L152" class="line"><a href="#L152">152</a> ### 2.2 Ce que la V7 a déjà décidé</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> La V7 a une haute disponibilité complète (§ 18). Cette proposition la garde, et la prolonge là où</span>
+<span id="L155" class="line"><a href="#L155">155</a> ton idée va plus loin.</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> | La V7 (§ 18) | Gardé ? |</span>
+<span id="L158" class="line"><a href="#L158">158</a> |---|---|</span>
+<span id="L159" class="line"><a href="#L159">159</a> | Deux domaines de panne : chacun son hôte, son boîtier radio, son switch PoE, sa prise | gardé |</span>
+<span id="L160" class="line"><a href="#L160">160</a> | Une époque, un bail auprès d&#x27;un **témoin** (un troisième appareil déjà présent), la rétrogradation à 2 s, le bail de 3 s ; promotion humaine par défaut, automatique après les tests sur le matériel réel | gardé ; une seconde époque pour le cloud (§ 11) |</span>
+<span id="L161" class="line"><a href="#L161">161</a> | Thread actif/actif ; Zigbee actif/secours (sauvegarde, clôture de l&#x27;ancien par le port PoE, restauration) ; Matter : un seul écrivain | gardé |</span>
+<span id="L162" class="line"><a href="#L162">162</a> | Le courtier : un par hôte, sans état à répliquer | gardé ; le pont s&#x27;ajoute (§ 4) |</span>
+<span id="L163" class="line"><a href="#L163">163</a> | La secours abonnée au courtier actif, en lecture seule, l&#x27;état complet d&#x27;abord, puis `val/` avec `s` | **prolongé** : un pont à reprise et une copie du journal (§ 4) |</span>
+<span id="L164" class="line"><a href="#L164">164</a> | Un journal de réplication pour ce que MQTT ne porte pas | **précisé** : son contenu, un second rang, la dépendance à `s` (§ 5) |</span>
+<span id="L165" class="line"><a href="#L165">165</a> | La secours écrit sa propre `maison.db` et sa propre `moli.db` | **corrigé** pour `moli.db` (§ 6) |</span>
+<span id="L166" class="line"><a href="#L166">166</a> | Seul le porteur de l&#x27;époque exporte vers l&#x27;archive | gardé |</span>
+<span id="L167" class="line"><a href="#L167">167</a> | Écrans : deux adresses ou une adresse virtuelle ; appareils MQTT du réseau : une adresse virtuelle (VRRP) | gardé |</span>
+<span id="L168" class="line"><a href="#L168">168</a> | 19 tests de reprise | gardés ; 20 de plus (§ 12) |</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> ### 2.3 Les contradictions relevées, et ce qui l&#x27;emporte</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> | Sujet | Plus ancien | Plus récent, qui l&#x27;emporte | Ici |</span>
+<span id="L173" class="line"><a href="#L173">173</a> |---|---|---|---|</span>
+<span id="L174" class="line"><a href="#L174">174</a> | La charge de `val/` | sans numéro (V7 § 7.3, 22/10) | `i` en plus du nom (mémoire v2 § 4.4, décidé le 23/10) | le secours range par `i` |</span>
+<span id="L175" class="line"><a href="#L175">175</a> | Les instants rangés | « trois instants », sans horloge précisée (V4, V7 § 20.6) | deux horloges ; tout ce qui est rangé l&#x27;est en heure murale (mémoire v2 § 6.5) | étendu : **tout ce qui quitte une machine** est en heure murale (§ 3) |</span>
+<span id="L176" class="line"><a href="#L176">176</a> | Les messages retenus | aucun, sauf les ponts extérieurs (V7 § 6.3) | la table d&#x27;un agenda en un message gardé, proposé (mémoire v2 § 10.9) | sans conséquence ici : le pont de `rumqttd` ne garde pas l&#x27;indicateur, le journal transporte la table (§ 5) |</span>
+<span id="L177" class="line"><a href="#L177">177</a> | Deux `n` | `n`, le rang d&#x27;un module dans `in/` (V7 § 10.3) | `n`, le numéro d&#x27;un point dans `meta/` (mémoire v2 § 4.4) | aucun conflit de sujet ; à renommer au portage |</span>
+<span id="L178" class="line"><a href="#L178">178</a> | Thread | actif/actif (V7 § 18.1.3) | actif sur le principal, passif sur le secours (ta proposition, 23/10) | la V7 a raison pour les routeurs de bordure : c&#x27;est natif (§ 7.1) |</span>
+<span id="L179" class="line"><a href="#L179">179</a> | La base du secours | dérivée de `val/` (V7 § 18.2.2) | — (D13, approuvé avant, exige des rangs identiques) | contradiction de fond : corrigée au § 6 |</span>
+<span id="L180" class="line"><a href="#L180">180</a> </span>
+<span id="L181" class="line"><a href="#L181">181</a> ### 2.4 Ce que fait le code d&#x27;aujourd&#x27;hui</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a> Les 50 crates ont été relues pour cette question. Les faits qui comptent, vérifiés au commit</span>
+<span id="L184" class="line"><a href="#L184">184</a> `a835893` :</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> | Fait | Où | Conséquence pour la haute dispo |</span>
+<span id="L187" class="line"><a href="#L187">187</a> |---|---|---|</span>
+<span id="L188" class="line"><a href="#L188">188</a> | **Aucun mode passif, aucun verrou d&#x27;instance** : toute instance lancée démarre ses pilotes et son moteur d&#x27;automatismes ; le port n&#x27;est pris qu&#x27;après | `moli-os/src/main.rs:440-448` | une seconde instance agit, même par erreur ; le mode passif est à créer (§ 7.4) |</span>
+<span id="L189" class="line"><a href="#L189">189</a> | Le coffre est lu **une fois**, à son ouverture, puis servi depuis la mémoire | `moli-runtime/src/secrets.rs:117-140` | copier le fichier ne suffit pas : le secours doit appliquer chaque secret en mémoire (§ 8.4) |</span>
+<span id="L190" class="line"><a href="#L190">190</a> | Netatmo est le seul jeton qui tourne et qui est rangé, **avant** d&#x27;être utilisé | `moli-netatmo/src/actor.rs:245-256` | la règle d&#x27;écriture est déjà la bonne ; il manque la copie au secours (§ 8.3) |</span>
+<span id="L191" class="line"><a href="#L191">191</a> | Les sessions d&#x27;Ariston, Voltalis, Landroid, Overkiz (cloud), Reolink, Twinkly et des routeurs vivent en mémoire seule ; chaque démarrage refait une connexion | inventaire, § 7.2 | le secours se connecte lui-même, après la bascule, jamais avant |</span>
+<span id="L192" class="line"><a href="#L192">192</a> | Bambu, Frigate et Zigbee2MQTT prennent un identifiant MQTT fixe | `moli-bambu/src/lib.rs:285`, `moli-z2m/src/lib.rs:74-78` | deux instances se chassent l&#x27;une l&#x27;autre du courtier |</span>
+<span id="L193" class="line"><a href="#L193">193</a> | Telegram n&#x27;envoie que (`sendMessage`), sans `getUpdates` | `moli-telegram/src/lib.rs` | aucun consommateur exclusif ; seulement des messages en double |</span>
+<span id="L194" class="line"><a href="#L194">194</a> | À l&#x27;arrêt, tout est annulé d&#x27;un coup ; les automatismes ont 2 s pour se noter « interrompus », puis ne reprennent jamais ; aucun pilote ne se déconnecte | `moli-os/src/main.rs:483-507`, `moli-automation/src/engine.rs:99-113` | l&#x27;arrêt figé est à écrire (§ 9) |</span>
+<span id="L195" class="line"><a href="#L195">195</a> | La sauvegarde omet `people.json`, `settings.json`, `assistant.json`, `addresses.json`, `alarm.json`, `alarm-profiles.json`, `recordings/` | `moli-os/src/backup.rs:22-46` | la liste de ce qui se réplique ne doit pas reprendre la liste de la sauvegarde (§ 5.4) |</span>
+<span id="L196" class="line"><a href="#L196">196</a> | Des secrets vivent hors du coffre : clé maître, PIN de l&#x27;interface, jeton Telegram (`token_file`), clé Hue (`app_key_env`), mot de passe Zigbee2MQTT (`password_env`), clés cloud Tuya, jeton de l&#x27;archive | inventaire | à ramener au coffre, ou à installer à l&#x27;appairage du secours (§ 8.7) |</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> ## 3. Le principe : trois sortes d&#x27;état, trois chemins</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> **Premiers principes** : pour chaque mémoire de Sarah Home, d&#x27;où vient-elle, et peut-on la refaire ?</span>
+<span id="L201" class="line"><a href="#L201">201</a> </span>
+<span id="L202" class="line"><a href="#L202">202</a> | Sorte | Exemples | Chemin vers le secours |</span>
+<span id="L203" class="line"><a href="#L203">203</a> |---|---|---|</span>
+<span id="L204" class="line"><a href="#L204">204</a> | **Ce qui se recalcule** | le programme des workflows (recompilé en 0,45 ms), l&#x27;index par point, la vérité des conditions composées (3,6 µs), les niveaux du hub (la nuit, les plages), toutes les échéances monotones | **rien** : le secours le refait, depuis les définitions et les valeurs |</span>
+<span id="L205" class="line"><a href="#L205">205</a> | **Ce que le hub publie déjà** | les valeurs et leurs instants (`val/`), les disponibilités (`avail/`), les spécifications et les numéros (`meta/`), les occurrences (`evt/`) | **le pont MQTT** (§ 4) |</span>
+<span id="L206" class="line"><a href="#L206">206</a> | **Ce qui n&#x27;est nulle part ailleurs** | les exécutions, les attentes, l&#x27;état des fiches horaires, les minuteries, les baux, les approbations, les agendas, le coffre, les fichiers métier | **le journal de réplication**, dans le même pont (§ 5) |</span>
+<span id="L207" class="line"><a href="#L207">207</a> </span>
+<span id="L208" class="line"><a href="#L208">208</a> Trois règles tiennent ces chemins :</span>
+<span id="L209" class="line"><a href="#L209">209</a> </span>
+<span id="L210" class="line"><a href="#L210">210</a> 1. **Le secours recopie les sorties de l&#x27;actif, jamais ses entrées.** Il ne date rien, ne numérote</span>
+<span id="L211" class="line"><a href="#L211">211</a>    rien, ne décide rien : il applique, dans l&#x27;ordre des rangs.</span>
+<span id="L212" class="line"><a href="#L212">212</a> 2. **Tout ce qui quitte une machine est en heure murale.** L&#x27;horloge monotone n&#x27;a de sens que sur la</span>
+<span id="L213" class="line"><a href="#L213">213</a>    machine et pendant le lancement où elle a été lue (mémoire v2 § 6.5). Le journal, l&#x27;instantané,</span>
+<span id="L214" class="line"><a href="#L214">214</a>    le pont et le coffre ne portent que des instants muraux ; chaque machine refait ses échéances</span>
+<span id="L215" class="line"><a href="#L215">215</a>    monotones à leur arrivée.</span>
+<span id="L216" class="line"><a href="#L216">216</a> 3. **Le porteur de l&#x27;époque est seul à agir** : envoyer un ordre, numéroter un point, renouveler un</span>
+<span id="L217" class="line"><a href="#L217">217</a>    jeton, exporter vers l&#x27;archive, envoyer une notification. Le secours reçoit, applique, range, et</span>
+<span id="L218" class="line"><a href="#L218">218</a>    peut alerter.</span>
+<span id="L219" class="line"><a href="#L219">219</a> </span>
+<span id="L220" class="line"><a href="#L220">220</a> ![Trois sortes d&#x27;état, trois chemins](haute-disponibilite/principe.svg)</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a> ## 4. Le pont MQTT, et la copie de la mémoire</span>
+<span id="L223" class="line"><a href="#L223">223</a> </span>
+<span id="L224" class="line"><a href="#L224">224</a> Les deux systèmes, en détail. Chaque machine a son binaire Sarah Home et son courtier MQTT embarqué,</span>
+<span id="L225" class="line"><a href="#L225">225</a> où le hub, le moteur, la base, le module WebSocket et l&#x27;API sont des liens en mémoire. Les clients</span>
+<span id="L226" class="line"><a href="#L226">226</a> extérieurs ne parlent qu&#x27;à l&#x27;actif : les écrans et les appareils MQTT du réseau par l&#x27;adresse</span>
+<span id="L227" class="line"><a href="#L227">227</a> virtuelle, Zigbee2MQTT et les modules à part par l&#x27;écouteur local. Le secours a les mêmes</span>
+<span id="L228" class="line"><a href="#L228">228</a> composants, en copie, ses modules et ses ponts radio arrêtés ; son courtier n&#x27;a qu&#x27;un éditeur, le</span>
+<span id="L229" class="line"><a href="#L229">229</a> pont à reprise, client de l&#x27;écouteur réservé au secours sur l&#x27;actif.</span>
+<span id="L230" class="line"><a href="#L230">230</a> </span>
+<span id="L231" class="line"><a href="#L231">231</a> ![Les deux systèmes, en détail : courtiers, cœur et clients](haute-disponibilite/systemes.svg)</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> ### 4.1 Copier par les entrées, ou par les sorties</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> Ta phrase, « comme il recevra les mêmes informations, il gardera les mêmes informations en</span>
+<span id="L236" class="line"><a href="#L236">236</a> mémoire », a deux lectures. Le secours peut recevoir :</span>
+<span id="L237" class="line"><a href="#L237">237</a> </span>
+<span id="L238" class="line"><a href="#L238">238</a> - **les entrées** : ce que les modules publient sur `in/`, qu&#x27;il traite lui-même, comme un second</span>
+<span id="L239" class="line"><a href="#L239">239</a>   hub ;</span>
+<span id="L240" class="line"><a href="#L240">240</a> - **les sorties** : ce que le hub de l&#x27;actif publie sur `val/`, avec ses instants et son rang `s`.</span>
+<span id="L241" class="line"><a href="#L241">241</a> </span>
+<span id="L242" class="line"><a href="#L242">242</a> **Contre-épreuve**, sur une heure de la maison (la cadence de la v2 : 6 882 rapports, dont 3 115</span>
+<span id="L243" class="line"><a href="#L243">243</a> identiques), un pont coupé 30 s à la 25e minute, et une horloge du secours à 23 ms de celle de</span>
+<span id="L244" class="line"><a href="#L244">244</a> l&#x27;actif (NTP) :</span>
+<span id="L245" class="line"><a href="#L245">245</a> </span>
+<span id="L246" class="line"><a href="#L246">246</a> ![Copier la mémoire par les sorties ou par les entrées](haute-disponibilite/copie.svg)</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a> | Une heure de la maison | A : par les sorties | B : par les entrées |</span>
+<span id="L249" class="line"><a href="#L249">249</a> |---|---|---|</span>
+<span id="L250" class="line"><a href="#L250">250</a> | Messages perdus pendant la coupure | 41, vus au rang `s`, comblés par le journal | 41, que rien ne signale |</span>
+<span id="L251" class="line"><a href="#L251">251</a> | Fiches dont la valeur diffère de l&#x27;actif | **0** | 5 |</span>
+<span id="L252" class="line"><a href="#L252">252</a> | Fiches dont l&#x27;instant « changé » diffère | **0** | 1 480 (écart médian 26 ms ; 3 fausses de plusieurs minutes) |</span>
+<span id="L253" class="line"><a href="#L253">253</a> | Mémoire identique à l&#x27;actif (empreinte) | **oui** | non |</span>
+<span id="L254" class="line"><a href="#L254">254</a> | Attentes « depuis 10 min » armées sur l&#x27;actif, qui se revérifient sur le secours | **86 sur 86** | **0 sur 86** |</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> La dernière ligne est la raison de fond. Dans la v2, une attente « ouvert depuis 10 min » se</span>
+<span id="L257" class="line"><a href="#L257">257</a> revérifie à l&#x27;échéance par `changé == depuis` (mémoire v2 § 8.5). L&#x27;attente est armée sur l&#x27;actif,</span>
+<span id="L258" class="line"><a href="#L258">258</a> avec l&#x27;instant « changé » de l&#x27;actif. Si le secours date les valeurs lui-même, ses instants</span>
+<span id="L259" class="line"><a href="#L259">259</a> diffèrent de quelques millisecondes : après une bascule, aucune attente ne se revérifie, et les</span>
+<span id="L260" class="line"><a href="#L260">260</a> déclencheurs à durée en cours sont perdus sans un mot. Le hub est « une seule horloge de référence</span>
+<span id="L261" class="line"><a href="#L261">261</a> pour toute la maison » (V7 § 10.1) ; le secours doit en hériter, pas en avoir une seconde.</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> ![Pourquoi la copie par les entrées casse les attentes](haute-disponibilite/entrees.svg)</span>
+<span id="L264" class="line"><a href="#L264">264</a> </span>
+<span id="L265" class="line"><a href="#L265">265</a> À ×10, même résultat : 839 attentes sur 839 tenues par les sorties, 0 par les entrées.</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a> **Décision : le secours recopie les sorties.** C&#x27;est ce que fait PostgreSQL : le secours rejoue le</span>
+<span id="L268" class="line"><a href="#L268">268</a> journal du principal, il ne rejoue pas les requêtes.</span>
+<span id="L269" class="line"><a href="#L269">269</a> </span>
+<span id="L270" class="line"><a href="#L270">270</a> ### 4.2 Ce que le secours fait d&#x27;une sortie</span>
+<span id="L271" class="line"><a href="#L271">271</a> </span>
+<span id="L272" class="line"><a href="#L272">272</a> | Champ de la fiche `Vif` (mémoire v2 § 5.1) | Sur le secours |</span>
+<span id="L273" class="line"><a href="#L273">273</a> |---|---|</span>
+<span id="L274" class="line"><a href="#L274">274</a> | valeur, observé, changé, qualité | recopiés de la sortie |</span>
+<span id="L275" class="line"><a href="#L275">275</a> | précédente | déduite : l&#x27;ancienne valeur. Aucune sortie n&#x27;a manqué, `s` le garantit |</span>
+<span id="L276" class="line"><a href="#L276">276</a> | reçu | recopié (la sortie `vu/` le porte aussi, § 4.4) |</span>
+<span id="L277" class="line"><a href="#L277">277</a> | contact de l&#x27;appareil | recopié depuis « reçu » |</span>
+<span id="L278" class="line"><a href="#L278">278</a> | échéances de santé et de fraîcheur | refaites en horloge monotone **locale**, depuis l&#x27;instant « reçu » de l&#x27;actif |</span>
+<span id="L279" class="line"><a href="#L279">279</a> </span>
+<span id="L280" class="line"><a href="#L280">280</a> Trois cas particuliers :</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> - **Un point nouveau** arrive par `meta/` avec son numéro `n` : le secours l&#x27;écrit dans son</span>
+<span id="L283" class="line"><a href="#L283">283</a>   annuaire, avant usage, comme l&#x27;actif l&#x27;a fait. Il ne donne jamais de numéro lui-même.</span>
+<span id="L284" class="line"><a href="#L284">284</a> - **Un `i` inconnu** : le secours redemande `meta/` ; il ne devine jamais (mémoire v2 § 4.4).</span>
+<span id="L285" class="line"><a href="#L285">285</a> - **À la prise de l&#x27;époque**, chaque appareil reçoit la grâce du démarrage (mémoire v2 § 6.5) : le</span>
+<span id="L286" class="line"><a href="#L286">286</a>   secours ne déclare personne muet parce qu&#x27;il vient d&#x27;arriver.</span>
+<span id="L287" class="line"><a href="#L287">287</a> </span>
+<span id="L288" class="line"><a href="#L288">288</a> Appliquer une sortie coûte 39 ns ; écrire puis relire sa charge JSON, 101 ns.</span>
+<span id="L289" class="line"><a href="#L289">289</a> </span>
+<span id="L290" class="line"><a href="#L290">290</a> ### 4.3 Le pont de `rumqttd` ne suffit pas</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> Le courtier de la V7 a un pont (`link/bridge.rs`, lu dans la version 0.20.0). Il est minimal :</span>
+<span id="L293" class="line"><a href="#L293">293</a> </span>
+<span id="L294" class="line"><a href="#L294">294</a> | Ce que fait le pont de `rumqttd` 0.20 | Ce qu&#x27;il faudrait |</span>
+<span id="L295" class="line"><a href="#L295">295</a> |---|---|</span>
+<span id="L296" class="line"><a href="#L296">296</a> | **un seul filtre** (`sub_path`) | six filtres (§ 4.4) ; `moli/v1/#` ramènerait aussi `in/`, `req/`, `cmd/` et `res/`, que le secours ne doit ni lire ni rejouer |</span>
+<span id="L297" class="line"><a href="#L297">297</a> | **session propre codée en dur** (`clean_session: true`) : pendant une coupure, le courtier de l&#x27;actif ne garde rien | reprendre exactement là où l&#x27;on s&#x27;est arrêté |</span>
+<span id="L298" class="line"><a href="#L298">298</a> | TCP ou TLS seulement, pas de WebSocket | sans objet avec NetBird (§ 10.2) |</span>
+<span id="L299" class="line"><a href="#L299">299</a> | indicateur « retenu » jamais recopié (`RetainForwardRule::Never`) | sans objet : aucun retenu sur le chemin (§ 5) |</span>
+<span id="L300" class="line"><a href="#L300">300</a> | aucun journal, aucun rang | combler un trou |</span>
+<span id="L301" class="line"><a href="#L301">301</a> </span>
+<span id="L302" class="line"><a href="#L302">302</a> Sous deux coupures (5 s et 10 s) à 200 messages par seconde, il perd 3 009 messages sur 8 000 : tout</span>
+<span id="L303" class="line"><a href="#L303">303</a> ce qui est passé pendant les coupures.</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a> ### 4.4 Le pont à reprise</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> ![Le pont à reprise](haute-disponibilite/pont.svg)</span>
+<span id="L308" class="line"><a href="#L308">308</a> </span>
+<span id="L309" class="line"><a href="#L309">309</a> Le pont est un module de Sarah Home sur le secours, un client MQTT vers le courtier de l&#x27;actif. Il</span>
+<span id="L310" class="line"><a href="#L310">310</a> fait cinq choses :</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> 1. **Il s&#x27;abonne aux sorties seulement** : `val/#`, `vu/#`, `avail/#`, `meta/#`, `evt/#`, `sys/#`,</span>
+<span id="L313" class="line"><a href="#L313">313</a>    et aux tronçons du journal. Jamais `in/`, `req/`, `cmd/`, `res/` : l&#x27;ACL du compte « secours » le</span>
+<span id="L314" class="line"><a href="#L314">314</a>    tient (V7 § 6.4), en lecture seule sauf sur `repl/demande` et `repl/accuse`.</span>
+<span id="L315" class="line"><a href="#L315">315</a> 2. **Il remet tout dans l&#x27;ordre de `s`.** `rumqttd` tient un journal par filtre : un abonné à deux</span>
+<span id="L316" class="line"><a href="#L316">316</a>    filtres reçoit leurs messages entrelacés au hasard, même sans aucune perte (vu au banc). Un rang</span>
+<span id="L317" class="line"><a href="#L317">317</a>    qui manque n&#x27;est donc demandé qu&#x27;après **200 ms de grâce** : l&#x27;autre filtre le livre peut-être.</span>
+<span id="L318" class="line"><a href="#L318">318</a> 3. **Il comble chaque trou par le journal de l&#x27;actif** : à chaque reconnexion (tout ce qui est passé</span>
+<span id="L319" class="line"><a href="#L319">319</a>    pendant l&#x27;absence), et quand un rang manque au-delà de la grâce. Par fenêtres de 32 tronçons de</span>
+<span id="L320" class="line"><a href="#L320">320</a>    64 sorties (≈ 94 Kio), une à la fois, sous le journal du filtre des tronçons (1 Mio × 4) : le</span>
+<span id="L321" class="line"><a href="#L321">321</a>    courtier ne saute jamais une fenêtre. En binaire, 46 octets par sortie.</span>
+<span id="L322" class="line"><a href="#L322">322</a> 4. **Il écrit chaque sortie dans la copie du journal du secours, puis la publie** sur le courtier du</span>
+<span id="L323" class="line"><a href="#L323">323</a>    secours. Les abonnés locaux (le hub de secours, la base, les écrans en lecture) lisent leur</span>
+<span id="L324" class="line"><a href="#L324">324</a>    courtier comme sur l&#x27;actif, et comblent leurs propres trous par cette copie. À la prise de</span>
+<span id="L325" class="line"><a href="#L325">325</a>    l&#x27;époque, la copie devient le journal du nouvel actif : `s` continue sans rupture.</span>
+<span id="L326" class="line"><a href="#L326">326</a> 5. **Il accuse son rang** toutes les 500 ms (`repl/accuse/&lt;secours&gt;`) : l&#x27;actif connaît le retard de</span>
+<span id="L327" class="line"><a href="#L327">327</a>    chaque secours, et prévient au-delà d&#x27;un seuil.</span>
+<span id="L328" class="line"><a href="#L328">328</a> </span>
+<span id="L329" class="line"><a href="#L329">329</a> ![Comment un trou se comble](haute-disponibilite/trou.svg)</span>
+<span id="L330" class="line"><a href="#L330">330</a> </span>
+<span id="L331" class="line"><a href="#L331">331</a> Bloc technique — les sujets de la réplication (proposé, dans l&#x27;arbre de la V7) :</span>
+<span id="L332" class="line"><a href="#L332">332</a> </span>
+<span id="L333" class="line"><a href="#L333">333</a> ```text</span>
+<span id="L334" class="line"><a href="#L334">334</a> moli/v1/vu/&lt;appareil&gt;/&lt;point&gt;        hub → tous        QoS 0   le rapport identique : observé, reçu, s, i</span>
+<span id="L335" class="line"><a href="#L335">335</a> moli/v1/repl/j                       hub → secours     QoS 1   le journal de réplication : j, s dont il dépend, enregistrement</span>
+<span id="L336" class="line"><a href="#L336">336</a> moli/v1/repl/demande                 secours → hub     QoS 0   {&quot;de&quot;: s} ou {&quot;de_j&quot;: j} : un tronçon, à partir de ce rang</span>
+<span id="L337" class="line"><a href="#L337">337</a> moli/v1/repl/troncon/&lt;secours&gt;       hub → secours     QoS 0   en-tête (bout du journal, fin de fenêtre) + 64 sorties de 46 o</span>
+<span id="L338" class="line"><a href="#L338">338</a> moli/v1/repl/accuse/&lt;secours&gt;        secours → hub     QoS 0   {&quot;s&quot;: …, &quot;j&quot;: …} toutes les 500 ms</span>
+<span id="L339" class="line"><a href="#L339">339</a> ```</span>
+<span id="L340" class="line"><a href="#L340">340</a> </span>
+<span id="L341" class="line"><a href="#L341">341</a> ### 4.5 Ce que le banc mesure, sur le réseau local</span>
+<span id="L342" class="line"><a href="#L342">342</a> </span>
+<span id="L343" class="line"><a href="#L343">343</a> Deux courtiers `rumqttd` 0.20 dans un même processus, un relais TCP entre les deux, le hub qui</span>
+<span id="L344" class="line"><a href="#L344">344</a> publie à 200 messages par seconde (la pointe des deux maisons est de 239 par seconde, V7 § 6.2). Les</span>
+<span id="L345" class="line"><a href="#L345">345</a> deux courtiers, le pont, le relais et la réplique partagent les 2 CPU du conteneur : le 99e centile</span>
+<span id="L346" class="line"><a href="#L346">346</a> mesure surtout cette cohabitation, que deux machines n&#x27;auront pas.</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a> ![Le pont, mesuré](haute-disponibilite/mesures.svg)</span>
+<span id="L349" class="line"><a href="#L349">349</a> </span>
+<span id="L350" class="line"><a href="#L350">350</a> | Réseau local | Pont de `rumqttd` | **Pont à reprise** |</span>
+<span id="L351" class="line"><a href="#L351">351</a> |---|---|---|</span>
+<span id="L352" class="line"><a href="#L352">352</a> | Régime, 6 000 messages : délai de la copie, médiane / 99e centile / pire | — | **1,9 / 35,4 / 58 ms** |</span>
+<span id="L353" class="line"><a href="#L353">353</a> | Deux coupures, 5 s et 10 s : messages perdus | 3 009 sur 8 000 | **0** |</span>
+<span id="L354" class="line"><a href="#L354">354</a> | Rattrapage après chaque coupure | jamais | **110 ms et 176 ms** |</span>
+<span id="L355" class="line"><a href="#L355">355</a> | Messages venus du journal | 0 | 3 052 |</span>
+<span id="L356" class="line"><a href="#L356">356</a> | Mémoire du secours identique à l&#x27;actif | non | **oui** |</span>
+<span id="L357" class="line"><a href="#L357">357</a> </span>
+<span id="L358" class="line"><a href="#L358">358</a> ### 4.6 Quatre leçons de `rumqttd` pour l&#x27;implémentation</span>
+<span id="L359" class="line"><a href="#L359">359</a> </span>
+<span id="L360" class="line"><a href="#L360">360</a> Le banc les a rencontrées ; chacune devient une règle du pont ou des abonnés :</span>
+<span id="L361" class="line"><a href="#L361">361</a> </span>
+<span id="L362" class="line"><a href="#L362">362</a> 1. **L&#x27;ordre entre deux filtres n&#x27;est pas gardé** (un journal par filtre) : tout abonné qui lit</span>
+<span id="L363" class="line"><a href="#L363">363</a>    plusieurs filtres remet l&#x27;ordre par `s` (schéma du § 5.2). D&#x27;où aussi la proposition de porter</span>
+<span id="L364" class="line"><a href="#L364">364</a>    `s` sur toutes les sorties du hub, pas seulement `val/` (§ 13).</span>
+<span id="L365" class="line"><a href="#L365">365</a> 2. **Un abonné local qui a plus de ~1 400 messages de retard saute en avant, sans le savoir** (déjà</span>
+<span id="L366" class="line"><a href="#L366">366</a>    mesuré par la V7, § 6.1). Au retour d&#x27;une coupure, le pont publie d&#x27;un coup des milliers de</span>
+<span id="L367" class="line"><a href="#L367">367</a>    sorties rattrapées : la réplique du banc a sauté, puis comblé par la copie du journal. D&#x27;où la</span>
+<span id="L368" class="line"><a href="#L368">368</a>    règle : **tout abonné local du secours comble par la copie du journal**, comme sur l&#x27;actif.</span>
+<span id="L369" class="line"><a href="#L369">369</a> 3. **Un lien local mis en pause doit répondre.** Quand la file d&#x27;un abonné déborde, le routeur lui</span>
+<span id="L370" class="line"><a href="#L370">370</a>    envoie `Unschedule` et ne le reprend que sur `ready`. Un abonné qui l&#x27;ignore ne reçoit plus rien,</span>
+<span id="L371" class="line"><a href="#L371">371</a>    jamais (la réplique du banc a été mise en pause 14 fois pendant les rattrapages ; le banc</span>
+<span id="L372" class="line"><a href="#L372">372</a>    courtier de la V7 traitait déjà ce cas).</span>
+<span id="L373" class="line"><a href="#L373">373</a> 4. **La boucle d&#x27;un client MQTT ne s&#x27;interrompt jamais.** Sur le lien distant, le premier pont du</span>
+<span id="L374" class="line"><a href="#L374">374</a>    banc abandonnait sa reconnexion à chaque tic de 100 ms : la poignée de main dure plus longtemps</span>
+<span id="L375" class="line"><a href="#L375">375</a>    sur un lien de 40 ms. Les connexions à moitié ouvertes se sont accumulées chez le courtier de</span>
+<span id="L376" class="line"><a href="#L376">376</a>    l&#x27;actif jusqu&#x27;à `max_connections`, après quoi il a refusé tout le monde. La boucle vit dans sa</span>
+<span id="L377" class="line"><a href="#L377">377</a>    propre tâche. S&#x27;y ajoute la panique du chemin de connexion que la V7 corrige déjà (§ 6.1).</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a> ### 4.7 L&#x27;empreinte : vérifier que la copie est exacte</span>
+<span id="L380" class="line"><a href="#L380">380</a> </span>
+<span id="L381" class="line"><a href="#L381">381</a> Un rang `s` égal ne prouve pas une mémoire égale : un défaut d&#x27;application passerait inaperçu.</span>
+<span id="L382" class="line"><a href="#L382">382</a> L&#x27;actif publie donc, chaque minute, l&#x27;**empreinte** de sa mémoire répliquée au rang `s` (`sys/`) :</span>
+<span id="L383" class="line"><a href="#L383">383</a> un CRC-32 par bloc de 256 points, plus un bloc pour la santé des appareils (10 blocs à ×1). Le</span>
+<span id="L384" class="line"><a href="#L384">384</a> secours calcule la sienne au même rang ; un bloc qui diffère se recopie seul, par l&#x27;état du hub (V7</span>
+<span id="L385" class="line"><a href="#L385">385</a> § 10.4). Coût : 29 µs à ×1, 284 µs à ×10. Les échéances monotones n&#x27;y entrent pas : elles</span>
+<span id="L386" class="line"><a href="#L386">386</a> appartiennent à chaque machine.</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> ## 5. Ce qui ne passe pas par MQTT : le journal de réplication</span>
+<span id="L389" class="line"><a href="#L389">389</a> </span>
+<span id="L390" class="line"><a href="#L390">390</a> ### 5.1 Ce qu&#x27;il porte</span>
+<span id="L391" class="line"><a href="#L391">391</a> </span>
+<span id="L392" class="line"><a href="#L392">392</a> | Enregistrement | Taille | Quand | Source |</span>
+<span id="L393" class="line"><a href="#L393">393</a> |---|---|---|---|</span>
+<span id="L394" class="line"><a href="#L394">394</a> | Une exécution qui change d&#x27;état (départ, pas, attente, issue, fin) | la fiche de 64 o | à chaque pas | mémoire v2 § 8.4 |</span>
+<span id="L395" class="line"><a href="#L395">395</a> | Une attente de déclencheur à durée | 24 o | à l&#x27;armement, au départ | mémoire v2 § 8.5 |</span>
+<span id="L396" class="line"><a href="#L396">396</a> | L&#x27;état d&#x27;une fiche horaire (prochaine, dernière partie, événements) | 25 o | à chaque occurrence | mémoire v2 § 10.4 |</span>
+<span id="L397" class="line"><a href="#L397">397</a> | Une minuterie | 24 o | à l&#x27;armement, à l&#x27;arrêt | mémoire v2 § 10.8 |</span>
+<span id="L398" class="line"><a href="#L398">398</a> | Un bail « pendant », une approbation en attente | quelques dizaines d&#x27;o | à l&#x27;ouverture, à la fin | V7 § 18.2.2 |</span>
+<span id="L399" class="line"><a href="#L399">399</a> | La table d&#x27;un agenda | 24 o par événement, avec sa génération | à chaque lecture de l&#x27;agenda | mémoire v2 § 10.9 |</span>
+<span id="L400" class="line"><a href="#L400">400</a> | Un point retiré (case condamnée) | 4 o | au retrait | mémoire v2 § 4.1 |</span>
+<span id="L401" class="line"><a href="#L401">401</a> | Un secret du coffre, scellé pour chaque secours qui y a droit | ~2 Kio | à chaque écriture du coffre | § 8 |</span>
+<span id="L402" class="line"><a href="#L402">402</a> | Un fichier métier (aides, définitions, personnes, réglages) | le fichier entier | à chaque écriture | § 5.4 |</span>
+<span id="L403" class="line"><a href="#L403">403</a> | L&#x27;époque, le bail | 16 o | à chaque changement | V7 § 18.2.3 |</span>
+<span id="L404" class="line"><a href="#L404">404</a> </span>
+<span id="L405" class="line"><a href="#L405">405</a> Ce qui n&#x27;y est pas : le programme, l&#x27;index, la vérité des conditions composées, les niveaux du hub</span>
+<span id="L406" class="line"><a href="#L406">406</a> et toutes les échéances monotones (ils se refont, § 3), les valeurs (le pont), l&#x27;historique (§ 6).</span>
+<span id="L407" class="line"><a href="#L407">407</a> </span>
+<span id="L408" class="line"><a href="#L408">408</a> Le moteur d&#x27;alarme n&#x27;est pas encore câblé : aujourd&#x27;hui, son état n&#x27;est rangé nulle part</span>
+<span id="L409" class="line"><a href="#L409">409</a> (`moli-alarm`, `restore.rs` sans appelant). Quand il le sera, sa phase et ses minuteries à</span>
+<span id="L410" class="line"><a href="#L410">410</a> génération entreront dans ce journal, comme les exécutions.</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a> ### 5.2 Un ordre, deux rangs</span>
+<span id="L413" class="line"><a href="#L413">413</a> </span>
+<span id="L414" class="line"><a href="#L414">414</a> Les sorties du hub ont leur rang `s` ; le journal de réplication a le sien, `j`. Chaque</span>
+<span id="L415" class="line"><a href="#L415">415</a> enregistrement `j` porte **le rang `s` dont il dépend** : celui de la valeur qui a déclenché</span>
+<span id="L416" class="line"><a href="#L416">416</a> l&#x27;exécution, ou armé l&#x27;attente. Le secours n&#x27;applique un enregistrement `j` qu&#x27;une fois arrivé à ce</span>
+<span id="L417" class="line"><a href="#L417">417</a> rang `s`.</span>
+<span id="L418" class="line"><a href="#L418">418</a> </span>
+<span id="L419" class="line"><a href="#L419">419</a> **Inversion** : comment perdre un déclencheur à la bascule ? Les deux flux voyagent par deux</span>
+<span id="L420" class="line"><a href="#L420">420</a> filtres, et le courtier les entrelace au hasard (§ 4.6). Sans cette dépendance, le secours peut</span>
+<span id="L421" class="line"><a href="#L421">421</a> recevoir « attente armée, depuis 21:42:03,120 » avant la valeur qui l&#x27;a armée. Une bascule entre les</span>
+<span id="L422" class="line"><a href="#L422">422</a> deux laisse une attente dont l&#x27;instant « changé » ne correspond à rien : elle ne se revérifie pas,</span>
+<span id="L423" class="line"><a href="#L423">423</a> le déclencheur est perdu. Avec la dépendance, l&#x27;enregistrement attend sa valeur, quelques</span>
+<span id="L424" class="line"><a href="#L424">424</a> millisecondes.</span>
+<span id="L425" class="line"><a href="#L425">425</a> </span>
+<span id="L426" class="line"><a href="#L426">426</a> ![Remettre l&#x27;ordre : le rang s, et la dépendance de j](haute-disponibilite/ordre.svg)</span>
+<span id="L427" class="line"><a href="#L427">427</a> </span>
+<span id="L428" class="line"><a href="#L428">428</a> ### 5.3 Ce que tout cela pèse</span>
+<span id="L429" class="line"><a href="#L429">429</a> </span>
+<span id="L430" class="line"><a href="#L430">430</a> | Flux | Par jour (×1) | Source |</span>
+<span id="L431" class="line"><a href="#L431">431</a> |---|---|---|</span>
+<span id="L432" class="line"><a href="#L432">432</a> | Sorties `val/` et `vu/`, en MQTT | 19,7 Mo | banc, § 4.1 |</span>
+<span id="L433" class="line"><a href="#L433">433</a> | Les mêmes, en binaire au journal (46 o) | 7,6 Mo | banc |</span>
+<span id="L434" class="line"><a href="#L434">434</a> | Le journal de réplication | ~1,3 Mo | V7 § 18.2.2 (estimé) |</span>
+<span id="L435" class="line"><a href="#L435">435</a> | Les opérations de l&#x27;historique, pour une copie de reprise (§ 6) | quelques Mo | estimé |</span>
+<span id="L436" class="line"><a href="#L436">436</a> </span>
+<span id="L437" class="line"><a href="#L437">437</a> C&#x27;est peu : une journée entière tient dans un lien d&#x27;1 Mbit/s en une minute et demie (§ 10.3).</span>
+<span id="L438" class="line"><a href="#L438">438</a> </span>
+<span id="L439" class="line"><a href="#L439">439</a> ### 5.4 Les fichiers métier, ensemble</span>
+<span id="L440" class="line"><a href="#L440">440</a> </span>
+<span id="L441" class="line"><a href="#L441">441</a> Ce qui se réplique ne doit pas reprendre la liste de la sauvegarde, qui en oublie (§ 2.4). La liste</span>
+<span id="L442" class="line"><a href="#L442">442</a> juste : `moli.toml`, `labels.toml`, `trusted-profiles.toml`, `home.json`, `plan.json`,</span>
+<span id="L443" class="line"><a href="#L443">443</a> `people.json`, `phones.json`, `settings.json`, `assistant.json`, `addresses.json`, `tuya.json`,</span>
+<span id="L444" class="line"><a href="#L444">444</a> `alarm.json`, `alarm-profiles.json`, `automations.json`, `dependencies.json`, `durations.json`, les</span>
+<span id="L445" class="line"><a href="#L445">445</a> `helper-*.json`, `button-occurrences.json`, `automation-occurrences.json`, et le coffre (§ 8).</span>
+<span id="L446" class="line"><a href="#L446">446</a> </span>
+<span id="L447" class="line"><a href="#L447">447</a> **Trois d&#x27;entre eux vont ensemble** : `automations.json` (l&#x27;activation), `helper-timers.json` (les</span>
+<span id="L448" class="line"><a href="#L448">448</a> échéances en attente) et `automation-occurrences.json` (les fenêtres déjà parties). En désaccord,</span>
+<span id="L449" class="line"><a href="#L449">449</a> les échéances sont acquittées sans exécution (`moli-automation/src/engine.rs:143-262`). Ils partent</span>
+<span id="L450" class="line"><a href="#L450">450</a> donc dans **un seul** enregistrement du journal, cohérent, jamais l&#x27;un sans les autres.</span>
+<span id="L451" class="line"><a href="#L451">451</a> </span>
+<span id="L452" class="line"><a href="#L452">452</a> ## 6. Plusieurs stockages</span>
+<span id="L453" class="line"><a href="#L453">453</a> </span>
+<span id="L454" class="line"><a href="#L454">454</a> ![Plusieurs stockages, et qui fait quoi](haute-disponibilite/stockages.svg)</span>
+<span id="L455" class="line"><a href="#L455">455</a> </span>
+<span id="L456" class="line"><a href="#L456">456</a> ### 6.1 L&#x27;état courant : autant de copies qu&#x27;on veut</span>
+<span id="L457" class="line"><a href="#L457">457</a> </span>
+<span id="L458" class="line"><a href="#L458">458</a> `maison.db` garde, par point, la dernière valeur et ses instants (stockage V3). C&#x27;est une fonction</span>
+<span id="L459" class="line"><a href="#L459">459</a> des sorties : n&#x27;importe quelle machine qui reçoit `val/` dans l&#x27;ordre de `s` écrit la même table.</span>
+<span id="L460" class="line"><a href="#L460">460</a> Chaque base range le rang `s` qu&#x27;elle a appliqué, dans la même transaction : appliquer deux fois une</span>
+<span id="L461" class="line"><a href="#L461">461</a> sortie ne change rien, et un trou se voit.</span>
+<span id="L462" class="line"><a href="#L462">462</a> </span>
+<span id="L463" class="line"><a href="#L463">463</a> ### 6.2 L&#x27;historique : le piège du rang d&#x27;export</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a> `moli.db` (D13) donne à chaque opération un rang `seq`, dans la transaction de son lot ; l&#x27;archive</span>
+<span id="L466" class="line"><a href="#L466">466</a> reçoit des plages contiguës et refuse une plage déjà reçue avec un autre contenu (409). Or deux</span>
+<span id="L467" class="line"><a href="#L467">467</a> bases qui dérivent chacune leur historique du même flux **ne numérotent pas pareil** :</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a> - leurs lots de 2 s tombent à d&#x27;autres instants ;</span>
+<span id="L470" class="line"><a href="#L470">470</a> - leurs heures d&#x27;énergie se closent à l&#x27;heure ronde de leur propre horloge ;</span>
+<span id="L471" class="line"><a href="#L471">471</a> - un import ou une correction faits sur l&#x27;une n&#x27;existent pas sur l&#x27;autre ;</span>
+<span id="L472" class="line"><a href="#L472">472</a> - `energy.db` additionne : rejouer une opération compte deux fois.</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a> ![Le rang d&#x27;export de l&#x27;historique](haute-disponibilite/stockage.svg)</span>
+<span id="L475" class="line"><a href="#L475">475</a> </span>
+<span id="L476" class="line"><a href="#L476">476</a> Le banc dérive les deux bases d&#x27;une même heure de la maison, avec un import à la 30e minute :</span>
+<span id="L477" class="line"><a href="#L477">477</a> l&#x27;actif a 3 827 opérations, le secours 3 777, et leurs rangs divergent dès le 1 974e (1 854 rangs</span>
+<span id="L478" class="line"><a href="#L478">478</a> différents). Après une bascule à la 40e minute, le secours **ne peut pas reprendre l&#x27;export**. C&#x27;est</span>
+<span id="L479" class="line"><a href="#L479">479</a> la contradiction de fond avec la V7 (§ 18.2.2).</span>
+<span id="L480" class="line"><a href="#L480">480</a> </span>
+<span id="L481" class="line"><a href="#L481">481</a> | Option | Ce qu&#x27;elle demande | Verdict |</span>
+<span id="L482" class="line"><a href="#L482">482</a> |---|---|---|</span>
+<span id="L483" class="line"><a href="#L483">483</a> | A. Le secours dérive sa base du flux (la V7) | rien de plus | **pour une copie de lecture** seulement : elle répond aux questions, elle n&#x27;exporte jamais |</span>
+<span id="L484" class="line"><a href="#L484">484</a> | B. Le secours reçoit les opérations de l&#x27;actif, avec leur rang (le journal d&#x27;export de D13, déjà immuable et autonome) | un flux de plus dans le pont | **retenu pour une copie de reprise** : mêmes rangs, l&#x27;export continue |</span>
+<span id="L485" class="line"><a href="#L485">485</a> | C. Une nouvelle « génération » d&#x27;export à chaque bascule | changer le contrat de l&#x27;archive (approuvé) et dédoublonner au contenu | écarté |</span>
+<span id="L486" class="line"><a href="#L486">486</a> </span>
+<span id="L487" class="line"><a href="#L487">487</a> Le banc le vérifie : avec B, la reprise de l&#x27;export est possible (oui) ; avec A, non (non). Ne</span>
+<span id="L488" class="line"><a href="#L488">488</a> jamais copier un fichier SQLite à chaud : `history.db` se croit alors « sale » et suspend ses purges</span>
+<span id="L489" class="line"><a href="#L489">489</a> jusqu&#x27;à une validation humaine (`moli-history/src/store.rs:648-673`).</span>
+<span id="L490" class="line"><a href="#L490">490</a> </span>
+<span id="L491" class="line"><a href="#L491">491</a> ### 6.3 Qui répond aux questions</span>
+<span id="L492" class="line"><a href="#L492">492</a> </span>
+<span id="L493" class="line"><a href="#L493">493</a> | Question | Qui répond |</span>
+<span id="L494" class="line"><a href="#L494">494</a> |---|---|</span>
+<span id="L495" class="line"><a href="#L495">495</a> | L&#x27;état courant, une courbe récente | la base de l&#x27;actif ; à défaut, celle du secours, qui devient l&#x27;actif |</span>
+<span id="L496" class="line"><a href="#L496">496</a> | Le long terme (heures, jours, années) | l&#x27;archive (D13), où qu&#x27;elle soit |</span>
+<span id="L497" class="line"><a href="#L497">497</a> | La maison est éteinte : « qu&#x27;est-ce qui s&#x27;est passé hier ? » | le secours distant, copie de lecture (§ 10) |</span>
+<span id="L498" class="line"><a href="#L498">498</a> </span>
+<span id="L499" class="line"><a href="#L499">499</a> ### 6.4 Un stockage déporté</span>
+<span id="L500" class="line"><a href="#L500">500</a> </span>
+<span id="L501" class="line"><a href="#L501">501</a> Un stockage sur un NAS ou un VPS est un abonné de plus, par le même pont. Le protocole existe déjà :</span>
+<span id="L502" class="line"><a href="#L502">502</a> celui de l&#x27;archive de D13 (lots rejouables, `durable_upto`, reprise exponentielle de 1 s à 5 min)</span>
+<span id="L503" class="line"><a href="#L503">503</a> est fait pour un lien instable. **Le tampon, c&#x27;est le journal de l&#x27;actif**, pas une file en mémoire.</span>
+<span id="L504" class="line"><a href="#L504">504</a> </span>
+<span id="L505" class="line"><a href="#L505">505</a> ## 7. Les intégrations : qui peut tourner deux fois</span>
+<span id="L506" class="line"><a href="#L506">506</a> </span>
+<span id="L507" class="line"><a href="#L507">507</a> ### 7.1 Les radios</span>
+<span id="L508" class="line"><a href="#L508">508</a> </span>
+<span id="L509" class="line"><a href="#L509">509</a> Thread n&#x27;a rien à basculer : plusieurs routeurs de bordure, un sur chaque boîtier radio, partagent</span>
+<span id="L510" class="line"><a href="#L510">510</a> un même jeu de données opérationnel, et le maillage passe par celui qui reste (V7 § 18.1.6). **Ta</span>
+<span id="L511" class="line"><a href="#L511">511</a> proposition « Thread actif sur le principal, passif sur le secours » serait en retrait de ce que</span>
+<span id="L512" class="line"><a href="#L512">512</a> Thread fait seul.** Ce qui n&#x27;a qu&#x27;un écrivain, c&#x27;est le coordinateur Zigbee (un seul au monde pour</span>
+<span id="L513" class="line"><a href="#L513">513</a> un réseau) et le contrôleur Matter (sa fabric) : actif/passif, attachés à l&#x27;époque, avec clôture de</span>
+<span id="L514" class="line"><a href="#L514">514</a> l&#x27;ancien (V7 § 18.1.3).</span>
+<span id="L515" class="line"><a href="#L515">515</a> </span>
+<span id="L516" class="line"><a href="#L516">516</a> ### 7.2 Le tableau des intégrations</span>
+<span id="L517" class="line"><a href="#L517">517</a> </span>
+<span id="L518" class="line"><a href="#L518">518</a> L&#x27;inventaire du code range les intégrations en sept familles. Pour une intégration donnée, l&#x27;arbre</span>
+<span id="L519" class="line"><a href="#L519">519</a> dit ce que fait le secours :</span>
+<span id="L520" class="line"><a href="#L520">520</a> </span>
+<span id="L521" class="line"><a href="#L521">521</a> ![Les intégrations : que fait le secours ?](haute-disponibilite/familles.svg)</span>
+<span id="L522" class="line"><a href="#L522">522</a> </span>
+<span id="L523" class="line"><a href="#L523">523</a> Le détail, famille par famille :</span>
+<span id="L524" class="line"><a href="#L524">524</a> </span>
+<span id="L525" class="line"><a href="#L525">525</a> | Famille | Intégrations | Ce que supporte une seconde instance | Le secours |</span>
+<span id="L526" class="line"><a href="#L526">526</a> |---|---|---|---|</span>
+<span id="L527" class="line"><a href="#L527">527</a> | **A. Un jeton qui tourne** | Netatmo | rien : deux renouvellements, et le fournisseur révoque (§ 8) | le jeton, copié à chaque rotation ; il ne renouvelle qu&#x27;après la bascule |</span>
+<span id="L528" class="line"><a href="#L528">528</a> | **B. Une session par identifiant** | Ariston, Voltalis, Landroid, Overkiz (cloud), Reolink, Twinkly, routeurs Asus, Netgear, Huawei | des connexions répétées font bannir le compte (Somfy, Worx), ou chassent l&#x27;autre session (Twinkly : « duel ») | les identifiants, au coffre ; il se connecte **après** la prise de l&#x27;époque, jamais avant |</span>
+<span id="L529" class="line"><a href="#L529">529</a> | **C. Une clé fixe, un appairage, une empreinte épinglée** | Hue, Samsung, Android TV, Cast, Philips, Nuki, Roborock, Tapo, Bambu, ESPHome, Tuya, Sonos ; Alexa (jeton fixe), l&#x27;assistant (clé d&#x27;API), iopool, les réservations (l&#x27;URL est le secret) ; les empreintes TLS de tous les pilotes | lire, oui ; mais sans le coffre, il faut appairer à nouveau (un bouton, un code sur la télé) et le secours **épingle sans le dire** le certificat qu&#x27;il voit | le coffre, copié une fois puis à chaque changement |</span>
+<span id="L530" class="line"><a href="#L530">530</a> | **D. Un identifiant MQTT fixe** | Bambu, Frigate, Zigbee2MQTT | deux connexions du même identifiant se chassent du courtier | rien ne démarre en mode passif (§ 7.4) |</span>
+<span id="L531" class="line"><a href="#L531">531</a> | **E. Des effets visibles** | Telegram, notifications des téléphones, récap de 21 h, accueil à la porte, `Toggle`, clavier Zigbee, boutons Hue | tout part deux fois | un seul actif |</span>
+<span id="L532" class="line"><a href="#L532">532</a> | **F. Liée à la machine** | Sonos et ESPHome (`media_base`), Netatmo (`public_origin`), Cast (adresse locale), Host (nom de la machine), Philips (identifiant = adresse), présence (table ARP) | l&#x27;adresse change, l&#x27;identité change | une adresse virtuelle portée par l&#x27;actif (VRRP) ; une configuration par machine pour le reste |</span>
+<span id="L533" class="line"><a href="#L533">533</a> | **G. Sans état ni session** | météo, Open-Meteo, Tempo, Wyoming, IGD, IPP, profils sans secret | sans conflit, mais sans utilité | rien |</span>
+<span id="L534" class="line"><a href="#L534">534</a> </span>
+<span id="L535" class="line"><a href="#L535">535</a> ### 7.3 Deux clients API qui tournent, ou un qui attend ?</span>
+<span id="L536" class="line"><a href="#L536">536</a> </span>
+<span id="L537" class="line"><a href="#L537">537</a> **Un seul client actif par intégration, toujours ; le secours est prêt, pas branché.** Les raisons,</span>
+<span id="L538" class="line"><a href="#L538">538</a> trouvées dans le code :</span>
+<span id="L539" class="line"><a href="#L539">539</a> </span>
+<span id="L540" class="line"><a href="#L540">540</a> - le secours **a déjà les valeurs** : le pont les lui donne, avec les instants de l&#x27;actif ;</span>
+<span id="L541" class="line"><a href="#L541">541</a> - un second client **use le compte** : rotation (A), bannissement (B), session chassée (B, D) ;</span>
+<span id="L542" class="line"><a href="#L542">542</a> - il **double les effets** (E) ;</span>
+<span id="L543" class="line"><a href="#L543">543</a> - il **double les quotas** : Netatmo est interrogé toutes les 300 s, Ariston toutes les 180 s, et</span>
+<span id="L544" class="line"><a href="#L544">544</a>   les fournisseurs comptent par compte.</span>
+<span id="L545" class="line"><a href="#L545">545</a> </span>
+<span id="L546" class="line"><a href="#L546">546</a> « Prêt » veut dire : la configuration, les secrets du coffre, le dernier matériel de session (un</span>
+<span id="L547" class="line"><a href="#L547">547</a> jeton encore valable, une empreinte épinglée), et aucun appel. À la bascule, une intégration de la</span>
+<span id="L548" class="line"><a href="#L548">548</a> famille A ou C repart **sans nouvelle connexion** ; une de la famille B se connecte, en quelques</span>
+<span id="L549" class="line"><a href="#L549">549</a> secondes. Le pilote Zigbee2MQTT, lui, relit chaque appareil sur secteur à son démarrage, un toutes</span>
+<span id="L550" class="line"><a href="#L550">550</a> les 500 ms : une minute pour cent appareils, pendant laquelle les valeurs copiées font foi.</span>
+<span id="L551" class="line"><a href="#L551">551</a> </span>
+<span id="L552" class="line"><a href="#L552">552</a> Pour les mails et les API « à authentification forte », la même règle vaut, avec une variante</span>
+<span id="L553" class="line"><a href="#L553">553</a> utile : quand le fournisseur accepte plusieurs autorisations pour un même compte (Google,</span>
+<span id="L554" class="line"><a href="#L554">554</a> Microsoft), **donner au secours sa propre autorisation** supprime toute copie de jeton tournant. Le</span>
+<span id="L555" class="line"><a href="#L555">555</a> banc le joue : deux autorisations, deux familles de jetons, 0 échec sur 1 000 (§ 8.2). Google borne</span>
+<span id="L556" class="line"><a href="#L556">556</a> à 100 jetons par compte et par client, et Microsoft ne révoque pas l&#x27;ancien jeton à l&#x27;usage : le</span>
+<span id="L557" class="line"><a href="#L557">557</a> choix se fait fournisseur par fournisseur.</span>
+<span id="L558" class="line"><a href="#L558">558</a> </span>
+<span id="L559" class="line"><a href="#L559">559</a> ### 7.4 Le mode passif, à créer</span>
+<span id="L560" class="line"><a href="#L560">560</a> </span>
+<span id="L561" class="line"><a href="#L561">561</a> Le code n&#x27;en a pas (§ 2.4). Proposé (le schéma des deux systèmes, en tête du § 4, le montre en</span>
+<span id="L562" class="line"><a href="#L562">562</a> place) :</span>
+<span id="L563" class="line"><a href="#L563">563</a> </span>
+<span id="L564" class="line"><a href="#L564">564</a> ![Le mode passif, composant par composant](haute-disponibilite/passif.svg)</span>
+<span id="L565" class="line"><a href="#L565">565</a> </span>
+<span id="L566" class="line"><a href="#L566">566</a> En détail :</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a> | En mode passif | Démarré ? |</span>
+<span id="L569" class="line"><a href="#L569">569</a> |---|---|</span>
+<span id="L570" class="line"><a href="#L570">570</a> | Le hub, le courtier, le pont, la copie du journal, la base (copie) | oui |</span>
+<span id="L571" class="line"><a href="#L571">571</a> | Le moteur d&#x27;automatismes : programme compilé, exécutions et attentes appliquées depuis le journal | oui, **sans aucun réveil qui agit** |</span>
+<span id="L572" class="line"><a href="#L572">572</a> | Les pilotes, les ponts radio, l&#x27;assistant, les notifications | **non** |</span>
+<span id="L573" class="line"><a href="#L573">573</a> | L&#x27;API et les écrans | en lecture seule, avec la mention « secours » |</span>
+<span id="L574" class="line"><a href="#L574">574</a> | Le moteur du temps | il tient ses fiches, sans rien faire partir |</span>
+<span id="L575" class="line"><a href="#L575">575</a> </span>
+<span id="L576" class="line"><a href="#L576">576</a> L&#x27;**époque** est la seule porte entre les deux modes, et un verrou de fichier (`flock`, comme</span>
+<span id="L577" class="line"><a href="#L577">577</a> `moli-archive`) empêche deux instances sur une même machine.</span>
+<span id="L578" class="line"><a href="#L578">578</a> </span>
+<span id="L579" class="line"><a href="#L579">579</a> ## 8. Les sessions et les jetons</span>
+<span id="L580" class="line"><a href="#L580">580</a> </span>
+<span id="L581" class="line"><a href="#L581">581</a> Décidé le 23 octobre : **au coffre, et en direct au secours** ; « mémoire seule » au cas par cas.</span>
+<span id="L582" class="line"><a href="#L582">582</a> </span>
+<span id="L583" class="line"><a href="#L583">583</a> ### 8.1 Le piège de la rotation</span>
+<span id="L584" class="line"><a href="#L584">584</a> </span>
+<span id="L585" class="line"><a href="#L585">585</a> Un refresh token qui tourne change à chaque renouvellement : le fournisseur rend un nouveau jeton et</span>
+<span id="L586" class="line"><a href="#L586">586</a> invalide l&#x27;ancien. La RFC 9700 (janvier 2025, § 4.14.2) va plus loin : si un jeton déjà utilisé</span>
+<span id="L587" class="line"><a href="#L587">587</a> revient, le fournisseur ne sait pas qui l&#x27;a présenté, et **révoque le jeton encore valable**.</span>
+<span id="L588" class="line"><a href="#L588">588</a> Netatmo fait tourner ses jetons ; le pilote le sait, et range le nouveau couple avant de s&#x27;en</span>
+<span id="L589" class="line"><a href="#L589">589</a> servir.</span>
+<span id="L590" class="line"><a href="#L590">590</a> </span>
+<span id="L591" class="line"><a href="#L591">591</a> ![Un jeton qui tourne, deux machines](haute-disponibilite/jetons.svg)</span>
+<span id="L592" class="line"><a href="#L592">592</a> </span>
+<span id="L593" class="line"><a href="#L593">593</a> | Le banc, 30 jours, un renouvellement toutes les 3 h | Échecs |</span>
+<span id="L594" class="line"><a href="#L594">594</a> |---|---|</span>
+<span id="L595" class="line"><a href="#L595">595</a> | A. Les deux machines renouvellent chacune de leur côté | **1 000 sur 1 000** : révoquées en 6 h au plus |</span>
+<span id="L596" class="line"><a href="#L596">596</a> | B. L&#x27;actif seul renouvelle, et copie au secours local en 5 ms | **0 sur 10 000 bascules** |</span>
+<span id="L597" class="line"><a href="#L597">597</a> | C. Pareil, vers un secours distant hors ligne 1 h par jour | 429 sur 10 000 : la rotation tombée pendant son absence lui manque |</span>
+<span id="L598" class="line"><a href="#L598">598</a> | D. Une autorisation par machine | 0 sur 1 000 |</span>
+<span id="L599" class="line"><a href="#L599">599</a> </span>
+<span id="L600" class="line"><a href="#L600">600</a> ### 8.2 Trois façons de tenir un compte à deux machines</span>
+<span id="L601" class="line"><a href="#L601">601</a> </span>
+<span id="L602" class="line"><a href="#L602">602</a> | Façon | Pour qui | Risque |</span>
+<span id="L603" class="line"><a href="#L603">603</a> |---|---|---|</span>
+<span id="L604" class="line"><a href="#L604">604</a> | **Un renouveleur, copie en direct** (B) | tout jeton qui tourne (famille A) | une bascule dans les millisecondes entre la réponse du fournisseur et l&#x27;arrivée de la copie : une réautorisation humaine, que le pilote sait déjà demander |</span>
+<span id="L605" class="line"><a href="#L605">605</a> | **Une autorisation par machine** (D) | les fournisseurs qui l&#x27;acceptent (Google, Microsoft) | aucun ; deux consentements à l&#x27;installation |</span>
+<span id="L606" class="line"><a href="#L606">606</a> | **Une connexion après la bascule** | les sessions par identifiant (famille B) | quelques secondes de connexion ; jamais avant la bascule (bannissement) |</span>
+<span id="L607" class="line"><a href="#L607">607</a> </span>
+<span id="L608" class="line"><a href="#L608">608</a> ### 8.3 L&#x27;ordre des écritures</span>
+<span id="L609" class="line"><a href="#L609">609</a> </span>
+<span id="L610" class="line"><a href="#L610">610</a> Bloc technique — un jeton renouvelé, sur l&#x27;actif (proposé) :</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a> ```text</span>
+<span id="L613" class="line"><a href="#L613">613</a> 1. le fournisseur répond : un nouveau couple (accès, refresh), version n+1</span>
+<span id="L614" class="line"><a href="#L614">614</a> 2. le coffre l&#x27;écrit (fichier, fsync, renommage, fsync du dossier) — c&#x27;est déjà la règle de Netatmo</span>
+<span id="L615" class="line"><a href="#L615">615</a> 3. le journal de réplication emporte la version n+1, scellée pour chaque secours qui y a droit</span>
+<span id="L616" class="line"><a href="#L616">616</a> 4. le pilote s&#x27;en sert</span>
+<span id="L617" class="line"><a href="#L617">617</a> ```</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a> Le secours garde la plus grande version reçue. Il ne renouvelle jamais tant qu&#x27;il ne porte pas</span>
+<span id="L620" class="line"><a href="#L620">620</a> l&#x27;époque du domaine (§ 11). Sceller un jeton de 2 Kio coûte 4,4 µs (ChaCha20-Poly1305, comme le</span>
+<span id="L621" class="line"><a href="#L621">621</a> coffre), l&#x27;ouvrir 4,3 µs.</span>
+<span id="L622" class="line"><a href="#L622">622</a> </span>
+<span id="L623" class="line"><a href="#L623">623</a> ### 8.4 Le coffre répliqué</span>
+<span id="L624" class="line"><a href="#L624">624</a> </span>
+<span id="L625" class="line"><a href="#L625">625</a> Aujourd&#x27;hui, le coffre est un fichier chiffré, lu une fois à son ouverture puis servi depuis la</span>
+<span id="L626" class="line"><a href="#L626">626</a> mémoire ; un pilote y écrit par `ctx.store_secret`, qui réécrit tout le fichier. Proposé :</span>
+<span id="L627" class="line"><a href="#L627">627</a> </span>
+<span id="L628" class="line"><a href="#L628">628</a> ![Le coffre répliqué, scellé par destinataire](haute-disponibilite/coffre.svg)</span>
+<span id="L629" class="line"><a href="#L629">629</a> </span>
+<span id="L630" class="line"><a href="#L630">630</a> </span>
+<span id="L631" class="line"><a href="#L631">631</a> - **chaque écriture du coffre devient un enregistrement du journal**, scellé pour chaque secours qui</span>
+<span id="L632" class="line"><a href="#L632">632</a>   y a droit. Le secours l&#x27;applique **dans son coffre en mémoire**, puis l&#x27;écrit sur son disque :</span>
+<span id="L633" class="line"><a href="#L633">633</a>   copier le fichier seul ne suffirait pas ;</span>
+<span id="L634" class="line"><a href="#L634">634</a> - **le secours local** reçoit tout. Il partage la clé maître de la maison, installée à l&#x27;appairage,</span>
+<span id="L635" class="line"><a href="#L635">635</a>   comme le certificat d&#x27;écoute de la V7 (§ 18.2.2) ;</span>
+<span id="L636" class="line"><a href="#L636">636</a> - **le secours distant** ne reçoit que les secrets du domaine cloud (décidé le 23 octobre), scellés</span>
+<span id="L637" class="line"><a href="#L637">637</a>   avec **sa** clé de liaison. Il les range dans son propre coffre, sous sa propre clé maître : **la</span>
+<span id="L638" class="line"><a href="#L638">638</a>   clé maître de la maison ne quitte jamais la maison** ;</span>
+<span id="L639" class="line"><a href="#L639">639</a> - un secret dit son domaine dans la déclaration de son intégration (`cloud` ou `maison`) ; l&#x27;actif</span>
+<span id="L640" class="line"><a href="#L640">640</a>   ne scelle pour le distant que ce qui est `cloud`.</span>
+<span id="L641" class="line"><a href="#L641">641</a> </span>
+<span id="L642" class="line"><a href="#L642">642</a> ### 8.5 « Mémoire seule », au cas par cas</span>
+<span id="L643" class="line"><a href="#L643">643</a> </span>
+<span id="L644" class="line"><a href="#L644">644</a> Un secret marqué « mémoire seule » n&#x27;est jamais écrit sur disque, sur aucune machine, ni dans un</span>
+<span id="L645" class="line"><a href="#L645">645</a> instantané. Il passe en direct au secours. Il survit à une bascule, pas à un arrêt des deux</span>
+<span id="L646" class="line"><a href="#L646">646</a> machines : une coupure de courant de la maison demande alors une nouvelle autorisation humaine.</span>
+<span id="L647" class="line"><a href="#L647">647</a> C&#x27;est pourquoi ce n&#x27;est pas le défaut.</span>
+<span id="L648" class="line"><a href="#L648">648</a> </span>
+<span id="L649" class="line"><a href="#L649">649</a> ### 8.6 Les sessions des personnes</span>
+<span id="L650" class="line"><a href="#L650">650</a> </span>
+<span id="L651" class="line"><a href="#L651">651</a> Les sessions de l&#x27;interface (`core/ui_sessions`, `core/person_sessions`) sont déjà au coffre, sous</span>
+<span id="L652" class="line"><a href="#L652">652</a> forme d&#x27;empreintes ; elles suivent donc le coffre répliqué, avec `people.json`. Deux limites :</span>
+<span id="L653" class="line"><a href="#L653">653</a> </span>
+<span id="L654" class="line"><a href="#L654">654</a> - le cookie est lié au nom ou à l&#x27;adresse de la machine : le secours doit répondre **à la même</span>
+<span id="L655" class="line"><a href="#L655">655</a>   adresse** (l&#x27;adresse virtuelle de l&#x27;actif), sinon chacun se reconnecte ;</span>
+<span id="L656" class="line"><a href="#L656">656</a> - une session par PIN est liée à l&#x27;adresse du client sur le réseau local : par le secours distant,</span>
+<span id="L657" class="line"><a href="#L657">657</a>   on arrive d&#x27;ailleurs, on se reconnecte. C&#x27;est acceptable.</span>
+<span id="L658" class="line"><a href="#L658">658</a> </span>
+<span id="L659" class="line"><a href="#L659">659</a> ### 8.7 Les secrets hors du coffre</span>
+<span id="L660" class="line"><a href="#L660">660</a> </span>
+<span id="L661" class="line"><a href="#L661">661</a> La clé maître et le PIN de l&#x27;interface restent hors du coffre, par construction : ils s&#x27;installent à</span>
+<span id="L662" class="line"><a href="#L662">662</a> l&#x27;appairage du secours. Les autres y entrent : le jeton Telegram (`token_file`), la clé Hue</span>
+<span id="L663" class="line"><a href="#L663">663</a> (`app_key_env`), le mot de passe Zigbee2MQTT (`password_env`), les clés cloud Tuya, le jeton de</span>
+<span id="L664" class="line"><a href="#L664">664</a> l&#x27;archive. Sinon, le secours démarre sans eux.</span>
+<span id="L665" class="line"><a href="#L665">665</a> </span>
+<span id="L666" class="line"><a href="#L666">666</a> ## 9. L&#x27;arrêt : figer la mémoire, et la ressortir</span>
+<span id="L667" class="line"><a href="#L667">667</a> </span>
+<span id="L668" class="line"><a href="#L668">668</a> ### 9.1 Ce que fait le code aujourd&#x27;hui</span>
+<span id="L669" class="line"><a href="#L669">669</a> </span>
+<span id="L670" class="line"><a href="#L670">670</a> - SIGINT et SIGTERM suivent le même chemin : tout est annulé d&#x27;un coup, les tâches sont attendues</span>
+<span id="L671" class="line"><a href="#L671">671</a>   sans délai borné, puis `state.json` est écrit (`moli-os/src/main.rs:483-507`).</span>
+<span id="L672" class="line"><a href="#L672">672</a> - Les automatismes ont 2 s pour se noter « interrompus », puis ne reprennent jamais</span>
+<span id="L673" class="line"><a href="#L673">673</a>   (`moli-automation/src/engine.rs:99-113`).</span>
+<span id="L674" class="line"><a href="#L674">674</a> - Les pilotes sont abandonnés au prochain `await` : ni déconnexion, ni `DISCONNECT` MQTT.</span>
+<span id="L675" class="line"><a href="#L675">675</a> - Les approbations, les ordres retenus et les exécutions de scènes vivent en mémoire seule.</span>
+<span id="L676" class="line"><a href="#L676">676</a> - `docker stop` envoie SIGKILL après 10 s ; systemd, après 90 s par défaut. Le `compose.yaml` du</span>
+<span id="L677" class="line"><a href="#L677">677</a>   dépôt ne règle pas `stop_grace_period`.</span>
+<span id="L678" class="line"><a href="#L678">678</a> </span>
+<span id="L679" class="line"><a href="#L679">679</a> ### 9.2 Quatre usages, un seul instantané</span>
+<span id="L680" class="line"><a href="#L680">680</a> </span>
+<span id="L681" class="line"><a href="#L681">681</a> | Usage | Quand | Ce qu&#x27;il permet |</span>
+<span id="L682" class="line"><a href="#L682">682</a> |---|---|---|</span>
+<span id="L683" class="line"><a href="#L683">683</a> | **Arrêt propre** | SIGTERM, onduleur (NUT) | redémarrer exactement là où l&#x27;on s&#x27;est arrêté, sans rejouer le journal |</span>
+<span id="L684" class="line"><a href="#L684">684</a> | **Relève** | une mise à jour, une maintenance de l&#x27;actif | passer la main au secours **sans rien perdre** (bascule planifiée) |</span>
+<span id="L685" class="line"><a href="#L685">685</a> | **Point de restauration** | avant une mise à jour, sur demande | revenir en arrière ; le relire avec une version plus récente |</span>
+<span id="L686" class="line"><a href="#L686">686</a> | **Hibernation, migration** | une machine qu&#x27;on remplace | ressortir la mémoire ailleurs, des jours plus tard |</span>
+<span id="L687" class="line"><a href="#L687">687</a> </span>
+<span id="L688" class="line"><a href="#L688">688</a> ### 9.3 La procédure, pas à pas</span>
+<span id="L689" class="line"><a href="#L689">689</a> </span>
+<span id="L690" class="line"><a href="#L690">690</a> ![L&#x27;arrêt figé, pas à pas](haute-disponibilite/arret.svg)</span>
+<span id="L691" class="line"><a href="#L691">691</a> </span>
+<span id="L692" class="line"><a href="#L692">692</a> Bloc technique — l&#x27;arrêt figé (proposé ; budget visé : 2 s, sous les 10 s de Docker) :</span>
+<span id="L693" class="line"><a href="#L693">693</a> </span>
+<span id="L694" class="line"><a href="#L694">694</a> ```text</span>
+<span id="L695" class="line"><a href="#L695">695</a> 1. sys/arret publié : les écrans le montrent ; toute nouvelle demande d&#x27;ordre est refusée (« arrêt en cours »)</span>
+<span id="L696" class="line"><a href="#L696">696</a> 2. les ordres en vol ont 1 s pour aboutir ; au-delà, leur issue est « incertaine » (V7 § 20.7), au journal</span>
+<span id="L697" class="line"><a href="#L697">697</a> 3. les pilotes s&#x27;arrêtent, dans l&#x27;ordre inverse du démarrage, avec déconnexion quand le protocole en a une</span>
+<span id="L698" class="line"><a href="#L698">698</a> 4. le hub vide in/, puis se fige au rang s = N ; le moteur se fige au rang j = M</span>
+<span id="L699" class="line"><a href="#L699">699</a> 5. l&#x27;instantané est écrit : toute la mémoire au rang (N, M), échéances en heure murale, sans aucun secret</span>
+<span id="L700" class="line"><a href="#L700">700</a> 6. « arrêt propre à (N, M) » est ajouté au journal, fsync</span>
+<span id="L701" class="line"><a href="#L701">701</a> 7. relève seulement : le secours confirme (N, M) et la même empreinte ; le témoin lui donne l&#x27;époque E + 1</span>
+<span id="L702" class="line"><a href="#L702">702</a> 8. fin du processus</span>
+<span id="L703" class="line"><a href="#L703">703</a> ```</span>
+<span id="L704" class="line"><a href="#L704">704</a> </span>
+<span id="L705" class="line"><a href="#L705">705</a> ### 9.4 Le format</span>
+<span id="L706" class="line"><a href="#L706">706</a> </span>
+<span id="L707" class="line"><a href="#L707">707</a> | Partie | Contenu |</span>
+<span id="L708" class="line"><a href="#L708">708</a> |---|---|</span>
+<span id="L709" class="line"><a href="#L709">709</a> | En-tête (64 o) | `SHI1`, version du format, raison (arrêt, périodique, point, relève), rang `s`, instant mural, époque, version du programme, empreinte de l&#x27;annuaire, CRC de l&#x27;en-tête |</span>
+<span id="L710" class="line"><a href="#L710">710</a> | Sections | (genre, longueur, CRC-32, octets) : annuaire, valeurs, santé, échéances (en heure murale), exécutions, attentes, horaires, minuteries, agendas, aides |</span>
+<span id="L711" class="line"><a href="#L711">711</a> | Absent | les secrets (au coffre ; « mémoire seule » ne touche jamais le disque), le programme (recompilé), tout ce qui se recalcule (§ 3) |</span>
+<span id="L712" class="line"><a href="#L712">712</a> </span>
+<span id="L713" class="line"><a href="#L713">713</a> Écrit comme `StateFile` : un fichier voisin, `fsync`, renommage, `fsync` du dossier. **Une version</span>
+<span id="L714" class="line"><a href="#L714">714</a> plus récente du logiciel lit les anciennes, jamais l&#x27;inverse** : une section inconnue et facultative</span>
+<span id="L715" class="line"><a href="#L715">715</a> est ignorée ; obligatoire, l&#x27;instantané est refusé, et Sarah Home repart à froid (journal, état des</span>
+<span id="L716" class="line"><a href="#L716">716</a> appareils). Un instantané abîmé (un CRC faux) ou tronqué est refusé ; le banc le vérifie.</span>
+<span id="L717" class="line"><a href="#L717">717</a> </span>
+<span id="L718" class="line"><a href="#L718">718</a> ### 9.5 Ce que le banc mesure</span>
+<span id="L719" class="line"><a href="#L719">719</a> </span>
+<span id="L720" class="line"><a href="#L720">720</a> | Instantané d&#x27;arrêt | ×1 | ×10 |</span>
+<span id="L721" class="line"><a href="#L721">721</a> |---|---|---|</span>
+<span id="L722" class="line"><a href="#L722">722</a> | Taille | 233 Kio | 2,3 Mio |</span>
+<span id="L723" class="line"><a href="#L723">723</a> | … dont l&#x27;annuaire / les valeurs | 90,6 / 84,0 Kio | 925 / 840 Kio |</span>
+<span id="L724" class="line"><a href="#L724">724</a> | … dont les exécutions / les horaires | 25,0 / 9,8 Kio | 250 / 97,7 Kio |</span>
+<span id="L725" class="line"><a href="#L725">725</a> | Compressé (LZ4) | 102 Kio | 1 002 Kio |</span>
+<span id="L726" class="line"><a href="#L726">726</a> | Figer (construire les octets) | 129 µs | 1,2 ms |</span>
+<span id="L727" class="line"><a href="#L727">727</a> | Écrire, avec `fsync` | 2,0 ms | 8,5 ms |</span>
+<span id="L728" class="line"><a href="#L728">728</a> | Relire, vérifier, reprendre sur une horloge neuve | 260 µs | 2,7 ms |</span>
+<span id="L729" class="line"><a href="#L729">729</a> | Mémoire reprise identique | oui | oui |</span>
+<span id="L730" class="line"><a href="#L730">730</a> | Pour comparer : les seules valeurs, en JSON comme `state.json` aujourd&#x27;hui | 160 Kio | 1 612 Kio |</span>
+<span id="L731" class="line"><a href="#L731">731</a> </span>
+<span id="L732" class="line"><a href="#L732">732</a> Toute la mémoire, figée, pèse à peine plus que les seules valeurs en JSON d&#x27;aujourd&#x27;hui. Le temps</span>
+<span id="L733" class="line"><a href="#L733">733</a> d&#x27;écriture est celui du `fsync` du support : sur la carte SD d&#x27;un Pi, à mesurer.</span>
+<span id="L734" class="line"><a href="#L734">734</a> </span>
+<span id="L735" class="line"><a href="#L735">735</a> ### 9.6 Ressortir la mémoire</span>
+<span id="L736" class="line"><a href="#L736">736</a> </span>
+<span id="L737" class="line"><a href="#L737">737</a> ![La reprise après un arrêt, même des jours plus tard](haute-disponibilite/reprise.svg)</span>
+<span id="L738" class="line"><a href="#L738">738</a> </span>
+<span id="L739" class="line"><a href="#L739">739</a> - **Après un arrêt propre**, le journal finit par « arrêt propre à (N, M) » : l&#x27;instantané suffit,</span>
+<span id="L740" class="line"><a href="#L740">740</a>   rien n&#x27;est rejoué. Après un arrêt brutal : le dernier instantané périodique, puis le journal.</span>
+<span id="L741" class="line"><a href="#L741">741</a> - **Des minutes ou des jours plus tard**, les règles de la v2 font le reste, sans une ligne de</span>
+<span id="L742" class="line"><a href="#L742">742</a>   plus :</span>
+<span id="L743" class="line"><a href="#L743">743</a>   - les valeurs gardent leurs instants ; une valeur trop vieille devient mauvaise à la lecture de sa</span>
+<span id="L744" class="line"><a href="#L744">744</a>     fraîcheur, et chaque appareil reçoit la grâce du démarrage ;</span>
+<span id="L745" class="line"><a href="#L745">745</a>   - une exécution en retard de plus de 2 min est arrêtée, notée « interrompue » ; à l&#x27;heure, elle</span>
+<span id="L746" class="line"><a href="#L746">746</a>     reprend (mémoire v2 § 11) ;</span>
+<span id="L747" class="line"><a href="#L747">747</a>   - les heures tombées pendant l&#x27;arrêt partent si elles ont 2 min de retard au plus ; au-delà, elles</span>
+<span id="L748" class="line"><a href="#L748">748</a>     sont manquées, et une seule alerte le dit (mémoire v2 § 10.6) ;</span>
+<span id="L749" class="line"><a href="#L749">749</a>   - un rappel d&#x27;agenda part tant que son rendez-vous n&#x27;a pas commencé ;</span>
+<span id="L750" class="line"><a href="#L750">750</a>   - un jeton expiré se renouvelle, ou le pilote demande une autorisation.</span>
+<span id="L751" class="line"><a href="#L751">751</a> - **Pour comprendre une panne**, un outil lit l&#x27;instantané hors ligne (proposé : `moli-os etat lire</span>
+<span id="L752" class="line"><a href="#L752">752</a>   &lt;fichier&gt;`), secrets exclus par construction.</span>
+<span id="L753" class="line"><a href="#L753">753</a> </span>
+<span id="L754" class="line"><a href="#L754">754</a> ### 9.7 Écarté : figer le processus entier</span>
+<span id="L755" class="line"><a href="#L755">755</a> </span>
+<span id="L756" class="line"><a href="#L756">756</a> CRIU sait figer un processus Linux et le relancer. Écarté : ses connexions TCP et TLS vers les</span>
+<span id="L757" class="line"><a href="#L757">757</a> appareils et le cloud ne valent plus rien quelques minutes plus tard ; il exige les droits root ;</span>
+<span id="L758" class="line"><a href="#L758">758</a> son image est liée au binaire exact et au noyau (aucune mise à jour possible) ; elle pèse la mémoire</span>
+<span id="L759" class="line"><a href="#L759">759</a> résidente, des dizaines de Mio, contre 233 Kio.</span>
+<span id="L760" class="line"><a href="#L760">760</a> </span>
+<span id="L761" class="line"><a href="#L761">761</a> ## 10. Le secours distant</span>
+<span id="L762" class="line"><a href="#L762">762</a> </span>
+<span id="L763" class="line"><a href="#L763">763</a> Décidé le 23 octobre : **copie, alerte et cloud**.</span>
+<span id="L764" class="line"><a href="#L764">764</a> </span>
+<span id="L765" class="line"><a href="#L765">765</a> ### 10.1 Ce qu&#x27;il fait, ce qu&#x27;il ne fait pas</span>
+<span id="L766" class="line"><a href="#L766">766</a> </span>
+<span id="L767" class="line"><a href="#L767">767</a> | Le secours distant… | |</span>
+<span id="L768" class="line"><a href="#L768">768</a> |---|---|</span>
+<span id="L769" class="line"><a href="#L769">769</a> | tient la mémoire, le journal et l&#x27;historique à jour | oui, par le même pont |</span>
+<span id="L770" class="line"><a href="#L770">770</a> | prévient si la maison se tait | oui, par son propre chemin d&#x27;envoi (Telegram n&#x27;a pas de consommateur exclusif, § 2.4) |</span>
+<span id="L771" class="line"><a href="#L771">771</a> | reprend les intégrations cloud | **sur décision humaine**, avec l&#x27;époque cloud (§ 11.2) |</span>
+<span id="L772" class="line"><a href="#L772">772</a> | reprend les radios, les appareils du réseau local | **non** : un coordinateur Zigbee ne se pilote pas à travers Internet |</span>
+<span id="L773" class="line"><a href="#L773">773</a> | peut héberger l&#x27;archive (D13) | oui : le « passage sur un VPS » est déjà prévu |</span>
+<span id="L774" class="line"><a href="#L774">774</a> </span>
+<span id="L775" class="line"><a href="#L775">775</a> Un secours distant sert surtout quand **la maison a du courant et Internet, mais plus de cerveau** :</span>
+<span id="L776" class="line"><a href="#L776">776</a> les deux machines locales en panne, les radiateurs Voltalis et le chauffe-eau Ariston restent</span>
+<span id="L777" class="line"><a href="#L777">777</a> pilotables par leur cloud. Pendant une coupure de courant de la maison, les appareils cloud de la</span>
+<span id="L778" class="line"><a href="#L778">778</a> maison sont éteints eux aussi.</span>
+<span id="L779" class="line"><a href="#L779">779</a> </span>
+<span id="L780" class="line"><a href="#L780">780</a> ### 10.2 Le lien</span>
+<span id="L781" class="line"><a href="#L781">781</a> </span>
+<span id="L782" class="line"><a href="#L782">782</a> ![Le secours distant, par NetBird](haute-disponibilite/distant.svg)</span>
+<span id="L783" class="line"><a href="#L783">783</a> </span>
+<span id="L784" class="line"><a href="#L784">784</a> | Option | Comment | Verdict |</span>
+<span id="L785" class="line"><a href="#L785">785</a> |---|---|---|</span>
+<span id="L786" class="line"><a href="#L786">786</a> | MQTT sur TLS, port ouvert sur Internet | le courtier de l&#x27;actif exposé | non |</span>
+<span id="L787" class="line"><a href="#L787">787</a> | MQTT sur WebSocket (wss, 443) | traverse les proxys ; `rumqttd` sert en WebSocket, `rumqttc` sait s&#x27;y connecter ; le pont de `rumqttd`, non | en dernier recours |</span>
+<span id="L788" class="line"><a href="#L788">788</a> | WireGuard seul | un port UDP joignable d&#x27;un côté ; clés, itinérance | possible |</span>
+<span id="L789" class="line"><a href="#L789">789</a> | **NetBird** (WireGuard maillé) | pair à pair par ICE et STUN ; sinon par un relais, en QUIC ou, si l&#x27;UDP est bloqué, en **WebSocket sur le port 443**, toujours chiffré de bout en bout ; règles d&#x27;accès par machine | **retenu** |</span>
+<span id="L790" class="line"><a href="#L790">790</a> </span>
+<span id="L791" class="line"><a href="#L791">791</a> Avec NetBird, **le pont reste celui du réseau local**, vers l&#x27;adresse NetBird de l&#x27;actif, en TLS</span>
+<span id="L792" class="line"><a href="#L792">792</a> avec certificat (défense en profondeur). Le WebSocket que tu évoquais, NetBird le fait déjà, en</span>
+<span id="L793" class="line"><a href="#L793">793</a> dessous, quand il le faut.</span>
+<span id="L794" class="line"><a href="#L794">794</a> </span>
+<span id="L795" class="line"><a href="#L795">795</a> Ce que coûte le chemin, par message de la maison (calculé, sauf la première ligne) :</span>
+<span id="L796" class="line"><a href="#L796">796</a> </span>
+<span id="L797" class="line"><a href="#L797">797</a> | Couche | Octets |</span>
+<span id="L798" class="line"><a href="#L798">798</a> |---|---|</span>
+<span id="L799" class="line"><a href="#L799">799</a> | Une sortie `val/` en MQTT, mesurée sur le lien du banc | 123 |</span>
+<span id="L800" class="line"><a href="#L800">800</a> | TLS : en-tête et étiquette d&#x27;un enregistrement | 22 à 29 |</span>
+<span id="L801" class="line"><a href="#L801">801</a> | TCP et IP | 40 (IPv4) |</span>
+<span id="L802" class="line"><a href="#L802">802</a> | WireGuard : en-tête et étiquette, UDP, IP | 60 (IPv4), 80 (IPv6) |</span>
+<span id="L803" class="line"><a href="#L803">803</a> | WebSocket (relais NetBird seulement) : en-tête de trame | 2 à 6 |</span>
+<span id="L804" class="line"><a href="#L804">804</a> </span>
+<span id="L805" class="line"><a href="#L805">805</a> Une journée de la maison fait 19,7 Mo de sorties en MQTT, et environ deux fois plus avec toutes les</span>
+<span id="L806" class="line"><a href="#L806">806</a> couches. Un rattrapage passe en binaire, 46 octets par sortie, par tronçons de 2,9 Kio : le surcoût</span>
+<span id="L807" class="line"><a href="#L807">807</a> des couches y est négligeable.</span>
+<span id="L808" class="line"><a href="#L808">808</a> </span>
+<span id="L809" class="line"><a href="#L809">809</a> ### 10.3 Le tampon</span>
+<span id="L810" class="line"><a href="#L810">810</a> </span>
+<span id="L811" class="line"><a href="#L811">811</a> Le lien tombera. Trois façons de garder ce qui passe pendant ce temps :</span>
+<span id="L812" class="line"><a href="#L812">812</a> </span>
+<span id="L813" class="line"><a href="#L813">813</a> | Où | Exemple | Limite | Verdict |</span>
+<span id="L814" class="line"><a href="#L814">814</a> |---|---|---|---|</span>
+<span id="L815" class="line"><a href="#L815">815</a> | Une file en mémoire du courtier | Mosquitto, session persistante, `max_queued_messages` | la mémoire de l&#x27;actif (128 Mio pour tout Sarah Home) ; perdue au redémarrage du courtier | non |</span>
+<span id="L816" class="line"><a href="#L816">816</a> | Un cache sur disque dans le pont | NanoMQ, cache SQLite du pont | un second stockage à tenir | non : le journal existe déjà |</span>
+<span id="L817" class="line"><a href="#L817">817</a> | **Le journal de l&#x27;actif, sur disque**, relu à partir du rang du secours | le journal de la V4, les accusés de D13 | sa rétention | **retenu** |</span>
+<span id="L818" class="line"><a href="#L818">818</a> </span>
+<span id="L819" class="line"><a href="#L819">819</a> Rétention proposée : **7 jours**, comme le journal d&#x27;export de D13. Au-delà, le secours repart d&#x27;un</span>
+<span id="L820" class="line"><a href="#L820">820</a> instantané (233 Kio), puis du journal à partir de son rang. Le retour après une absence, mesuré :</span>
+<span id="L821" class="line"><a href="#L821">821</a> </span>
+<span id="L822" class="line"><a href="#L822">822</a> | Le secours revient après… | Lien | Rattrapage | Octets |</span>
+<span id="L823" class="line"><a href="#L823">823</a> |---|---|---|---|</span>
+<span id="L824" class="line"><a href="#L824">824</a> | une heure (6 882 sorties) | réseau local | 70 ms | 0,3 Mo |</span>
+<span id="L825" class="line"><a href="#L825">825</a> | une journée (165 000 sorties) | réseau local | 1 054 ms | 7,7 Mo |</span>
+<span id="L826" class="line"><a href="#L826">826</a> | une journée | 10 Mbit/s, 40 ms | 13,3 s | 7,7 Mo |</span>
+<span id="L827" class="line"><a href="#L827">827</a> | une journée | 1 Mbit/s, 40 ms | 69 s | 7,7 Mo |</span>
+<span id="L828" class="line"><a href="#L828">828</a> </span>
+<span id="L829" class="line"><a href="#L829">829</a> Dans les quatre cas, la mémoire du secours est identique à celle de l&#x27;actif à la fin.</span>
+<span id="L830" class="line"><a href="#L830">830</a> </span>
+<span id="L831" class="line"><a href="#L831">831</a> ### 10.4 Un lien qui bat</span>
+<span id="L832" class="line"><a href="#L832">832</a> </span>
+<span id="L833" class="line"><a href="#L833">833</a> Le lien du banc : 40 ms de délai, 20 ms de gigue, 1 Mbit/s, coupé 3 s toutes les 15 s, pendant que</span>
+<span id="L834" class="line"><a href="#L834">834</a> le hub publie 20 messages par seconde (dix fois la cadence moyenne de la maison) :</span>
+<span id="L835" class="line"><a href="#L835">835</a> </span>
+<span id="L836" class="line"><a href="#L836">836</a> | Lien distant qui bat | Mesuré |</span>
+<span id="L837" class="line"><a href="#L837">837</a> |---|---|</span>
+<span id="L838" class="line"><a href="#L838">838</a> | Messages perdus | **0** sur 1 500 |</span>
+<span id="L839" class="line"><a href="#L839">839</a> | Reconnexions | 5 |</span>
+<span id="L840" class="line"><a href="#L840">840</a> | Rattrapage après chaque coupure | 281 à 331 ms |</span>
+<span id="L841" class="line"><a href="#L841">841</a> | Délai de la copie, médiane / 99e centile | 53 / 66 ms |</span>
+<span id="L842" class="line"><a href="#L842">842</a> | À la cadence de la maison, sans coupure : médiane / 99e centile | 57 / 67 ms |</span>
+<span id="L843" class="line"><a href="#L843">843</a> | Mémoire identique à la fin | oui |</span>
+<span id="L844" class="line"><a href="#L844">844</a> </span>
+<span id="L845" class="line"><a href="#L845">845</a> Pour un lien vraiment instable, deux réglages s&#x27;ajoutent : une reconnexion à attente croissante (1 s</span>
+<span id="L846" class="line"><a href="#L846">846</a> à 5 min, avec gigue, comme le client de l&#x27;archive de D13), et l&#x27;alerte de retard (le rang accusé du</span>
+<span id="L847" class="line"><a href="#L847">847</a> secours, § 4.4).</span>
+<span id="L848" class="line"><a href="#L848">848</a> </span>
+<span id="L849" class="line"><a href="#L849">849</a> ### 10.5 Le cloud repris par le distant</span>
+<span id="L850" class="line"><a href="#L850">850</a> </span>
+<span id="L851" class="line"><a href="#L851">851</a> ![Le cloud repris par le secours distant](haute-disponibilite/cloud.svg)</span>
+<span id="L852" class="line"><a href="#L852">852</a> </span>
+<span id="L853" class="line"><a href="#L853">853</a> - **Sur un geste humain seulement.** Le distant propose la reprise quand **ses deux veilles** se</span>
+<span id="L854" class="line"><a href="#L854">854</a>   taisent : le pont (par NetBird) et un battement direct en HTTPS vers son adresse publique. Si une</span>
+<span id="L855" class="line"><a href="#L855">855</a>   seule se tait, c&#x27;est le lien, pas la maison.</span>
+<span id="L856" class="line"><a href="#L856">856</a> - **L&#x27;époque cloud** passe au distant ; il démarre les intégrations cloud avec les jetons scellés</span>
+<span id="L857" class="line"><a href="#L857">857</a>   reçus.</span>
+<span id="L858" class="line"><a href="#L858">858</a> - **La maison qui revient ne relance pas le cloud** avant d&#x27;avoir lu l&#x27;époque cloud chez le</span>
+<span id="L859" class="line"><a href="#L859">859</a>   distant ; si le distant ne répond pas, un humain décide. Rendre la main est un geste, lui aussi.</span>
+<span id="L860" class="line"><a href="#L860">860</a> - **Le risque des jetons** : un distant hors ligne pendant une rotation n&#x27;a pas le dernier jeton. Le</span>
+<span id="L861" class="line"><a href="#L861">861</a>   banc donne 4,3 % d&#x27;échecs pour un distant absent 1 h par jour. Trois parades : l&#x27;alerte de retard</span>
+<span id="L862" class="line"><a href="#L862">862</a>   du secours ; une autorisation propre au distant quand le fournisseur l&#x27;accepte (§ 8.2) ; sinon, la</span>
+<span id="L863" class="line"><a href="#L863">863</a>   réautorisation humaine, que le pilote Netatmo sait déjà demander.</span>
+<span id="L864" class="line"><a href="#L864">864</a> </span>
+<span id="L865" class="line"><a href="#L865">865</a> ### 10.6 La sécurité du distant</span>
+<span id="L866" class="line"><a href="#L866">866</a> </span>
+<span id="L867" class="line"><a href="#L867">867</a> - Il ne reçoit que les secrets `cloud`, scellés avec sa clé ; la clé maître de la maison reste à la</span>
+<span id="L868" class="line"><a href="#L868">868</a>   maison (§ 8.4).</span>
+<span id="L869" class="line"><a href="#L869">869</a> - NetBird n&#x27;ouvre que l&#x27;écoute de réplication de l&#x27;actif, et rien d&#x27;autre ; le compte MQTT</span>
+<span id="L870" class="line"><a href="#L870">870</a>   « secours » reste en lecture seule (sauf `repl/demande` et `repl/accuse`).</span>
+<span id="L871" class="line"><a href="#L871">871</a> - Le distant n&#x27;a aucun chemin vers les appareils du réseau local.</span>
+<span id="L872" class="line"><a href="#L872">872</a> </span>
+<span id="L873" class="line"><a href="#L873">873</a> ## 11. La bascule : l&#x27;époque, le témoin, l&#x27;incertain</span>
+<span id="L874" class="line"><a href="#L874">874</a> </span>
+<span id="L875" class="line"><a href="#L875">875</a> ### 11.1 Ce que la V7 a posé</span>
+<span id="L876" class="line"><a href="#L876">876</a> </span>
+<span id="L877" class="line"><a href="#L877">877</a> Une époque, un bail renouvelé chaque seconde auprès d&#x27;un témoin, la rétrogradation de l&#x27;actif à 2 s</span>
+<span id="L878" class="line"><a href="#L878">878</a> sans réponse, l&#x27;époque suivante accordée au secours après les 3 s du bail, la clôture de l&#x27;ancien</span>
+<span id="L879" class="line"><a href="#L879">879</a> (port PoE du boîtier radio), la promotion humaine par défaut et automatique après les tests sur le</span>
+<span id="L880" class="line"><a href="#L880">880</a> matériel réel (V7 § 18.1.7). Tout cela reste.</span>
+<span id="L881" class="line"><a href="#L881">881</a> </span>
+<span id="L882" class="line"><a href="#L882">882</a> ![La bascule et la fenêtre d&#x27;incertitude](haute-disponibilite/bascule.svg)</span>
+<span id="L883" class="line"><a href="#L883">883</a> </span>
+<span id="L884" class="line"><a href="#L884">884</a> ### 11.2 Deux domaines : maison et cloud</span>
+<span id="L885" class="line"><a href="#L885">885</a> </span>
+<span id="L886" class="line"><a href="#L886">886</a> | Domaine | Ce qu&#x27;il couvre | Qui peut le porter |</span>
+<span id="L887" class="line"><a href="#L887">887</a> |---|---|---|</span>
+<span id="L888" class="line"><a href="#L888">888</a> | **maison** | les radios, les intégrations du réseau local, les ordres, les automatismes, la numérotation, l&#x27;export vers l&#x27;archive | l&#x27;actif ; le secours local par bascule |</span>
+<span id="L889" class="line"><a href="#L889">889</a> | **cloud** | les intégrations cloud (famille A et B en cloud) | l&#x27;actif par défaut ; le secours local avec la maison ; le distant, sur geste humain |</span>
+<span id="L890" class="line"><a href="#L890">890</a> </span>
+<span id="L891" class="line"><a href="#L891">891</a> Le secours local prend les deux ensemble. Le distant ne prend que le cloud. Une machine ne</span>
+<span id="L892" class="line"><a href="#L892">892</a> renouvelle un jeton, n&#x27;appelle un cloud et n&#x27;envoie un ordre que si elle porte l&#x27;époque du domaine</span>
+<span id="L893" class="line"><a href="#L893">893</a> concerné.</span>
+<span id="L894" class="line"><a href="#L894">894</a> </span>
+<span id="L895" class="line"><a href="#L895">895</a> ### 11.3 L&#x27;époque sur chaque ordre</span>
+<span id="L896" class="line"><a href="#L896">896</a> </span>
+<span id="L897" class="line"><a href="#L897">897</a> Chaque `cmd/` porte l&#x27;époque de qui l&#x27;a émis. Un module garde la plus grande époque vue, et refuse</span>
+<span id="L898" class="line"><a href="#L898">898</a> un ordre d&#x27;une époque plus ancienne : c&#x27;est le **jeton de clôture** des systèmes distribués. Un</span>
+<span id="L899" class="line"><a href="#L899">899</a> actif gelé puis réveillé, qui enverrait un ordre avant de découvrir qu&#x27;il a perdu son bail, est</span>
+<span id="L900" class="line"><a href="#L900">900</a> refusé par les modules eux-mêmes.</span>
+<span id="L901" class="line"><a href="#L901">901</a> </span>
+<span id="L902" class="line"><a href="#L902">902</a> ![L&#x27;époque sur chaque ordre](haute-disponibilite/cloture.svg)</span>
+<span id="L903" class="line"><a href="#L903">903</a> </span>
+<span id="L904" class="line"><a href="#L904">904</a> ### 11.4 Ce qui est incertain à la bascule</span>
+<span id="L905" class="line"><a href="#L905">905</a> </span>
+<span id="L906" class="line"><a href="#L906">906</a> **Inversion** : comment faire partir deux fois la même chose ? Ce que l&#x27;actif a fait sans que le</span>
+<span id="L907" class="line"><a href="#L907">907</a> secours le sache encore.</span>
+<span id="L908" class="line"><a href="#L908">908</a> </span>
+<span id="L909" class="line"><a href="#L909">909</a> | Ce qui était en cours | Après la bascule |</span>
+<span id="L910" class="line"><a href="#L910">910</a> |---|---|</span>
+<span id="L911" class="line"><a href="#L911">911</a> | Un ordre envoyé, sans issue | « incertain » (V7 § 20.7) ; l&#x27;exécution suit sa branche `Incertain` ; jamais renvoyé |</span>
+<span id="L912" class="line"><a href="#L912">912</a> | Une heure ou un rappel dû entre le dernier enregistrement reçu et la fin du bail de l&#x27;ancien actif | **ni rejoué ni perdu en silence** : noté « peut-être déjà parti », une alerte |</span>
+<span id="L913" class="line"><a href="#L913">913</a> | Une heure due après la fin du bail | rattrapée normalement (2 min ; mémoire v2 § 10.6) : l&#x27;ancien actif ne pouvait plus agir |</span>
+<span id="L914" class="line"><a href="#L914">914</a> | Une exécution qui attendait une durée ou une condition | reprise au même nœud, avec la même échéance (test 19 de la V7) |</span>
+<span id="L915" class="line"><a href="#L915">915</a> </span>
+<span id="L916" class="line"><a href="#L916">916</a> La fenêtre d&#x27;incertitude dure quelques secondes (le bail). Sur une maison à 400 déclencheurs</span>
+<span id="L917" class="line"><a href="#L917">917</a> horaires par jour, une bascule en touche rarement un ; un ordre en vol, plus souvent, et la V7 a</span>
+<span id="L918" class="line"><a href="#L918">918</a> déjà son issue.</span>
+<span id="L919" class="line"><a href="#L919">919</a> </span>
+<span id="L920" class="line"><a href="#L920">920</a> ### 11.5 Le retour de l&#x27;ancien actif</span>
+<span id="L921" class="line"><a href="#L921">921</a> </span>
+<span id="L922" class="line"><a href="#L922">922</a> Il annonce son époque, apprend la suivante et redevient secours : il s&#x27;abonne au pont du nouvel</span>
+<span id="L923" class="line"><a href="#L923">923</a> actif et comble par son journal. **Le pont va toujours du porteur de l&#x27;époque vers les autres**,</span>
+<span id="L924" class="line"><a href="#L924">924</a> jamais dans les deux sens : aucune boucle possible.</span>
+<span id="L925" class="line"><a href="#L925">925</a> </span>
+<span id="L926" class="line"><a href="#L926">926</a> ## 12. Les tests</span>
+<span id="L927" class="line"><a href="#L927">927</a> </span>
+<span id="L928" class="line"><a href="#L928">928</a> Les 19 tests de la V7 restent. Ceux-ci s&#x27;ajoutent ; ceux marqués « banc » passent déjà sur le banc,</span>
+<span id="L929" class="line"><a href="#L929">929</a> les autres sont à écrire avec l&#x27;implémentation.</span>
+<span id="L930" class="line"><a href="#L930">930</a> </span>
+<span id="L931" class="line"><a href="#L931">931</a> | # | Scénario | Réussi si | État |</span>
+<span id="L932" class="line"><a href="#L932">932</a> |---|---|---|---|</span>
+<span id="L933" class="line"><a href="#L933">933</a> | 20 | Le secours recopie une heure de la maison, pont coupé 30 s | empreinte identique ; toutes les attentes armées sur l&#x27;actif se revérifient | banc |</span>
+<span id="L934" class="line"><a href="#L934">934</a> | 21 | Deux coupures du pont local, de 5 s et 10 s | aucun message perdu ; rattrapage sous la seconde ; empreinte identique | banc |</span>
+<span id="L935" class="line"><a href="#L935">935</a> | 22 | Le pont de `rumqttd`, sous les mêmes coupures (contre-épreuve) | il perd tout ce qui passe pendant les coupures : le test sait échouer | banc |</span>
+<span id="L936" class="line"><a href="#L936">936</a> | 23 | Lien distant de 40 ± 20 ms à 1 Mbit/s, coupé 3 s toutes les 15 s | aucune perte ; empreinte identique | banc |</span>
+<span id="L937" class="line"><a href="#L937">937</a> | 24 | Le secours revient après une journée d&#x27;absence | rattrapage complet, en moins de 2 min à 1 Mbit/s | banc |</span>
+<span id="L938" class="line"><a href="#L938">938</a> | 25 | Un abonné local du secours prend plus de 1 400 messages de retard | il comble par la copie du journal ; répond à `Unschedule` | banc |</span>
+<span id="L939" class="line"><a href="#L939">939</a> | 26 | Deux filtres entrelacés par le courtier | aucun tronçon demandé pendant la grâce de 200 ms ; l&#x27;ordre de `s` rétabli | banc |</span>
+<span id="L940" class="line"><a href="#L940">940</a> | 27 | Un enregistrement `j` arrive avant la valeur dont il dépend, et une bascule tombe entre les deux | il attend son rang `s` ; l&#x27;attente se revérifie après la bascule | à écrire |</span>
+<span id="L941" class="line"><a href="#L941">941</a> | 28 | Deux machines renouvellent le même jeton qui tourne (contre-épreuve) | révocation ; avec un seul renouveleur, aucune | banc |</span>
+<span id="L942" class="line"><a href="#L942">942</a> | 29 | Coupure de courant des deux machines | aucun compte à réautoriser, hors « mémoire seule » | à écrire |</span>
+<span id="L943" class="line"><a href="#L943">943</a> | 30 | SIGTERM | instantané pris en moins de 2 s ; reprise sans rejouer le journal ; exécutions reprises à l&#x27;heure | à écrire (format : banc) |</span>
+<span id="L944" class="line"><a href="#L944">944</a> | 31 | Instantané abîmé, tronqué ou d&#x27;une version future | refusé ; reprise à froid | banc |</span>
+<span id="L945" class="line"><a href="#L945">945</a> | 32 | Relève planifiée | le secours prend l&#x27;époque avec la même empreinte ; aucune valeur perdue | à écrire |</span>
+<span id="L946" class="line"><a href="#L946">946</a> | 33 | Bascule pendant un renouvellement Netatmo | le secours a le nouveau jeton, ou une réautorisation est demandée ; jamais une révocation | à écrire |</span>
+<span id="L947" class="line"><a href="#L947">947</a> | 34 | Le distant est promu pour le cloud, puis la maison revient | elle ne relance pas le cloud avant d&#x27;avoir lu l&#x27;époque cloud | à écrire |</span>
+<span id="L948" class="line"><a href="#L948">948</a> | 35 | Une seconde instance lancée par erreur | verrou : elle refuse de démarrer ; en passif, aucun pilote ni identifiant MQTT en double | à écrire |</span>
+<span id="L949" class="line"><a href="#L949">949</a> | 36 | L&#x27;export vers l&#x27;archive reprend après une bascule | l&#x27;archive accepte la suite : mêmes rangs, mêmes octets | banc (modèle) |</span>
+<span id="L950" class="line"><a href="#L950">950</a> | 37 | Le compte « secours » publie sur `cmd/` ou s&#x27;abonne à `in/` | refusé par l&#x27;ACL du courtier | à écrire |</span>
+<span id="L951" class="line"><a href="#L951">951</a> | 38 | Une heure fixe tombe pendant la bascule | partie une fois, ou notée « peut-être déjà partie » ; jamais deux fois | à écrire |</span>
+<span id="L952" class="line"><a href="#L952">952</a> | 39 | Un ordre d&#x27;une époque ancienne arrive à un module | refusé | à écrire |</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a> ## 13. Les choix</span>
+<span id="L955" class="line"><a href="#L955">955</a> </span>
+<span id="L956" class="line"><a href="#L956">956</a> Décidé ici, parce que la mesure, le code ou une décision antérieure le tranche :</span>
+<span id="L957" class="line"><a href="#L957">957</a> </span>
+<span id="L958" class="line"><a href="#L958">958</a> | Sujet | Décision | Pourquoi |</span>
+<span id="L959" class="line"><a href="#L959">959</a> |---|---|---|</span>
+<span id="L960" class="line"><a href="#L960">960</a> | Ce que le secours recopie | les sorties du hub, jamais les entrées | mesuré (§ 4.1) |</span>
+<span id="L961" class="line"><a href="#L961">961</a> | Le pont | un pont à reprise, module de Sarah Home, pas celui de `rumqttd` | mesuré (§ 4.3, § 4.5) |</span>
+<span id="L962" class="line"><a href="#L962">962</a> | Le tampon | le journal de l&#x27;actif sur disque, 7 jours ; au-delà, un instantané | mesuré (§ 10.3) |</span>
+<span id="L963" class="line"><a href="#L963">963</a> | Les horloges | tout ce qui quitte une machine est en heure murale | mémoire v2 § 6.5, étendu |</span>
+<span id="L964" class="line"><a href="#L964">964</a> | Le journal de réplication | un second rang `j`, chaque enregistrement dépend d&#x27;un rang `s` | inversion (§ 5.2) |</span>
+<span id="L965" class="line"><a href="#L965">965</a> | L&#x27;historique du secours | une copie de reprise reçoit les opérations de l&#x27;actif ; une copie de lecture peut dériver | mesuré (§ 6.2) |</span>
+<span id="L966" class="line"><a href="#L966">966</a> | Les intégrations | une seule instance active ; le secours prêt, sans aucun appel | inventaire (§ 7) |</span>
+<span id="L967" class="line"><a href="#L967">967</a> | Les jetons qui tournent | l&#x27;actif seul renouvelle : coffre, puis copie scellée, puis usage | mesuré, RFC 9700 (§ 8) |</span>
+<span id="L968" class="line"><a href="#L968">968</a> | Le coffre | répliqué par enregistrements, appliqué en mémoire ; la clé maître ne quitte pas la maison | § 8.4 |</span>
+<span id="L969" class="line"><a href="#L969">969</a> | L&#x27;arrêt | un instantané versionné, en heure murale, sans secrets ; une version récente lit les anciennes | mesuré (§ 9) |</span>
+<span id="L970" class="line"><a href="#L970">970</a> | Le lien distant | NetBird, et le même pont ; pas de MQTT sur WebSocket | § 10.2 |</span>
+<span id="L971" class="line"><a href="#L971">971</a> | Les époques | deux domaines, maison et cloud ; l&#x27;époque sur chaque ordre | § 11 |</span>
+<span id="L972" class="line"><a href="#L972">972</a> | Thread | actif sur les deux machines, comme la V7 | § 7.1 |</span>
+<span id="L973" class="line"><a href="#L973">973</a> </span>
+<span id="L974" class="line"><a href="#L974">974</a> Décidé par toi le 23 octobre :</span>
+<span id="L975" class="line"><a href="#L975">975</a> </span>
+<span id="L976" class="line"><a href="#L976">976</a> | Question | Ta réponse | Ce qui en découle |</span>
+<span id="L977" class="line"><a href="#L977">977</a> |---|---|---|</span>
+<span id="L978" class="line"><a href="#L978">978</a> | Un secours distant, que doit-il pouvoir faire ? | **Copie, alerte et cloud** | l&#x27;époque cloud ; les secrets `cloud` scellés pour lui ; reprise sur geste humain ; jamais les radios (§ 10, § 11.2) |</span>
+<span id="L979" class="line"><a href="#L979">979</a> | Où ranger par défaut les jetons et les sessions des intégrations ? | **Au coffre, et en direct au secours** | coffre répliqué par enregistrements ; « mémoire seule » au cas par cas (§ 8) |</span>
+<span id="L980" class="line"><a href="#L980">980</a> </span>
+<span id="L981" class="line"><a href="#L981">981</a> À trancher :</span>
+<span id="L982" class="line"><a href="#L982">982</a> </span>
+<span id="L983" class="line"><a href="#L983">983</a> | Question | Recommandation |</span>
+<span id="L984" class="line"><a href="#L984">984</a> |---|---|</span>
+<span id="L985" class="line"><a href="#L985">985</a> | Porter `s` sur toutes les sorties du hub (`avail/`, `meta/`, `evt/`, et `vu/` à créer), pas seulement `val/` ? | oui : le courtier n&#x27;ordonne pas les filtres entre eux, et un trou de `meta/` doit se voir |</span>
+<span id="L986" class="line"><a href="#L986">986</a> | Le hub republie-t-il les rapports identiques (`vu/`) pour que « reçu » soit exact sur le secours ? | oui, au plus un par appareil et par minute, comme les modules (V7 § 5.2) |</span>
+<span id="L987" class="line"><a href="#L987">987</a> | Quel appareil sert de témoin ? | un appareil toujours allumé, hors des deux domaines de panne (NAS, routeur, Pi) |</span>
+<span id="L988" class="line"><a href="#L988">988</a> | Pour quels fournisseurs donner au secours sa propre autorisation ? | ceux qui l&#x27;acceptent sans limite gênante : à vérifier compte par compte |</span>
+<span id="L989" class="line"><a href="#L989">989</a> | La promotion du secours local devient-elle automatique ? | après les tests 2, 7, 8 et 9 de la V7 sur le matériel réel, comme la V7 le prévoit |</span>
+<span id="L990" class="line"><a href="#L990">990</a> </span>
+<span id="L991" class="line"><a href="#L991">991</a> ## 14. Ce que la proposition changerait dans la V7 et la mémoire v2</span>
+<span id="L992" class="line"><a href="#L992">992</a> </span>
+<span id="L993" class="line"><a href="#L993">993</a> Si elle est retenue ; rien n&#x27;est modifié dans ces documents aujourd&#x27;hui.</span>
+<span id="L994" class="line"><a href="#L994">994</a> </span>
+<span id="L995" class="line"><a href="#L995">995</a> | Document, section | Changement |</span>
+<span id="L996" class="line"><a href="#L996">996</a> |---|---|</span>
+<span id="L997" class="line"><a href="#L997">997</a> | V7 § 6.4 (configuration du courtier) | le compte « secours » écrit aussi `repl/demande` et `repl/accuse` ; un segment de journal propre aux tronçons (1 Mio × 4) |</span>
+<span id="L998" class="line"><a href="#L998">998</a> | V7 § 7.1 et § 7.3 (sujets, charge) | `s` sur toutes les sorties ; `vu/` ; l&#x27;arbre `repl/` |</span>
+<span id="L999" class="line"><a href="#L999">999</a> | V7 § 10.3 (les trous) | un abonné qui lit plusieurs filtres remet l&#x27;ordre par `s`, après une grâce ; un abonné local traite `Unschedule` |</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> | V7 § 12.3 (la base) | la copie de reprise reçoit les opérations de l&#x27;actif, avec leur rang |</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> | V7 § 18.2.2 (la secours) | le pont à reprise et la copie du journal ; le journal de réplication et sa dépendance à `s` |</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> | V7 § 20.6 (journal, instantané, époque) | la raison et la version dans l&#x27;instantané ; deux domaines d&#x27;époque ; l&#x27;époque dans `cmd/` |</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a> | Mémoire v2 § 6.5 (deux horloges) | la règle s&#x27;étend : tout ce qui quitte une machine est en heure murale |</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a> | Mémoire v2 § 11 (redémarrage) | l&#x27;arrêt propre : l&#x27;instantané suffit, rien n&#x27;est rejoué |</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a> </span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> ## 15. Le plan</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> </span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> Chaque marche est utile seule, dans l&#x27;ordre :</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> </span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> 1. **Le mode passif et le verrou d&#x27;instance** (§ 7.4) : utile dès aujourd&#x27;hui, contre une seconde</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>    instance lancée par erreur.</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> 2. **L&#x27;arrêt figé** (§ 9) : utile pour chaque mise à jour, avec ou sans secours.</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> 3. **Les secrets au coffre, et le coffre complet dans la sauvegarde** (§ 8.7, § 5.4).</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> 4. **Le journal, l&#x27;instantané et `s` sur toutes les sorties** (V7 § 20.6, § 5).</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a> 5. **Le pont à reprise et la copie du journal**, sur le réseau local, avec les quatre leçons de</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>    `rumqttd` (§ 4).</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a> 6. **L&#x27;époque, le témoin, l&#x27;époque dans `cmd/`** (V7 § 18, § 11), puis les radios (V7 § 18.1).</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a> 7. **Le coffre répliqué et les jetons** (§ 8).</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a> 8. **L&#x27;historique de reprise** (§ 6).</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> 9. **Le secours distant** : NetBird, l&#x27;époque cloud, les deux veilles, l&#x27;alerte (§ 10).</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> </span>
+<span id="L1022" class="line"><a href="#L1022">1022</a> ## Annexe A — Le banc</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a> </span>
+<span id="L1024" class="line"><a href="#L1024">1024</a> ### A.1 Comment il a été joué</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a> </span>
+<span id="L1026" class="line"><a href="#L1026">1026</a> - **Où** : `tools/haute-dispo-banc/`, crate hors workspace. Il reprend tels quels, par inclusion de</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>   fichiers, la maison, la mémoire des valeurs et les outils du banc mémoire</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>   (`tools/memoire-banc/`) : la réplique tient exactement la mémoire de la v2.</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> - **Le courtier** : `rumqttd` 0.20.0, sans TLS, réglé comme la V7 (64 Kio × 4 par filtre ; 1 Mio × 4</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>   pour les tronçons). Le pont à reprise est un client `rumqttc` 0.25.</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a> - **Le lien** : un relais TCP qui coupe, retarde (sans réordonner), ajoute une gigue et limite le</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>   débit. Il ne perd pas de paquets : TCP les retransmettrait, et seul le délai changerait.</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a> - **La série** : Linux musl (`rust:1-alpine`), chaque mesure dans trois conteneurs neufs de 2 CPU et</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>   128 Mio, sans échange ; la médiane des trois, et le pire des trois pour un pire cas. 13 tests</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>   passent dans le conteneur de compilation.</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a> - **Rejouer** : `sh tools/haute-dispo-banc/scripts/linux.sh` (environ 25 min), ou une section :</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>   `cargo run --release --offline --manifest-path tools/haute-dispo-banc/Cargo.toml -- pont 1`.</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a> </span>
+<span id="L1039" class="line"><a href="#L1039">1039</a> ### A.2 Les limites</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a> </span>
+<span id="L1041" class="line"><a href="#L1041">1041</a> - Les deux courtiers partagent un processus et une machine : le délai local mesure le chemin du</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>   logiciel, pas un vrai réseau.</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a> - La machine de mesure est un Apple M4 partagé ; un Pi sera plusieurs fois plus lent. Les rapports</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>   tiennent ; les valeurs absolues sont à refaire sur la carte, comme pour l&#x27;étude mémoire.</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a> - Le banc des jetons simule un fournisseur qui suit la RFC 9700 ; le comportement réel de chaque</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>   fournisseur est à vérifier sur un compte.</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a> - Les bascules elles-mêmes (époque, témoin, radios) ont été jouées par la V4 et sont spécifiées par</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>   la V7 ; ce banc ne les rejoue pas.</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a> - `fsync` : mesuré sur le disque du conteneur ; une carte SD est plus lente.</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a> </span>
+<span id="L1051" class="line"><a href="#L1051">1051</a> ### A.3 Les résultats bruts</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a> </span>
+<span id="L1053" class="line"><a href="#L1053">1053</a> Sortie brute — `copie-x1.txt` :</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a> </span>
+<span id="L1055" class="line"><a href="#L1055">1055</a> ```text</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a> RESULTAT|copie|1|sorties_heure|6882.000|messages</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> RESULTAT|copie|1|vu_heure|3115.000|messages</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> RESULTAT|copie|1|octets_mqtt_heure|822083.000|o</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> RESULTAT|copie|1|octets_mqtt_jour|19729992.000|o</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> RESULTAT|copie|1|octets_journal_jour|7597728.000|o</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a> RESULTAT|copie|1|a_perdues_au_pont|41.000|messages</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a> RESULTAT|copie|1|a_trous_combles|1.000|trous</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> RESULTAT|copie|1|a_identique|1.000|booléen</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a> RESULTAT|copie|1|a_fiches_differentes|0.000|fiches</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> RESULTAT|copie|1|b_perdues|41.000|messages</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a> RESULTAT|copie|1|b_valeur_differente|5.000|fiches</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a> RESULTAT|copie|1|b_change_different|1480.000|fiches</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a> RESULTAT|copie|1|b_autre_different|150.000|fiches</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a> RESULTAT|copie|1|b_ecart_change_ms_median|26.000|ms</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a> RESULTAT|copie|1|b_faux_changements|3.000|fiches</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a> RESULTAT|copie|1|attentes|86.000|attentes</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a> RESULTAT|copie|1|a_attentes_tenues|86.000|attentes</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a> RESULTAT|copie|1|b_attentes_tenues|0.000|attentes</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a> RESULTAT|copie|1|appliquer_une_sortie|39.179|ns</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a> RESULTAT|copie|1|ecrire_et_relire_une_charge|101.370|ns</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a> RESULTAT|copie|1|empreinte|29.292|µs</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a> RESULTAT|copie|1|empreinte_blocs|10.000|blocs</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a> RESULTAT|copie|1|rss_fin|1548.000|Kio</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a> CONTENEUR|false|0</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a> CONTENEUR|false|0</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a> CONTENEUR|false|0</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a> ```</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a> </span>
+<span id="L1084" class="line"><a href="#L1084">1084</a> Sortie brute — `copie-x10.txt` :</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> </span>
+<span id="L1086" class="line"><a href="#L1086">1086</a> ```text</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a> RESULTAT|copie|10|sorties_heure|65246.000|messages</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a> RESULTAT|copie|10|vu_heure|29372.000|messages</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a> RESULTAT|copie|10|octets_mqtt_heure|8004681.000|o</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a> RESULTAT|copie|10|octets_mqtt_jour|192112344.000|o</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a> RESULTAT|copie|10|octets_journal_jour|72031584.000|o</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a> RESULTAT|copie|10|a_perdues_au_pont|535.000|messages</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a> RESULTAT|copie|10|a_trous_combles|1.000|trous</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a> RESULTAT|copie|10|a_identique|1.000|booléen</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a> RESULTAT|copie|10|a_fiches_differentes|0.000|fiches</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a> RESULTAT|copie|10|b_perdues|535.000|messages</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a> RESULTAT|copie|10|b_valeur_differente|74.000|fiches</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a> RESULTAT|copie|10|b_change_different|14332.000|fiches</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a> RESULTAT|copie|10|b_autre_different|1596.000|fiches</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a> RESULTAT|copie|10|b_ecart_change_ms_median|27.000|ms</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a> RESULTAT|copie|10|b_faux_changements|45.000|fiches</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a> RESULTAT|copie|10|attentes|839.000|attentes</span>
+<span id="L1103" class="line"><a href="#L1103">1103</a> RESULTAT|copie|10|a_attentes_tenues|839.000|attentes</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a> RESULTAT|copie|10|b_attentes_tenues|0.000|attentes</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a> RESULTAT|copie|10|appliquer_une_sortie|39.106|ns</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a> RESULTAT|copie|10|ecrire_et_relire_une_charge|100.932|ns</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a> RESULTAT|copie|10|empreinte|284.252|µs</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a> RESULTAT|copie|10|empreinte_blocs|90.000|blocs</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a> RESULTAT|copie|10|rss_fin|1604.000|Kio</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a> CONTENEUR|false|0</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a> CONTENEUR|false|0</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a> CONTENEUR|false|0</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a> ```</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a> </span>
+<span id="L1115" class="line"><a href="#L1115">1115</a> Sortie brute — `distant-x1.txt` :</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a> </span>
+<span id="L1117" class="line"><a href="#L1117">1117</a> ```text</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a> RESULTAT|distant|1|flappant_messages|1500.000|messages</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a> RESULTAT|distant|1|flappant_appliques|1500.000|messages</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a> RESULTAT|distant|1|flappant_perdus|0.000|messages</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a> RESULTAT|distant|1|flappant_identique|1.000|booléen</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a> RESULTAT|distant|1|flappant_lat_p50|53.383|ms</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a> RESULTAT|distant|1|flappant_lat_p99|66.439|ms</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a> RESULTAT|distant|1|flappant_lat_max|3228.662|ms</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a> RESULTAT|distant|1|flappant_via_journal|262.000|messages</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a> RESULTAT|distant|1|flappant_demandes_pont|5.000|demandes</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a> RESULTAT|distant|1|flappant_demandes_locales|0.000|demandes</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a> RESULTAT|distant|1|flappant_connexions|5.000|connexions</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a> RESULTAT|distant|1|flappant_rattrapage_1|280.858|ms</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a> RESULTAT|distant|1|flappant_rattrapage_2|312.413|ms</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a> RESULTAT|distant|1|flappant_rattrapage_3|317.523|ms</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a> RESULTAT|distant|1|flappant_rattrapage_4|278.925|ms</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a> RESULTAT|distant|1|flappant_rattrapage_max|330.809|ms</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a> RESULTAT|distant|1|flappant_duree|77.004|s</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a> RESULTAT|distant|1|flappant_octets_retour|163110.000|o</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a> RESULTAT|distant|1|flappant_octets_aller|6129.000|o</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a> RESULTAT|distant|1|flappant_octets_par_message|108.740|o</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a> RESULTAT|distant|1|flappant_ecritures_retour|1264.000|écritures</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a> RESULTAT|distant|1|flappant_tampon_max|0.000|messages</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a> RESULTAT|distant|1|flappant_pauses_routeur|0.000|pauses</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a> RESULTAT|distant|1|cadence_maison_messages|120.000|messages</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a> RESULTAT|distant|1|cadence_maison_appliques|120.000|messages</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a> RESULTAT|distant|1|cadence_maison_perdus|0.000|messages</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a> RESULTAT|distant|1|cadence_maison_identique|1.000|booléen</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a> RESULTAT|distant|1|cadence_maison_lat_p50|56.807|ms</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a> RESULTAT|distant|1|cadence_maison_lat_p99|67.392|ms</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a> RESULTAT|distant|1|cadence_maison_lat_max|265.988|ms</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a> RESULTAT|distant|1|cadence_maison_via_journal|0.000|messages</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a> RESULTAT|distant|1|cadence_maison_demandes_pont|1.000|demandes</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a> RESULTAT|distant|1|cadence_maison_demandes_locales|0.000|demandes</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a> RESULTAT|distant|1|cadence_maison_connexions|1.000|connexions</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a> RESULTAT|distant|1|cadence_maison_rattrapage_max|0.000|ms</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a> RESULTAT|distant|1|cadence_maison_duree|61.569|s</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a> RESULTAT|distant|1|cadence_maison_octets_retour|14795.000|o</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a> RESULTAT|distant|1|cadence_maison_octets_aller|4447.000|o</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a> RESULTAT|distant|1|cadence_maison_octets_par_message|123.292|o</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a> RESULTAT|distant|1|cadence_maison_ecritures_retour|135.000|écritures</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a> RESULTAT|distant|1|cadence_maison_tampon_max|0.000|messages</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a> RESULTAT|distant|1|cadence_maison_pauses_routeur|0.000|pauses</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a> RESULTAT|distant|1|rss_fin|6512.000|Kio</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a> CONTENEUR|false|0</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a> CONTENEUR|false|0</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a> CONTENEUR|false|0</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a> ```</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a> </span>
+<span id="L1166" class="line"><a href="#L1166">1166</a> Sortie brute — `instantane-x1.txt` :</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a> </span>
+<span id="L1168" class="line"><a href="#L1168">1168</a> ```text</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a> RESULTAT|instantane|1|octets|238562.000|o</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a> RESULTAT|instantane|1|octets_annuaire|92808.000|o</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a> RESULTAT|instantane|1|octets_valeurs|86032.000|o</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a> RESULTAT|instantane|1|octets_executions|25600.000|o</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a> RESULTAT|instantane|1|octets_horaires|10000.000|o</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a> RESULTAT|instantane|1|figer|128.960|µs</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a> RESULTAT|instantane|1|ecrire_fsync|1.958|ms</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a> RESULTAT|instantane|1|relire_et_reprendre|260.418|µs</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a> RESULTAT|instantane|1|repris_identique|1.000|booléen</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a> RESULTAT|instantane|1|octets_lz4|104336.000|o</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a> RESULTAT|instantane|1|octets_json_valeurs_aujourdhui|163597.000|o</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a> RESULTAT|instantane|1|json_valeurs_ecrire_fsync|1.786|ms</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a> RESULTAT|instantane|1|rss_fin|1676.000|Kio</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a> CONTENEUR|false|0</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a> CONTENEUR|false|0</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a> CONTENEUR|false|0</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a> ```</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a> </span>
+<span id="L1187" class="line"><a href="#L1187">1187</a> Sortie brute — `instantane-x10.txt` :</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a> </span>
+<span id="L1189" class="line"><a href="#L1189">1189</a> ```text</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a> RESULTAT|instantane|10|octets|2403042.000|o</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a> RESULTAT|instantane|10|octets_annuaire|946888.000|o</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a> RESULTAT|instantane|10|octets_valeurs|860320.000|o</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a> RESULTAT|instantane|10|octets_executions|256000.000|o</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a> RESULTAT|instantane|10|octets_horaires|100000.000|o</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a> RESULTAT|instantane|10|figer|1244.010|µs</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a> RESULTAT|instantane|10|ecrire_fsync|8.452|ms</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a> RESULTAT|instantane|10|relire_et_reprendre|2652.895|µs</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a> RESULTAT|instantane|10|repris_identique|1.000|booléen</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a> RESULTAT|instantane|10|octets_lz4|1026233.000|o</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a> RESULTAT|instantane|10|octets_json_valeurs_aujourdhui|1650361.000|o</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a> RESULTAT|instantane|10|json_valeurs_ecrire_fsync|6.515|ms</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a> RESULTAT|instantane|10|rss_fin|1748.000|Kio</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a> CONTENEUR|false|0</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a> CONTENEUR|false|0</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a> CONTENEUR|false|0</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a> ```</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a> </span>
+<span id="L1208" class="line"><a href="#L1208">1208</a> Sortie brute — `jetons-x1.txt` :</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a> </span>
+<span id="L1210" class="line"><a href="#L1210">1210</a> ```text</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a> RESULTAT|jetons|1|a_deux_renouveleurs_revoques|1000.000|sur 1 000</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a> RESULTAT|jetons|1|a_jours_avant_revocation_max|0.250|jours</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a> RESULTAT|jetons|1|b_local_echecs|0.000|sur 10 000 bascules</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a> RESULTAT|jetons|1|c_distant_hors_ligne_1h_jour_echecs|429.000|sur 10 000 bascules</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a> RESULTAT|jetons|1|d_par_machine_echecs|0.000|sur 1 000</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a> RESULTAT|jetons|1|sceller_2kio|4.370|µs</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a> RESULTAT|jetons|1|ouvrir_2kio|4.254|µs</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a> RESULTAT|jetons|1|octets_scelles_2kio|2064.000|o</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a> RESULTAT|jetons|1|rss_fin|1296.000|Kio</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a> CONTENEUR|false|0</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a> CONTENEUR|false|0</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a> CONTENEUR|false|0</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a> ```</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a> </span>
+<span id="L1225" class="line"><a href="#L1225">1225</a> Sortie brute — `machine.txt` :</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a> </span>
+<span id="L1227" class="line"><a href="#L1227">1227</a> ```text</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a> machine : Apple M4</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a> docker : 29.2.1 · 4 CPU · 8309014528 o</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a> conteneurs : 2 CPU, 128 Mio sans échange, trois essais par mesure (médiane ; le pire pour _max)</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a> charge à la fin de la série : 5.37 5.84 5.89</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a> ```</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a> </span>
+<span id="L1234" class="line"><a href="#L1234">1234</a> Sortie brute — `pont-x1.txt` :</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a> </span>
+<span id="L1236" class="line"><a href="#L1236">1236</a> ```text</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a> RESULTAT|pont|1|regime_messages|6000.000|messages</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a> RESULTAT|pont|1|regime_appliques|6000.000|messages</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a> RESULTAT|pont|1|regime_perdus|0.000|messages</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a> RESULTAT|pont|1|regime_identique|1.000|booléen</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a> RESULTAT|pont|1|regime_lat_p50|1.907|ms</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a> RESULTAT|pont|1|regime_lat_p99|35.427|ms</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a> RESULTAT|pont|1|regime_lat_max|58.197|ms</span>
+<span id="L1244" class="line"><a href="#L1244">1244</a> RESULTAT|pont|1|regime_via_journal|0.000|messages</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a> RESULTAT|pont|1|regime_demandes_pont|1.000|demandes</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a> RESULTAT|pont|1|regime_demandes_locales|0.000|demandes</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a> RESULTAT|pont|1|regime_connexions|1.000|connexions</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a> RESULTAT|pont|1|regime_rattrapage_max|0.000|ms</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a> RESULTAT|pont|1|regime_duree|31.998|s</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a> RESULTAT|pont|1|regime_octets_retour|717158.000|o</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a> RESULTAT|pont|1|regime_octets_aller|2456.000|o</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a> RESULTAT|pont|1|regime_octets_par_message|119.526|o</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a> RESULTAT|pont|1|regime_ecritures_retour|5577.000|écritures</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a> RESULTAT|pont|1|regime_tampon_max|5.000|messages</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a> RESULTAT|pont|1|regime_pauses_routeur|0.000|pauses</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a> RESULTAT|pont|1|coupures_messages|8000.000|messages</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a> RESULTAT|pont|1|coupures_appliques|8000.000|messages</span>
+<span id="L1258" class="line"><a href="#L1258">1258</a> RESULTAT|pont|1|coupures_perdus|0.000|messages</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a> RESULTAT|pont|1|coupures_identique|1.000|booléen</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a> RESULTAT|pont|1|coupures_lat_p50|1.913|ms</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a> RESULTAT|pont|1|coupures_lat_p99|35.380|ms</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a> RESULTAT|pont|1|coupures_lat_max|55.176|ms</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a> RESULTAT|pont|1|coupures_via_journal|3052.000|messages</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a> RESULTAT|pont|1|coupures_demandes_pont|3.000|demandes</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a> RESULTAT|pont|1|coupures_demandes_locales|0.000|demandes</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a> RESULTAT|pont|1|coupures_connexions|3.000|connexions</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a> RESULTAT|pont|1|coupures_rattrapage_1|110.138|ms</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a> RESULTAT|pont|1|coupures_rattrapage_2|175.867|ms</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a> RESULTAT|pont|1|coupures_rattrapage_max|190.518|ms</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a> RESULTAT|pont|1|coupures_duree|41.999|s</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a> RESULTAT|pont|1|coupures_octets_retour|735161.000|o</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a> RESULTAT|pont|1|coupures_octets_aller|3447.000|o</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a> RESULTAT|pont|1|coupures_octets_par_message|91.895|o</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a> RESULTAT|pont|1|coupures_ecritures_retour|4625.000|écritures</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a> RESULTAT|pont|1|coupures_tampon_max|3.000|messages</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a> RESULTAT|pont|1|coupures_pauses_routeur|14.000|pauses</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a> RESULTAT|pont|1|rumqttd_messages|8000.000|messages</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a> RESULTAT|pont|1|rumqttd_appliques|2000.000|messages</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a> RESULTAT|pont|1|rumqttd_perdus|3009.000|messages</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a> RESULTAT|pont|1|rumqttd_identique|0.000|booléen</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a> RESULTAT|pont|1|rumqttd_lat_p50|0.000|ms</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a> RESULTAT|pont|1|rumqttd_lat_p99|0.000|ms</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a> RESULTAT|pont|1|rumqttd_lat_max|0.000|ms</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a> RESULTAT|pont|1|rumqttd_via_journal|0.000|messages</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a> RESULTAT|pont|1|rumqttd_demandes_pont|0.000|demandes</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a> RESULTAT|pont|1|rumqttd_demandes_locales|27.000|demandes</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a> RESULTAT|pont|1|rumqttd_connexions|0.000|connexions</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a> RESULTAT|pont|1|rumqttd_rattrapage_max|0.000|ms</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a> RESULTAT|pont|1|rumqttd_duree|72.002|s</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a> RESULTAT|pont|1|rumqttd_octets_retour|597379.000|o</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a> RESULTAT|pont|1|rumqttd_octets_aller|144.000|o</span>
+<span id="L1292" class="line"><a href="#L1292">1292</a> RESULTAT|pont|1|rumqttd_octets_par_message|74.672|o</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a> RESULTAT|pont|1|rumqttd_ecritures_retour|4957.000|écritures</span>
+<span id="L1294" class="line"><a href="#L1294">1294</a> RESULTAT|pont|1|rumqttd_tampon_max|0.000|messages</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a> RESULTAT|pont|1|rumqttd_pauses_routeur|0.000|pauses</span>
+<span id="L1296" class="line"><a href="#L1296">1296</a> RESULTAT|pont|1|rss_fin|21088.000|Kio</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a> CONTENEUR|false|0</span>
+<span id="L1298" class="line"><a href="#L1298">1298</a> CONTENEUR|false|0</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a> CONTENEUR|false|0</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a> ```</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a> </span>
+<span id="L1302" class="line"><a href="#L1302">1302</a> Sortie brute — `rattrapage-x1.txt` :</span>
+<span id="L1303" class="line"><a href="#L1303">1303</a> </span>
+<span id="L1304" class="line"><a href="#L1304">1304</a> ```text</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a> RESULTAT|rattrapage|1|heure_local_messages|6882.000|messages</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a> RESULTAT|rattrapage|1|heure_local_appliques|6882.000|messages</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a> RESULTAT|rattrapage|1|heure_local_perdus|0.000|messages</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a> RESULTAT|rattrapage|1|heure_local_identique|1.000|booléen</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a> RESULTAT|rattrapage|1|heure_local_lat_p50|0.000|ms</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a> RESULTAT|rattrapage|1|heure_local_lat_p99|0.000|ms</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a> RESULTAT|rattrapage|1|heure_local_lat_max|0.000|ms</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a> RESULTAT|rattrapage|1|heure_local_via_journal|6882.000|messages</span>
+<span id="L1313" class="line"><a href="#L1313">1313</a> RESULTAT|rattrapage|1|heure_local_demandes_pont|4.000|demandes</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a> RESULTAT|rattrapage|1|heure_local_demandes_locales|0.000|demandes</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a> RESULTAT|rattrapage|1|heure_local_connexions|1.000|connexions</span>
+<span id="L1316" class="line"><a href="#L1316">1316</a> RESULTAT|rattrapage|1|heure_local_rattrapage_1|70.236|ms</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a> RESULTAT|rattrapage|1|heure_local_rattrapage_max|125.047|ms</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a> RESULTAT|rattrapage|1|heure_local_duree|0.372|s</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a> RESULTAT|rattrapage|1|heure_local_octets_retour|321883.000|o</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a> RESULTAT|rattrapage|1|heure_local_octets_aller|231.000|o</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a> RESULTAT|rattrapage|1|heure_local_octets_par_message|46.772|o</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a> RESULTAT|rattrapage|1|heure_local_ecritures_retour|26.000|écritures</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a> RESULTAT|rattrapage|1|heure_local_tampon_max|0.000|messages</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a> RESULTAT|rattrapage|1|heure_local_pauses_routeur|31.000|pauses</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a> RESULTAT|rattrapage|1|jour_local_messages|165000.000|messages</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a> RESULTAT|rattrapage|1|jour_local_appliques|165000.000|messages</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a> RESULTAT|rattrapage|1|jour_local_perdus|0.000|messages</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a> RESULTAT|rattrapage|1|jour_local_identique|1.000|booléen</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a> RESULTAT|rattrapage|1|jour_local_lat_p50|0.000|ms</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a> RESULTAT|rattrapage|1|jour_local_lat_p99|0.000|ms</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a> RESULTAT|rattrapage|1|jour_local_lat_max|0.000|ms</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a> RESULTAT|rattrapage|1|jour_local_via_journal|165000.000|messages</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a> RESULTAT|rattrapage|1|jour_local_demandes_pont|81.000|demandes</span>
+<span id="L1334" class="line"><a href="#L1334">1334</a> RESULTAT|rattrapage|1|jour_local_demandes_locales|0.000|demandes</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a> RESULTAT|rattrapage|1|jour_local_connexions|1.000|connexions</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a> RESULTAT|rattrapage|1|jour_local_rattrapage_1|1054.355|ms</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a> RESULTAT|rattrapage|1|jour_local_rattrapage_max|2023.931|ms</span>
+<span id="L1338" class="line"><a href="#L1338">1338</a> RESULTAT|rattrapage|1|jour_local_duree|1.364|s</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a> RESULTAT|rattrapage|1|jour_local_octets_retour|7716390.000|o</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a> RESULTAT|rattrapage|1|jour_local_octets_aller|3077.000|o</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a> RESULTAT|rattrapage|1|jour_local_octets_par_message|46.766|o</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a> RESULTAT|rattrapage|1|jour_local_ecritures_retour|538.000|écritures</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a> RESULTAT|rattrapage|1|jour_local_tampon_max|0.000|messages</span>
+<span id="L1344" class="line"><a href="#L1344">1344</a> RESULTAT|rattrapage|1|jour_local_pauses_routeur|773.000|pauses</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a> RESULTAT|rattrapage|1|jour_10mbit_messages|165000.000|messages</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a> RESULTAT|rattrapage|1|jour_10mbit_appliques|165000.000|messages</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a> RESULTAT|rattrapage|1|jour_10mbit_perdus|0.000|messages</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a> RESULTAT|rattrapage|1|jour_10mbit_identique|1.000|booléen</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a> RESULTAT|rattrapage|1|jour_10mbit_lat_p50|0.000|ms</span>
+<span id="L1350" class="line"><a href="#L1350">1350</a> RESULTAT|rattrapage|1|jour_10mbit_lat_p99|0.000|ms</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a> RESULTAT|rattrapage|1|jour_10mbit_lat_max|0.000|ms</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a> RESULTAT|rattrapage|1|jour_10mbit_via_journal|165000.000|messages</span>
+<span id="L1353" class="line"><a href="#L1353">1353</a> RESULTAT|rattrapage|1|jour_10mbit_demandes_pont|81.000|demandes</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a> RESULTAT|rattrapage|1|jour_10mbit_demandes_locales|0.000|demandes</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a> RESULTAT|rattrapage|1|jour_10mbit_connexions|1.000|connexions</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a> RESULTAT|rattrapage|1|jour_10mbit_rattrapage_1|13262.791|ms</span>
+<span id="L1357" class="line"><a href="#L1357">1357</a> RESULTAT|rattrapage|1|jour_10mbit_rattrapage_max|13293.092|ms</span>
+<span id="L1358" class="line"><a href="#L1358">1358</a> RESULTAT|rattrapage|1|jour_10mbit_duree|13.566|s</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a> RESULTAT|rattrapage|1|jour_10mbit_octets_retour|7716394.000|o</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a> RESULTAT|rattrapage|1|jour_10mbit_octets_aller|4054.000|o</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a> RESULTAT|rattrapage|1|jour_10mbit_octets_par_message|46.766|o</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a> RESULTAT|rattrapage|1|jour_10mbit_ecritures_retour|567.000|écritures</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a> RESULTAT|rattrapage|1|jour_10mbit_tampon_max|0.000|messages</span>
+<span id="L1364" class="line"><a href="#L1364">1364</a> RESULTAT|rattrapage|1|jour_10mbit_pauses_routeur|162.000|pauses</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a> RESULTAT|rattrapage|1|jour_1mbit_messages|165000.000|messages</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a> RESULTAT|rattrapage|1|jour_1mbit_appliques|165000.000|messages</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a> RESULTAT|rattrapage|1|jour_1mbit_perdus|0.000|messages</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a> RESULTAT|rattrapage|1|jour_1mbit_identique|1.000|booléen</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a> RESULTAT|rattrapage|1|jour_1mbit_lat_p50|0.000|ms</span>
+<span id="L1370" class="line"><a href="#L1370">1370</a> RESULTAT|rattrapage|1|jour_1mbit_lat_p99|0.000|ms</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a> RESULTAT|rattrapage|1|jour_1mbit_lat_max|0.000|ms</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a> RESULTAT|rattrapage|1|jour_1mbit_via_journal|165000.000|messages</span>
+<span id="L1373" class="line"><a href="#L1373">1373</a> RESULTAT|rattrapage|1|jour_1mbit_demandes_pont|81.000|demandes</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a> RESULTAT|rattrapage|1|jour_1mbit_demandes_locales|0.000|demandes</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a> RESULTAT|rattrapage|1|jour_1mbit_connexions|1.000|connexions</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a> RESULTAT|rattrapage|1|jour_1mbit_rattrapage_1|69013.473|ms</span>
+<span id="L1377" class="line"><a href="#L1377">1377</a> RESULTAT|rattrapage|1|jour_1mbit_rattrapage_max|69041.107|ms</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a> RESULTAT|rattrapage|1|jour_1mbit_duree|69.324|s</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a> RESULTAT|rattrapage|1|jour_1mbit_octets_retour|7716416.000|o</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a> RESULTAT|rattrapage|1|jour_1mbit_octets_aller|8350.000|o</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a> RESULTAT|rattrapage|1|jour_1mbit_octets_par_message|46.766|o</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a> RESULTAT|rattrapage|1|jour_1mbit_ecritures_retour|596.000|écritures</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a> RESULTAT|rattrapage|1|jour_1mbit_tampon_max|0.000|messages</span>
+<span id="L1384" class="line"><a href="#L1384">1384</a> RESULTAT|rattrapage|1|jour_1mbit_pauses_routeur|117.000|pauses</span>
+<span id="L1385" class="line"><a href="#L1385">1385</a> RESULTAT|rattrapage|1|rss_fin|35812.000|Kio</span>
+<span id="L1386" class="line"><a href="#L1386">1386</a> CONTENEUR|false|0</span>
+<span id="L1387" class="line"><a href="#L1387">1387</a> CONTENEUR|false|0</span>
+<span id="L1388" class="line"><a href="#L1388">1388</a> CONTENEUR|false|0</span>
+<span id="L1389" class="line"><a href="#L1389">1389</a> ```</span>
+<span id="L1390" class="line"><a href="#L1390">1390</a> </span>
+<span id="L1391" class="line"><a href="#L1391">1391</a> Sortie brute — `stockage-x1.txt` :</span>
+<span id="L1392" class="line"><a href="#L1392">1392</a> </span>
+<span id="L1393" class="line"><a href="#L1393">1393</a> ```text</span>
+<span id="L1394" class="line"><a href="#L1394">1394</a> RESULTAT|stockage|1|ops_actif|3827.000|opérations</span>
+<span id="L1395" class="line"><a href="#L1395">1395</a> RESULTAT|stockage|1|ops_secours_derivees|3777.000|opérations</span>
+<span id="L1396" class="line"><a href="#L1396">1396</a> RESULTAT|stockage|1|premier_rang_different|1974.000|rang</span>
+<span id="L1397" class="line"><a href="#L1397">1397</a> RESULTAT|stockage|1|rangs_differents|1854.000|rangs</span>
+<span id="L1398" class="line"><a href="#L1398">1398</a> RESULTAT|stockage|1|reprise_export_si_derivee|0.000|booléen</span>
+<span id="L1399" class="line"><a href="#L1399">1399</a> RESULTAT|stockage|1|reprise_export_si_expediee|1.000|booléen</span>
+<span id="L1400" class="line"><a href="#L1400">1400</a> RESULTAT|stockage|1|rss_fin|1544.000|Kio</span>
+<span id="L1401" class="line"><a href="#L1401">1401</a> CONTENEUR|false|0</span>
+<span id="L1402" class="line"><a href="#L1402">1402</a> CONTENEUR|false|0</span>
+<span id="L1403" class="line"><a href="#L1403">1403</a> CONTENEUR|false|0</span>
+<span id="L1404" class="line"><a href="#L1404">1404</a> ```</span>
+<span id="L1405" class="line"><a href="#L1405">1405</a> </span>
+<span id="L1406" class="line"><a href="#L1406">1406</a> Sortie brute — `tests.txt` :</span>
+<span id="L1407" class="line"><a href="#L1407">1407</a> </span>
+<span id="L1408" class="line"><a href="#L1408">1408</a> ```text</span>
+<span id="L1409" class="line"><a href="#L1409">1409</a> test flux::tests::une_charge_se_relit_a_l_identique ... ok</span>
+<span id="L1410" class="line"><a href="#L1410">1410</a> test flux::tests::la_replique_comble_un_trou_et_ecarte_les_doublons ... ok</span>
+<span id="L1411" class="line"><a href="#L1411">1411</a> test instantane::tests::un_instantane_abime_ou_d_une_version_inconnue_est_refuse ... ok</span>
+<span id="L1412" class="line"><a href="#L1412">1412</a> test jetons::tests::deux_renouveleurs_se_font_toujours_revoquer ... ok</span>
+<span id="L1413" class="line"><a href="#L1413">1413</a> test jetons::tests::le_fournisseur_revoque_quand_un_vieux_jeton_revient ... ok</span>
+<span id="L1414" class="line"><a href="#L1414">1414</a> test copie::tests::sans_coupure_ni_decalage_b_garde_quand_meme_le_delai_du_pont ... ok</span>
+<span id="L1415" class="line"><a href="#L1415">1415</a> test instantane::tests::un_instantane_se_reprend_a_l_identique_sur_une_horloge_neuve ... ok</span>
+<span id="L1416" class="line"><a href="#L1416">1416</a> test pont::tests::une_fenetre_finie_en_retard_demande_la_suivante ... ok</span>
+<span id="L1417" class="line"><a href="#L1417">1417</a> test copie::tests::la_copie_par_les_sorties_est_exacte_celle_par_les_entrees_ne_l_est_pas ... ok</span>
+<span id="L1418" class="line"><a href="#L1418">1418</a> test stockage::tests::sans_import_ni_ecart_d_horloge_les_releves_seuls_se_suivent ... ok</span>
+<span id="L1419" class="line"><a href="#L1419">1419</a> test jetons::tests::un_seul_renouveleur_tient_si_la_copie_arrive ... ok</span>
+<span id="L1420" class="line"><a href="#L1420">1420</a> test pont::tests::le_rattrapeur_remet_dans_l_ordre_et_attend_la_grace ... ok</span>
+<span id="L1421" class="line"><a href="#L1421">1421</a> test stockage::tests::une_base_derivee_ne_peut_pas_reprendre_l_export_une_base_expediee_si ... ok</span>
+<span id="L1422" class="line"><a href="#L1422">1422</a> test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s</span>
+<span id="L1423" class="line"><a href="#L1423">1423</a> rustc 1.99.1 (58cf8f9c3 2026-10-13)</span>
+<span id="L1424" class="line"><a href="#L1424">1424</a> ```</span>
+<span id="L1425" class="line"><a href="#L1425">1425</a> </span></pre></body></html>

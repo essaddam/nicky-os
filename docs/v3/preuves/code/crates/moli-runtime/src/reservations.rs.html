@@ -1,0 +1,190 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/reservations.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="reservations.rs">Code brut</a></p><h1>crates/moli-runtime/src/reservations.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>1462e1b75e90d1ece028a61f1ea512a2163c379ddb08e93cfe479b42dec8baf3</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Ephemeral reservation admission. Never restored from cached device states.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use moli_core::{AccessWindow, InstanceId};</span>
+<span id="L4" class="line"><a href="#L4">4</a> use serde::{Deserialize, Serialize};</span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::collections::BTreeMap;</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::time::Instant;</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]</span>
+<span id="L9" class="line"><a href="#L9">9</a> #[serde(deny_unknown_fields)]</span>
+<span id="L10" class="line"><a href="#L10">10</a> pub struct ReservationRef {</span>
+<span id="L11" class="line"><a href="#L11">11</a>     pub instance: InstanceId,</span>
+<span id="L12" class="line"><a href="#L12">12</a>     pub id: String,</span>
+<span id="L13" class="line"><a href="#L13">13</a> }</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> impl ReservationRef {</span>
+<span id="L16" class="line"><a href="#L16">16</a>     #[must_use]</span>
+<span id="L17" class="line"><a href="#L17">17</a>     pub fn valid(&amp;self) -&gt; bool {</span>
+<span id="L18" class="line"><a href="#L18">18</a>         let instance = self.instance.as_str();</span>
+<span id="L19" class="line"><a href="#L19">19</a>         !instance.is_empty()</span>
+<span id="L20" class="line"><a href="#L20">20</a>             &amp;&amp; instance.len() &lt;= 64</span>
+<span id="L21" class="line"><a href="#L21">21</a>             &amp;&amp; instance</span>
+<span id="L22" class="line"><a href="#L22">22</a>                 .bytes()</span>
+<span id="L23" class="line"><a href="#L23">23</a>                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b&#x27;-&#x27; | b&#x27;_&#x27;))</span>
+<span id="L24" class="line"><a href="#L24">24</a>             &amp;&amp; self.id.len() == 32</span>
+<span id="L25" class="line"><a href="#L25">25</a>             &amp;&amp; self.id.bytes().all(|c| c.is_ascii_hexdigit())</span>
+<span id="L26" class="line"><a href="#L26">26</a>     }</span>
+<span id="L27" class="line"><a href="#L27">27</a> }</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> #[derive(Debug)]</span>
+<span id="L30" class="line"><a href="#L30">30</a> struct Snapshot {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     checked: u64,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     expires: u64,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     deadline: Instant,</span>
+<span id="L34" class="line"><a href="#L34">34</a>     windows: BTreeMap&lt;String, AccessWindow&gt;,</span>
+<span id="L35" class="line"><a href="#L35">35</a> }</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> #[derive(Debug, Default)]</span>
+<span id="L38" class="line"><a href="#L38">38</a> pub(crate) struct Book(BTreeMap&lt;InstanceId, Snapshot&gt;);</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> impl Book {</span>
+<span id="L41" class="line"><a href="#L41">41</a>     pub(crate) fn replace(</span>
+<span id="L42" class="line"><a href="#L42">42</a>         &amp;mut self,</span>
+<span id="L43" class="line"><a href="#L43">43</a>         instance: &amp;InstanceId,</span>
+<span id="L44" class="line"><a href="#L44">44</a>         windows: Vec&lt;(String, AccessWindow)&gt;,</span>
+<span id="L45" class="line"><a href="#L45">45</a>         expires: u64,</span>
+<span id="L46" class="line"><a href="#L46">46</a>         now: u64,</span>
+<span id="L47" class="line"><a href="#L47">47</a>         monotonic: Instant,</span>
+<span id="L48" class="line"><a href="#L48">48</a>     ) -&gt; bool {</span>
+<span id="L49" class="line"><a href="#L49">49</a>         self.remove(instance);</span>
+<span id="L50" class="line"><a href="#L50">50</a>         let Some(ttl) = expires</span>
+<span id="L51" class="line"><a href="#L51">51</a>             .checked_sub(now)</span>
+<span id="L52" class="line"><a href="#L52">52</a>             .filter(|ttl| (1..=3_610_000).contains(ttl))</span>
+<span id="L53" class="line"><a href="#L53">53</a>         else {</span>
+<span id="L54" class="line"><a href="#L54">54</a>             return false;</span>
+<span id="L55" class="line"><a href="#L55">55</a>         };</span>
+<span id="L56" class="line"><a href="#L56">56</a>         if windows.len() &gt; 4096 {</span>
+<span id="L57" class="line"><a href="#L57">57</a>             return false;</span>
+<span id="L58" class="line"><a href="#L58">58</a>         }</span>
+<span id="L59" class="line"><a href="#L59">59</a>         let mut indexed = BTreeMap::new();</span>
+<span id="L60" class="line"><a href="#L60">60</a>         for (id, window) in windows {</span>
+<span id="L61" class="line"><a href="#L61">61</a>             if !(ReservationRef {</span>
+<span id="L62" class="line"><a href="#L62">62</a>                 instance: instance.clone(),</span>
+<span id="L63" class="line"><a href="#L63">63</a>                 id: id.clone(),</span>
+<span id="L64" class="line"><a href="#L64">64</a>             })</span>
+<span id="L65" class="line"><a href="#L65">65</a>             .valid()</span>
+<span id="L66" class="line"><a href="#L66">66</a>                 || indexed.insert(id, window).is_some()</span>
+<span id="L67" class="line"><a href="#L67">67</a>             {</span>
+<span id="L68" class="line"><a href="#L68">68</a>                 return false;</span>
+<span id="L69" class="line"><a href="#L69">69</a>             }</span>
+<span id="L70" class="line"><a href="#L70">70</a>         }</span>
+<span id="L71" class="line"><a href="#L71">71</a>         self.0.insert(</span>
+<span id="L72" class="line"><a href="#L72">72</a>             instance.clone(),</span>
+<span id="L73" class="line"><a href="#L73">73</a>             Snapshot {</span>
+<span id="L74" class="line"><a href="#L74">74</a>                 checked: now,</span>
+<span id="L75" class="line"><a href="#L75">75</a>                 expires,</span>
+<span id="L76" class="line"><a href="#L76">76</a>                 deadline: monotonic + std::time::Duration::from_millis(ttl),</span>
+<span id="L77" class="line"><a href="#L77">77</a>                 windows: indexed,</span>
+<span id="L78" class="line"><a href="#L78">78</a>             },</span>
+<span id="L79" class="line"><a href="#L79">79</a>         );</span>
+<span id="L80" class="line"><a href="#L80">80</a>         true</span>
+<span id="L81" class="line"><a href="#L81">81</a>     }</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a>     pub(crate) fn remove(&amp;mut self, instance: &amp;InstanceId) {</span>
+<span id="L84" class="line"><a href="#L84">84</a>         self.0.remove(instance);</span>
+<span id="L85" class="line"><a href="#L85">85</a>     }</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub(crate) fn allows(</span>
+<span id="L88" class="line"><a href="#L88">88</a>         &amp;self,</span>
+<span id="L89" class="line"><a href="#L89">89</a>         reservation: &amp;ReservationRef,</span>
+<span id="L90" class="line"><a href="#L90">90</a>         now: u64,</span>
+<span id="L91" class="line"><a href="#L91">91</a>         monotonic: Instant,</span>
+<span id="L92" class="line"><a href="#L92">92</a>     ) -&gt; bool {</span>
+<span id="L93" class="line"><a href="#L93">93</a>         reservation.valid()</span>
+<span id="L94" class="line"><a href="#L94">94</a>             &amp;&amp; self.0.get(&amp;reservation.instance).is_some_and(|snapshot| {</span>
+<span id="L95" class="line"><a href="#L95">95</a>                 now &gt;= snapshot.checked</span>
+<span id="L96" class="line"><a href="#L96">96</a>                     &amp;&amp; now &lt; snapshot.expires</span>
+<span id="L97" class="line"><a href="#L97">97</a>                     &amp;&amp; monotonic &lt; snapshot.deadline</span>
+<span id="L98" class="line"><a href="#L98">98</a>                     &amp;&amp; snapshot</span>
+<span id="L99" class="line"><a href="#L99">99</a>                         .windows</span>
+<span id="L100" class="line"><a href="#L100">100</a>                         .get(&amp;reservation.id)</span>
+<span id="L101" class="line"><a href="#L101">101</a>                         .is_some_and(|window| window.allows(now))</span>
+<span id="L102" class="line"><a href="#L102">102</a>             })</span>
+<span id="L103" class="line"><a href="#L103">103</a>     }</span>
+<span id="L104" class="line"><a href="#L104">104</a> }</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> #[cfg(test)]</span>
+<span id="L107" class="line"><a href="#L107">107</a> mod tests {</span>
+<span id="L108" class="line"><a href="#L108">108</a>     use super::*;</span>
+<span id="L109" class="line"><a href="#L109">109</a>     use std::time::Duration;</span>
+<span id="L110" class="line"><a href="#L110">110</a>     const ID: &amp;str = &quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&quot;;</span>
+<span id="L111" class="line"><a href="#L111">111</a>     fn reference(instance: &amp;str) -&gt; ReservationRef {</span>
+<span id="L112" class="line"><a href="#L112">112</a>         ReservationRef {</span>
+<span id="L113" class="line"><a href="#L113">113</a>             instance: instance.into(),</span>
+<span id="L114" class="line"><a href="#L114">114</a>             id: ID.into(),</span>
+<span id="L115" class="line"><a href="#L115">115</a>         }</span>
+<span id="L116" class="line"><a href="#L116">116</a>     }</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a>     #[test]</span>
+<span id="L119" class="line"><a href="#L119">119</a>     fn both_window_bounds_and_snapshot_expiry_are_exact() {</span>
+<span id="L120" class="line"><a href="#L120">120</a>         let mut book = Book::default();</span>
+<span id="L121" class="line"><a href="#L121">121</a>         let mono = Instant::now();</span>
+<span id="L122" class="line"><a href="#L122">122</a>         let binding = reference(&quot;calendar&quot;);</span>
+<span id="L123" class="line"><a href="#L123">123</a>         assert!(book.replace(</span>
+<span id="L124" class="line"><a href="#L124">124</a>             &amp;binding.instance,</span>
+<span id="L125" class="line"><a href="#L125">125</a>             vec![(ID.into(), AccessWindow::new(1100, 1200).unwrap())],</span>
+<span id="L126" class="line"><a href="#L126">126</a>             1500,</span>
+<span id="L127" class="line"><a href="#L127">127</a>             1000,</span>
+<span id="L128" class="line"><a href="#L128">128</a>             mono</span>
+<span id="L129" class="line"><a href="#L129">129</a>         ));</span>
+<span id="L130" class="line"><a href="#L130">130</a>         assert!(!book.allows(&amp;binding, 1099, mono));</span>
+<span id="L131" class="line"><a href="#L131">131</a>         assert!(book.allows(&amp;binding, 1100, mono));</span>
+<span id="L132" class="line"><a href="#L132">132</a>         assert!(book.allows(&amp;binding, 1199, mono));</span>
+<span id="L133" class="line"><a href="#L133">133</a>         assert!(!book.allows(&amp;binding, 1200, mono));</span>
+<span id="L134" class="line"><a href="#L134">134</a>         assert!(!book.allows(&amp;binding, 1100, mono + Duration::from_millis(500)));</span>
+<span id="L135" class="line"><a href="#L135">135</a>         assert!(!book.allows(&amp;binding, 999, mono));</span>
+<span id="L136" class="line"><a href="#L136">136</a>         assert!(!book.allows(&amp;reference(&quot;other&quot;), 1100, mono));</span>
+<span id="L137" class="line"><a href="#L137">137</a>     }</span>
+<span id="L138" class="line"><a href="#L138">138</a> </span>
+<span id="L139" class="line"><a href="#L139">139</a>     #[test]</span>
+<span id="L140" class="line"><a href="#L140">140</a>     fn replacement_cancellation_and_removal_never_reuse_old_windows() {</span>
+<span id="L141" class="line"><a href="#L141">141</a>         let mut book = Book::default();</span>
+<span id="L142" class="line"><a href="#L142">142</a>         let mono = Instant::now();</span>
+<span id="L143" class="line"><a href="#L143">143</a>         let binding = reference(&quot;calendar&quot;);</span>
+<span id="L144" class="line"><a href="#L144">144</a>         let window = AccessWindow::new(1000, 2000).unwrap();</span>
+<span id="L145" class="line"><a href="#L145">145</a>         assert!(book.replace(</span>
+<span id="L146" class="line"><a href="#L146">146</a>             &amp;binding.instance,</span>
+<span id="L147" class="line"><a href="#L147">147</a>             vec![(ID.into(), window)],</span>
+<span id="L148" class="line"><a href="#L148">148</a>             1500,</span>
+<span id="L149" class="line"><a href="#L149">149</a>             1000,</span>
+<span id="L150" class="line"><a href="#L150">150</a>             mono</span>
+<span id="L151" class="line"><a href="#L151">151</a>         ));</span>
+<span id="L152" class="line"><a href="#L152">152</a>         assert!(book.allows(&amp;binding, 1000, mono));</span>
+<span id="L153" class="line"><a href="#L153">153</a>         assert!(book.replace(&amp;binding.instance, vec![], 1500, 1000, mono));</span>
+<span id="L154" class="line"><a href="#L154">154</a>         assert!(!book.allows(&amp;binding, 1000, mono));</span>
+<span id="L155" class="line"><a href="#L155">155</a>         assert!(book.replace(</span>
+<span id="L156" class="line"><a href="#L156">156</a>             &amp;binding.instance,</span>
+<span id="L157" class="line"><a href="#L157">157</a>             vec![(ID.into(), window)],</span>
+<span id="L158" class="line"><a href="#L158">158</a>             1500,</span>
+<span id="L159" class="line"><a href="#L159">159</a>             1000,</span>
+<span id="L160" class="line"><a href="#L160">160</a>             mono</span>
+<span id="L161" class="line"><a href="#L161">161</a>         ));</span>
+<span id="L162" class="line"><a href="#L162">162</a>         book.remove(&amp;binding.instance);</span>
+<span id="L163" class="line"><a href="#L163">163</a>         assert!(!book.allows(&amp;binding, 1000, mono));</span>
+<span id="L164" class="line"><a href="#L164">164</a>     }</span>
+<span id="L165" class="line"><a href="#L165">165</a> </span>
+<span id="L166" class="line"><a href="#L166">166</a>     #[test]</span>
+<span id="L167" class="line"><a href="#L167">167</a>     fn hostile_or_stale_replacements_close_the_previous_snapshot() {</span>
+<span id="L168" class="line"><a href="#L168">168</a>         let mut book = Book::default();</span>
+<span id="L169" class="line"><a href="#L169">169</a>         let mono = Instant::now();</span>
+<span id="L170" class="line"><a href="#L170">170</a>         let binding = reference(&quot;calendar&quot;);</span>
+<span id="L171" class="line"><a href="#L171">171</a>         let window = AccessWindow::new(1000, 2000).unwrap();</span>
+<span id="L172" class="line"><a href="#L172">172</a>         for (windows, expires) in [</span>
+<span id="L173" class="line"><a href="#L173">173</a>             (vec![(ID.into(), window), (ID.into(), window)], 1500),</span>
+<span id="L174" class="line"><a href="#L174">174</a>             (vec![(&quot;supplier-private-uid&quot;.into(), window)], 1500),</span>
+<span id="L175" class="line"><a href="#L175">175</a>             (vec![(ID.into(), window); 4097], 1500),</span>
+<span id="L176" class="line"><a href="#L176">176</a>             (vec![(ID.into(), window)], 1000),</span>
+<span id="L177" class="line"><a href="#L177">177</a>             (vec![(ID.into(), window)], 4_000_000),</span>
+<span id="L178" class="line"><a href="#L178">178</a>         ] {</span>
+<span id="L179" class="line"><a href="#L179">179</a>             assert!(book.replace(</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 &amp;binding.instance,</span>
+<span id="L181" class="line"><a href="#L181">181</a>                 vec![(ID.into(), window)],</span>
+<span id="L182" class="line"><a href="#L182">182</a>                 1500,</span>
+<span id="L183" class="line"><a href="#L183">183</a>                 1000,</span>
+<span id="L184" class="line"><a href="#L184">184</a>                 mono</span>
+<span id="L185" class="line"><a href="#L185">185</a>             ));</span>
+<span id="L186" class="line"><a href="#L186">186</a>             assert!(!book.replace(&amp;binding.instance, windows, expires, 1000, mono));</span>
+<span id="L187" class="line"><a href="#L187">187</a>             assert!(!book.allows(&amp;binding, 1000, mono));</span>
+<span id="L188" class="line"><a href="#L188">188</a>         }</span>
+<span id="L189" class="line"><a href="#L189">189</a>     }</span>
+<span id="L190" class="line"><a href="#L190">190</a> }</span></pre></body></html>

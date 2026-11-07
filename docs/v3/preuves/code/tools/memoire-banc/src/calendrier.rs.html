@@ -1,0 +1,801 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/memoire-banc/src/calendrier.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="calendrier.rs">Code brut</a></p><h1>tools/memoire-banc/src/calendrier.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>9ae63298b83f5a90d672e0ad67ae68b5886609f4e423e057f0c15e12fb7a95ea</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Le moteur du temps (mémoire v2, § 10) : des fiches calendaires de taille fixe, rangées par</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! numéro ; une colonne d&#x27;échéances en heure murale (ms) ; le réveil au plus proche. Jamais de</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! balayage à la seconde : la prochaine occurrence d&#x27;une règle se calcule, une fois.</span>
+<span id="L4" class="line"><a href="#L4">4</a> //!</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! Les règles :</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! - une occurrence à une heure civile qui n&#x27;existe pas (passage à l&#x27;heure d&#x27;été) a lieu au saut ;</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! - une heure civile qui existe deux fois (retour à l&#x27;heure d&#x27;hiver) : une occurrence a lieu une</span>
+<span id="L8" class="line"><a href="#L8">8</a> //!   seule fois, à la première ; un niveau (plage, planning) vaut pour les deux ;</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! - une période se compte en temps réel (alignée sur l&#x27;UTC) : aucun changement d&#x27;heure ne la touche ;</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! - une occurrence en retard (panne, saut d&#x27;horloge en avant) part si elle a 2 min de retard au</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!   plus, sinon elle est « manquée » ; plusieurs manquées comptent pour une seule alerte ;</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! - jamais deux fois la même occurrence : la dernière partie est gardée (saut d&#x27;horloge en</span>
+<span id="L13" class="line"><a href="#L13">13</a> //!   arrière, redémarrage) ;</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! - tant que l&#x27;horloge n&#x27;est pas sûre, rien de calendaire ne s&#x27;arme ; les durées, si ;</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! - un agenda est une table de fiches d&#x27;événements (début, fin, numéro ; ni titre ni participant) :</span>
+<span id="L16" class="line"><a href="#L16">16</a> //!   « 10 min avant le début » est une occurrence par événement ; un rappel part tant que son</span>
+<span id="L17" class="line"><a href="#L17">17</a> //!   événement n&#x27;a pas commencé, même en retard (événement ajouté tard, panne) ; deux événements à la</span>
+<span id="L18" class="line"><a href="#L18">18</a> //!   même heure font deux rappels ; un événement déplacé ou annulé réarme.</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use jiff::civil::{Date, Time};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use jiff::tz::{AmbiguousOffset, TimeZone};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use jiff::{SignedDuration, Timestamp};</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> /// Le retard au-delà duquel une occurrence est manquée plutôt que rattrapée (décision du 23/10).</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub const RATTRAPAGE_MS: u64 = 120_000;</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> pub mod genre {</span>
+<span id="L28" class="line"><a href="#L28">28</a>     /// À une heure civile (seconde du jour), certains jours.</span>
+<span id="L29" class="line"><a href="#L29">29</a>     pub const HEURE: u8 = 1;</span>
+<span id="L30" class="line"><a href="#L30">30</a>     /// Au lever ou au coucher du soleil, avec un décalage.</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub const SOLEIL: u8 = 2;</span>
+<span id="L32" class="line"><a href="#L32">32</a>     /// Toutes les N secondes, en temps réel.</span>
+<span id="L33" class="line"><a href="#L33">33</a>     pub const PERIODE: u8 = 3;</span>
+<span id="L34" class="line"><a href="#L34">34</a>     /// À l&#x27;instant (ms) contenu dans une valeur : une fois.</span>
+<span id="L35" class="line"><a href="#L35">35</a>     pub const INSTANT_VALEUR: u8 = 4;</span>
+<span id="L36" class="line"><a href="#L36">36</a>     /// Chaque jour, à l&#x27;heure (seconde du jour) contenue dans une valeur.</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub const HEURE_VALEUR: u8 = 5;</span>
+<span id="L38" class="line"><a href="#L38">38</a>     /// Avant ou après le début (ou la fin) de chaque événement d&#x27;un agenda.</span>
+<span id="L39" class="line"><a href="#L39">39</a>     pub const AGENDA: u8 = 6;</span>
+<span id="L40" class="line"><a href="#L40">40</a>     /// Niveau : entre deux heures civiles, certains jours (la partie après minuit appartient à la veille).</span>
+<span id="L41" class="line"><a href="#L41">41</a>     pub const PLAGE: u8 = 10;</span>
+<span id="L42" class="line"><a href="#L42">42</a>     /// Niveau : entre le coucher et le lever du soleil.</span>
+<span id="L43" class="line"><a href="#L43">43</a>     pub const NUIT: u8 = 11;</span>
+<span id="L44" class="line"><a href="#L44">44</a>     /// Niveau : un événement de l&#x27;agenda est en cours (dès le décalage avant son début).</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub const AGENDA_EN_COURS: u8 = 12;</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> /// Un événement d&#x27;agenda : 24 octets, sans titre ni participant (comme le pilote ICS d&#x27;aujourd&#x27;hui).</span>
+<span id="L49" class="line"><a href="#L49">49</a> #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]</span>
+<span id="L50" class="line"><a href="#L50">50</a> #[repr(C)]</span>
+<span id="L51" class="line"><a href="#L51">51</a> pub struct Evenement {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub debut_ms: u64,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub fin_ms: u64,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub agenda: u32,</span>
+<span id="L55" class="line"><a href="#L55">55</a>     /// Le numéro de l&#x27;événement dans son agenda, stable d&#x27;une lecture à l&#x27;autre.</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub numero: u32,</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> /// Une fiche calendaire : 24 octets.</span>
+<span id="L60" class="line"><a href="#L60">60</a> #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]</span>
+<span id="L61" class="line"><a href="#L61">61</a> #[repr(C)]</span>
+<span id="L62" class="line"><a href="#L62">62</a> pub struct Fiche {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     pub genre: u8,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     /// Les jours : lundi = bit 1 … samedi = bit 6, dimanche = bit 0 ; 0 : tous les jours.</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub jours: u8,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     /// Soleil : 0 au lever, 1 au coucher. Agenda : 0 au début, 1 à la fin.</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub coucher: u8,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     pub _r: u8,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// Heure ou début de plage (seconde du jour) ; période (s) ; point source d&#x27;une valeur ; agenda.</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub a: u32,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     /// Fin de plage (seconde du jour, 86 400 au plus).</span>
+<span id="L72" class="line"><a href="#L72">72</a>     pub b: u32,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     /// Décalage, en secondes : soleil, valeur, agenda (« 10 min avant » : -600).</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub decalage_s: i32,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     /// Ce que l&#x27;occurrence déclenche, numéroté par le propriétaire de la fiche.</span>
+<span id="L76" class="line"><a href="#L76">76</a>     pub cible: u32,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     /// Niveau : le point virtuel tenu par la fiche.</span>
+<span id="L78" class="line"><a href="#L78">78</a>     pub point: u32,</span>
+<span id="L79" class="line"><a href="#L79">79</a> }</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L82" class="line"><a href="#L82">82</a> pub enum Sortie {</span>
+<span id="L83" class="line"><a href="#L83">83</a>     /// Une occurrence part (avec son retard, 0 à l&#x27;heure).</span>
+<span id="L84" class="line"><a href="#L84">84</a>     Part { fiche: u32, occurrence_ms: u64, retard_ms: u64 },</span>
+<span id="L85" class="line"><a href="#L85">85</a>     /// Des occurrences sont passées sans partir : la première, et combien.</span>
+<span id="L86" class="line"><a href="#L86">86</a>     Manquee { fiche: u32, occurrence_ms: u64, nombre: u32 },</span>
+<span id="L87" class="line"><a href="#L87">87</a>     /// Un niveau change de valeur.</span>
+<span id="L88" class="line"><a href="#L88">88</a>     Niveau { fiche: u32, point: u32, valeur: i64 },</span>
+<span id="L89" class="line"><a href="#L89">89</a>     /// Une occurrence d&#x27;agenda part : l&#x27;événement qui la porte.</span>
+<span id="L90" class="line"><a href="#L90">90</a>     Evenement { fiche: u32, occurrence_ms: u64, retard_ms: u64, agenda: u32, numero: u32 },</span>
+<span id="L91" class="line"><a href="#L91">91</a> }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> pub struct Calendrier {</span>
+<span id="L94" class="line"><a href="#L94">94</a>     pub tz: TimeZone,</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub lat: f64,</span>
+<span id="L96" class="line"><a href="#L96">96</a>     pub lon: f64,</span>
+<span id="L97" class="line"><a href="#L97">97</a>     pub fiches: Vec&lt;Fiche&gt;,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     /// La prochaine échéance de chaque fiche, en heure murale (ms) ; u64::MAX : aucune.</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub prochaine: Vec&lt;u64&gt;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     /// La dernière occurrence partie (ms) ; 0 : aucune. Rangée pour le redémarrage.</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub derniere: Vec&lt;u64&gt;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// La valeur courante d&#x27;un niveau (-1 : pas encore calculée).</span>
+<span id="L103" class="line"><a href="#L103">103</a>     pub niveau: Vec&lt;i8&gt;,</span>
+<span id="L104" class="line"><a href="#L104">104</a>     /// Faux tant que l&#x27;heure murale n&#x27;est pas sûre (pas encore synchronisée au démarrage).</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub horloge_sure: bool,</span>
+<span id="L106" class="line"><a href="#L106">106</a>     /// Agenda : l&#x27;événement de la prochaine occurrence et celui de la dernière partie.</span>
+<span id="L107" class="line"><a href="#L107">107</a>     pub prochaine_evt: Vec&lt;u32&gt;,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub derniere_evt: Vec&lt;u32&gt;,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     /// Les événements des agendas, tenus par le hub (le module d&#x27;agenda les remplace à chaque lecture).</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub evenements: Vec&lt;Evenement&gt;,</span>
+<span id="L111" class="line"><a href="#L111">111</a> }</span>
+<span id="L112" class="line"><a href="#L112">112</a> </span>
+<span id="L113" class="line"><a href="#L113">113</a> fn ts(ms: u64) -&gt; Timestamp {</span>
+<span id="L114" class="line"><a href="#L114">114</a>     Timestamp::from_millisecond(ms as i64).expect(&quot;instant valide&quot;)</span>
+<span id="L115" class="line"><a href="#L115">115</a> }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> fn ms(t: Timestamp) -&gt; u64 {</span>
+<span id="L118" class="line"><a href="#L118">118</a>     t.as_millisecond().max(0) as u64</span>
+<span id="L119" class="line"><a href="#L119">119</a> }</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a> fn jour_ok(jours: u8, d: Date) -&gt; bool {</span>
+<span id="L122" class="line"><a href="#L122">122</a>     let j = d.weekday().to_monday_one_offset() as u8 % 7;</span>
+<span id="L123" class="line"><a href="#L123">123</a>     jours == 0 || jours &amp; (1 &lt;&lt; j) != 0</span>
+<span id="L124" class="line"><a href="#L124">124</a> }</span>
+<span id="L125" class="line"><a href="#L125">125</a> </span>
+<span id="L126" class="line"><a href="#L126">126</a> /// Lever et coucher du soleil d&#x27;une date (approximation de la NOAA, comme `moli-automation/src/sun.rs`).</span>
+<span id="L127" class="line"><a href="#L127">127</a> #[allow(clippy::many_single_char_names)]</span>
+<span id="L128" class="line"><a href="#L128">128</a> pub fn soleil(date: Date, latitude: f64, longitude: f64) -&gt; Option&lt;(u64, u64)&gt; {</span>
+<span id="L129" class="line"><a href="#L129">129</a>     let n = f64::from(date.day_of_year());</span>
+<span id="L130" class="line"><a href="#L130">130</a>     let g = 2.0 * std::f64::consts::PI / 365.0 * (n - 1.0);</span>
+<span id="L131" class="line"><a href="#L131">131</a>     let eqtime = 229.18</span>
+<span id="L132" class="line"><a href="#L132">132</a>         * (0.000_075 + 0.001_868 * g.cos() - 0.032_077 * g.sin() - 0.014_615 * (2.0 * g).cos() - 0.040_849 * (2.0 * g).sin());</span>
+<span id="L133" class="line"><a href="#L133">133</a>     let decl = 0.006_918 - 0.399_912 * g.cos() + 0.070_257 * g.sin() - 0.006_758 * (2.0 * g).cos() + 0.000_907 * (2.0 * g).sin()</span>
+<span id="L134" class="line"><a href="#L134">134</a>         - 0.002_697 * (3.0 * g).cos()</span>
+<span id="L135" class="line"><a href="#L135">135</a>         + 0.001_48 * (3.0 * g).sin();</span>
+<span id="L136" class="line"><a href="#L136">136</a>     let lat = latitude.to_radians();</span>
+<span id="L137" class="line"><a href="#L137">137</a>     let cos_ha = 90.833_f64.to_radians().cos() / (lat.cos() * decl.cos()) - lat.tan() * decl.tan();</span>
+<span id="L138" class="line"><a href="#L138">138</a>     if !(-1.0..=1.0).contains(&amp;cos_ha) {</span>
+<span id="L139" class="line"><a href="#L139">139</a>         return None;</span>
+<span id="L140" class="line"><a href="#L140">140</a>     }</span>
+<span id="L141" class="line"><a href="#L141">141</a>     let ha = cos_ha.acos().to_degrees();</span>
+<span id="L142" class="line"><a href="#L142">142</a>     let minuit = date.to_zoned(TimeZone::UTC).ok()?.timestamp();</span>
+<span id="L143" class="line"><a href="#L143">143</a>     let a = |minutes: f64| minuit.checked_add(SignedDuration::from_secs((minutes * 60.0).round() as i64)).ok().map(ms);</span>
+<span id="L144" class="line"><a href="#L144">144</a>     Some((a(720.0 - 4.0 * (longitude + ha) - eqtime)?, a(720.0 - 4.0 * (longitude - ha) - eqtime)?))</span>
+<span id="L145" class="line"><a href="#L145">145</a> }</span>
+<span id="L146" class="line"><a href="#L146">146</a> </span>
+<span id="L147" class="line"><a href="#L147">147</a> impl Calendrier {</span>
+<span id="L148" class="line"><a href="#L148">148</a>     pub fn new(fuseau: &amp;str, lat: f64, lon: f64) -&gt; Self {</span>
+<span id="L149" class="line"><a href="#L149">149</a>         Calendrier {</span>
+<span id="L150" class="line"><a href="#L150">150</a>             tz: TimeZone::get(fuseau).expect(&quot;fuseau connu&quot;),</span>
+<span id="L151" class="line"><a href="#L151">151</a>             lat,</span>
+<span id="L152" class="line"><a href="#L152">152</a>             lon,</span>
+<span id="L153" class="line"><a href="#L153">153</a>             fiches: Vec::new(),</span>
+<span id="L154" class="line"><a href="#L154">154</a>             prochaine: Vec::new(),</span>
+<span id="L155" class="line"><a href="#L155">155</a>             derniere: Vec::new(),</span>
+<span id="L156" class="line"><a href="#L156">156</a>             niveau: Vec::new(),</span>
+<span id="L157" class="line"><a href="#L157">157</a>             horloge_sure: true,</span>
+<span id="L158" class="line"><a href="#L158">158</a>             prochaine_evt: Vec::new(),</span>
+<span id="L159" class="line"><a href="#L159">159</a>             derniere_evt: Vec::new(),</span>
+<span id="L160" class="line"><a href="#L160">160</a>             evenements: Vec::new(),</span>
+<span id="L161" class="line"><a href="#L161">161</a>         }</span>
+<span id="L162" class="line"><a href="#L162">162</a>     }</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a>     pub fn ajouter(&amp;mut self, f: Fiche) -&gt; u32 {</span>
+<span id="L165" class="line"><a href="#L165">165</a>         self.fiches.push(f);</span>
+<span id="L166" class="line"><a href="#L166">166</a>         self.prochaine.push(u64::MAX);</span>
+<span id="L167" class="line"><a href="#L167">167</a>         self.derniere.push(0);</span>
+<span id="L168" class="line"><a href="#L168">168</a>         self.niveau.push(-1);</span>
+<span id="L169" class="line"><a href="#L169">169</a>         self.prochaine_evt.push(0);</span>
+<span id="L170" class="line"><a href="#L170">170</a>         self.derniere_evt.push(0);</span>
+<span id="L171" class="line"><a href="#L171">171</a>         (self.fiches.len() - 1) as u32</span>
+<span id="L172" class="line"><a href="#L172">172</a>     }</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a>     fn date_locale(&amp;self, t_ms: u64) -&gt; Date {</span>
+<span id="L175" class="line"><a href="#L175">175</a>         ts(t_ms).to_zoned(self.tz.clone()).date()</span>
+<span id="L176" class="line"><a href="#L176">176</a>     }</span>
+<span id="L177" class="line"><a href="#L177">177</a> </span>
+<span id="L178" class="line"><a href="#L178">178</a>     fn seconde_locale(&amp;self, t_ms: u64) -&gt; (Date, u32) {</span>
+<span id="L179" class="line"><a href="#L179">179</a>         let z = ts(t_ms).to_zoned(self.tz.clone());</span>
+<span id="L180" class="line"><a href="#L180">180</a>         (z.date(), z.hour() as u32 * 3_600 + z.minute() as u32 * 60 + z.second() as u32)</span>
+<span id="L181" class="line"><a href="#L181">181</a>     }</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a>     /// L&#x27;instant d&#x27;une heure civile pour une occurrence : une heure qui n&#x27;existe pas a lieu au saut ;</span>
+<span id="L184" class="line"><a href="#L184">184</a>     /// une heure qui existe deux fois a lieu à la première.</span>
+<span id="L185" class="line"><a href="#L185">185</a>     pub fn instant_occurrence(&amp;self, d: Date, seconde: u32) -&gt; Option&lt;u64&gt; {</span>
+<span id="L186" class="line"><a href="#L186">186</a>         let (d, s) = if seconde &gt;= 86_400 { (d.tomorrow().ok()?, seconde - 86_400) } else { (d, seconde) };</span>
+<span id="L187" class="line"><a href="#L187">187</a>         let civil = d.to_datetime(Time::midnight()).checked_add(SignedDuration::from_secs(i64::from(s))).ok()?;</span>
+<span id="L188" class="line"><a href="#L188">188</a>         let amb = self.tz.to_ambiguous_timestamp(civil);</span>
+<span id="L189" class="line"><a href="#L189">189</a>         let t = match amb.offset() {</span>
+<span id="L190" class="line"><a href="#L190">190</a>             AmbiguousOffset::Unambiguous { .. } =&gt; amb.unambiguous().ok()?,</span>
+<span id="L191" class="line"><a href="#L191">191</a>             AmbiguousOffset::Fold { .. } =&gt; amb.earlier().ok()?,</span>
+<span id="L192" class="line"><a href="#L192">192</a>             AmbiguousOffset::Gap { .. } =&gt; {</span>
+<span id="L193" class="line"><a href="#L193">193</a>                 let avant = amb.earlier().ok()?;</span>
+<span id="L194" class="line"><a href="#L194">194</a>                 self.tz.following(avant).next()?.timestamp()</span>
+<span id="L195" class="line"><a href="#L195">195</a>             }</span>
+<span id="L196" class="line"><a href="#L196">196</a>         };</span>
+<span id="L197" class="line"><a href="#L197">197</a>         Some(ms(t))</span>
+<span id="L198" class="line"><a href="#L198">198</a>     }</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a>     /// Les instants où une heure civile est franchie, pour un niveau : aucune dans un saut (le saut</span>
+<span id="L201" class="line"><a href="#L201">201</a>     /// lui-même est une limite), les deux dans une heure répétée.</span>
+<span id="L202" class="line"><a href="#L202">202</a>     fn instants_limite(&amp;self, d: Date, seconde: u32) -&gt; Vec&lt;u64&gt; {</span>
+<span id="L203" class="line"><a href="#L203">203</a>         let (d, s) = if seconde &gt;= 86_400 {</span>
+<span id="L204" class="line"><a href="#L204">204</a>             match d.tomorrow() {</span>
+<span id="L205" class="line"><a href="#L205">205</a>                 Ok(d) =&gt; (d, seconde - 86_400),</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 Err(_) =&gt; return vec![],</span>
+<span id="L207" class="line"><a href="#L207">207</a>             }</span>
+<span id="L208" class="line"><a href="#L208">208</a>         } else {</span>
+<span id="L209" class="line"><a href="#L209">209</a>             (d, seconde)</span>
+<span id="L210" class="line"><a href="#L210">210</a>         };</span>
+<span id="L211" class="line"><a href="#L211">211</a>         let Ok(civil) = d.to_datetime(Time::midnight()).checked_add(SignedDuration::from_secs(i64::from(s))) else {</span>
+<span id="L212" class="line"><a href="#L212">212</a>             return vec![];</span>
+<span id="L213" class="line"><a href="#L213">213</a>         };</span>
+<span id="L214" class="line"><a href="#L214">214</a>         let amb = self.tz.to_ambiguous_timestamp(civil);</span>
+<span id="L215" class="line"><a href="#L215">215</a>         match amb.offset() {</span>
+<span id="L216" class="line"><a href="#L216">216</a>             AmbiguousOffset::Unambiguous { .. } =&gt; amb.unambiguous().ok().map(ms).into_iter().collect(),</span>
+<span id="L217" class="line"><a href="#L217">217</a>             AmbiguousOffset::Fold { .. } =&gt; [amb.earlier().ok(), amb.later().ok()].into_iter().flatten().map(ms).collect(),</span>
+<span id="L218" class="line"><a href="#L218">218</a>             AmbiguousOffset::Gap { .. } =&gt; vec![],</span>
+<span id="L219" class="line"><a href="#L219">219</a>         }</span>
+<span id="L220" class="line"><a href="#L220">220</a>     }</span>
+<span id="L221" class="line"><a href="#L221">221</a> </span>
+<span id="L222" class="line"><a href="#L222">222</a>     /// La prochaine occurrence strictement après `apres_ms`.</span>
+<span id="L223" class="line"><a href="#L223">223</a>     pub fn suivante(&amp;self, f: &amp;Fiche, apres_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Option&lt;u64&gt; {</span>
+<span id="L224" class="line"><a href="#L224">224</a>         match f.genre {</span>
+<span id="L225" class="line"><a href="#L225">225</a>             genre::PERIODE =&gt; {</span>
+<span id="L226" class="line"><a href="#L226">226</a>                 let p = u64::from(f.a.max(1)) * 1_000;</span>
+<span id="L227" class="line"><a href="#L227">227</a>                 Some((apres_ms / p + 1) * p)</span>
+<span id="L228" class="line"><a href="#L228">228</a>             }</span>
+<span id="L229" class="line"><a href="#L229">229</a>             genre::INSTANT_VALEUR =&gt; {</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 let v = valeur(f.a)? + i64::from(f.decalage_s) * 1_000;</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 (v &gt; 0 &amp;&amp; v as u64 &gt; apres_ms).then_some(v as u64)</span>
+<span id="L232" class="line"><a href="#L232">232</a>             }</span>
+<span id="L233" class="line"><a href="#L233">233</a>             genre::HEURE | genre::HEURE_VALEUR | genre::SOLEIL =&gt; {</span>
+<span id="L234" class="line"><a href="#L234">234</a>                 let seconde = match f.genre {</span>
+<span id="L235" class="line"><a href="#L235">235</a>                     genre::HEURE_VALEUR =&gt; u32::try_from(valeur(f.a)?).ok().filter(|s| *s &lt; 86_400)?,</span>
+<span id="L236" class="line"><a href="#L236">236</a>                     _ =&gt; f.a,</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 };</span>
+<span id="L238" class="line"><a href="#L238">238</a>                 let mut d = self.date_locale(apres_ms).yesterday().ok()?;</span>
+<span id="L239" class="line"><a href="#L239">239</a>                 for _ in 0..10 {</span>
+<span id="L240" class="line"><a href="#L240">240</a>                     if jour_ok(f.jours, d) {</span>
+<span id="L241" class="line"><a href="#L241">241</a>                         let t = if f.genre == genre::SOLEIL {</span>
+<span id="L242" class="line"><a href="#L242">242</a>                             soleil(d, self.lat, self.lon).map(|(l, c)| {</span>
+<span id="L243" class="line"><a href="#L243">243</a>                                 let base = if f.coucher == 1 { c } else { l };</span>
+<span id="L244" class="line"><a href="#L244">244</a>                                 (base as i64 + i64::from(f.decalage_s) * 1_000) as u64</span>
+<span id="L245" class="line"><a href="#L245">245</a>                             })</span>
+<span id="L246" class="line"><a href="#L246">246</a>                         } else {</span>
+<span id="L247" class="line"><a href="#L247">247</a>                             self.instant_occurrence(d, seconde).map(|t| (t as i64 + i64::from(f.decalage_s) * 1_000) as u64)</span>
+<span id="L248" class="line"><a href="#L248">248</a>                         };</span>
+<span id="L249" class="line"><a href="#L249">249</a>                         if let Some(t) = t</span>
+<span id="L250" class="line"><a href="#L250">250</a>                             &amp;&amp; t &gt; apres_ms</span>
+<span id="L251" class="line"><a href="#L251">251</a>                         {</span>
+<span id="L252" class="line"><a href="#L252">252</a>                             return Some(t);</span>
+<span id="L253" class="line"><a href="#L253">253</a>                         }</span>
+<span id="L254" class="line"><a href="#L254">254</a>                     }</span>
+<span id="L255" class="line"><a href="#L255">255</a>                     d = d.tomorrow().ok()?;</span>
+<span id="L256" class="line"><a href="#L256">256</a>                 }</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 None</span>
+<span id="L258" class="line"><a href="#L258">258</a>             }</span>
+<span id="L259" class="line"><a href="#L259">259</a>             _ =&gt; None,</span>
+<span id="L260" class="line"><a href="#L260">260</a>         }</span>
+<span id="L261" class="line"><a href="#L261">261</a>     }</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a>     fn borne(f: &amp;Fiche, e: &amp;Evenement) -&gt; u64 {</span>
+<span id="L264" class="line"><a href="#L264">264</a>         if f.coucher == 1 { e.fin_ms } else { e.debut_ms }</span>
+<span id="L265" class="line"><a href="#L265">265</a>     }</span>
+<span id="L266" class="line"><a href="#L266">266</a> </span>
+<span id="L267" class="line"><a href="#L267">267</a>     /// La prochaine occurrence d&#x27;agenda après `apres` (instant, numéro), parmi celles qui ont encore</span>
+<span id="L268" class="line"><a href="#L268">268</a>     /// un objet à `maintenant` : 2 min de retard au plus, ou un événement qui n&#x27;a pas commencé.</span>
+<span id="L269" class="line"><a href="#L269">269</a>     pub fn suivante_agenda(&amp;self, f: &amp;Fiche, apres: (u64, u32), maintenant_ms: u64) -&gt; Option&lt;(u64, u32)&gt; {</span>
+<span id="L270" class="line"><a href="#L270">270</a>         self.evenements</span>
+<span id="L271" class="line"><a href="#L271">271</a>             .iter()</span>
+<span id="L272" class="line"><a href="#L272">272</a>             .filter(|e| e.agenda == f.a)</span>
+<span id="L273" class="line"><a href="#L273">273</a>             .filter_map(|e| {</span>
+<span id="L274" class="line"><a href="#L274">274</a>                 let b = Self::borne(f, e);</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 let i = (b as i64 + i64::from(f.decalage_s) * 1_000).max(0) as u64;</span>
+<span id="L276" class="line"><a href="#L276">276</a>                 ((i, e.numero) &gt; apres &amp;&amp; (i + RATTRAPAGE_MS &gt;= maintenant_ms || b &gt; maintenant_ms)).then_some((i, e.numero))</span>
+<span id="L277" class="line"><a href="#L277">277</a>             })</span>
+<span id="L278" class="line"><a href="#L278">278</a>             .min()</span>
+<span id="L279" class="line"><a href="#L279">279</a>     }</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a>     /// Le module d&#x27;agenda a relu un agenda : ses événements sont remplacés, ses fiches réarmées.</span>
+<span id="L282" class="line"><a href="#L282">282</a>     pub fn agenda(&amp;mut self, agenda: u32, evenements: Vec&lt;Evenement&gt;, maintenant_ms: u64) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L283" class="line"><a href="#L283">283</a>         self.evenements.retain(|e| e.agenda != agenda);</span>
+<span id="L284" class="line"><a href="#L284">284</a>         self.evenements.extend(evenements.into_iter().filter(|e| e.agenda == agenda));</span>
+<span id="L285" class="line"><a href="#L285">285</a>         if !self.horloge_sure {</span>
+<span id="L286" class="line"><a href="#L286">286</a>             return Vec::new();</span>
+<span id="L287" class="line"><a href="#L287">287</a>         }</span>
+<span id="L288" class="line"><a href="#L288">288</a>         let ks: Vec&lt;usize&gt; =</span>
+<span id="L289" class="line"><a href="#L289">289</a>             (0..self.fiches.len()).filter(|&amp;k| matches!(self.fiches[k].genre, genre::AGENDA | genre::AGENDA_EN_COURS) &amp;&amp; self.fiches[k].a == agenda).collect();</span>
+<span id="L290" class="line"><a href="#L290">290</a>         let mut s: Vec&lt;Sortie&gt; = ks.into_iter().filter_map(|k| self.armer(k, maintenant_ms, &amp;|_| None)).collect();</span>
+<span id="L291" class="line"><a href="#L291">291</a>         s.extend(self.passage(maintenant_ms, &amp;|_| None));</span>
+<span id="L292" class="line"><a href="#L292">292</a>         s</span>
+<span id="L293" class="line"><a href="#L293">293</a>     }</span>
+<span id="L294" class="line"><a href="#L294">294</a> </span>
+<span id="L295" class="line"><a href="#L295">295</a>     /// La valeur d&#x27;un niveau à un instant.</span>
+<span id="L296" class="line"><a href="#L296">296</a>     pub fn actif(&amp;self, f: &amp;Fiche, t_ms: u64) -&gt; bool {</span>
+<span id="L297" class="line"><a href="#L297">297</a>         match f.genre {</span>
+<span id="L298" class="line"><a href="#L298">298</a>             genre::PLAGE =&gt; {</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 let (d, s) = self.seconde_locale(t_ms);</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 if f.a &lt; f.b {</span>
+<span id="L301" class="line"><a href="#L301">301</a>                     jour_ok(f.jours, d) &amp;&amp; f.a &lt;= s &amp;&amp; s &lt; f.b</span>
+<span id="L302" class="line"><a href="#L302">302</a>                 } else {</span>
+<span id="L303" class="line"><a href="#L303">303</a>                     (jour_ok(f.jours, d) &amp;&amp; s &gt;= f.a) || (d.yesterday().is_ok_and(|v| jour_ok(f.jours, v)) &amp;&amp; s &lt; f.b)</span>
+<span id="L304" class="line"><a href="#L304">304</a>                 }</span>
+<span id="L305" class="line"><a href="#L305">305</a>             }</span>
+<span id="L306" class="line"><a href="#L306">306</a>             genre::NUIT =&gt; {</span>
+<span id="L307" class="line"><a href="#L307">307</a>                 let d = self.date_locale(t_ms);</span>
+<span id="L308" class="line"><a href="#L308">308</a>                 soleil(d, self.lat, self.lon).is_some_and(|(lever, coucher)| t_ms &lt; lever || t_ms &gt;= coucher)</span>
+<span id="L309" class="line"><a href="#L309">309</a>             }</span>
+<span id="L310" class="line"><a href="#L310">310</a>             genre::AGENDA_EN_COURS =&gt; self.evenements.iter().any(|e| {</span>
+<span id="L311" class="line"><a href="#L311">311</a>                 e.agenda == f.a &amp;&amp; (e.debut_ms as i64 + i64::from(f.decalage_s) * 1_000) as u64 &lt;= t_ms &amp;&amp; t_ms &lt; e.fin_ms</span>
+<span id="L312" class="line"><a href="#L312">312</a>             }),</span>
+<span id="L313" class="line"><a href="#L313">313</a>             _ =&gt; false,</span>
+<span id="L314" class="line"><a href="#L314">314</a>         }</span>
+<span id="L315" class="line"><a href="#L315">315</a>     }</span>
+<span id="L316" class="line"><a href="#L316">316</a> </span>
+<span id="L317" class="line"><a href="#L317">317</a>     /// La prochaine limite d&#x27;un niveau : une limite de plage ou de soleil, ou un changement d&#x27;heure.</span>
+<span id="L318" class="line"><a href="#L318">318</a>     pub fn limite_suivante(&amp;self, f: &amp;Fiche, apres_ms: u64) -&gt; u64 {</span>
+<span id="L319" class="line"><a href="#L319">319</a>         if f.genre == genre::AGENDA_EN_COURS {</span>
+<span id="L320" class="line"><a href="#L320">320</a>             return self</span>
+<span id="L321" class="line"><a href="#L321">321</a>                 .evenements</span>
+<span id="L322" class="line"><a href="#L322">322</a>                 .iter()</span>
+<span id="L323" class="line"><a href="#L323">323</a>                 .filter(|e| e.agenda == f.a)</span>
+<span id="L324" class="line"><a href="#L324">324</a>                 .flat_map(|e| [(e.debut_ms as i64 + i64::from(f.decalage_s) * 1_000) as u64, e.fin_ms])</span>
+<span id="L325" class="line"><a href="#L325">325</a>                 .filter(|t| *t &gt; apres_ms)</span>
+<span id="L326" class="line"><a href="#L326">326</a>                 .min()</span>
+<span id="L327" class="line"><a href="#L327">327</a>                 .unwrap_or(u64::MAX);</span>
+<span id="L328" class="line"><a href="#L328">328</a>         }</span>
+<span id="L329" class="line"><a href="#L329">329</a>         let mut meilleur = self.tz.following(ts(apres_ms)).next().map_or(u64::MAX, |t| ms(t.timestamp()));</span>
+<span id="L330" class="line"><a href="#L330">330</a>         let Ok(mut d) = self.date_locale(apres_ms).yesterday() else {</span>
+<span id="L331" class="line"><a href="#L331">331</a>             return meilleur;</span>
+<span id="L332" class="line"><a href="#L332">332</a>         };</span>
+<span id="L333" class="line"><a href="#L333">333</a>         for _ in 0..10 {</span>
+<span id="L334" class="line"><a href="#L334">334</a>             let candidats: Vec&lt;u64&gt; = match f.genre {</span>
+<span id="L335" class="line"><a href="#L335">335</a>                 genre::PLAGE =&gt; {</span>
+<span id="L336" class="line"><a href="#L336">336</a>                     let fin = if f.a &lt; f.b { f.b } else { f.b + 86_400 };</span>
+<span id="L337" class="line"><a href="#L337">337</a>                     let mut v = self.instants_limite(d, f.a);</span>
+<span id="L338" class="line"><a href="#L338">338</a>                     v.extend(self.instants_limite(d, fin));</span>
+<span id="L339" class="line"><a href="#L339">339</a>                     v</span>
+<span id="L340" class="line"><a href="#L340">340</a>                 }</span>
+<span id="L341" class="line"><a href="#L341">341</a>                 genre::NUIT =&gt; soleil(d, self.lat, self.lon).map(|(l, c)| vec![l, c]).unwrap_or_default(),</span>
+<span id="L342" class="line"><a href="#L342">342</a>                 _ =&gt; vec![],</span>
+<span id="L343" class="line"><a href="#L343">343</a>             };</span>
+<span id="L344" class="line"><a href="#L344">344</a>             for t in candidats {</span>
+<span id="L345" class="line"><a href="#L345">345</a>                 if t &gt; apres_ms {</span>
+<span id="L346" class="line"><a href="#L346">346</a>                     meilleur = meilleur.min(t);</span>
+<span id="L347" class="line"><a href="#L347">347</a>                 }</span>
+<span id="L348" class="line"><a href="#L348">348</a>             }</span>
+<span id="L349" class="line"><a href="#L349">349</a>             match d.tomorrow() {</span>
+<span id="L350" class="line"><a href="#L350">350</a>                 Ok(x) =&gt; d = x,</span>
+<span id="L351" class="line"><a href="#L351">351</a>                 Err(_) =&gt; break,</span>
+<span id="L352" class="line"><a href="#L352">352</a>             }</span>
+<span id="L353" class="line"><a href="#L353">353</a>         }</span>
+<span id="L354" class="line"><a href="#L354">354</a>         meilleur</span>
+<span id="L355" class="line"><a href="#L355">355</a>     }</span>
+<span id="L356" class="line"><a href="#L356">356</a> </span>
+<span id="L357" class="line"><a href="#L357">357</a>     /// Arme une fiche : un niveau prend sa valeur et sa prochaine limite ; une occurrence reprend</span>
+<span id="L358" class="line"><a href="#L358">358</a>     /// après la dernière partie (ou maintenant, si aucune n&#x27;est partie) : c&#x27;est ce qui rattrape une</span>
+<span id="L359" class="line"><a href="#L359">359</a>     /// occurrence tombée pendant une panne, et ce qui interdit de partir deux fois.</span>
+<span id="L360" class="line"><a href="#L360">360</a>     pub fn armer(&amp;mut self, k: usize, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Option&lt;Sortie&gt; {</span>
+<span id="L361" class="line"><a href="#L361">361</a>         let f = self.fiches[k];</span>
+<span id="L362" class="line"><a href="#L362">362</a>         if f.genre &gt;= genre::PLAGE {</span>
+<span id="L363" class="line"><a href="#L363">363</a>             let v = i8::from(self.actif(&amp;f, maintenant_ms));</span>
+<span id="L364" class="line"><a href="#L364">364</a>             self.prochaine[k] = self.limite_suivante(&amp;f, maintenant_ms);</span>
+<span id="L365" class="line"><a href="#L365">365</a>             if v != self.niveau[k] {</span>
+<span id="L366" class="line"><a href="#L366">366</a>                 self.niveau[k] = v;</span>
+<span id="L367" class="line"><a href="#L367">367</a>                 return Some(Sortie::Niveau { fiche: k as u32, point: f.point, valeur: i64::from(v) });</span>
+<span id="L368" class="line"><a href="#L368">368</a>             }</span>
+<span id="L369" class="line"><a href="#L369">369</a>             return None;</span>
+<span id="L370" class="line"><a href="#L370">370</a>         }</span>
+<span id="L371" class="line"><a href="#L371">371</a>         if f.genre == genre::AGENDA {</span>
+<span id="L372" class="line"><a href="#L372">372</a>             let apres = (self.derniere[k], self.derniere_evt[k]);</span>
+<span id="L373" class="line"><a href="#L373">373</a>             (self.prochaine[k], self.prochaine_evt[k]) = self.suivante_agenda(&amp;f, apres, maintenant_ms).unwrap_or((u64::MAX, 0));</span>
+<span id="L374" class="line"><a href="#L374">374</a>             return None;</span>
+<span id="L375" class="line"><a href="#L375">375</a>         }</span>
+<span id="L376" class="line"><a href="#L376">376</a>         let apres = if self.derniere[k] &gt; 0 { self.derniere[k] } else { maintenant_ms };</span>
+<span id="L377" class="line"><a href="#L377">377</a>         self.prochaine[k] = self.suivante(&amp;f, apres, valeur).unwrap_or(u64::MAX);</span>
+<span id="L378" class="line"><a href="#L378">378</a>         None</span>
+<span id="L379" class="line"><a href="#L379">379</a>     }</span>
+<span id="L380" class="line"><a href="#L380">380</a> </span>
+<span id="L381" class="line"><a href="#L381">381</a>     pub fn armer_tout(&amp;mut self, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L382" class="line"><a href="#L382">382</a>         if !self.horloge_sure {</span>
+<span id="L383" class="line"><a href="#L383">383</a>             return Vec::new();</span>
+<span id="L384" class="line"><a href="#L384">384</a>         }</span>
+<span id="L385" class="line"><a href="#L385">385</a>         (0..self.fiches.len()).filter_map(|k| self.armer(k, maintenant_ms, valeur)).collect()</span>
+<span id="L386" class="line"><a href="#L386">386</a>     }</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a>     /// Arme les niveaux et les fiches qui n&#x27;ont pas d&#x27;échéance ; garde celles qui en ont une (rangée</span>
+<span id="L389" class="line"><a href="#L389">389</a>     /// avant une panne, reprise d&#x27;une recompilation) : leur retard décidera au passage.</span>
+<span id="L390" class="line"><a href="#L390">390</a>     pub fn armer_manquantes(&amp;mut self, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L391" class="line"><a href="#L391">391</a>         if !self.horloge_sure {</span>
+<span id="L392" class="line"><a href="#L392">392</a>             return Vec::new();</span>
+<span id="L393" class="line"><a href="#L393">393</a>         }</span>
+<span id="L394" class="line"><a href="#L394">394</a>         let a_armer: Vec&lt;usize&gt; =</span>
+<span id="L395" class="line"><a href="#L395">395</a>             (0..self.fiches.len()).filter(|&amp;k| self.fiches[k].genre &gt;= genre::PLAGE || self.prochaine[k] == u64::MAX).collect();</span>
+<span id="L396" class="line"><a href="#L396">396</a>         a_armer.into_iter().filter_map(|k| self.armer(k, maintenant_ms, valeur)).collect()</span>
+<span id="L397" class="line"><a href="#L397">397</a>     }</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a>     /// Une valeur qui porte une heure a changé : seules les fiches de ce point se réarment.</span>
+<span id="L400" class="line"><a href="#L400">400</a>     pub fn valeur_changee(&amp;mut self, point: u32, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) {</span>
+<span id="L401" class="line"><a href="#L401">401</a>         if !self.horloge_sure {</span>
+<span id="L402" class="line"><a href="#L402">402</a>             return;</span>
+<span id="L403" class="line"><a href="#L403">403</a>         }</span>
+<span id="L404" class="line"><a href="#L404">404</a>         for k in 0..self.fiches.len() {</span>
+<span id="L405" class="line"><a href="#L405">405</a>             let f = self.fiches[k];</span>
+<span id="L406" class="line"><a href="#L406">406</a>             if matches!(f.genre, genre::INSTANT_VALEUR | genre::HEURE_VALEUR) &amp;&amp; f.a == point {</span>
+<span id="L407" class="line"><a href="#L407">407</a>                 self.prochaine[k] = self.suivante(&amp;f, maintenant_ms.max(self.derniere[k]), valeur).unwrap_or(u64::MAX);</span>
+<span id="L408" class="line"><a href="#L408">408</a>             }</span>
+<span id="L409" class="line"><a href="#L409">409</a>         }</span>
+<span id="L410" class="line"><a href="#L410">410</a>     }</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a>     /// Le réveil au plus proche (heure murale).</span>
+<span id="L413" class="line"><a href="#L413">413</a>     pub fn prochain(&amp;self) -&gt; u64 {</span>
+<span id="L414" class="line"><a href="#L414">414</a>         if !self.horloge_sure {</span>
+<span id="L415" class="line"><a href="#L415">415</a>             return u64::MAX;</span>
+<span id="L416" class="line"><a href="#L416">416</a>         }</span>
+<span id="L417" class="line"><a href="#L417">417</a>         self.prochaine.iter().copied().min().unwrap_or(u64::MAX)</span>
+<span id="L418" class="line"><a href="#L418">418</a>     }</span>
+<span id="L419" class="line"><a href="#L419">419</a> </span>
+<span id="L420" class="line"><a href="#L420">420</a>     /// Le passage : les fiches échues seulement.</span>
+<span id="L421" class="line"><a href="#L421">421</a>     pub fn passage(&amp;mut self, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L422" class="line"><a href="#L422">422</a>         let mut sorties = Vec::new();</span>
+<span id="L423" class="line"><a href="#L423">423</a>         if !self.horloge_sure {</span>
+<span id="L424" class="line"><a href="#L424">424</a>             return sorties;</span>
+<span id="L425" class="line"><a href="#L425">425</a>         }</span>
+<span id="L426" class="line"><a href="#L426">426</a>         for k in 0..self.fiches.len() {</span>
+<span id="L427" class="line"><a href="#L427">427</a>             let p = self.prochaine[k];</span>
+<span id="L428" class="line"><a href="#L428">428</a>             if p &gt; maintenant_ms {</span>
+<span id="L429" class="line"><a href="#L429">429</a>                 continue;</span>
+<span id="L430" class="line"><a href="#L430">430</a>             }</span>
+<span id="L431" class="line"><a href="#L431">431</a>             let f = self.fiches[k];</span>
+<span id="L432" class="line"><a href="#L432">432</a>             if f.genre &gt;= genre::PLAGE {</span>
+<span id="L433" class="line"><a href="#L433">433</a>                 if let Some(s) = self.armer(k, maintenant_ms, valeur) {</span>
+<span id="L434" class="line"><a href="#L434">434</a>                     sorties.push(s);</span>
+<span id="L435" class="line"><a href="#L435">435</a>                 }</span>
+<span id="L436" class="line"><a href="#L436">436</a>                 continue;</span>
+<span id="L437" class="line"><a href="#L437">437</a>             }</span>
+<span id="L438" class="line"><a href="#L438">438</a>             if f.genre == genre::AGENDA {</span>
+<span id="L439" class="line"><a href="#L439">439</a>                 // Chaque événement est sa propre occurrence : toutes celles qui sont échues partent ou</span>
+<span id="L440" class="line"><a href="#L440">440</a>                 // sont manquées, dans l&#x27;ordre ; deux événements à la même heure font deux départs.</span>
+<span id="L441" class="line"><a href="#L441">441</a>                 while self.prochaine[k] &lt;= maintenant_ms {</span>
+<span id="L442" class="line"><a href="#L442">442</a>                     let (i, num) = (self.prochaine[k], self.prochaine_evt[k]);</span>
+<span id="L443" class="line"><a href="#L443">443</a>                     let a_objet = self.evenements.iter().any(|e| {</span>
+<span id="L444" class="line"><a href="#L444">444</a>                         e.agenda == f.a &amp;&amp; e.numero == num &amp;&amp; (i + RATTRAPAGE_MS &gt;= maintenant_ms || Self::borne(&amp;f, e) &gt; maintenant_ms)</span>
+<span id="L445" class="line"><a href="#L445">445</a>                     });</span>
+<span id="L446" class="line"><a href="#L446">446</a>                     if a_objet {</span>
+<span id="L447" class="line"><a href="#L447">447</a>                         sorties.push(Sortie::Evenement { fiche: k as u32, occurrence_ms: i, retard_ms: maintenant_ms - i, agenda: f.a, numero: num });</span>
+<span id="L448" class="line"><a href="#L448">448</a>                     } else {</span>
+<span id="L449" class="line"><a href="#L449">449</a>                         sorties.push(Sortie::Manquee { fiche: k as u32, occurrence_ms: i, nombre: 1 });</span>
+<span id="L450" class="line"><a href="#L450">450</a>                     }</span>
+<span id="L451" class="line"><a href="#L451">451</a>                     (self.derniere[k], self.derniere_evt[k]) = (i, num);</span>
+<span id="L452" class="line"><a href="#L452">452</a>                     (self.prochaine[k], self.prochaine_evt[k]) = self.suivante_agenda(&amp;f, (i, num), maintenant_ms).unwrap_or((u64::MAX, 0));</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 }</span>
+<span id="L454" class="line"><a href="#L454">454</a>                 continue;</span>
+<span id="L455" class="line"><a href="#L455">455</a>             }</span>
+<span id="L456" class="line"><a href="#L456">456</a>             // La plus récente occurrence échue ; celles d&#x27;avant sont manquées.</span>
+<span id="L457" class="line"><a href="#L457">457</a>             let (mut occ, mut avant) = (p, 0u32);</span>
+<span id="L458" class="line"><a href="#L458">458</a>             while let Some(n) = self.suivante(&amp;f, occ, valeur).filter(|n| *n &lt;= maintenant_ms) {</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 occ = n;</span>
+<span id="L460" class="line"><a href="#L460">460</a>                 avant += 1;</span>
+<span id="L461" class="line"><a href="#L461">461</a>                 if avant &gt;= 1_000_000 {</span>
+<span id="L462" class="line"><a href="#L462">462</a>                     break;</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 }</span>
+<span id="L464" class="line"><a href="#L464">464</a>             }</span>
+<span id="L465" class="line"><a href="#L465">465</a>             let retard = maintenant_ms - occ;</span>
+<span id="L466" class="line"><a href="#L466">466</a>             let manquees = avant + u32::from(retard &gt; RATTRAPAGE_MS);</span>
+<span id="L467" class="line"><a href="#L467">467</a>             if manquees &gt; 0 {</span>
+<span id="L468" class="line"><a href="#L468">468</a>                 sorties.push(Sortie::Manquee { fiche: k as u32, occurrence_ms: p, nombre: manquees });</span>
+<span id="L469" class="line"><a href="#L469">469</a>             }</span>
+<span id="L470" class="line"><a href="#L470">470</a>             if retard &lt;= RATTRAPAGE_MS {</span>
+<span id="L471" class="line"><a href="#L471">471</a>                 sorties.push(Sortie::Part { fiche: k as u32, occurrence_ms: occ, retard_ms: retard });</span>
+<span id="L472" class="line"><a href="#L472">472</a>             }</span>
+<span id="L473" class="line"><a href="#L473">473</a>             self.derniere[k] = occ;</span>
+<span id="L474" class="line"><a href="#L474">474</a>             self.prochaine[k] = self.suivante(&amp;f, maintenant_ms.max(occ), valeur).unwrap_or(u64::MAX);</span>
+<span id="L475" class="line"><a href="#L475">475</a>         }</span>
+<span id="L476" class="line"><a href="#L476">476</a>         sorties</span>
+<span id="L477" class="line"><a href="#L477">477</a>     }</span>
+<span id="L478" class="line"><a href="#L478">478</a> </span>
+<span id="L479" class="line"><a href="#L479">479</a>     /// L&#x27;heure murale a sauté (réglage, NTP), ou elle devient sûre. Les niveaux se recalculent ; une</span>
+<span id="L480" class="line"><a href="#L480">480</a>     /// occurrence déjà armée garde son échéance : en avant, le passage la trouve échue et son retard</span>
+<span id="L481" class="line"><a href="#L481">481</a>     /// décide (partie ou manquée) ; en arrière, elle reste après la dernière partie, rien ne repart.</span>
+<span id="L482" class="line"><a href="#L482">482</a>     /// Une fiche jamais armée (horloge pas sûre) s&#x27;arme depuis maintenant : rien ne se rattrape d&#x27;une</span>
+<span id="L483" class="line"><a href="#L483">483</a>     /// période où l&#x27;heure n&#x27;était pas sûre.</span>
+<span id="L484" class="line"><a href="#L484">484</a>     pub fn saut(&amp;mut self, maintenant_ms: u64, valeur: &amp;dyn Fn(u32) -&gt; Option&lt;i64&gt;) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L485" class="line"><a href="#L485">485</a>         let mut s = self.armer_manquantes(maintenant_ms, valeur);</span>
+<span id="L486" class="line"><a href="#L486">486</a>         s.extend(self.passage(maintenant_ms, valeur));</span>
+<span id="L487" class="line"><a href="#L487">487</a>         s</span>
+<span id="L488" class="line"><a href="#L488">488</a>     }</span>
+<span id="L489" class="line"><a href="#L489">489</a> }</span>
+<span id="L490" class="line"><a href="#L490">490</a> </span>
+<span id="L491" class="line"><a href="#L491">491</a> #[cfg(test)]</span>
+<span id="L492" class="line"><a href="#L492">492</a> mod tests {</span>
+<span id="L493" class="line"><a href="#L493">493</a>     use super::*;</span>
+<span id="L494" class="line"><a href="#L494">494</a> </span>
+<span id="L495" class="line"><a href="#L495">495</a>     fn utc(s: &amp;str) -&gt; u64 {</span>
+<span id="L496" class="line"><a href="#L496">496</a>         ms(s.parse::&lt;Timestamp&gt;().unwrap())</span>
+<span id="L497" class="line"><a href="#L497">497</a>     }</span>
+<span id="L498" class="line"><a href="#L498">498</a>     fn paris() -&gt; Calendrier {</span>
+<span id="L499" class="line"><a href="#L499">499</a>         Calendrier::new(&quot;Europe/Paris&quot;, 48.85, 2.35)</span>
+<span id="L500" class="line"><a href="#L500">500</a>     }</span>
+<span id="L501" class="line"><a href="#L501">501</a>     fn aucune(_: u32) -&gt; Option&lt;i64&gt; {</span>
+<span id="L502" class="line"><a href="#L502">502</a>         None</span>
+<span id="L503" class="line"><a href="#L503">503</a>     }</span>
+<span id="L504" class="line"><a href="#L504">504</a>     fn heure(sec: u32) -&gt; Fiche {</span>
+<span id="L505" class="line"><a href="#L505">505</a>         Fiche { genre: genre::HEURE, a: sec, ..Fiche::default() }</span>
+<span id="L506" class="line"><a href="#L506">506</a>     }</span>
+<span id="L507" class="line"><a href="#L507">507</a>     /// Joue le calendrier de `debut` à `fin`, réveil au plus proche, et rend ce qui est parti.</span>
+<span id="L508" class="line"><a href="#L508">508</a>     fn jouer(c: &amp;mut Calendrier, debut: u64, fin: u64) -&gt; Vec&lt;Sortie&gt; {</span>
+<span id="L509" class="line"><a href="#L509">509</a>         let mut v = c.armer_tout(debut, &amp;aucune);</span>
+<span id="L510" class="line"><a href="#L510">510</a>         loop {</span>
+<span id="L511" class="line"><a href="#L511">511</a>             let t = c.prochain();</span>
+<span id="L512" class="line"><a href="#L512">512</a>             if t &gt; fin {</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 break;</span>
+<span id="L514" class="line"><a href="#L514">514</a>             }</span>
+<span id="L515" class="line"><a href="#L515">515</a>             v.extend(c.passage(t, &amp;aucune));</span>
+<span id="L516" class="line"><a href="#L516">516</a>         }</span>
+<span id="L517" class="line"><a href="#L517">517</a>         v</span>
+<span id="L518" class="line"><a href="#L518">518</a>     }</span>
+<span id="L519" class="line"><a href="#L519">519</a>     fn parties(v: &amp;[Sortie]) -&gt; Vec&lt;u64&gt; {</span>
+<span id="L520" class="line"><a href="#L520">520</a>         v.iter().filter_map(|s| if let Sortie::Part { occurrence_ms, .. } = s { Some(*occurrence_ms) } else { None }).collect()</span>
+<span id="L521" class="line"><a href="#L521">521</a>     }</span>
+<span id="L522" class="line"><a href="#L522">522</a> </span>
+<span id="L523" class="line"><a href="#L523">523</a>     #[test]</span>
+<span id="L524" class="line"><a href="#L524">524</a>     fn retour_a_l_heure_d_hiver_une_seule_fois_a_la_premiere() {</span>
+<span id="L525" class="line"><a href="#L525">525</a>         // 25 octobre 2026 : à 3 h (heure d&#x27;été), il est 2 h (heure d&#x27;hiver) ; 2 h 30 existe deux fois.</span>
+<span id="L526" class="line"><a href="#L526">526</a>         let mut c = paris();</span>
+<span id="L527" class="line"><a href="#L527">527</a>         c.ajouter(heure(2 * 3_600 + 30 * 60));</span>
+<span id="L528" class="line"><a href="#L528">528</a>         let v = jouer(&amp;mut c, utc(&quot;2026-10-24T22:00:00Z&quot;), utc(&quot;2026-10-25T23:00:00Z&quot;));</span>
+<span id="L529" class="line"><a href="#L529">529</a>         assert_eq!(parties(&amp;v), vec![utc(&quot;2026-10-25T00:30:00Z&quot;)], &quot;une fois, à la première 2 h 30 (UTC+2)&quot;);</span>
+<span id="L530" class="line"><a href="#L530">530</a>     }</span>
+<span id="L531" class="line"><a href="#L531">531</a> </span>
+<span id="L532" class="line"><a href="#L532">532</a>     #[test]</span>
+<span id="L533" class="line"><a href="#L533">533</a>     fn passage_a_l_heure_d_ete_au_saut() {</span>
+<span id="L534" class="line"><a href="#L534">534</a>         // 28 mars 2027 : à 2 h, il est 3 h ; 2 h 30 n&#x27;existe pas : l&#x27;occurrence a lieu au saut (3 h, UTC+2).</span>
+<span id="L535" class="line"><a href="#L535">535</a>         let mut c = paris();</span>
+<span id="L536" class="line"><a href="#L536">536</a>         c.ajouter(heure(2 * 3_600 + 30 * 60));</span>
+<span id="L537" class="line"><a href="#L537">537</a>         let v = jouer(&amp;mut c, utc(&quot;2027-03-27T22:00:00Z&quot;), utc(&quot;2027-03-28T22:00:00Z&quot;));</span>
+<span id="L538" class="line"><a href="#L538">538</a>         assert_eq!(parties(&amp;v), vec![utc(&quot;2027-03-28T01:00:00Z&quot;)]);</span>
+<span id="L539" class="line"><a href="#L539">539</a>     }</span>
+<span id="L540" class="line"><a href="#L540">540</a> </span>
+<span id="L541" class="line"><a href="#L541">541</a>     #[test]</span>
+<span id="L542" class="line"><a href="#L542">542</a>     fn une_periode_compte_le_temps_reel() {</span>
+<span id="L543" class="line"><a href="#L543">543</a>         // Toutes les 15 min entre 0 h et 2 h UTC le 25 octobre : 2 h réelles, 8 occurrences, alors que</span>
+<span id="L544" class="line"><a href="#L544">544</a>         // l&#x27;heure locale passe deux fois par 2 h–3 h.</span>
+<span id="L545" class="line"><a href="#L545">545</a>         let mut c = paris();</span>
+<span id="L546" class="line"><a href="#L546">546</a>         c.ajouter(Fiche { genre: genre::PERIODE, a: 900, ..Fiche::default() });</span>
+<span id="L547" class="line"><a href="#L547">547</a>         let v = jouer(&amp;mut c, utc(&quot;2026-10-25T00:00:00Z&quot;), utc(&quot;2026-10-25T02:00:00Z&quot;));</span>
+<span id="L548" class="line"><a href="#L548">548</a>         assert_eq!(parties(&amp;v).len(), 8);</span>
+<span id="L549" class="line"><a href="#L549">549</a>     }</span>
+<span id="L550" class="line"><a href="#L550">550</a> </span>
+<span id="L551" class="line"><a href="#L551">551</a>     #[test]</span>
+<span id="L552" class="line"><a href="#L552">552</a>     fn une_plage_vaut_pour_les_deux_copies_de_l_heure_repetee() {</span>
+<span id="L553" class="line"><a href="#L553">553</a>         let mut c = paris();</span>
+<span id="L554" class="line"><a href="#L554">554</a>         c.ajouter(Fiche { genre: genre::PLAGE, a: 2 * 3_600 + 30 * 60, b: 2 * 3_600 + 45 * 60, point: 7, ..Fiche::default() });</span>
+<span id="L555" class="line"><a href="#L555">555</a>         let v = jouer(&amp;mut c, utc(&quot;2026-10-24T22:00:00Z&quot;), utc(&quot;2026-10-25T03:00:00Z&quot;));</span>
+<span id="L556" class="line"><a href="#L556">556</a>         let niveaux: Vec&lt;(u64, i64)&gt; = v.iter().filter_map(|s| if let Sortie::Niveau { valeur, .. } = s { Some((0, *valeur)) } else { None }).collect();</span>
+<span id="L557" class="line"><a href="#L557">557</a>         // 0 au départ, puis 1, 0, 1, 0 : deux fois active.</span>
+<span id="L558" class="line"><a href="#L558">558</a>         assert_eq!(niveaux.iter().map(|x| x.1).collect::&lt;Vec&lt;_&gt;&gt;(), vec![0, 1, 0, 1, 0]);</span>
+<span id="L559" class="line"><a href="#L559">559</a>         assert!(c.actif(&amp;c.fiches[0], utc(&quot;2026-10-25T00:35:00Z&quot;)));</span>
+<span id="L560" class="line"><a href="#L560">560</a>         assert!(c.actif(&amp;c.fiches[0], utc(&quot;2026-10-25T01:35:00Z&quot;)));</span>
+<span id="L561" class="line"><a href="#L561">561</a>         assert!(!c.actif(&amp;c.fiches[0], utc(&quot;2026-10-25T01:00:00Z&quot;)));</span>
+<span id="L562" class="line"><a href="#L562">562</a>     }</span>
+<span id="L563" class="line"><a href="#L563">563</a> </span>
+<span id="L564" class="line"><a href="#L564">564</a>     #[test]</span>
+<span id="L565" class="line"><a href="#L565">565</a>     fn une_plage_dans_le_saut_ne_s_ouvre_jamais_celle_qui_l_enjambe_s_ouvre_au_saut() {</span>
+<span id="L566" class="line"><a href="#L566">566</a>         let mut c = paris();</span>
+<span id="L567" class="line"><a href="#L567">567</a>         c.ajouter(Fiche { genre: genre::PLAGE, a: 2 * 3_600 + 15 * 60, b: 2 * 3_600 + 45 * 60, point: 1, ..Fiche::default() });</span>
+<span id="L568" class="line"><a href="#L568">568</a>         c.ajouter(Fiche { genre: genre::PLAGE, a: 2 * 3_600 + 30 * 60, b: 3 * 3_600 + 30 * 60, point: 2, ..Fiche::default() });</span>
+<span id="L569" class="line"><a href="#L569">569</a>         let v = jouer(&amp;mut c, utc(&quot;2027-03-27T22:00:00Z&quot;), utc(&quot;2027-03-28T03:00:00Z&quot;));</span>
+<span id="L570" class="line"><a href="#L570">570</a>         let de = |p: u32| -&gt; Vec&lt;i64&gt; { v.iter().filter_map(|s| if let Sortie::Niveau { point, valeur, .. } = s { (*point == p).then_some(*valeur) } else { None }).collect() };</span>
+<span id="L571" class="line"><a href="#L571">571</a>         assert_eq!(de(1), vec![0]);</span>
+<span id="L572" class="line"><a href="#L572">572</a>         assert_eq!(de(2), vec![0, 1, 0]);</span>
+<span id="L573" class="line"><a href="#L573">573</a>         assert!(c.actif(&amp;c.fiches[1], utc(&quot;2027-03-28T01:00:00Z&quot;)), &quot;ouverte au saut, 3 h heure d&#x27;été&quot;);</span>
+<span id="L574" class="line"><a href="#L574">574</a>     }</span>
+<span id="L575" class="line"><a href="#L575">575</a> </span>
+<span id="L576" class="line"><a href="#L576">576</a>     #[test]</span>
+<span id="L577" class="line"><a href="#L577">577</a>     fn une_plage_de_nuit_appartient_au_jour_ou_elle_commence() {</span>
+<span id="L578" class="line"><a href="#L578">578</a>         // « Le lundi, de 22 h à 6 h » : la nuit du lundi au mardi, comme un planning hebdomadaire</span>
+<span id="L579" class="line"><a href="#L579">579</a>         // (`moli-core/src/weekly.rs`) ; pas le lundi de 0 h à 6 h, comme la règle horaire d&#x27;aujourd&#x27;hui</span>
+<span id="L580" class="line"><a href="#L580">580</a>         // (`moli-automation/src/run.rs`, `day_ok`).</span>
+<span id="L581" class="line"><a href="#L581">581</a>         let mut c = paris();</span>
+<span id="L582" class="line"><a href="#L582">582</a>         c.ajouter(Fiche { genre: genre::PLAGE, jours: 1 &lt;&lt; 1, a: 22 * 3_600, b: 6 * 3_600, point: 3, ..Fiche::default() });</span>
+<span id="L583" class="line"><a href="#L583">583</a>         let f = c.fiches[0];</span>
+<span id="L584" class="line"><a href="#L584">584</a>         // Le 26 octobre 2026 est un lundi ; Paris est à UTC+1.</span>
+<span id="L585" class="line"><a href="#L585">585</a>         assert!(c.actif(&amp;f, utc(&quot;2026-10-26T22:30:00Z&quot;)), &quot;lundi 23 h 30&quot;);</span>
+<span id="L586" class="line"><a href="#L586">586</a>         assert!(c.actif(&amp;f, utc(&quot;2026-10-27T02:00:00Z&quot;)), &quot;mardi 3 h&quot;);</span>
+<span id="L587" class="line"><a href="#L587">587</a>         assert!(!c.actif(&amp;f, utc(&quot;2026-10-26T02:00:00Z&quot;)), &quot;lundi 3 h : c&#x27;est la nuit du dimanche&quot;);</span>
+<span id="L588" class="line"><a href="#L588">588</a>         assert!(!c.actif(&amp;f, utc(&quot;2026-10-27T22:30:00Z&quot;)), &quot;mardi 23 h 30&quot;);</span>
+<span id="L589" class="line"><a href="#L589">589</a>     }</span>
+<span id="L590" class="line"><a href="#L590">590</a> </span>
+<span id="L591" class="line"><a href="#L591">591</a>     #[test]</span>
+<span id="L592" class="line"><a href="#L592">592</a>     fn le_coucher_du_soleil_suit_les_jours_et_le_decalage() {</span>
+<span id="L593" class="line"><a href="#L593">593</a>         let mut c = paris();</span>
+<span id="L594" class="line"><a href="#L594">594</a>         c.ajouter(Fiche { genre: genre::SOLEIL, coucher: 1, decalage_s: -30 * 60, ..Fiche::default() });</span>
+<span id="L595" class="line"><a href="#L595">595</a>         let v = jouer(&amp;mut c, utc(&quot;2026-10-23T00:00:00Z&quot;), utc(&quot;2026-10-27T00:00:00Z&quot;));</span>
+<span id="L596" class="line"><a href="#L596">596</a>         let p = parties(&amp;v);</span>
+<span id="L597" class="line"><a href="#L597">597</a>         assert_eq!(p.len(), 4, &quot;une fois par jour, changement d&#x27;heure compris&quot;);</span>
+<span id="L598" class="line"><a href="#L598">598</a>         // Chaque occurrence est le coucher du jour moins 30 min, au millième près.</span>
+<span id="L599" class="line"><a href="#L599">599</a>         let mut d = Date::new(2026, 10, 23).unwrap();</span>
+<span id="L600" class="line"><a href="#L600">600</a>         for t in &amp;p {</span>
+<span id="L601" class="line"><a href="#L601">601</a>             let (_, coucher) = soleil(d, 48.85, 2.35).unwrap();</span>
+<span id="L602" class="line"><a href="#L602">602</a>             assert_eq!(*t, coucher - 30 * 60 * 1_000);</span>
+<span id="L603" class="line"><a href="#L603">603</a>             d = d.tomorrow().unwrap();</span>
+<span id="L604" class="line"><a href="#L604">604</a>         }</span>
+<span id="L605" class="line"><a href="#L605">605</a>         // En UTC, le coucher avance de 1 à 3 min par jour ; en heure locale, il recule d&#x27;une heure le</span>
+<span id="L606" class="line"><a href="#L606">606</a>         // 25 octobre : le soleil, lui, ne change pas d&#x27;heure.</span>
+<span id="L607" class="line"><a href="#L607">607</a>         let local = |t: u64| {</span>
+<span id="L608" class="line"><a href="#L608">608</a>             let z = ts(t).to_zoned(TimeZone::get(&quot;Europe/Paris&quot;).unwrap());</span>
+<span id="L609" class="line"><a href="#L609">609</a>             z.hour() as i64 * 60 + z.minute() as i64</span>
+<span id="L610" class="line"><a href="#L610">610</a>         };</span>
+<span id="L611" class="line"><a href="#L611">611</a>         for w in p.windows(2) {</span>
+<span id="L612" class="line"><a href="#L612">612</a>             assert!((24 * 3_600 * 1_000 - 4 * 60 * 1_000..24 * 3_600 * 1_000).contains(&amp;(w[1] - w[0])), &quot;{}&quot;, w[1] - w[0]);</span>
+<span id="L613" class="line"><a href="#L613">613</a>         }</span>
+<span id="L614" class="line"><a href="#L614">614</a>         assert!((55..=65).contains(&amp;(local(p[1]) - local(p[2]))), &quot;{} → {}&quot;, local(p[1]), local(p[2]));</span>
+<span id="L615" class="line"><a href="#L615">615</a>     }</span>
+<span id="L616" class="line"><a href="#L616">616</a> </span>
+<span id="L617" class="line"><a href="#L617">617</a>     #[test]</span>
+<span id="L618" class="line"><a href="#L618">618</a>     fn rattrapee_si_moins_de_2_min_de_retard_sinon_manquee() {</span>
+<span id="L619" class="line"><a href="#L619">619</a>         let mut c = paris();</span>
+<span id="L620" class="line"><a href="#L620">620</a>         c.ajouter(heure(7 * 3_600));</span>
+<span id="L621" class="line"><a href="#L621">621</a>         c.ajouter(heure(7 * 3_600 + 3 * 60));</span>
+<span id="L622" class="line"><a href="#L622">622</a>         let debut = utc(&quot;2026-10-28T05:00:00Z&quot;); // 6 h locales</span>
+<span id="L623" class="line"><a href="#L623">623</a>         c.armer_tout(debut, &amp;aucune);</span>
+<span id="L624" class="line"><a href="#L624">624</a>         // Panne de 6 h 58 à 7 h 04 : au redémarrage, la fiche 7 h (4 min de retard) est manquée,</span>
+<span id="L625" class="line"><a href="#L625">625</a>         // celle de 7 h 03 (1 min de retard) part.</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let reprise = utc(&quot;2026-10-28T06:04:00Z&quot;);</span>
+<span id="L627" class="line"><a href="#L627">627</a>         let v = c.passage(reprise, &amp;aucune);</span>
+<span id="L628" class="line"><a href="#L628">628</a>         assert!(v.contains(&amp;Sortie::Manquee { fiche: 0, occurrence_ms: utc(&quot;2026-10-28T06:00:00Z&quot;), nombre: 1 }));</span>
+<span id="L629" class="line"><a href="#L629">629</a>         assert!(v.contains(&amp;Sortie::Part { fiche: 1, occurrence_ms: utc(&quot;2026-10-28T06:03:00Z&quot;), retard_ms: 60_000 }));</span>
+<span id="L630" class="line"><a href="#L630">630</a>         assert_eq!(c.prochaine[0], utc(&quot;2026-10-29T06:00:00Z&quot;));</span>
+<span id="L631" class="line"><a href="#L631">631</a>     }</span>
+<span id="L632" class="line"><a href="#L632">632</a> </span>
+<span id="L633" class="line"><a href="#L633">633</a>     #[test]</span>
+<span id="L634" class="line"><a href="#L634">634</a>     fn une_longue_panne_ne_fait_qu_une_alerte() {</span>
+<span id="L635" class="line"><a href="#L635">635</a>         let mut c = paris();</span>
+<span id="L636" class="line"><a href="#L636">636</a>         c.ajouter(Fiche { genre: genre::PERIODE, a: 300, ..Fiche::default() });</span>
+<span id="L637" class="line"><a href="#L637">637</a>         c.armer_tout(utc(&quot;2026-10-28T06:00:00Z&quot;), &amp;aucune);</span>
+<span id="L638" class="line"><a href="#L638">638</a>         let v = c.passage(utc(&quot;2026-10-28T07:01:00Z&quot;), &amp;aucune);</span>
+<span id="L639" class="line"><a href="#L639">639</a>         // 6 h 05 … 7 h 00 : 12 occurrences échues ; la dernière (1 min de retard) part, 11 manquées.</span>
+<span id="L640" class="line"><a href="#L640">640</a>         assert_eq!(v, vec![</span>
+<span id="L641" class="line"><a href="#L641">641</a>             Sortie::Manquee { fiche: 0, occurrence_ms: utc(&quot;2026-10-28T06:05:00Z&quot;), nombre: 11 },</span>
+<span id="L642" class="line"><a href="#L642">642</a>             Sortie::Part { fiche: 0, occurrence_ms: utc(&quot;2026-10-28T07:00:00Z&quot;), retard_ms: 60_000 },</span>
+<span id="L643" class="line"><a href="#L643">643</a>         ]);</span>
+<span id="L644" class="line"><a href="#L644">644</a>     }</span>
+<span id="L645" class="line"><a href="#L645">645</a> </span>
+<span id="L646" class="line"><a href="#L646">646</a>     #[test]</span>
+<span id="L647" class="line"><a href="#L647">647</a>     fn un_saut_d_horloge_en_arriere_ne_fait_pas_partir_deux_fois() {</span>
+<span id="L648" class="line"><a href="#L648">648</a>         let mut c = paris();</span>
+<span id="L649" class="line"><a href="#L649">649</a>         c.ajouter(heure(7 * 3_600));</span>
+<span id="L650" class="line"><a href="#L650">650</a>         c.armer_tout(utc(&quot;2026-10-28T05:30:00Z&quot;), &amp;aucune);</span>
+<span id="L651" class="line"><a href="#L651">651</a>         assert_eq!(parties(&amp;c.passage(utc(&quot;2026-10-28T06:00:00Z&quot;), &amp;aucune)).len(), 1);</span>
+<span id="L652" class="line"><a href="#L652">652</a>         // L&#x27;horloge recule de 10 min (correction NTP) : 7 h ne repart pas.</span>
+<span id="L653" class="line"><a href="#L653">653</a>         let v = c.saut(utc(&quot;2026-10-28T05:52:00Z&quot;), &amp;aucune);</span>
+<span id="L654" class="line"><a href="#L654">654</a>         assert!(parties(&amp;v).is_empty());</span>
+<span id="L655" class="line"><a href="#L655">655</a>         let v = jouer(&amp;mut c, utc(&quot;2026-10-28T05:52:00Z&quot;), utc(&quot;2026-10-28T23:00:00Z&quot;));</span>
+<span id="L656" class="line"><a href="#L656">656</a>         assert!(parties(&amp;v).is_empty(), &quot;{v:?}&quot;);</span>
+<span id="L657" class="line"><a href="#L657">657</a>     }</span>
+<span id="L658" class="line"><a href="#L658">658</a> </span>
+<span id="L659" class="line"><a href="#L659">659</a>     #[test]</span>
+<span id="L660" class="line"><a href="#L660">660</a>     fn un_saut_d_horloge_en_avant_rattrape_ou_manque() {</span>
+<span id="L661" class="line"><a href="#L661">661</a>         let mut c = paris();</span>
+<span id="L662" class="line"><a href="#L662">662</a>         c.ajouter(heure(7 * 3_600));</span>
+<span id="L663" class="line"><a href="#L663">663</a>         c.ajouter(heure(7 * 3_600 + 59 * 60));</span>
+<span id="L664" class="line"><a href="#L664">664</a>         c.armer_tout(utc(&quot;2026-10-28T05:30:00Z&quot;), &amp;aucune);</span>
+<span id="L665" class="line"><a href="#L665">665</a>         // L&#x27;horloge saute de 6 h 30 à 8 h : 7 h a une heure de retard (manquée), 7 h 59 une minute (part).</span>
+<span id="L666" class="line"><a href="#L666">666</a>         let v = c.saut(utc(&quot;2026-10-28T07:00:00Z&quot;), &amp;aucune);</span>
+<span id="L667" class="line"><a href="#L667">667</a>         assert!(v.contains(&amp;Sortie::Manquee { fiche: 0, occurrence_ms: utc(&quot;2026-10-28T06:00:00Z&quot;), nombre: 1 }));</span>
+<span id="L668" class="line"><a href="#L668">668</a>         assert!(v.contains(&amp;Sortie::Part { fiche: 1, occurrence_ms: utc(&quot;2026-10-28T06:59:00Z&quot;), retard_ms: 60_000 }));</span>
+<span id="L669" class="line"><a href="#L669">669</a>     }</span>
+<span id="L670" class="line"><a href="#L670">670</a> </span>
+<span id="L671" class="line"><a href="#L671">671</a>     #[test]</span>
+<span id="L672" class="line"><a href="#L672">672</a>     fn rien_de_calendaire_tant_que_l_horloge_n_est_pas_sure() {</span>
+<span id="L673" class="line"><a href="#L673">673</a>         // Un Pi sans pile démarre à l&#x27;heure de son dernier arrêt, puis NTP le remet à l&#x27;heure.</span>
+<span id="L674" class="line"><a href="#L674">674</a>         let mut c = paris();</span>
+<span id="L675" class="line"><a href="#L675">675</a>         c.ajouter(heure(7 * 3_600));</span>
+<span id="L676" class="line"><a href="#L676">676</a>         c.horloge_sure = false;</span>
+<span id="L677" class="line"><a href="#L677">677</a>         assert!(c.armer_tout(utc(&quot;2026-10-20T06:00:00Z&quot;), &amp;aucune).is_empty());</span>
+<span id="L678" class="line"><a href="#L678">678</a>         assert_eq!(c.prochain(), u64::MAX);</span>
+<span id="L679" class="line"><a href="#L679">679</a>         // NTP : il est en fait 9 h le 28. Rien ne part, et rien n&#x27;est compté manqué, pour une période</span>
+<span id="L680" class="line"><a href="#L680">680</a>         // où l&#x27;heure n&#x27;était pas sûre.</span>
+<span id="L681" class="line"><a href="#L681">681</a>         c.horloge_sure = true;</span>
+<span id="L682" class="line"><a href="#L682">682</a>         let v = c.saut(utc(&quot;2026-10-28T08:00:00Z&quot;), &amp;aucune);</span>
+<span id="L683" class="line"><a href="#L683">683</a>         assert!(v.is_empty(), &quot;{v:?}&quot;);</span>
+<span id="L684" class="line"><a href="#L684">684</a>         assert_eq!(c.prochaine[0], utc(&quot;2026-10-29T06:00:00Z&quot;));</span>
+<span id="L685" class="line"><a href="#L685">685</a>     }</span>
+<span id="L686" class="line"><a href="#L686">686</a> </span>
+<span id="L687" class="line"><a href="#L687">687</a>     #[test]</span>
+<span id="L688" class="line"><a href="#L688">688</a>     fn une_heure_portee_par_une_valeur_se_rearme_quand_elle_change() {</span>
+<span id="L689" class="line"><a href="#L689">689</a>         let mut c = paris();</span>
+<span id="L690" class="line"><a href="#L690">690</a>         c.ajouter(Fiche { genre: genre::INSTANT_VALEUR, a: 42, ..Fiche::default() });</span>
+<span id="L691" class="line"><a href="#L691">691</a>         let reveil = std::cell::Cell::new(utc(&quot;2026-10-28T06:10:00Z&quot;) as i64);</span>
+<span id="L692" class="line"><a href="#L692">692</a>         let valeur = |p: u32| (p == 42).then(|| reveil.get());</span>
+<span id="L693" class="line"><a href="#L693">693</a>         c.armer_tout(utc(&quot;2026-10-28T05:00:00Z&quot;), &amp;valeur);</span>
+<span id="L694" class="line"><a href="#L694">694</a>         assert_eq!(c.prochain(), utc(&quot;2026-10-28T06:10:00Z&quot;));</span>
+<span id="L695" class="line"><a href="#L695">695</a>         reveil.set(utc(&quot;2026-10-28T06:20:00Z&quot;) as i64);</span>
+<span id="L696" class="line"><a href="#L696">696</a>         c.valeur_changee(42, utc(&quot;2026-10-28T05:30:00Z&quot;), &amp;valeur);</span>
+<span id="L697" class="line"><a href="#L697">697</a>         assert_eq!(c.prochain(), utc(&quot;2026-10-28T06:20:00Z&quot;));</span>
+<span id="L698" class="line"><a href="#L698">698</a>         let v = c.passage(utc(&quot;2026-10-28T06:20:00Z&quot;), &amp;valeur);</span>
+<span id="L699" class="line"><a href="#L699">699</a>         assert_eq!(parties(&amp;v), vec![utc(&quot;2026-10-28T06:20:00Z&quot;)]);</span>
+<span id="L700" class="line"><a href="#L700">700</a>         assert_eq!(c.prochain(), u64::MAX, &quot;une fois&quot;);</span>
+<span id="L701" class="line"><a href="#L701">701</a>         reveil.set(utc(&quot;2026-10-28T05:00:00Z&quot;) as i64);</span>
+<span id="L702" class="line"><a href="#L702">702</a>         c.valeur_changee(42, utc(&quot;2026-10-28T06:30:00Z&quot;), &amp;valeur);</span>
+<span id="L703" class="line"><a href="#L703">703</a>         assert_eq!(c.prochain(), u64::MAX, &quot;une heure passée ne part pas&quot;);</span>
+<span id="L704" class="line"><a href="#L704">704</a>     }</span>
+<span id="L705" class="line"><a href="#L705">705</a> </span>
+<span id="L706" class="line"><a href="#L706">706</a>     fn evt(debut: &amp;str, fin: &amp;str, numero: u32) -&gt; Evenement {</span>
+<span id="L707" class="line"><a href="#L707">707</a>         Evenement { debut_ms: utc(debut), fin_ms: utc(fin), agenda: 1, numero }</span>
+<span id="L708" class="line"><a href="#L708">708</a>     }</span>
+<span id="L709" class="line"><a href="#L709">709</a> </span>
+<span id="L710" class="line"><a href="#L710">710</a>     #[test]</span>
+<span id="L711" class="line"><a href="#L711">711</a>     fn dix_minutes_avant_chaque_evenement() {</span>
+<span id="L712" class="line"><a href="#L712">712</a>         let mut c = paris();</span>
+<span id="L713" class="line"><a href="#L713">713</a>         c.ajouter(Fiche { genre: genre::AGENDA, a: 1, decalage_s: -600, ..Fiche::default() });</span>
+<span id="L714" class="line"><a href="#L714">714</a>         c.horloge_sure = true;</span>
+<span id="L715" class="line"><a href="#L715">715</a>         c.agenda(1, vec![evt(&quot;2026-10-28T13:30:00Z&quot;, &quot;2026-10-28T14:00:00Z&quot;, 1), evt(&quot;2026-10-28T15:00:00Z&quot;, &quot;2026-10-28T16:00:00Z&quot;, 2)], utc(&quot;2026-10-28T08:00:00Z&quot;));</span>
+<span id="L716" class="line"><a href="#L716">716</a>         let mut v = Vec::new();</span>
+<span id="L717" class="line"><a href="#L717">717</a>         loop {</span>
+<span id="L718" class="line"><a href="#L718">718</a>             let t = c.prochain();</span>
+<span id="L719" class="line"><a href="#L719">719</a>             if t &gt; utc(&quot;2026-10-28T23:00:00Z&quot;) {</span>
+<span id="L720" class="line"><a href="#L720">720</a>                 break;</span>
+<span id="L721" class="line"><a href="#L721">721</a>             }</span>
+<span id="L722" class="line"><a href="#L722">722</a>             v.extend(c.passage(t, &amp;aucune));</span>
+<span id="L723" class="line"><a href="#L723">723</a>         }</span>
+<span id="L724" class="line"><a href="#L724">724</a>         let rappels: Vec&lt;(u64, u32)&gt; = v.iter().filter_map(|s| if let Sortie::Evenement { occurrence_ms, numero, .. } = s { Some((*occurrence_ms, *numero)) } else { None }).collect();</span>
+<span id="L725" class="line"><a href="#L725">725</a>         assert_eq!(rappels, vec![(utc(&quot;2026-10-28T13:20:00Z&quot;), 1), (utc(&quot;2026-10-28T14:50:00Z&quot;), 2)]);</span>
+<span id="L726" class="line"><a href="#L726">726</a>     }</span>
+<span id="L727" class="line"><a href="#L727">727</a> </span>
+<span id="L728" class="line"><a href="#L728">728</a>     #[test]</span>
+<span id="L729" class="line"><a href="#L729">729</a>     fn deux_evenements_a_la_meme_heure_font_deux_rappels() {</span>
+<span id="L730" class="line"><a href="#L730">730</a>         let mut c = paris();</span>
+<span id="L731" class="line"><a href="#L731">731</a>         c.ajouter(Fiche { genre: genre::AGENDA, a: 1, decalage_s: -600, ..Fiche::default() });</span>
+<span id="L732" class="line"><a href="#L732">732</a>         c.agenda(1, vec![evt(&quot;2026-10-28T13:30:00Z&quot;, &quot;2026-10-28T14:00:00Z&quot;, 1), evt(&quot;2026-10-28T13:30:00Z&quot;, &quot;2026-10-28T13:45:00Z&quot;, 2)], utc(&quot;2026-10-28T08:00:00Z&quot;));</span>
+<span id="L733" class="line"><a href="#L733">733</a>         let v = c.passage(utc(&quot;2026-10-28T13:20:00Z&quot;), &amp;aucune);</span>
+<span id="L734" class="line"><a href="#L734">734</a>         assert_eq!(v.len(), 2, &quot;{v:?}&quot;);</span>
+<span id="L735" class="line"><a href="#L735">735</a>     }</span>
+<span id="L736" class="line"><a href="#L736">736</a> </span>
+<span id="L737" class="line"><a href="#L737">737</a>     #[test]</span>
+<span id="L738" class="line"><a href="#L738">738</a>     fn un_evenement_deplace_ou_annule_rearme_le_rappel() {</span>
+<span id="L739" class="line"><a href="#L739">739</a>         let mut c = paris();</span>
+<span id="L740" class="line"><a href="#L740">740</a>         c.ajouter(Fiche { genre: genre::AGENDA, a: 1, decalage_s: -600, ..Fiche::default() });</span>
+<span id="L741" class="line"><a href="#L741">741</a>         c.agenda(1, vec![evt(&quot;2026-10-28T15:00:00Z&quot;, &quot;2026-10-28T16:00:00Z&quot;, 1)], utc(&quot;2026-10-28T08:00:00Z&quot;));</span>
+<span id="L742" class="line"><a href="#L742">742</a>         assert_eq!(c.prochain(), utc(&quot;2026-10-28T14:50:00Z&quot;));</span>
+<span id="L743" class="line"><a href="#L743">743</a>         // À 14 h, l&#x27;événement passe à 17 h : le rappel suit.</span>
+<span id="L744" class="line"><a href="#L744">744</a>         c.agenda(1, vec![evt(&quot;2026-10-28T17:00:00Z&quot;, &quot;2026-10-28T18:00:00Z&quot;, 1)], utc(&quot;2026-10-28T14:00:00Z&quot;));</span>
+<span id="L745" class="line"><a href="#L745">745</a>         assert_eq!(c.prochain(), utc(&quot;2026-10-28T16:50:00Z&quot;));</span>
+<span id="L746" class="line"><a href="#L746">746</a>         // Puis il est annulé : plus de rappel.</span>
+<span id="L747" class="line"><a href="#L747">747</a>         c.agenda(1, vec![], utc(&quot;2026-10-28T15:00:00Z&quot;));</span>
+<span id="L748" class="line"><a href="#L748">748</a>         assert_eq!(c.prochain(), u64::MAX);</span>
+<span id="L749" class="line"><a href="#L749">749</a>     }</span>
+<span id="L750" class="line"><a href="#L750">750</a> </span>
+<span id="L751" class="line"><a href="#L751">751</a>     #[test]</span>
+<span id="L752" class="line"><a href="#L752">752</a>     fn un_rappel_tardif_part_tant_que_l_evenement_n_a_pas_commence() {</span>
+<span id="L753" class="line"><a href="#L753">753</a>         let mut c = paris();</span>
+<span id="L754" class="line"><a href="#L754">754</a>         c.ajouter(Fiche { genre: genre::AGENDA, a: 1, decalage_s: -600, ..Fiche::default() });</span>
+<span id="L755" class="line"><a href="#L755">755</a>         // Un rendez-vous ajouté à 14 h 56 pour 15 h : son rappel de 14 h 50 part tout de suite.</span>
+<span id="L756" class="line"><a href="#L756">756</a>         let v = c.agenda(1, vec![evt(&quot;2026-10-28T15:00:00Z&quot;, &quot;2026-10-28T15:30:00Z&quot;, 1)], utc(&quot;2026-10-28T14:56:00Z&quot;));</span>
+<span id="L757" class="line"><a href="#L757">757</a>         assert!(matches!(v.as_slice(), [Sortie::Evenement { retard_ms: 360_000, .. }]), &quot;{v:?}&quot;);</span>
+<span id="L758" class="line"><a href="#L758">758</a>         // Un rendez-vous déjà commencé n&#x27;a plus de rappel.</span>
+<span id="L759" class="line"><a href="#L759">759</a>         let v = c.agenda(1, vec![evt(&quot;2026-10-28T14:40:00Z&quot;, &quot;2026-10-28T15:30:00Z&quot;, 2)], utc(&quot;2026-10-28T14:56:00Z&quot;));</span>
+<span id="L760" class="line"><a href="#L760">760</a>         assert!(v.is_empty(), &quot;{v:?}&quot;);</span>
+<span id="L761" class="line"><a href="#L761">761</a>     }</span>
+<span id="L762" class="line"><a href="#L762">762</a> </span>
+<span id="L763" class="line"><a href="#L763">763</a>     #[test]</span>
+<span id="L764" class="line"><a href="#L764">764</a>     fn un_niveau_en_rendez_vous() {</span>
+<span id="L765" class="line"><a href="#L765">765</a>         let mut c = paris();</span>
+<span id="L766" class="line"><a href="#L766">766</a>         c.ajouter(Fiche { genre: genre::AGENDA_EN_COURS, a: 1, point: 5, ..Fiche::default() });</span>
+<span id="L767" class="line"><a href="#L767">767</a>         c.agenda(1, vec![evt(&quot;2026-10-28T13:30:00Z&quot;, &quot;2026-10-28T14:00:00Z&quot;, 1)], utc(&quot;2026-10-28T08:00:00Z&quot;));</span>
+<span id="L768" class="line"><a href="#L768">768</a>         let mut v = Vec::new();</span>
+<span id="L769" class="line"><a href="#L769">769</a>         loop {</span>
+<span id="L770" class="line"><a href="#L770">770</a>             let t = c.prochain();</span>
+<span id="L771" class="line"><a href="#L771">771</a>             if t &gt; utc(&quot;2026-10-28T23:00:00Z&quot;) {</span>
+<span id="L772" class="line"><a href="#L772">772</a>                 break;</span>
+<span id="L773" class="line"><a href="#L773">773</a>             }</span>
+<span id="L774" class="line"><a href="#L774">774</a>             v.extend(c.passage(t, &amp;aucune));</span>
+<span id="L775" class="line"><a href="#L775">775</a>         }</span>
+<span id="L776" class="line"><a href="#L776">776</a>         let niveaux: Vec&lt;i64&gt; = v.iter().filter_map(|s| if let Sortie::Niveau { valeur, .. } = s { Some(*valeur) } else { None }).collect();</span>
+<span id="L777" class="line"><a href="#L777">777</a>         assert_eq!(niveaux, vec![1, 0]);</span>
+<span id="L778" class="line"><a href="#L778">778</a>     }</span>
+<span id="L779" class="line"><a href="#L779">779</a> </span>
+<span id="L780" class="line"><a href="#L780">780</a>     #[test]</span>
+<span id="L781" class="line"><a href="#L781">781</a>     fn la_seconde_et_la_milliseconde_sont_tenues() {</span>
+<span id="L782" class="line"><a href="#L782">782</a>         let mut c = paris();</span>
+<span id="L783" class="line"><a href="#L783">783</a>         c.ajouter(heure(7 * 3_600 + 30)); // 7 h 00 min 30 s</span>
+<span id="L784" class="line"><a href="#L784">784</a>         c.ajouter(Fiche { genre: genre::PERIODE, a: 1, ..Fiche::default() }); // chaque seconde</span>
+<span id="L785" class="line"><a href="#L785">785</a>         c.ajouter(Fiche { genre: genre::INSTANT_VALEUR, a: 9, ..Fiche::default() });</span>
+<span id="L786" class="line"><a href="#L786">786</a>         let precis = utc(&quot;2026-10-28T06:00:30.250Z&quot;) as i64;</span>
+<span id="L787" class="line"><a href="#L787">787</a>         let valeur = |p: u32| (p == 9).then_some(precis);</span>
+<span id="L788" class="line"><a href="#L788">788</a>         let mut v = c.armer_tout(utc(&quot;2026-10-28T06:00:25Z&quot;), &amp;valeur);</span>
+<span id="L789" class="line"><a href="#L789">789</a>         loop {</span>
+<span id="L790" class="line"><a href="#L790">790</a>             let t = c.prochain();</span>
+<span id="L791" class="line"><a href="#L791">791</a>             if t &gt; utc(&quot;2026-10-28T06:00:35Z&quot;) {</span>
+<span id="L792" class="line"><a href="#L792">792</a>                 break;</span>
+<span id="L793" class="line"><a href="#L793">793</a>             }</span>
+<span id="L794" class="line"><a href="#L794">794</a>             v.extend(c.passage(t, &amp;valeur));</span>
+<span id="L795" class="line"><a href="#L795">795</a>         }</span>
+<span id="L796" class="line"><a href="#L796">796</a>         let de = |f: u32| -&gt; Vec&lt;u64&gt; { v.iter().filter_map(|s| if let Sortie::Part { fiche, occurrence_ms, .. } = s { (*fiche == f).then_some(*occurrence_ms) } else { None }).collect() };</span>
+<span id="L797" class="line"><a href="#L797">797</a>         assert_eq!(de(0), vec![utc(&quot;2026-10-28T06:00:30Z&quot;)]);</span>
+<span id="L798" class="line"><a href="#L798">798</a>         assert_eq!(de(1).len(), 10, &quot;26 s … 35 s&quot;);</span>
+<span id="L799" class="line"><a href="#L799">799</a>         assert_eq!(de(2), vec![precis as u64], &quot;à la milliseconde&quot;);</span>
+<span id="L800" class="line"><a href="#L800">800</a>     }</span>
+<span id="L801" class="line"><a href="#L801">801</a> }</span></pre></body></html>

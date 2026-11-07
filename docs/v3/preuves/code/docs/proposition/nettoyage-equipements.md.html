@@ -1,0 +1,1508 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/proposition/nettoyage-equipements.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="nettoyage-equipements.md">Code brut</a></p><h1>docs/proposition/nettoyage-equipements.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>93909d01f53ac152f4255c817686156202e3dc6830f5bafcbdb769b840f21eb1</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Nettoyage des équipements — Sarah Home : sortir un appareil, et réutiliser sa place</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Date : 23 octobre 2026. Statut : **proposition, aucune modification du code**. Base analysée :</span>
+<span id="L4" class="line"><a href="#L4">4</a> `main` au commit `a835893`. Complète l&#x27;[étude mémoire v2](memoire-v2.md) (§ 4, les numéros) et la</span>
+<span id="L5" class="line"><a href="#L5">5</a> [haute disponibilité v2](haute-disponibilite-v2.md) (§ 6, la copie ; § 16, l&#x27;instantané).</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> Ta remarque : la mémoire rangée par numéros, où le numéro d&#x27;un point est l&#x27;adresse de sa fiche, est</span>
+<span id="L8" class="line"><a href="#L8">8</a> efficace. Mais la mémoire v2 dit aussi : « un point retiré garde sa case, condamnée ; son numéro</span>
+<span id="L9" class="line"><a href="#L9">9</a> n&#x27;est jamais redonné ». Après une grosse refonte (changer de passerelle, remplacer les capteurs d&#x27;un</span>
+<span id="L10" class="line"><a href="#L10">10</a> étage, abandonner une intégration), ces cases s&#x27;accumulent : des blocs de mémoire perdus pour</span>
+<span id="L11" class="line"><a href="#L11">11</a> toujours.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> Tu demandes une proposition pour gérer la sortie des équipements, et le nettoyage de ces blocs pour</span>
+<span id="L14" class="line"><a href="#L14">14</a> les réutiliser. Pas forcément tout de suite : peut-être par lots. Avec deux mises en garde :</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> - les workflows et la haute disponibilité tiennent des informations importantes ;</span>
+<span id="L17" class="line"><a href="#L17">17</a> - l&#x27;opération sera rare, et son passage doit être optimisé.</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> Méthode, et techniques employées, nommées au fil du texte :</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> - **« Comment pourrait-on… »** : la demande reformulée en cinq questions, et ce qui prouvera la</span>
+<span id="L22" class="line"><a href="#L22">22</a>   réponse (§ 2) ;</span>
+<span id="L23" class="line"><a href="#L23">23</a> - **premiers principes** : ce que coûte vraiment une case condamnée, mesuré sur vingt ans de la vie</span>
+<span id="L24" class="line"><a href="#L24">24</a>   d&#x27;une maison (§ 3) ;</span>
+<span id="L25" class="line"><a href="#L25">25</a> - **inventaire** : tout ce qui garde un numéro dans la conception (mémoire v2, haute disponibilité</span>
+<span id="L26" class="line"><a href="#L26">26</a>   v2), et tout ce qui garde le nom d&#x27;un appareil dans le code d&#x27;aujourd&#x27;hui (§ 4) ;</span>
+<span id="L27" class="line"><a href="#L27">27</a> - **analogies** : les moteurs de jeu, Home Assistant, Cassandra, les allocateurs de mémoire, les</span>
+<span id="L28" class="line"><a href="#L28">28</a>   ramasse-miettes, les numéros de processus d&#x27;Unix, l&#x27;hôtel et sa « chambre à faire » (§ 5) ;</span>
+<span id="L29" class="line"><a href="#L29">29</a> - **SCAMPER** et le **brainstorming inversé** (« comment rater ce nettoyage ? ») pour produire les</span>
+<span id="L30" class="line"><a href="#L30">30</a>   options et les garde-fous (§ 5) ;</span>
+<span id="L31" class="line"><a href="#L31">31</a> - **analyse morphologique**, puis **sélection à critères visibles** (§ 6) ;</span>
+<span id="L32" class="line"><a href="#L32">32</a> - **un banc** : le registre proposé, la mémoire de la v2, un moteur de workflows réduit, deux copies</span>
+<span id="L33" class="line"><a href="#L33">33</a>   de secours et un client. Une refonte y est rejouée minute par minute, et vingt ans de la vie de la</span>
+<span id="L34" class="line"><a href="#L34">34</a>   maison simulés. 18 tests ; 11 fautes injectées, toutes détectées. Linux musl, 2 CPU et 128 Mio,</span>
+<span id="L35" class="line"><a href="#L35">35</a>   trois essais par mesure. Rangé dans `tools/nettoyage-banc/` (annexe A).</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> Vocabulaire :</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> - une **place** : la case d&#x27;une fiche dans les colonnes de la mémoire v2 (la valeur vive d&#x27;un point,</span>
+<span id="L40" class="line"><a href="#L40">40</a>   la santé d&#x27;un appareil) ;</span>
+<span id="L41" class="line"><a href="#L41">41</a> - la **génération** d&#x27;une place : combien de fois elle a déjà servi ;</span>
+<span id="L42" class="line"><a href="#L42">42</a> - le **numéro** : la place et sa génération, dans les mêmes 4 octets ;</span>
+<span id="L43" class="line"><a href="#L43">43</a> - **absent** : l&#x27;intégration ne donne plus l&#x27;appareil (catalogue relu, pont redémarré, instance</span>
+<span id="L44" class="line"><a href="#L44">44</a>   arrêtée). Tout est gardé, il peut revenir ;</span>
+<span id="L45" class="line"><a href="#L45">45</a> - **retiré** : un humain a décidé qu&#x27;il ne revient pas. Il n&#x27;est plus lu ni commandé, et sa place</span>
+<span id="L46" class="line"><a href="#L46">46</a>   attend ;</span>
+<span id="L47" class="line"><a href="#L47">47</a> - le **délai de grâce** : le temps pendant lequel un retrait peut encore être annulé ;</span>
+<span id="L48" class="line"><a href="#L48">48</a> - le **lot** : l&#x27;opération qui libère d&#x27;un coup les places retirées depuis plus longtemps que le</span>
+<span id="L49" class="line"><a href="#L49">49</a>   délai de grâce ;</span>
+<span id="L50" class="line"><a href="#L50">50</a> - la **succession** : un appareil neuf prend la suite d&#x27;un ancien (mêmes rôles dans les workflows,</span>
+<span id="L51" class="line"><a href="#L51">51</a>   même pièce, même compteur d&#x27;énergie) ;</span>
+<span id="L52" class="line"><a href="#L52">52</a> - le **déménagement** : l&#x27;opération rare qui resserre les colonnes, en déplaçant les fiches vers les</span>
+<span id="L53" class="line"><a href="#L53">53</a>   places libres du bas.</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> ## 1. Le verdict en bref</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> - **Oui, les blocs se récupèrent sans risque, à une condition : le numéro garde sa place et y ajoute</span>
+<span id="L58" class="line"><a href="#L58">58</a>   une génération.** La génération prend 7 bits sur les 32 du numéro ; la place en garde 24, soit</span>
+<span id="L59" class="line"><a href="#L59">59</a>   16,7 millions de places, et le bit réservé de la v2 reste. Une place libérée sert de nouveau, à la</span>
+<span id="L60" class="line"><a href="#L60">60</a>   génération suivante. **Le numéro entier, lui, n&#x27;est toujours jamais redonné** : la règle de la</span>
+<span id="L61" class="line"><a href="#L61">61</a>   mémoire v2, dont la haute disponibilité a besoin, tient. Seule la case se réutilise (§ 7).</span>
+<span id="L62" class="line"><a href="#L62">62</a> - **Trois rythmes**, comme tu le proposais (§ 8 à 12) :</span>
+<span id="L63" class="line"><a href="#L63">63</a>   - au fil de l&#x27;eau, on **retire** : un geste, aussitôt fait, et rien n&#x27;est libéré ;</span>
+<span id="L64" class="line"><a href="#L64">64</a>   - **par lots**, on **libère** : la nuit, au plus tôt 30 jours après le retrait ;</span>
+<span id="L65" class="line"><a href="#L65">65</a>   - **rarement**, à la fin d&#x27;une refonte, on **déménage** pour rendre la mémoire.</span>
+<span id="L66" class="line"><a href="#L66">66</a> - **Mesuré sur vingt ans de la maison ×1** : 2 264 points, des remplacements chaque mois, une grande</span>
+<span id="L67" class="line"><a href="#L67">67</a>   refonte tous les cinq ans (§ 3).</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a>   | Au bout de vingt ans, ×1 | Places | Noms gardés | Mémoire |</span>
+<span id="L70" class="line"><a href="#L70">70</a>   |---|---|---|---|</span>
+<span id="L71" class="line"><a href="#L71">71</a>   | Sans jamais libérer | 11 063 | 11 063 | 2,2 Mo |</span>
+<span id="L72" class="line"><a href="#L72">72</a>   | Avec les lots | 3 611 | 2 300 | 0,5 Mo |</span>
+<span id="L73" class="line"><a href="#L73">73</a>   | Avec un déménagement à chaque fin de refonte | 2 390 | 2 295 | 0,4 Mo |</span>
+<span id="L74" class="line"><a href="#L74">74</a> </span>
+<span id="L75" class="line"><a href="#L75">75</a>   Avec les lots, la mémoire ne dépend plus de l&#x27;histoire de la maison, seulement de sa taille.</span>
+<span id="L76" class="line"><a href="#L76">76</a> - **Le passage ne coûte presque rien** (§ 11 et § 12) :</span>
+<span id="L77" class="line"><a href="#L77">77</a>   - un lot qui libère 648 points à ×1 prend 29 µs, en un seul message de 1,6 Ko ;</span>
+<span id="L78" class="line"><a href="#L78">78</a>   - à ×100 (67 996 points), il prend 3,4 ms ;</span>
+<span id="L79" class="line"><a href="#L79">79</a>   - le déménagement de toute la maison ×1 prend 113 µs et 15,8 Ko de message ; à ×100, 9,0 ms.</span>
+<span id="L80" class="line"><a href="#L80">80</a> </span>
+<span id="L81" class="line"><a href="#L81">81</a>   Le coût n&#x27;est pas dans le processeur. Il est dans la discipline : des règles, et des tests qui</span>
+<span id="L82" class="line"><a href="#L82">82</a>   savent échouer.</span>
+<span id="L83" class="line"><a href="#L83">83</a> - **Les workflows** (§ 13) :</span>
+<span id="L84" class="line"><a href="#L84">84</a>   - aucun ordre ne part vers un appareil retiré ;</span>
+<span id="L85" class="line"><a href="#L85">85</a>   - un automatisme qui en cite un passe « à revoir » ;</span>
+<span id="L86" class="line"><a href="#L86">86</a>   - la **succession** récrit les définitions par les noms, en une seule validation, et l&#x27;automatisme</span>
+<span id="L87" class="line"><a href="#L87">87</a>     continue avec l&#x27;appareil neuf ;</span>
+<span id="L88" class="line"><a href="#L88">88</a>   - une attente « depuis 10 min » sur un appareil absent ou retiré ne part pas ;</span>
+<span id="L89" class="line"><a href="#L89">89</a>   - la cause d&#x27;une ancienne exécution ne prend jamais le nom du nouvel occupant.</span>
+<span id="L90" class="line"><a href="#L90">90</a> - **La haute disponibilité** (§ 14) :</span>
+<span id="L91" class="line"><a href="#L91">91</a>   - retrait, lot et déménagement sont des sorties critiques, au rang `s`, décidées par l&#x27;actif</span>
+<span id="L92" class="line"><a href="#L92">92</a>     seul ; les copies les rejouent ;</span>
+<span id="L93" class="line"><a href="#L93">93</a>   - au banc, la copie qui applique tout, et celle qui a manqué le lot puis repris par l&#x27;état</span>
+<span id="L94" class="line"><a href="#L94">94</a>     complet, finissent identiques à l&#x27;actif ;</span>
+<span id="L95" class="line"><a href="#L95">95</a>   - un client qui revient avec un vieux cache ne confond jamais deux appareils. Un numéro réutilisé</span>
+<span id="L96" class="line"><a href="#L96">96</a>     lui est inconnu : il redemande `meta/`, la règle qui existe déjà en v2.</span>
+<span id="L97" class="line"><a href="#L97">97</a> - **Le prix de la génération** est nul sur le chemin chaud : le programme est recompilé à chaque lot</span>
+<span id="L98" class="line"><a href="#L98">98</a>   et ne garde jamais un numéro périmé. Vérifier la génération ajoute 0,16 ns à une lecture à ×1 ; on</span>
+<span id="L99" class="line"><a href="#L99">99</a>   ne le fait qu&#x27;aux endroits qui gardent un numéro longtemps : exécutions, attentes, minuteries,</span>
+<span id="L100" class="line"><a href="#L100">100</a>   baux, caches.</span>
+<span id="L101" class="line"><a href="#L101">101</a> - **Trouvé dans le code d&#x27;aujourd&#x27;hui : rien ne sort proprement** (§ 4.3) :</span>
+<span id="L102" class="line"><a href="#L102">102</a>   - un automatisme qui cite un appareil disparu reste approuvé, et ne part plus, sans aucune trace ;</span>
+<span id="L103" class="line"><a href="#L103">103</a>   - un compteur d&#x27;énergie continue de compter la dernière puissance d&#x27;un appareil retiré : des kWh</span>
+<span id="L104" class="line"><a href="#L104">104</a>     fantômes ;</span>
+<span id="L105" class="line"><a href="#L105">105</a>   - les étiquettes et l&#x27;état restauré d&#x27;un appareil parti restent pour toujours, et empêchent même</span>
+<span id="L106" class="line"><a href="#L106">106</a>     certains remplaçants d&#x27;être admis ;</span>
+<span id="L107" class="line"><a href="#L107">107</a>   - rien ne permet de remplacer un appareil par un autre.</span>
+<span id="L108" class="line"><a href="#L108">108</a> - **Trouvé par le banc** (§ 17) :</span>
+<span id="L109" class="line"><a href="#L109">109</a>   - une place réutilisée doit être remise à zéro, sinon l&#x27;appareil neuf lit la dernière valeur de</span>
+<span id="L110" class="line"><a href="#L110">110</a>     l&#x27;ancien. Une faute injectée l&#x27;a montré, et un test le garde maintenant ;</span>
+<span id="L111" class="line"><a href="#L111">111</a>   - le tiroir des noms, récrit après un lot, ne doit garder aucun ancien décalage. C&#x27;était un défaut</span>
+<span id="L112" class="line"><a href="#L112">112</a>     réel du premier jet, trouvé par la simulation de vingt ans.</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a> ![Trois rythmes : retirer, libérer, déménager](nettoyage-equipements/rythmes.svg)</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a> ## 2. La question, reformulée</span>
+<span id="L117" class="line"><a href="#L117">117</a> </span>
+<span id="L118" class="line"><a href="#L118">118</a> Technique **« Comment pourrait-on… »** (*How Might We*) : la demande, posée en questions ouvertes.</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> 1. Comment pourrait-on laisser partir un équipement sans laisser de poids mort, ni dans la mémoire,</span>
+<span id="L121" class="line"><a href="#L121">121</a>    ni dans les copies ?</span>
+<span id="L122" class="line"><a href="#L122">122</a> 2. Comment pourrait-on réutiliser une place sans qu&#x27;aucun lecteur, workflow, copie ou écran, ne</span>
+<span id="L123" class="line"><a href="#L123">123</a>    confonde l&#x27;ancien occupant et le nouveau ?</span>
+<span id="L124" class="line"><a href="#L124">124</a> 3. Comment pourrait-on faire du nettoyage une opération rare, par lots, presque gratuite, invisible</span>
+<span id="L125" class="line"><a href="#L125">125</a>    pour la maison ?</span>
+<span id="L126" class="line"><a href="#L126">126</a> 4. Comment pourrait-on éviter le trou quand un équipement en remplace simplement un autre ?</span>
+<span id="L127" class="line"><a href="#L127">127</a> 5. Comment pourrait-on garder les workflows et la haute disponibilité exacts pendant tout cela ?</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> Ce qui prouvera la réponse, fixé avant de chercher :</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a> | Critère | La preuve |</span>
+<span id="L132" class="line"><a href="#L132">132</a> |---|---|</span>
+<span id="L133" class="line"><a href="#L133">133</a> | Aucun ordre ne part vers un appareil retiré, ni vers le mauvais | un test, et des fautes injectées qui le font échouer |</span>
+<span id="L134" class="line"><a href="#L134">134</a> | Aucun nom n&#x27;est pris pour un autre : exécutions, caches, copies | trois tests |</span>
+<span id="L135" class="line"><a href="#L135">135</a> | Les copies restent identiques, même après un trou | l&#x27;empreinte de la mémoire, comparée |</span>
+<span id="L136" class="line"><a href="#L136">136</a> | La mémoire ne grandit pas avec l&#x27;histoire de la maison | vingt ans simulés |</span>
+<span id="L137" class="line"><a href="#L137">137</a> | Le passage tient en millisecondes, et en un message | mesuré à ×1, ×10 et ×100 |</span>
+<span id="L138" class="line"><a href="#L138">138</a> | Rien ne disparaît sans un humain | un délai de grâce, et le retrait réversible |</span>
+<span id="L139" class="line"><a href="#L139">139</a> </span>
+<span id="L140" class="line"><a href="#L140">140</a> ## 3. Ce que coûte une case condamnée</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> ### 3.1 En mémoire, sur vingt ans</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> **Premiers principes** : une case condamnée coûte sa fiche et son nom. La mémoire v2 l&#x27;a mesuré :</span>
+<span id="L145" class="line"><a href="#L145">145</a> 124 octets par point, tout compris, soit 0,1 Mio pour mille points retirés. C&#x27;est peu une fois. Mais</span>
+<span id="L146" class="line"><a href="#L146">146</a> cela s&#x27;ajoute à chaque remplacement, pour toute la vie de la maison.</span>
+<span id="L147" class="line"><a href="#L147">147</a> </span>
+<span id="L148" class="line"><a href="#L148">148</a> Le banc simule vingt ans. Chaque mois, 0,5 % des appareils sont remplacés, 0,3 % retirés et 0,3 %</span>
+<span id="L149" class="line"><a href="#L149">149</a> ajoutés ; tous les cinq ans, une grande refonte remplace la moitié des appareils. Trois règles :</span>
+<span id="L150" class="line"><a href="#L150">150</a> </span>
+<span id="L151" class="line"><a href="#L151">151</a> - jamais libérer (la v2 telle quelle) ;</span>
+<span id="L152" class="line"><a href="#L152">152</a> - libérer par lots, chaque mois, 30 jours après le retrait ;</span>
+<span id="L153" class="line"><a href="#L153">153</a> - les lots, plus un déménagement le mois qui suit chaque grande refonte.</span>
+<span id="L154" class="line"><a href="#L154">154</a> </span>
+<span id="L155" class="line"><a href="#L155">155</a> ![Vingt ans de la maison : les places, selon la règle](nettoyage-equipements/vingt-ans.svg)</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a> | Au bout de vingt ans | ×1 | ×10 |</span>
+<span id="L158" class="line"><a href="#L158">158</a> |---|---|---|</span>
+<span id="L159" class="line"><a href="#L159">159</a> | Points déclarés en vingt ans | 11 063 | 110 782 |</span>
+<span id="L160" class="line"><a href="#L160">160</a> | Points en service | 2 278 | 22 616 |</span>
+<span id="L161" class="line"><a href="#L161">161</a> | **Jamais libérer** : places, mémoire | 11 063 ; 2,2 Mo | 110 782 ; 17,7 Mo |</span>
+<span id="L162" class="line"><a href="#L162">162</a> | **Les lots** : places, mémoire | 3 611 ; 0,5 Mo | 36 115 ; 4,9 Mo |</span>
+<span id="L163" class="line"><a href="#L163">163</a> | **Les lots et le déménagement** : fiches, mémoire | 2 390 ; 0,4 Mo | 23 170 ; 4,0 Mo |</span>
+<span id="L164" class="line"><a href="#L164">164</a> | Noms gardés : jamais / lots | 11 063 / 2 300 | 110 782 / 22 800 |</span>
+<span id="L165" class="line"><a href="#L165">165</a> | État complet : jamais / lots / déménagement | 1 297 / 241 / 238 Ko | 13,0 / 2,4 / 2,4 Mo |</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> Sans libérer, la maison ×1 tient 4,9 fois plus de places qu&#x27;elle n&#x27;a de points en service, et chaque</span>
+<span id="L168" class="line"><a href="#L168">168</a> grande refonte ajoute une marche. Avec les lots, les places suivent le **pic** : la maison d&#x27;avant</span>
+<span id="L169" class="line"><a href="#L169">169</a> et la maison d&#x27;après, le temps du délai de grâce. La refonte suivante réutilise ces places. Le</span>
+<span id="L170" class="line"><a href="#L170">170</a> déménagement ramène les fiches au nombre de points vivants.</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> ### 3.2 Ce qui n&#x27;est pas de la mémoire</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> Trois coûts pèsent plus que les octets :</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> - **Les noms restent.** Un appareil retiré garde son nom dans l&#x27;annuaire, et donc dans chaque</span>
+<span id="L177" class="line"><a href="#L177">177</a>   instantané, chez le secours local et chez le distant. C&#x27;est parfois l&#x27;adresse MAC d&#x27;un téléphone,</span>
+<span id="L178" class="line"><a href="#L178">178</a>   ou le prénom de quelqu&#x27;un : la confidentialité demande qu&#x27;ils partent (§ 15).</span>
+<span id="L179" class="line"><a href="#L179">179</a> - **L&#x27;état complet suit.** C&#x27;est ce que la haute disponibilité envoie à un secours en retard. Sans</span>
+<span id="L180" class="line"><a href="#L180">180</a>   lot, il porte tous les noms jamais donnés : 1,3 Mo au bout de vingt ans à ×1, contre 241 Ko avec</span>
+<span id="L181" class="line"><a href="#L181">181</a>   les lots.</span>
+<span id="L182" class="line"><a href="#L182">182</a> - **La base a ses propres numéros, bornés.** Le catalogue de D13 tient 524 288 points (`samples.id =</span>
+<span id="L183" class="line"><a href="#L183">183</a>   point_id · 2^44 + ts`), et les compteurs d&#x27;énergie 1 024 (`meter_state.id ≤ 1023`). Aucun n&#x27;est</span>
+<span id="L184" class="line"><a href="#L184">184</a>   réutilisé aujourd&#x27;hui (§ 16).</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> ### 3.3 Ce que cela veut dire</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> À ×1, 2 Mo en vingt ans ne gênent pas un Pi. Mais la croissance n&#x27;a pas de fin, les noms ne partent</span>
+<span id="L189" class="line"><a href="#L189">189</a> jamais, et le vrai risque est ailleurs. **Aujourd&#x27;hui, la sortie d&#x27;un appareil n&#x27;existe pas** : ce</span>
+<span id="L190" class="line"><a href="#L190">190</a> qui le cite reste, en silence (§ 4.3). La proposition traite donc d&#x27;abord la sortie, puis la</span>
+<span id="L191" class="line"><a href="#L191">191</a> réutilisation, et la mémoire en dernier.</span>
+<span id="L192" class="line"><a href="#L192">192</a> </span>
+<span id="L193" class="line"><a href="#L193">193</a> ## 4. Qui garde un numéro, ou le nom d&#x27;un appareil</span>
+<span id="L194" class="line"><a href="#L194">194</a> </span>
+<span id="L195" class="line"><a href="#L195">195</a> ### 4.1 Dans la conception : mémoire v2 et haute disponibilité v2</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a> **Inventaire** des endroits qui gardent un numéro de point ou d&#x27;appareil, et ce que la proposition</span>
+<span id="L198" class="line"><a href="#L198">198</a> en fait :</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> ![Qui garde un numéro, et ce que chacun en fait](nettoyage-equipements/qui.svg)</span>
+<span id="L201" class="line"><a href="#L201">201</a> </span>
+<span id="L202" class="line"><a href="#L202">202</a> | Qui le garde | Combien de temps | Ce que la proposition en fait |</span>
+<span id="L203" class="line"><a href="#L203">203</a> |---|---|---|</span>
+<span id="L204" class="line"><a href="#L204">204</a> | Les colonnes du hub : définition, valeur vive, péremption, fraîcheur ; santé et échéance par appareil | tant que la place est occupée | le lot remet les fiches à zéro |</span>
+<span id="L205" class="line"><a href="#L205">205</a> | L&#x27;annuaire : le nom de chaque place | tant que la place porte un nom | le lot efface le nom |</span>
+<span id="L206" class="line"><a href="#L206">206</a> | Le programme : règles, nœuds, index par point, feuilles des conditions composées, fiches horaires portées par une valeur | jusqu&#x27;à la recompilation suivante | recompilé à chaque retrait, lot et déménagement : il ne garde jamais un numéro périmé |</span>
+<span id="L207" class="line"><a href="#L207">207</a> | Les exécutions (64 o : la cause, et la cible par le nœud) | de quelques secondes à 24 h | la génération rend une référence périmée inerte ; elles suivent un déménagement |</span>
+<span id="L208" class="line"><a href="#L208">208</a> | Les attentes des déclencheurs à durée (24 o) | la durée attendue | retirées au retrait ; revérifiées à l&#x27;échéance ; elles suivent un déménagement |</span>
+<span id="L209" class="line"><a href="#L209">209</a> | Les minuteries, les baux « pendant », les approbations | de minutes à heures | terminés au retrait : il n&#x27;y a plus rien à éteindre ni à rétablir |</span>
+<span id="L210" class="line"><a href="#L210">210</a> | La file des exécutions finies, montrée par l&#x27;écran | les 500 dernières | la génération : « appareil retiré » une fois la place libérée |</span>
+<span id="L211" class="line"><a href="#L211">211</a> | La file des 10 000 sorties de l&#x27;actif, l&#x27;état complet, l&#x27;instantané, la mémoire des secours | selon le rang | chaque sortie parle la numérotation de son rang ; tout s&#x27;applique dans l&#x27;ordre de `s` |</span>
+<span id="L212" class="line"><a href="#L212">212</a> | Les abonnés internes : le moteur du secours, les écrans, la base | le temps d&#x27;une connexion, ou plus en cache | un numéro inconnu → `meta/` (la règle de la v2) ; un numéro réutilisé leur est inconnu |</span>
+<span id="L213" class="line"><a href="#L213">213</a> | Les clients extérieurs | — | les noms seulement (la règle de la v2) |</span>
+<span id="L214" class="line"><a href="#L214">214</a> | Tout ce qui dure : la base, l&#x27;archive, le journal d&#x27;exécution (`run/`, `hist/ops`), l&#x27;audit | des mois, des années | **les noms**, jamais un numéro : la règle des deux bases, étendue au journal d&#x27;exécution |</span>
+<span id="L215" class="line"><a href="#L215">215</a> </span>
+<span id="L216" class="line"><a href="#L216">216</a> ### 4.2 Pourquoi la règle « jamais redonné » tient encore</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> La v2 a fixé cette règle parce qu&#x27;un numéro voyage : dans le flux du hub, dans l&#x27;instantané, chez</span>
+<span id="L219" class="line"><a href="#L219">219</a> les secours, sur MQTT. Avec la génération dans le numéro, **le numéro entier n&#x27;est jamais</span>
+<span id="L220" class="line"><a href="#L220">220</a> redonné** : la place 1 234 de génération 0 et la place 1 234 de génération 1 sont deux numéros</span>
+<span id="L221" class="line"><a href="#L221">221</a> différents. Tout ce qui garde l&#x27;ancien sait qu&#x27;il est périmé, soit en comparant la génération, soit</span>
+<span id="L222" class="line"><a href="#L222">222</a> parce que le numéro lui est inconnu. Seul ce qui se recompile de toute façon (le programme) n&#x27;a rien</span>
+<span id="L223" class="line"><a href="#L223">223</a> à vérifier.</span>
+<span id="L224" class="line"><a href="#L224">224</a> </span>
+<span id="L225" class="line"><a href="#L225">225</a> ### 4.3 Dans le code d&#x27;aujourd&#x27;hui : quand un appareil sort</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> Aujourd&#x27;hui, les références sont des noms (`DeviceId`, `PointId`), pas des numéros. Un appareil sort</span>
+<span id="L228" class="line"><a href="#L228">228</a> quand son pilote appelle `remove_device`, parce que l&#x27;intégration ne le donne plus. Le Zigbee le</span>
+<span id="L229" class="line"><a href="#L229">229</a> fait au catalogue relu (`moli-z2m/src/lib.rs:226-230`) ; Hue, Overkiz, Voltalis, Ariston, Netgear et</span>
+<span id="L230" class="line"><a href="#L230">230</a> le Cast aussi. Le hub retire alors les valeurs, la disponibilité et la définition, et publie</span>
+<span id="L231" class="line"><a href="#L231">231</a> `DeviceRemoved` (`moli-runtime/src/hub.rs:2201-2223`). Le reste, relevé fichier par fichier :</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a> ![Aujourd&#x27;hui, quand un appareil sort](nettoyage-equipements/aujourdhui.svg)</span>
+<span id="L234" class="line"><a href="#L234">234</a> </span>
+<span id="L235" class="line"><a href="#L235">235</a> | Ce qui cite l&#x27;appareil | Ce qui lui arrive | Où |</span>
+<span id="L236" class="line"><a href="#L236">236</a> |---|---|---|</span>
+<span id="L237" class="line"><a href="#L237">237</a> | Les automatismes qui le citent | **gelés, en silence** : toujours approuvés et actifs ; un seul point manquant suffit à ce qu&#x27;aucun départ n&#x27;aboutisse, sans exécution enregistrée ni journal ; seul l&#x27;écran le montre (`live: false`) | `moli-automation/src/dependencies.rs:84-101`, `engine.rs:650-657`, `engine.rs:558`, `moli-api/src/automations.rs:82` |</span>
+<span id="L238" class="line"><a href="#L238">238</a> | Un compteur d&#x27;énergie qui intègre une puissance | **des kWh fantômes** : `DeviceRemoved` est ignoré, et toutes les 5 min la dernière puissance tenue est comptée de nouveau, sans fin | `moli-energy/src/lib.rs:580-612`, `lib.rs:742-767`, `meter.rs:196-203` |</span>
+<span id="L239" class="line"><a href="#L239">239</a> | Son étiquette (nom, pièce) | gardée pour toujours ; l&#x27;API refuse de la modifier ou de l&#x27;effacer, l&#x27;appareil étant inconnu | `moli-runtime/src/labels.rs:11`, `hub.rs:1704`, `moli-api/src/rest.rs:364` |</span>
+<span id="L240" class="line"><a href="#L240">240</a> | Son état restauré (`state.json`) | gardé sans limite s&#x27;il n&#x27;est jamais redéclaré | `moli-runtime/src/hub.rs:593-597`, `hub.rs:2150-2156` |</span>
+<span id="L241" class="line"><a href="#L241">241</a> | La liste des appareils « connus » d&#x27;une intégration | étiquettes et état restauré en font encore partie : un profil à cible unique, ou le routeur Netgear, **refusent alors le remplaçant** (identité différente) | `moli-runtime/src/hub.rs:2339-2350`, `moli-profile/src/policies.rs:89-95`, `moli-netgear/src/publication.rs:163` |</span>
+<span id="L242" class="line"><a href="#L242">242</a> | Le plan, l&#x27;accueil (favoris, portes, prises) | gardés ; l&#x27;écran masque ce qu&#x27;il ne connaît plus | `moli-api/src/plan.rs:371`, `home.json` |</span>
+<span id="L243" class="line"><a href="#L243">243</a> | Les aides (agrégats, durées, scènes), compteurs, minuteurs, dates | gardés, dormants, chacun dans une des 128 places de sa sorte ; une source disparue est exclue de la moyenne | `moli-runtime/src/dependencies/store.rs:75`, `computed_hub.rs:281` |</span>
+<span id="L244" class="line"><a href="#L244">244</a> | L&#x27;historique | gardé sous son nom, et purgé à son rythme ; `DeviceRemoved` est ignoré | `moli-history/src/lib.rs:342` |</span>
+<span id="L245" class="line"><a href="#L245">245</a> | Une intégration retirée de la configuration | ses appareils ne sont **ni rechargés, ni retirés** : ils ne passent jamais par `remove_device` | `moli-os/src/main.rs:1124`, `moli-runtime/src/hub.rs:593-597` |</span>
+<span id="L246" class="line"><a href="#L246">246</a> | Renommer une intégration | change l&#x27;identité de tous ses appareils (`{instance}:{natif}`) | `moli-core/src/id.rs:68`, `moli-os/src/config.rs:186` |</span>
+<span id="L247" class="line"><a href="#L247">247</a> | Remplacer un appareil par un autre | **impossible** : aucune fonction ; seule voie, l&#x27;arrêt et l&#x27;édition des fichiers à la main | — |</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a> Le relevé complet compte une vingtaine d&#x27;emplacements. La plupart gardent un orphelin sans danger.</span>
+<span id="L250" class="line"><a href="#L250">250</a> Trois défauts comptent : l&#x27;automatisme gelé sans trace, les kWh fantômes, et les fantômes qui</span>
+<span id="L251" class="line"><a href="#L251">251</a> bloquent un remplaçant. Ils se corrigent sans attendre la mémoire v2 (§ 20, marche 1).</span>
+<span id="L252" class="line"><a href="#L252">252</a> </span>
+<span id="L253" class="line"><a href="#L253">253</a> ## 5. Les idées</span>
+<span id="L254" class="line"><a href="#L254">254</a> </span>
+<span id="L255" class="line"><a href="#L255">255</a> ### 5.1 Ailleurs, comment fait-on ?</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a> Technique des **analogies** : d&#x27;autres domaines réutilisent des places numérotées.</span>
+<span id="L258" class="line"><a href="#L258">258</a> </span>
+<span id="L259" class="line"><a href="#L259">259</a> | Où | Ce qu&#x27;ils font | Pourquoi ça peut marcher ici |</span>
+<span id="L260" class="line"><a href="#L260">260</a> |---|---|---|</span>
+<span id="L261" class="line"><a href="#L261">261</a> | **Moteurs de jeu** (EnTT, Bevy) | une entité est un entier : 20 bits d&#x27;entité et 12 de version dans EnTT ; une place recyclée change de version | une référence périmée se voit en une comparaison, sans rien chercher |</span>
+<span id="L262" class="line"><a href="#L262">262</a> | **Home Assistant** | un appareil supprimé est gardé 30 jours (`ORPHANED_DEVICE_KEEP_SECONDS`) ; s&#x27;il revient, il retrouve son identifiant, sa pièce, ses étiquettes | un délai de grâce, et un retour sans perte |</span>
+<span id="L263" class="line"><a href="#L263">263</a> | **Cassandra** | une suppression est une pierre tombale, gardée `gc_grace_seconds` (10 jours par défaut) pour que chaque réplique l&#x27;apprenne avant le compactage ; sinon, la donnée revient d&#x27;entre les morts | le retrait est une sortie critique, propagée avant d&#x27;être nettoyée |</span>
+<span id="L264" class="line"><a href="#L264">264</a> | **Allocateurs de mémoire** | une liste des cases libres, en plages ; on sert la plus basse d&#x27;abord | la mémoire suit le pic, plus l&#x27;histoire ; la queue se vide |</span>
+<span id="L265" class="line"><a href="#L265">265</a> | **Ramasse-miettes compacteurs** | déplacer les vivants, mettre à jour chaque référence | le déménagement, et son risque : une référence oubliée |</span>
+<span id="L266" class="line"><a href="#L266">266</a> | **Numéros de processus d&#x27;Unix** | un numéro réutilisé trop tôt fait viser le mauvais processus ; d&#x27;où les `pidfd` | jamais réutiliser sans un moyen de reconnaître l&#x27;ancien |</span>
+<span id="L267" class="line"><a href="#L267">267</a> | **L&#x27;hôtel** | entre deux clients, la chambre est « à faire » ; le ménage passe par étage, à heure fixe | libérer par lots, et remettre à zéro avant de redonner |</span>
+<span id="L268" class="line"><a href="#L268">268</a> | **Les numéros de téléphone** | un numéro résilié attend avant d&#x27;être réattribué | une quarantaine ; ici, la génération fait le travail, sans attendre des mois |</span>
+<span id="L269" class="line"><a href="#L269">269</a> </span>
+<span id="L270" class="line"><a href="#L270">270</a> ### 5.2 SCAMPER sur la case condamnée</span>
+<span id="L271" class="line"><a href="#L271">271</a> </span>
+<span id="L272" class="line"><a href="#L272">272</a> | Lentille | L&#x27;idée | Ce qu&#x27;elle apporte |</span>
+<span id="L273" class="line"><a href="#L273">273</a> |---|---|---|</span>
+<span id="L274" class="line"><a href="#L274">274</a> | **S**ubstituer | le numéro devient place + génération | la réutilisation sans ambiguïté |</span>
+<span id="L275" class="line"><a href="#L275">275</a> | **C**ombiner | le lot de nuit avec l&#x27;instantané de nuit | une seule écriture sur disque |</span>
+<span id="L276" class="line"><a href="#L276">276</a> | **A**dapter | le délai de 30 jours de Home Assistant | un retrait annulable, sans perte |</span>
+<span id="L277" class="line"><a href="#L277">277</a> | **M**odifier | libérer par appareil, en plages | les points d&#x27;un appareil se suivent toujours |</span>
+<span id="L278" class="line"><a href="#L278">278</a> | **P**roposer un autre usage | pendant la grâce, la place retirée dit « remplacé par … » | l&#x27;écran explique, sans rien stocker de plus |</span>
+<span id="L279" class="line"><a href="#L279">279</a> | **É**liminer | le trou à la source : la succession | une refonte remplace plus qu&#x27;elle ne retire |</span>
+<span id="L280" class="line"><a href="#L280">280</a> | **R**enverser | toujours servir la place libre la plus basse | la queue se vide, et se rogne sans rien déplacer |</span>
+<span id="L281" class="line"><a href="#L281">281</a> </span>
+<span id="L282" class="line"><a href="#L282">282</a> ### 5.3 Brainstorming inversé : comment rater ce nettoyage ?</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a> Technique du **brainstorming inversé** : chercher les pires façons de faire, puis en tirer les</span>
+<span id="L285" class="line"><a href="#L285">285</a> garde-fous.</span>
+<span id="L286" class="line"><a href="#L286">286</a> </span>
+<span id="L287" class="line"><a href="#L287">287</a> | La pire idée | Ce qu&#x27;elle casserait | Le garde-fou |</span>
+<span id="L288" class="line"><a href="#L288">288</a> |---|---|---|</span>
+<span id="L289" class="line"><a href="#L289">289</a> | Réutiliser une place qu&#x27;une exécution cite encore | l&#x27;ordre part vers le nouvel appareil | la génération : la référence devient inerte |</span>
+<span id="L290" class="line"><a href="#L290">290</a> | Laisser armée une attente sur un appareil retiré | « porte ouverte depuis 10 min » part sur un capteur parti | retirée au retrait, et revérifiée à l&#x27;échéance |</span>
+<span id="L291" class="line"><a href="#L291">291</a> | Donner une place sans la remettre à zéro | l&#x27;appareil neuf lit la dernière valeur de l&#x27;ancien | fiches remises à zéro, par le lot et par la déclaration |</span>
+<span id="L292" class="line"><a href="#L292">292</a> | Libérer sur une copie avant de l&#x27;avoir retiré | deux mémoires différentes | tout passe au rang `s`, et la copie ne décide rien |</span>
+<span id="L293" class="line"><a href="#L293">293</a> | Un client range son cache par place | le salon prend le nom de la cave | le cache est rangé par numéro entier |</span>
+<span id="L294" class="line"><a href="#L294">294</a> | Retirer dès qu&#x27;un pont redémarre | des automatismes cassés pour un hoquet | absent n&#x27;est pas retiré ; retirer est un geste |</span>
+<span id="L295" class="line"><a href="#L295">295</a> | Garder les noms pour toujours | la MAC d&#x27;un téléphone revendu, chez le distant | le lot efface le nom |</span>
+<span id="L296" class="line"><a href="#L296">296</a> | Renuméroter toute la maison chaque nuit | chaque nuit, toutes les références à suivre | le déménagement est rare, et seulement au-delà d&#x27;un seuil |</span>
+<span id="L297" class="line"><a href="#L297">297</a> | Écrire un numéro dans un fichier qui dure | dans un an, il désigne un autre appareil | ce qui dure porte des noms |</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a> ### 5.4 Les options, côte à côte</span>
+<span id="L300" class="line"><a href="#L300">300</a> </span>
+<span id="L301" class="line"><a href="#L301">301</a> **Analyse morphologique** : les façons de traiter la case d&#x27;un appareil parti.</span>
+<span id="L302" class="line"><a href="#L302">302</a> </span>
+<span id="L303" class="line"><a href="#L303">303</a> | # | Option | Ce qu&#x27;elle fait |</span>
+<span id="L304" class="line"><a href="#L304">304</a> |---|---|---|</span>
+<span id="L305" class="line"><a href="#L305">305</a> | O1 | **Jamais redonné** (la v2 telle quelle) | la case reste condamnée, avec son nom |</span>
+<span id="L306" class="line"><a href="#L306">306</a> | O2 | **Place et génération, libérées par lots** | la case se libère au lot, et sert de nouveau à la génération suivante |</span>
+<span id="L307" class="line"><a href="#L307">307</a> | O3 | **Tout renuméroter** | de temps en temps, des numéros neufs et serrés pour tous |</span>
+<span id="L308" class="line"><a href="#L308">308</a> | O4 | **Numéro fixe, et une table des places** | le numéro ne revient jamais ; chaque machine range ses fiches où elle veut, par une table |</span>
+<span id="L309" class="line"><a href="#L309">309</a> | O5 | **Numéros propres à chaque machine** | entre machines, seulement les noms |</span>
+<span id="L310" class="line"><a href="#L310">310</a> | O6 | **Des rôles plutôt que des appareils** | le numéro suit le rôle (« température du salon »), le matériel se rebranche dessous |</span>
+<span id="L311" class="line"><a href="#L311">311</a> | O7 | **Rogner la queue seulement** | ne rendre que les places libres de la fin |</span>
+<span id="L312" class="line"><a href="#L312">312</a> </span>
+<span id="L313" class="line"><a href="#L313">313</a> ## 6. Le choix, à critères visibles</span>
+<span id="L314" class="line"><a href="#L314">314</a> </span>
+<span id="L315" class="line"><a href="#L315">315</a> Les critères, notés de 0 à 3 :</span>
+<span id="L316" class="line"><a href="#L316">316</a> </span>
+<span id="L317" class="line"><a href="#L317">317</a> - **workflows sûrs** : 3 si agir sur le mauvais appareil est impossible par construction ;</span>
+<span id="L318" class="line"><a href="#L318">318</a> - **copies sûres** : 3 si rien de neuf n&#x27;est à recopier ;</span>
+<span id="L319" class="line"><a href="#L319">319</a> - **mémoire rendue** : 3 si elle suit ce qui vit, 2 si elle suit le pic, 0 si elle suit l&#x27;histoire ;</span>
+<span id="L320" class="line"><a href="#L320">320</a> - **simplicité** ; **chemin chaud** : le coût d&#x27;une lecture ; **passage** : le coût de l&#x27;opération</span>
+<span id="L321" class="line"><a href="#L321">321</a>   rare ;</span>
+<span id="L322" class="line"><a href="#L322">322</a> - **confidentialité** : 3 si les noms partent.</span>
+<span id="L323" class="line"><a href="#L323">323</a> </span>
+<span id="L324" class="line"><a href="#L324">324</a> | Critère | O1 | **O2** | O3 | O4 | O5 | O6 | O7 |</span>
+<span id="L325" class="line"><a href="#L325">325</a> |---|---|---|---|---|---|---|---|</span>
+<span id="L326" class="line"><a href="#L326">326</a> | Workflows sûrs | 3 | **3** : une référence périmée est inerte | 1 : chaque référence à suivre | 3 | 3 | 2 | 3 |</span>
+<span id="L327" class="line"><a href="#L327">327</a> | Copies sûres | 3 | **2** : une sortie de plus, rejouée telle quelle | 1 | 3 | 1 : les noms dans chaque message | 3 | 3 |</span>
+<span id="L328" class="line"><a href="#L328">328</a> | Mémoire rendue | 0 | **2** : le pic | 3 | 2 : la table grandit avec l&#x27;histoire | 3 | 2 | 1 |</span>
+<span id="L329" class="line"><a href="#L329">329</a> | Simplicité | 3 | **2** : un registre et un lot | 1 | 2 | 1 | 1 : un modèle à refaire | 3 |</span>
+<span id="L330" class="line"><a href="#L330">330</a> | Chemin chaud | 3 | **3** : la place reste l&#x27;adresse | 3 | 2 : une lecture de plus | 3 | 3 | 3 |</span>
+<span id="L331" class="line"><a href="#L331">331</a> | Passage | 3 | **3** : les places libérées, un message court | 1 | 3 : local | 3 | 3 | 3 |</span>
+<span id="L332" class="line"><a href="#L332">332</a> | Confidentialité | 0 | **3** | 3 | 3 | 3 | 3 | 0 |</span>
+<span id="L333" class="line"><a href="#L333">333</a> | **Total (sur 21)** | 15 | **18** | 13 | 18 | 17 | 17 | 16 |</span>
+<span id="L334" class="line"><a href="#L334">334</a> </span>
+<span id="L335" class="line"><a href="#L335">335</a> O2 et O4 font jeu égal. Trois raisons départagent :</span>
+<span id="L336" class="line"><a href="#L336">336</a> </span>
+<span id="L337" class="line"><a href="#L337">337</a> - O2 garde ton principe, **le numéro est l&#x27;adresse**, chez le hub comme chez les abonnés qui rangent</span>
+<span id="L338" class="line"><a href="#L338">338</a>   par `i` ;</span>
+<span id="L339" class="line"><a href="#L339">339</a> - O4 fait grandir sa table avec l&#x27;histoire (4 octets par numéro jamais donné), O2 seulement avec le</span>
+<span id="L340" class="line"><a href="#L340">340</a>   pic ;</span>
+<span id="L341" class="line"><a href="#L341">341</a> - **O2 est déjà la règle des exécutions en v2** : « la case est réutilisée ; la génération remplace</span>
+<span id="L342" class="line"><a href="#L342">342</a>   la règle jamais redonné » (mémoire v2 § 8.4). Une seule règle pour tout ce qui se numérote.</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a> **Retenu : O2.** S&#x27;y ajoutent deux compléments : la **succession**, qui évite le trou à la source</span>
+<span id="L345" class="line"><a href="#L345">345</a> (le E de SCAMPER, § 10), et le **déménagement**, pris à O3 mais fait autrement, rare et au-delà d&#x27;un</span>
+<span id="L346" class="line"><a href="#L346">346</a> seuil (§ 12). O6, les rôles, change le modèle des appareils : c&#x27;est une piste à part, hors de ce</span>
+<span id="L347" class="line"><a href="#L347">347</a> nettoyage.</span>
+<span id="L348" class="line"><a href="#L348">348</a> </span>
+<span id="L349" class="line"><a href="#L349">349</a> ## 7. Le numéro : une place et sa génération</span>
+<span id="L350" class="line"><a href="#L350">350</a> </span>
+<span id="L351" class="line"><a href="#L351">351</a> Bloc technique — le numéro (proposé) :</span>
+<span id="L352" class="line"><a href="#L352">352</a> </span>
+<span id="L353" class="line"><a href="#L353">353</a> ```text</span>
+<span id="L354" class="line"><a href="#L354">354</a> bit 31      bits 24 à 30            bits 0 à 23</span>
+<span id="L355" class="line"><a href="#L355">355</a> réservé     génération (0 à 127)    place (0 à 16 777 215)</span>
+<span id="L356" class="line"><a href="#L356">356</a> (marques de cause : HORLOGE, AGENDA, mémoire v2 § 8.4)</span>
+<span id="L357" class="line"><a href="#L357">357</a> </span>
+<span id="L358" class="line"><a href="#L358">358</a> adresse de la fiche   = début de la colonne + (numéro &amp; 0x00FF_FFFF) × taille de la fiche</span>
+<span id="L359" class="line"><a href="#L359">359</a> référence encore bonne ⇔ génération[place] == (numéro &gt;&gt; 24) &amp; 0x7F</span>
+<span id="L360" class="line"><a href="#L360">360</a> ```</span>
+<span id="L361" class="line"><a href="#L361">361</a> </span>
+<span id="L362" class="line"><a href="#L362">362</a> ![Le numéro : une place et sa génération](nettoyage-equipements/numero.svg)</span>
+<span id="L363" class="line"><a href="#L363">363</a> </span>
+<span id="L364" class="line"><a href="#L364">364</a> Les règles :</span>
+<span id="L365" class="line"><a href="#L365">365</a> </span>
+<span id="L366" class="line"><a href="#L366">366</a> - **La place donne l&#x27;adresse**, comme en v2 : une instruction de plus (un masque).</span>
+<span id="L367" class="line"><a href="#L367">367</a> - **Une référence est bonne si sa génération est celle de la place.** Sinon, elle est inerte : on ne</span>
+<span id="L368" class="line"><a href="#L368">368</a>   la lit plus, on ne commande plus rien avec.</span>
+<span id="L369" class="line"><a href="#L369">369</a> - **Un lot fait passer la place à la génération suivante.** Après la 127e, la place est condamnée et</span>
+<span id="L370" class="line"><a href="#L370">370</a>   ne sert plus. Une place réutilisée 127 fois, c&#x27;est 127 refontes au même endroit : en pratique,</span>
+<span id="L371" class="line"><a href="#L371">371</a>   jamais.</span>
+<span id="L372" class="line"><a href="#L372">372</a> - **Le numéro entier n&#x27;est jamais redonné.**</span>
+<span id="L373" class="line"><a href="#L373">373</a> - **Sur MQTT, `i` porte le numéro entier**, et le contrat ne change pas : « un abonné qui reçoit un</span>
+<span id="L374" class="line"><a href="#L374">374</a>   `i` qu&#x27;il ne connaît pas redemande `meta/` ». Un numéro de génération 0 s&#x27;écrit comme aujourd&#x27;hui</span>
+<span id="L375" class="line"><a href="#L375">375</a>   (`&quot;i&quot;:1234`) ; réutilisé, il grandit (`&quot;i&quot;:16778450`), 4 octets de plus dans un message de 124.</span>
+<span id="L376" class="line"><a href="#L376">376</a> </span>
+<span id="L377" class="line"><a href="#L377">377</a> Ce que coûte la génération, mesuré (une lecture au hasard, ns) :</span>
+<span id="L378" class="line"><a href="#L378">378</a> </span>
+<span id="L379" class="line"><a href="#L379">379</a> | Lire une valeur | ×1 | ×10 | ×100 |</span>
+<span id="L380" class="line"><a href="#L380">380</a> |---|---|---|---|</span>
+<span id="L381" class="line"><a href="#L381">381</a> | Le numéro est l&#x27;adresse (v2) | 0,36 | 0,54 | 0,59 |</span>
+<span id="L382" class="line"><a href="#L382">382</a> | La place, tirée du numéro | 0,40 | 0,54 | 0,61 |</span>
+<span id="L383" class="line"><a href="#L383">383</a> | La place, génération vérifiée | 0,52 | 0,66 | 0,92 |</span>
+<span id="L384" class="line"><a href="#L384">384</a> | Pour comparer, O4 : un numéro fixe, par une table | 0,44 | 0,81 | 0,97 |</span>
+<span id="L385" class="line"><a href="#L385">385</a> </span>
+<span id="L386" class="line"><a href="#L386">386</a> ![Lire une valeur : ce que coûte la génération](nettoyage-equipements/lecture.svg)</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a> Où vérifier la génération, et où ce n&#x27;est pas utile :</span>
+<span id="L389" class="line"><a href="#L389">389</a> </span>
+<span id="L390" class="line"><a href="#L390">390</a> | Endroit | Vérifier ? | Pourquoi |</span>
+<span id="L391" class="line"><a href="#L391">391</a> |---|---|---|</span>
+<span id="L392" class="line"><a href="#L392">392</a> | Le programme : règles, index, conditions composées | non | recompilé à chaque retrait, lot et déménagement : ses numéros sont toujours bons |</span>
+<span id="L393" class="line"><a href="#L393">393</a> | Une exécution qui se réveille (sa cible, sa cause) | oui | elle peut durer jusqu&#x27;à 24 h |</span>
+<span id="L394" class="line"><a href="#L394">394</a> | Une attente à son échéance | oui | revérifiée de toute façon (mémoire v2 § 8.5) |</span>
+<span id="L395" class="line"><a href="#L395">395</a> | Une minuterie, un bail, une approbation | oui | ils durent |</span>
+<span id="L396" class="line"><a href="#L396">396</a> | L&#x27;écran qui montre les exécutions finies | oui | elles restent dans sa file |</span>
+<span id="L397" class="line"><a href="#L397">397</a> | Un abonné, un client avec un cache | il compare le numéro entier | un numéro réutilisé lui est inconnu |</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a> ## 8. Le cycle d&#x27;un équipement</span>
+<span id="L400" class="line"><a href="#L400">400</a> </span>
+<span id="L401" class="line"><a href="#L401">401</a> ![Le cycle d&#x27;un équipement](nettoyage-equipements/cycle.svg)</span>
+<span id="L402" class="line"><a href="#L402">402</a> </span>
+<span id="L403" class="line"><a href="#L403">403</a> | État | Quand | Ce qui se passe | Réversible | Sortie critique |</span>
+<span id="L404" class="line"><a href="#L404">404</a> |---|---|---|---|---|</span>
+<span id="L405" class="line"><a href="#L405">405</a> | **En service** | déclaré par son intégration | lu, commandé | — | `meta/` (la déclaration, avec les numéros) |</span>
+<span id="L406" class="line"><a href="#L406">406</a> | **Absent** | l&#x27;intégration ne le donne plus : catalogue relu, pont redémarré, instance arrêtée | ses valeurs se lisent « mauvaises », et rien ne part dessus ; il garde tout : place, nom, étiquette, workflows | oui, tout seul, s&#x27;il revient | `meta/` (statut) |</span>
+<span id="L407" class="line"><a href="#L407">407</a> | **Retiré** | un geste : retirer, remplacer, ou supprimer l&#x27;intégration | plus lu, plus commandé ; attentes, minuteries, baux et approbations terminés ; ses automatismes passent « à revoir » ; ses sujets gardés sur MQTT sont effacés | oui, pendant le délai de grâce | `meta/` (statut) |</span>
+<span id="L408" class="line"><a href="#L408">408</a> | **Libre** | le lot, le délai de grâce passé | nom effacé, fiches à zéro, génération suivante | non | `meta/lot` |</span>
+<span id="L409" class="line"><a href="#L409">409</a> | **De nouveau en service** | un appareil neuf | un nouveau nom, un nouveau numéro, sur la même place | — | `meta/` (la déclaration) |</span>
+<span id="L410" class="line"><a href="#L410">410</a> | **Condamnée** | la 127e génération | la place ne sert plus | non | `meta/lot` |</span>
+<span id="L411" class="line"><a href="#L411">411</a> </span>
+<span id="L412" class="line"><a href="#L412">412</a> Deux règles tiennent ce cycle :</span>
+<span id="L413" class="line"><a href="#L413">413</a> </span>
+<span id="L414" class="line"><a href="#L414">414</a> - **Absent n&#x27;est pas retiré.** Un catalogue relu, un pont qui redémarre, une intégration arrêtée ne</span>
+<span id="L415" class="line"><a href="#L415">415</a>   doivent rien casser. Aujourd&#x27;hui, `remove_device` mélange les deux ; il devient « absent ».</span>
+<span id="L416" class="line"><a href="#L416">416</a> - **Retirer est un geste.** Après 30 jours d&#x27;absence, un rappel le propose (« trois appareils</span>
+<span id="L417" class="line"><a href="#L417">417</a>   absents depuis plus de 30 jours : les retirer ? »), comme Home Assistant purge ses appareils</span>
+<span id="L418" class="line"><a href="#L418">418</a>   orphelins à 30 jours. Rien ne se retire tout seul, sauf les points internes du hub (une plage</span>
+<span id="L419" class="line"><a href="#L419">419</a>   horaire qu&#x27;aucun automatisme ne lit plus), qui n&#x27;ont pas besoin de grâce.</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a> ## 9. Sortir un équipement, au fil de l&#x27;eau</span>
+<span id="L422" class="line"><a href="#L422">422</a> </span>
+<span id="L423" class="line"><a href="#L423">423</a> ### 9.1 Avant le geste : ce que l&#x27;appareil touche</span>
+<span id="L424" class="line"><a href="#L424">424</a> </span>
+<span id="L425" class="line"><a href="#L425">425</a> Le retrait commence par un **rapport d&#x27;impact** : tout ce qui cite l&#x27;appareil, par son nom.</span>
+<span id="L426" class="line"><a href="#L426">426</a> </span>
+<span id="L427" class="line"><a href="#L427">427</a> - Les automatismes : ses déclencheurs, ses conditions, ses ordres.</span>
+<span id="L428" class="line"><a href="#L428">428</a> - Les aides : agrégats, durées, scènes, compteurs.</span>
+<span id="L429" class="line"><a href="#L429">429</a> - Le plan, l&#x27;accueil, les favoris, l&#x27;étiquette.</span>
+<span id="L430" class="line"><a href="#L430">430</a> - Les compteurs d&#x27;énergie.</span>
+<span id="L431" class="line"><a href="#L431">431</a> - L&#x27;alarme, une fois câblée : les zones et leurs capteurs.</span>
+<span id="L432" class="line"><a href="#L432">432</a> - L&#x27;historique : combien de temps il restera, selon sa rétention.</span>
+<span id="L433" class="line"><a href="#L433">433</a> - Les copies : rien à faire, elles suivent.</span>
+<span id="L434" class="line"><a href="#L434">434</a> </span>
+<span id="L435" class="line"><a href="#L435">435</a> Pour chaque appareil, trois réponses : **remplacer** par un autre (la succession, § 10),</span>
+<span id="L436" class="line"><a href="#L436">436</a> **retirer**, ou **le laisser absent**.</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a> ### 9.2 Le retrait, pas à pas</span>
+<span id="L439" class="line"><a href="#L439">439</a> </span>
+<span id="L440" class="line"><a href="#L440">440</a> Bloc technique — retirer un appareil (proposé) :</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> ```text</span>
+<span id="L443" class="line"><a href="#L443">443</a> 1. meta/ : statut « retiré », au rang s                     → chaque copie l&#x27;applique au même rang</span>
+<span id="L444" class="line"><a href="#L444">444</a> 2. moteur : attentes, minuteries, baux, approbations de ses points terminés</span>
+<span id="L445" class="line"><a href="#L445">445</a>             exécutions en cours : elles continuent ; arrivées au bout, aucun ordre vers lui</span>
+<span id="L446" class="line"><a href="#L446">446</a>             programme recompilé (0,45 ms à ×1) : ce qui le cite passe « à revoir », une notification</span>
+<span id="L447" class="line"><a href="#L447">447</a> 3. hub : plus d&#x27;échéance (aucune alerte « muet »), sujets gardés effacés (meta/, val/ : message vide)</span>
+<span id="L448" class="line"><a href="#L448">448</a> 4. énergie : ses compteurs s&#x27;arrêtent, comme pour un appareil hors ligne</span>
+<span id="L449" class="line"><a href="#L449">449</a> 5. étiquette, plan, accueil : gardés pendant le délai de grâce (pour annuler), archivés au lot</span>
+<span id="L450" class="line"><a href="#L450">450</a> 6. historique : rien à faire ; il porte les noms et suit sa rétention</span>
+<span id="L451" class="line"><a href="#L451">451</a> ```</span>
+<span id="L452" class="line"><a href="#L452">452</a> </span>
+<span id="L453" class="line"><a href="#L453">453</a> Ce que la refonte du banc a vérifié, au moment du retrait de 150 appareils :</span>
+<span id="L454" class="line"><a href="#L454">454</a> </span>
+<span id="L455" class="line"><a href="#L455">455</a> | Contrôle | Résultat |</span>
+<span id="L456" class="line"><a href="#L456">456</a> |---|---|</span>
+<span id="L457" class="line"><a href="#L457">457</a> | Exécutions arrivées au bout après le retrait de leur cible | 30, aucun ordre parti |</span>
+<span id="L458" class="line"><a href="#L458">458</a> | Ordres partis vers un numéro inerte, sur 466 ordres | 0 |</span>
+<span id="L459" class="line"><a href="#L459">459</a> | Attentes « pendant 10 min » armées sur des appareils retirés ou absents, parties | 0 |</span>
+<span id="L460" class="line"><a href="#L460">460</a> | Automatismes « à revoir » | 16 : exactement ceux qui citent un appareil retiré sans successeur |</span>
+<span id="L461" class="line"><a href="#L461">461</a> </span>
+<span id="L462" class="line"><a href="#L462">462</a> ### 9.3 Annuler un retrait</span>
+<span id="L463" class="line"><a href="#L463">463</a> </span>
+<span id="L464" class="line"><a href="#L464">464</a> Pendant le délai de grâce, rien n&#x27;a été libéré. L&#x27;appareil revient avec la même place, le même</span>
+<span id="L465" class="line"><a href="#L465">465</a> numéro, la même étiquette ; ses automatismes se recompilent. Au banc, cinq appareils absents vingt</span>
+<span id="L466" class="line"><a href="#L466">466</a> minutes reviennent avec leurs numéros, de nouveau lus et commandés.</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a> ## 10. La succession : remplacer sans laisser de trou</span>
+<span id="L469" class="line"><a href="#L469">469</a> </span>
+<span id="L470" class="line"><a href="#L470">470</a> C&#x27;est le cas le plus courant d&#x27;une refonte : un capteur en remplace un autre, une passerelle en</span>
+<span id="L471" class="line"><a href="#L471">471</a> remplace une autre. Aujourd&#x27;hui, c&#x27;est impossible sans éditer les fichiers à la main (§ 4.3).</span>
+<span id="L472" class="line"><a href="#L472">472</a> </span>
+<span id="L473" class="line"><a href="#L473">473</a> ![Remplacer un appareil : la succession](nettoyage-equipements/succession.svg)</span>
+<span id="L474" class="line"><a href="#L474">474</a> </span>
+<span id="L475" class="line"><a href="#L475">475</a> Bloc technique — remplacer un appareil (proposé) :</span>
+<span id="L476" class="line"><a href="#L476">476</a> </span>
+<span id="L477" class="line"><a href="#L477">477</a> ```text</span>
+<span id="L478" class="line"><a href="#L478">478</a> 1. « Remplacer cet appareil par… » : le nouveau est déjà appairé, en service</span>
+<span id="L479" class="line"><a href="#L479">479</a> 2. les points s&#x27;apparient par leur clé (temperature → temperature, contact → contact),</span>
+<span id="L480" class="line"><a href="#L480">480</a>    proposés, modifiables ; la nature et l&#x27;unité sont vérifiées</span>
+<span id="L481" class="line"><a href="#L481">481</a> 3. le rapport d&#x27;impact : automatismes, aides, plan, accueil, compteurs, étiquette</span>
+<span id="L482" class="line"><a href="#L482">482</a> 4. une seule validation humaine : elle vaut celle de chaque automatisme récrit</span>
+<span id="L483" class="line"><a href="#L483">483</a>    (la règle « modifier la logique attend un humain » tient, en un geste)</span>
+<span id="L484" class="line"><a href="#L484">484</a> 5. appliqué d&#x27;un bloc : définitions récrites par les noms ; étiquette, pièce, plan, accueil et</span>
+<span id="L485" class="line"><a href="#L485">485</a>    compteur passés au nouveau ; l&#x27;ancien retiré, avec « remplacé par … » pendant la grâce</span>
+<span id="L486" class="line"><a href="#L486">486</a> 6. historique : deux courbes par défaut ; un lien « suite de » dans le catalogue, à décider (D13)</span>
+<span id="L487" class="line"><a href="#L487">487</a> ```</span>
+<span id="L488" class="line"><a href="#L488">488</a> </span>
+<span id="L489" class="line"><a href="#L489">489</a> Au banc, 75 appareils remplacés : les 25 automatismes suivis pour cela (15 sur un déclencheur</span>
+<span id="L490" class="line"><a href="#L490">490</a> remplacé, 10 sur une cible remplacée) commandent tous de nouveau, 25 sur 25.</span>
+<span id="L491" class="line"><a href="#L491">491</a> </span>
+<span id="L492" class="line"><a href="#L492">492</a> **Le mode refonte**, pour une grande refonte : on appaire pièce par pièce ; le système propose les</span>
+<span id="L493" class="line"><a href="#L493">493</a> correspondances (même pièce, même type, mêmes clés), et l&#x27;on valide par pièce ou d&#x27;un seul geste.</span>
+<span id="L494" class="line"><a href="#L494">494</a> </span>
+<span id="L495" class="line"><a href="#L495">495</a> Option écartée pour l&#x27;instant : que le successeur prenne tout de suite les places de l&#x27;ancien. Il</span>
+<span id="L496" class="line"><a href="#L496">496</a> n&#x27;y aurait pas de pic pendant la grâce, mais annuler devient compliqué. Le pic coûte une refonte, le</span>
+<span id="L497" class="line"><a href="#L497">497</a> temps du délai : à ×1, la première grande refonte porte les places de 2 391 à 3 442, puis la</span>
+<span id="L498" class="line"><a href="#L498">498</a> suivante les réutilise.</span>
+<span id="L499" class="line"><a href="#L499">499</a> </span>
+<span id="L500" class="line"><a href="#L500">500</a> ## 11. Le lot : libérer par lots</span>
+<span id="L501" class="line"><a href="#L501">501</a> </span>
+<span id="L502" class="line"><a href="#L502">502</a> ### 11.1 Quand</span>
+<span id="L503" class="line"><a href="#L503">503</a> </span>
+<span id="L504" class="line"><a href="#L504">504</a> - **La nuit, avec l&#x27;instantané de la nuit** : une seule écriture sur disque couvre les deux.</span>
+<span id="L505" class="line"><a href="#L505">505</a> - **Au geste « Terminer la refonte »**, pour les appareils confirmés.</span>
+<span id="L506" class="line"><a href="#L506">506</a> - **Seulement s&#x27;il y a quelque chose à libérer.**</span>
+<span id="L507" class="line"><a href="#L507">507</a> </span>
+<span id="L508" class="line"><a href="#L508">508</a> ### 11.2 Les conditions</span>
+<span id="L509" class="line"><a href="#L509">509</a> </span>
+<span id="L510" class="line"><a href="#L510">510</a> - **Retiré depuis le délai de grâce** : 30 jours recommandés, jamais moins de 24 h. C&#x27;est la plus</span>
+<span id="L511" class="line"><a href="#L511">511</a>   longue attente d&#x27;un workflow (`MAX_WAIT_S`, `moli-automation/src/check.rs:18`) : au-delà, plus</span>
+<span id="L512" class="line"><a href="#L512">512</a>   aucune exécution ne peut citer la place. La génération rend le reste inerte de toute façon.</span>
+<span id="L513" class="line"><a href="#L513">513</a> - **L&#x27;actif décide**, le porteur de l&#x27;époque, comme pour tout numéro donné (haute disponibilité v1).</span>
+<span id="L514" class="line"><a href="#L514">514</a> - **Un appareil part avec tous ses points.**</span>
+<span id="L515" class="line"><a href="#L515">515</a> </span>
+<span id="L516" class="line"><a href="#L516">516</a> ### 11.3 Ce qu&#x27;il fait</span>
+<span id="L517" class="line"><a href="#L517">517</a> </span>
+<span id="L518" class="line"><a href="#L518">518</a> ![Le lot : libérer, sur l&#x27;actif et chez les copies](nettoyage-equipements/lot.svg)</span>
+<span id="L519" class="line"><a href="#L519">519</a> </span>
+<span id="L520" class="line"><a href="#L520">520</a> Bloc technique — le lot (proposé) :</span>
+<span id="L521" class="line"><a href="#L521">521</a> </span>
+<span id="L522" class="line"><a href="#L522">522</a> ```text</span>
+<span id="L523" class="line"><a href="#L523">523</a> sur l&#x27;actif :</span>
+<span id="L524" class="line"><a href="#L524">524</a> 1. choisir : les places retirées depuis le délai de grâce            O(retraits)</span>
+<span id="L525" class="line"><a href="#L525">525</a> 2. publier meta/lot, au rang s : les places, en plages (8 o chacune)  un message</span>
+<span id="L526" class="line"><a href="#L526">526</a> 3. appliquer, comme une copie :</span>
+<span id="L527" class="line"><a href="#L527">527</a>    - fiches remises à zéro (valeur, précédente, instants, qualité, échéances)</span>
+<span id="L528" class="line"><a href="#L528">528</a>    - nom effacé de l&#x27;annuaire ; le tiroir des noms récrit s&#x27;il est à moitié vide</span>
+<span id="L529" class="line"><a href="#L529">529</a>    - génération + 1 (ou place condamnée) ; plages libres recollées ; la queue rognée</span>
+<span id="L530" class="line"><a href="#L530">530</a> 4. recompiler le programme ; reconstruire la vérité des conditions composées (3,6 µs à ×1)</span>
+<span id="L531" class="line"><a href="#L531">531</a> 5. l&#x27;instantané de la nuit enregistre le tout</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a> sur chaque copie : 3 et 4, au même rang, avec le même code ; rien à décider</span>
+<span id="L534" class="line"><a href="#L534">534</a> ```</span>
+<span id="L535" class="line"><a href="#L535">535</a> </span>
+<span id="L536" class="line"><a href="#L536">536</a> ### 11.4 Mesures</span>
+<span id="L537" class="line"><a href="#L537">537</a> </span>
+<span id="L538" class="line"><a href="#L538">538</a> | Le lot, 30 % des appareils retirés | ×1 | ×10 | ×100 |</span>
+<span id="L539" class="line"><a href="#L539">539</a> |---|---|---|---|</span>
+<span id="L540" class="line"><a href="#L540">540</a> | Points libérés | 648 | 6 868 | 67 996 |</span>
+<span id="L541" class="line"><a href="#L541">541</a> | Durée (choisir et appliquer) | 29 µs | 329 µs | 3,4 ms |</span>
+<span id="L542" class="line"><a href="#L542">542</a> | Message `meta/lot` | 1,6 Ko | 16,7 Ko | 167 Ko |</span>
+<span id="L543" class="line"><a href="#L543">543</a> | État complet, avant → après | 291 → 207 Ko | 2,94 → 2,03 Mo | 29,3 → 20,3 Mo |</span>
+<span id="L544" class="line"><a href="#L544">544</a> | Noms gardés, avant → après | 88 → 64 Ko | 902 → 628 Ko | 8,9 → 6,3 Mo |</span>
+<span id="L545" class="line"><a href="#L545">545</a> | Déclarer un appareil neuf dans une place libre | 0,7 µs | 1,1 µs | 3,5 µs |</span>
+<span id="L546" class="line"><a href="#L546">546</a> | Places ajoutées au bout pour les neufs | 0 | 0 | 0 |</span>
+<span id="L547" class="line"><a href="#L547">547</a> </span>
+<span id="L548" class="line"><a href="#L548">548</a> Deux choses à retenir :</span>
+<span id="L549" class="line"><a href="#L549">549</a> </span>
+<span id="L550" class="line"><a href="#L550">550</a> - **L&#x27;état complet rétrécit dès le lot.** Il ne porte que les places qui ont un nom ; une place</span>
+<span id="L551" class="line"><a href="#L551">551</a>   libre n&#x27;y coûte que ses octets d&#x27;annuaire. Le secours en retard reçoit moins, sans attendre de</span>
+<span id="L552" class="line"><a href="#L552">552</a>   déménagement.</span>
+<span id="L553" class="line"><a href="#L553">553</a> - **La mémoire, elle, ne rétrécit pas au lot** : les places libres restent dans les colonnes, prêtes</span>
+<span id="L554" class="line"><a href="#L554">554</a>   pour les appareils suivants. Les neufs les reprennent toutes (aucune place ajoutée au bout).</span>
+<span id="L555" class="line"><a href="#L555">555</a> </span>
+<span id="L556" class="line"><a href="#L556">556</a> Les durées sont celles d&#x27;une machine de mesure chargée ; la refonte du banc, plus agitée, a mesuré</span>
+<span id="L557" class="line"><a href="#L557">557</a> 201 µs pour 694 points.</span>
+<span id="L558" class="line"><a href="#L558">558</a> </span>
+<span id="L559" class="line"><a href="#L559">559</a> ## 12. Le déménagement : rendre la mémoire, rarement</span>
+<span id="L560" class="line"><a href="#L560">560</a> </span>
+<span id="L561" class="line"><a href="#L561">561</a> ### 12.1 Quand</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a> Seulement au geste « Terminer la refonte », et seulement si les places libres dépassent un seuil :</span>
+<span id="L564" class="line"><a href="#L564">564</a> un quart des colonnes, et 64 Kio. Jamais dans la vie ordinaire. À ×1, ce qu&#x27;il rend est petit (54 Ko</span>
+<span id="L565" class="line"><a href="#L565">565</a> quand 30 % des appareils sont partis) : c&#x27;est un outil pour les grosses maisons, ou les maisons qui</span>
+<span id="L566" class="line"><a href="#L566">566</a> rétrécissent.</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a> ### 12.2 Comment</span>
+<span id="L569" class="line"><a href="#L569">569</a> </span>
+<span id="L570" class="line"><a href="#L570">570</a> ![Le déménagement : resserrer les colonnes](nettoyage-equipements/demenagement.svg)</span>
+<span id="L571" class="line"><a href="#L571">571</a> </span>
+<span id="L572" class="line"><a href="#L572">572</a> - **Dans l&#x27;ordre** : appareils et blocs de points descendent vers les places libres les plus</span>
+<span id="L573" class="line"><a href="#L573">573</a>   basses ; les points d&#x27;un appareil restent ensemble.</span>
+<span id="L574" class="line"><a href="#L574">574</a> - **Chaque point déménagé prend la génération de sa nouvelle place** : son nouveau numéro n&#x27;a jamais</span>
+<span id="L575" class="line"><a href="#L575">575</a>   été donné.</span>
+<span id="L576" class="line"><a href="#L576">576</a> - **La place quittée passe à la génération suivante**, comme au lot.</span>
+<span id="L577" class="line"><a href="#L577">577</a> - **Tout ce qui garde un numéro suit** : exécutions (cause et cible), attentes, minuteries, baux,</span>
+<span id="L578" class="line"><a href="#L578">578</a>   file des exécutions finies. Le programme se recompile, la vérité des conditions composées se</span>
+<span id="L579" class="line"><a href="#L579">579</a>   reconstruit.</span>
+<span id="L580" class="line"><a href="#L580">580</a> - **Un message** `meta/demenagement` : l&#x27;ancien et le nouveau numéro, 8 octets par mouvement, en</span>
+<span id="L581" class="line"><a href="#L581">581</a>   morceaux de 4 Kio comme un fichier métier (`conf/`).</span>
+<span id="L582" class="line"><a href="#L582">582</a> </span>
+<span id="L583" class="line"><a href="#L583">583</a> ### 12.3 La preuve : l&#x27;empreinte par les noms</span>
+<span id="L584" class="line"><a href="#L584">584</a> </span>
+<span id="L585" class="line"><a href="#L585">585</a> L&#x27;empreinte d&#x27;une mémoire calculée **par les noms** (chaque point, sa valeur, ses instants, son</span>
+<span id="L586" class="line"><a href="#L586">586</a> appareil) ne dépend pas des numéros. Le déménagement ne doit pas la changer : au banc, elle est</span>
+<span id="L587" class="line"><a href="#L587">587</a> identique avant et après. Une exécution partie à 00:30 pour 3 h commande le bon appareil à 03:30,</span>
+<span id="L588" class="line"><a href="#L588">588</a> après le déménagement de 01:00 ; une attente armée à 00:55 part à 01:05.</span>
+<span id="L589" class="line"><a href="#L589">589</a> </span>
+<span id="L590" class="line"><a href="#L590">590</a> ### 12.4 Mesures</span>
+<span id="L591" class="line"><a href="#L591">591</a> </span>
+<span id="L592" class="line"><a href="#L592">592</a> | Le déménagement, 30 % de places libres | ×1 | ×10 | ×100 |</span>
+<span id="L593" class="line"><a href="#L593">593</a> |---|---|---|---|</span>
+<span id="L594" class="line"><a href="#L594">594</a> | Mouvements | 1 971 | 19 228 | 193 125 |</span>
+<span id="L595" class="line"><a href="#L595">595</a> | Durée | 113 µs | 816 µs | 9,0 ms |</span>
+<span id="L596" class="line"><a href="#L596">596</a> | Message | 15,8 Ko | 154 Ko | 1,55 Mo |</span>
+<span id="L597" class="line"><a href="#L597">597</a> | Fiches, avant → après | 2 264 → 1 616 | 22 640 → 15 772 | 226 396 → 158 404 |</span>
+<span id="L598" class="line"><a href="#L598">598</a> | Mémoire, après le lot → après le déménagement | 323 → 269 Ko | 3,20 → 2,57 Mo | 31,4 → 25,2 Mo |</span>
+<span id="L599" class="line"><a href="#L599">599</a> </span>
+<span id="L600" class="line"><a href="#L600">600</a> ![Le passage, mesuré](nettoyage-equipements/mesures.svg)</span>
+<span id="L601" class="line"><a href="#L601">601</a> </span>
+<span id="L602" class="line"><a href="#L602">602</a> ### 12.5 Le risque, et sa forme</span>
+<span id="L603" class="line"><a href="#L603">603</a> </span>
+<span id="L604" class="line"><a href="#L604">604</a> Le déménagement est la seule opération où des références **vivantes** doivent suivre. S&#x27;il en oublie</span>
+<span id="L605" class="line"><a href="#L605">605</a> une, la génération change la nature de la faute : la référence oubliée devient inerte, et une action</span>
+<span id="L606" class="line"><a href="#L606">606</a> manque (l&#x27;attente ne part pas, l&#x27;ordre ne part pas). Il n&#x27;y a pas de mauvaise action, seulement une</span>
+<span id="L607" class="line"><a href="#L607">607</a> action manquée. Trois fautes injectées le montrent, toutes détectées par le banc : attentes,</span>
+<span id="L608" class="line"><a href="#L608">608</a> exécutions, et appareil d&#x27;un point qui ne suivent pas.</span>
+<span id="L609" class="line"><a href="#L609">609</a> </span>
+<span id="L610" class="line"><a href="#L610">610</a> ## 13. Les workflows</span>
+<span id="L611" class="line"><a href="#L611">611</a> </span>
+<span id="L612" class="line"><a href="#L612">612</a> | Mémoire des workflows | Au retrait | Au lot | Au déménagement |</span>
+<span id="L613" class="line"><a href="#L613">613</a> |---|---|---|---|</span>
+<span id="L614" class="line"><a href="#L614">614</a> | Le programme (nœuds, règles, index, fiches horaires) | recompilé : le retiré n&#x27;y est plus, ses automatismes « à revoir » | recompilé | recompilé |</span>
+<span id="L615" class="line"><a href="#L615">615</a> | Les définitions (`automations.json`, par les noms) | inchangées ; ou récrites par la succession, avec une validation | inchangées | inchangées |</span>
+<span id="L616" class="line"><a href="#L616">616</a> | Les exécutions en cours | continuent ; à leur réveil, aucun ordre vers un retiré | une référence à une place libérée est inerte | cause et cible suivent |</span>
+<span id="L617" class="line"><a href="#L617">617</a> | Les attentes des déclencheurs à durée | retirées | — | suivent |</span>
+<span id="L618" class="line"><a href="#L618">618</a> | La vérité des conditions composées | une feuille sur un point qui ne se lit plus est fausse (règle de la v2) | reconstruite (3,6 µs à ×1) | reconstruite |</span>
+<span id="L619" class="line"><a href="#L619">619</a> | Les fiches horaires « à l&#x27;heure portée par une valeur » | recompilées sans le point | — | recompilées |</span>
+<span id="L620" class="line"><a href="#L620">620</a> | Minuteries, baux « pendant », approbations | terminés | — | suivent |</span>
+<span id="L621" class="line"><a href="#L621">621</a> | La file des exécutions finies (l&#x27;écran) | la cause garde son nom pendant la grâce | « un appareil retiré » | suivent |</span>
+<span id="L622" class="line"><a href="#L622">622</a> | Le journal d&#x27;exécution (`run/`, `hist/`) | **les noms**, pas les numéros | — | — |</span>
+<span id="L623" class="line"><a href="#L623">623</a> </span>
+<span id="L624" class="line"><a href="#L624">624</a> Une précision à la règle des attentes de la mémoire v2 (§ 8.5). Elle revérifie seulement que</span>
+<span id="L625" class="line"><a href="#L625">625</a> l&#x27;instant « changé » n&#x27;a pas bougé. Pour un appareil absent ou retiré, cet instant ne bouge plus :</span>
+<span id="L626" class="line"><a href="#L626">626</a> la revérification réussirait, et « porte ouverte depuis 10 min » partirait sur un capteur parti. La</span>
+<span id="L627" class="line"><a href="#L627">627</a> proposition ajoute : **et la valeur se lit encore** (bonne génération, appareil ni absent ni muet).</span>
+<span id="L628" class="line"><a href="#L628">628</a> C&#x27;est l&#x27;esprit de la v2, « rien ne part sur une valeur qu&#x27;on ne connaît plus ». Une faute injectée</span>
+<span id="L629" class="line"><a href="#L629">629</a> qui retire cette condition fait partir les attentes des absents, et le banc la détecte.</span>
+<span id="L630" class="line"><a href="#L630">630</a> </span>
+<span id="L631" class="line"><a href="#L631">631</a> ## 14. La haute disponibilité</span>
+<span id="L632" class="line"><a href="#L632">632</a> </span>
+<span id="L633" class="line"><a href="#L633">633</a> ![Les copies, et le client qui revient](nettoyage-equipements/copies.svg)</span>
+<span id="L634" class="line"><a href="#L634">634</a> </span>
+<span id="L635" class="line"><a href="#L635">635</a> - **Une seule machine décide** : l&#x27;actif, porteur de l&#x27;époque. Le retrait vient d&#x27;un geste sur l&#x27;API</span>
+<span id="L636" class="line"><a href="#L636">636</a>   de l&#x27;actif. Le lot et le déménagement sont choisis par l&#x27;actif ; les copies ne décident rien.</span>
+<span id="L637" class="line"><a href="#L637">637</a> - **Tout passe au rang `s`.** Statut, lot, déclaration d&#x27;un appareil neuf, déménagement : quatre</span>
+<span id="L638" class="line"><a href="#L638">638</a>   sorties critiques, chacune appliquée par chaque copie au même rang, avec le même code. Une copie</span>
+<span id="L639" class="line"><a href="#L639">639</a>   qui reçoit une déclaration sur une place qui n&#x27;est pas libre à cette génération la refuse : deux</span>
+<span id="L640" class="line"><a href="#L640">640</a>   mémoires ont divergé, elle redemande l&#x27;état complet.</span>
+<span id="L641" class="line"><a href="#L641">641</a> - **La file des 10 000 sorties ne change pas.** Les sorties d&#x27;avant le lot parlent les anciens</span>
+<span id="L642" class="line"><a href="#L642">642</a>   numéros, celles d&#x27;après les nouveaux ; le lot est entre les deux. Un secours qui comble un trou</span>
+<span id="L643" class="line"><a href="#L643">643</a>   les rejoue dans l&#x27;ordre, et tout tombe juste.</span>
+<span id="L644" class="line"><a href="#L644">644</a> - **L&#x27;état complet porte l&#x27;annuaire entier** : noms, générations, places libres, retraits en cours.</span>
+<span id="L645" class="line"><a href="#L645">645</a>   Les fiches, seulement pour les places nommées. Un secours très en retard, ou le distant qui</span>
+<span id="L646" class="line"><a href="#L646">646</a>   revient après une semaine, le prend et n&#x27;a rien à rejouer. Le piège de Cassandra (une suppression</span>
+<span id="L647" class="line"><a href="#L647">647</a>   oubliée par une réplique, puis la donnée qui revient) n&#x27;existe pas : l&#x27;état complet remplace, il</span>
+<span id="L648" class="line"><a href="#L648">648</a>   ne fusionne pas.</span>
+<span id="L649" class="line"><a href="#L649">649</a> - **L&#x27;instantané** a le même format ; celui de la nuit suit le lot.</span>
+<span id="L650" class="line"><a href="#L650">650</a> - **Une bascule pendant un lot** ne coupe rien en deux : le lot est une seule sortie, appliquée ou</span>
+<span id="L651" class="line"><a href="#L651">651</a>   pas. Le nouvel actif continue avec le même registre, les mêmes places libres.</span>
+<span id="L652" class="line"><a href="#L652">652</a> - **Redémarrer sur un vieil instantané**, sans pair vivant : il est cohérent avec lui-même. Un</span>
+<span id="L653" class="line"><a href="#L653">653</a>   numéro donné après lui, puis perdu dans la panne, n&#x27;avait rien laissé de durable, puisque tout ce</span>
+<span id="L654" class="line"><a href="#L654">654</a>   qui dure porte des noms. Et si un pair vit, il est plus avancé et l&#x27;emporte (haute disponibilité</span>
+<span id="L655" class="line"><a href="#L655">655</a>   v2 § 11).</span>
+<span id="L656" class="line"><a href="#L656">656</a> </span>
+<span id="L657" class="line"><a href="#L657">657</a> Au banc :</span>
+<span id="L658" class="line"><a href="#L658">658</a> </span>
+<span id="L659" class="line"><a href="#L659">659</a> | Contrôle | Résultat |</span>
+<span id="L660" class="line"><a href="#L660">660</a> |---|---|</span>
+<span id="L661" class="line"><a href="#L661">661</a> | Sorties critiques publiées en trois jours | 92 106 |</span>
+<span id="L662" class="line"><a href="#L662">662</a> | La copie qui applique tout, dans l&#x27;ordre | identique à l&#x27;actif |</span>
+<span id="L663" class="line"><a href="#L663">663</a> | La copie qui a manqué le lot et les déclarations (J2 11:00 à 14:00), reprise par l&#x27;état complet | identique à l&#x27;actif |</span>
+<span id="L664" class="line"><a href="#L664">664</a> | Le client revenu avec son cache de la veille : noms confondus | 0 ; 4 510 demandes de `meta/` en trois jours |</span>
+<span id="L665" class="line"><a href="#L665">665</a> | Numéros entiers donnés deux fois | 0 |</span>
+<span id="L666" class="line"><a href="#L666">666</a> </span>
+<span id="L667" class="line"><a href="#L667">667</a> ## 15. Les noms, et ce qui doit être oublié</span>
+<span id="L668" class="line"><a href="#L668">668</a> </span>
+<span id="L669" class="line"><a href="#L669">669</a> - **Le lot efface le nom** de l&#x27;annuaire. L&#x27;instantané suivant ne l&#x27;a plus ; les copies le perdent</span>
+<span id="L670" class="line"><a href="#L670">670</a>   au même rang ; le distant aussi.</span>
+<span id="L671" class="line"><a href="#L671">671</a> - **L&#x27;historique garde le nom selon sa rétention** (D13). L&#x27;expurgation existe déjà pour la</span>
+<span id="L672" class="line"><a href="#L672">672</a>   confidentialité (`moli-history/src/privacy.rs:31-32`) : un retrait « avec oubli » peut s&#x27;en</span>
+<span id="L673" class="line"><a href="#L673">673</a>   servir.</span>
+<span id="L674" class="line"><a href="#L674">674</a> - **L&#x27;étiquette, le plan, l&#x27;accueil** : gardés pendant la grâce, puis archivés au lot. La sauvegarde</span>
+<span id="L675" class="line"><a href="#L675">675</a>   de la veille les a encore.</span>
+<span id="L676" class="line"><a href="#L676">676</a> - **Le coffre** : les secrets d&#x27;une intégration supprimée partent avec elle. Aujourd&#x27;hui, l&#x27;import</span>
+<span id="L677" class="line"><a href="#L677">677</a>   des clés locales Tuya ne fait qu&#x27;ajouter au coffre (`moli-os/src/main.rs:642`), et aucun chemin ne</span>
+<span id="L678" class="line"><a href="#L678">678</a>   retire celle d&#x27;un appareil disparu.</span>
+<span id="L679" class="line"><a href="#L679">679</a> </span>
+<span id="L680" class="line"><a href="#L680">680</a> ## 16. Les numéros de la base (D13) : plus tard</span>
+<span id="L681" class="line"><a href="#L681">681</a> </span>
+<span id="L682" class="line"><a href="#L682">682</a> La base a ses propres numéros, indépendants de la mémoire, et elle les borne :</span>
+<span id="L683" class="line"><a href="#L683">683</a> </span>
+<span id="L684" class="line"><a href="#L684">684</a> | Espace | Borne | Réutilisé ? | Vingt ans à ×1 | Vingt ans à ×10 |</span>
+<span id="L685" class="line"><a href="#L685">685</a> |---|---|---|---|---|</span>
+<span id="L686" class="line"><a href="#L686">686</a> | Catalogue des points (`samples.id = point_id · 2^44 + ts`) | 524 288 | non : une ligne n&#x27;est supprimée que par l&#x27;expurgation | 11 063 points, 2,1 % | 110 782 points, 21 % |</span>
+<span id="L687" class="line"><a href="#L687">687</a> | Compteurs d&#x27;énergie (`meter_state.id ≤ 1023`) | 1 024 | non | quelques dizaines | quelques centaines |</span>
+<span id="L688" class="line"><a href="#L688">688</a> </span>
+<span id="L689" class="line"><a href="#L689">689</a> Rien ne presse à ×1. Proposé pour plus tard :</span>
+<span id="L690" class="line"><a href="#L690">690</a> </span>
+<span id="L691" class="line"><a href="#L691">691</a> - une alerte quand un espace dépasse la moitié ;</span>
+<span id="L692" class="line"><a href="#L692">692</a> - **réutiliser un identifiant de la base** quand tous ses relevés sont purgés, et que sa dernière</span>
+<span id="L693" class="line"><a href="#L693">693</a>   opération exportée est sous le plancher de rejeu de l&#x27;archive (`replay_floor`). L&#x27;archive ne</span>
+<span id="L694" class="line"><a href="#L694">694</a>   connaît que des noms : la réutilisation ne la trouble pas.</span>
+<span id="L695" class="line"><a href="#L695">695</a> - un compteur d&#x27;énergie reste vivant tant que ses totaux de mois existent, soit 13 mois après sa</span>
+<span id="L696" class="line"><a href="#L696">696</a>   dernière heure.</span>
+<span id="L697" class="line"><a href="#L697">697</a> </span>
+<span id="L698" class="line"><a href="#L698">698</a> ## 17. Ce que la vérification a trouvé</span>
+<span id="L699" class="line"><a href="#L699">699</a> </span>
+<span id="L700" class="line"><a href="#L700">700</a> ### 17.1 La refonte rejouée</span>
+<span id="L701" class="line"><a href="#L701">701</a> </span>
+<span id="L702" class="line"><a href="#L702">702</a> Une maison ×1 (496 appareils, 2 264 points) vit trois jours, minute par minute, à 20 nouvelles par</span>
+<span id="L703" class="line"><a href="#L703">703</a> minute, avec 56 automatismes :</span>
+<span id="L704" class="line"><a href="#L704">704</a> </span>
+<span id="L705" class="line"><a href="#L705">705</a> | Quand | Ce qui arrive |</span>
+<span id="L706" class="line"><a href="#L706">706</a> |---|---|</span>
+<span id="L707" class="line"><a href="#L707">707</a> | J1 09:30 | des exécutions partent pour 20 h vers des appareils qui seront retirés |</span>
+<span id="L708" class="line"><a href="#L708">708</a> | J1 09:55 | des attentes « pendant 10 min » s&#x27;arment sur des appareils qui seront retirés ou absents |</span>
+<span id="L709" class="line"><a href="#L709">709</a> | J1 10:00 | 5 appareils deviennent absents ; la refonte retire 150 appareils, dont 75 remplacés |</span>
+<span id="L710" class="line"><a href="#L710">710</a> | J1 10:20 | les absents reviennent |</span>
+<span id="L711" class="line"><a href="#L711">711</a> | J1 11:00 | les successeurs déclenchent ; les automatismes qui les visent commandent |</span>
+<span id="L712" class="line"><a href="#L712">712</a> | J1 23:00 | un client se déconnecte, en gardant son cache de noms |</span>
+<span id="L713" class="line"><a href="#L713">713</a> | J2 11:00 | un appareil est retiré, une heure avant le lot ; la seconde copie décroche |</span>
+<span id="L714" class="line"><a href="#L714">714</a> | J2 12:00 | le lot, avec un délai de grâce de 24 h |</span>
+<span id="L715" class="line"><a href="#L715">715</a> | J2 13:00 | 80 appareils neufs reprennent les places libérées |</span>
+<span id="L716" class="line"><a href="#L716">716</a> | J2 13:30 et 14:00 | le client revient ; la seconde copie reprend par l&#x27;état complet |</span>
+<span id="L717" class="line"><a href="#L717">717</a> | J3 00:30 et 00:55 | une exécution de 3 h et une attente de 10 min, sur des appareils qui vont déménager |</span>
+<span id="L718" class="line"><a href="#L718">718</a> | J3 01:00 | fin de refonte : le déménagement |</span>
+<span id="L719" class="line"><a href="#L719">719</a> </span>
+<span id="L720" class="line"><a href="#L720">720</a> | Contrôle | Résultat |</span>
+<span id="L721" class="line"><a href="#L721">721</a> |---|---|</span>
+<span id="L722" class="line"><a href="#L722">722</a> | Points libérés par le lot, appareils | 694, 150 |</span>
+<span id="L723" class="line"><a href="#L723">723</a> | Points neufs, dont dans des places libérées | 373, 373 |</span>
+<span id="L724" class="line"><a href="#L724">724</a> | Points neufs qui lisaient la valeur de l&#x27;ancien occupant | 0 |</span>
+<span id="L725" class="line"><a href="#L725">725</a> | Causes d&#x27;exécutions finies montrées au nom d&#x27;un autre | 0 ; 96 montrées « appareil retiré » |</span>
+<span id="L726" class="line"><a href="#L726">726</a> | Déménagement : mouvements, fiches avant → après | 2 210 ; 2 609 → 2 288 |</span>
+<span id="L727" class="line"><a href="#L727">727</a> | Copies conformes | oui |</span>
+<span id="L728" class="line"><a href="#L728">728</a> </span>
+<span id="L729" class="line"><a href="#L729">729</a> ### 17.2 Les tests, et la preuve qu&#x27;ils savent échouer</span>
+<span id="L730" class="line"><a href="#L730">730</a> </span>
+<span id="L731" class="line"><a href="#L731">731</a> | Test | Ce qu&#x27;il exige |</span>
+<span id="L732" class="line"><a href="#L732">732</a> |---|---|</span>
+<span id="L733" class="line"><a href="#L733">733</a> | `une_place_liberee_sert_a_la_generation_suivante` | le délai de grâce ; l&#x27;ancien numéro ne désigne plus rien ; la place libre sert d&#x27;abord, à la génération 1 |</span>
+<span id="L734" class="line"><a href="#L734">734</a> | `une_generation_epuisee_condamne_la_place` | après la 127e génération, la place ne sert plus ; aucun numéro donné deux fois sur 200 |</span>
+<span id="L735" class="line"><a href="#L735">735</a> | `une_copie_refuse_une_place_qui_n_est_pas_libre` | une place occupée, ou d&#x27;une autre génération, est refusée |</span>
+<span id="L736" class="line"><a href="#L736">736</a> | `les_plages_se_recollent_et_le_bout_se_rogne` | plages libres fusionnées, queue rognée, plage du bout prolongée |</span>
+<span id="L737" class="line"><a href="#L737">737</a> | `le_tiroir_des_noms_se_tasse_sans_rien_perdre` | les noms restants se relisent, l&#x27;annuaire relu est identique |</span>
+<span id="L738" class="line"><a href="#L738">738</a> | `l_annuaire_relu_est_identique` | l&#x27;état complet de l&#x27;annuaire, relu |</span>
+<span id="L739" class="line"><a href="#L739">739</a> | `les_copies_restent_conformes` | les deux copies identiques à l&#x27;actif |</span>
+<span id="L740" class="line"><a href="#L740">740</a> | `aucun_ordre_ne_part_vers_un_appareil_retire` | aucun ordre vers un numéro inerte ni au mauvais nom ; des exécutions sont bien arrivées sans cible |</span>
+<span id="L741" class="line"><a href="#L741">741</a> | `une_attente_ne_part_pas_sur_un_appareil_absent_ou_retire` | aucune |</span>
+<span id="L742" class="line"><a href="#L742">742</a> | `les_automatismes_d_un_appareil_retire_sont_a_revoir` | exactement ceux-là |</span>
+<span id="L743" class="line"><a href="#L743">743</a> | `la_succession_reprend_les_automatismes` | tous commandent de nouveau |</span>
+<span id="L744" class="line"><a href="#L744">744</a> | `un_appareil_absent_revient_avec_ses_numeros` | mêmes numéros, de nouveau vivants |</span>
+<span id="L745" class="line"><a href="#L745">745</a> | `le_lot_respecte_le_delai_de_grace_et_oublie_les_noms` | 150 appareils libérés, leurs noms oubliés ; le retrait tardif gardé |</span>
+<span id="L746" class="line"><a href="#L746">746</a> | `les_places_liberees_servent_a_la_generation_suivante` | tous les neufs dans les places libérées, à la génération 1 ; aucun numéro redonné |</span>
+<span id="L747" class="line"><a href="#L747">747</a> | `un_appareil_neuf_ne_lit_jamais_la_valeur_de_l_ancien_occupant` | avant sa première nouvelle, rien : ni valeur, ni instant, qualité « incertaine » |</span>
+<span id="L748" class="line"><a href="#L748">748</a> | `le_client_en_cache_ne_confond_jamais_deux_appareils` | aucune confusion |</span>
+<span id="L749" class="line"><a href="#L749">749</a> | `la_cause_d_une_execution_ne_prend_jamais_un_autre_nom` | jamais ; « appareil retiré » après le lot |</span>
+<span id="L750" class="line"><a href="#L750">750</a> | `le_demenagement_garde_tout_par_les_noms` | empreinte par les noms identique ; plus aucun trou ; l&#x27;exécution et l&#x27;attente en cours suivent |</span>
+<span id="L751" class="line"><a href="#L751">751</a> </span>
+<span id="L752" class="line"><a href="#L752">752</a> Les fautes injectées (`scripts/mutations.py`) :</span>
+<span id="L753" class="line"><a href="#L753">753</a> </span>
+<span id="L754" class="line"><a href="#L754">754</a> | Faute | Tests en échec |</span>
+<span id="L755" class="line"><a href="#L755">755</a> |---|---|</span>
+<span id="L756" class="line"><a href="#L756">756</a> | Le lot ne fait pas passer la place à la génération suivante | 6, dont le client et les causes |</span>
+<span id="L757" class="line"><a href="#L757">757</a> | Le lot ignore le délai de grâce | 2 |</span>
+<span id="L758" class="line"><a href="#L758">758</a> | L&#x27;état complet ne porte pas les générations | 2, dont la copie reprise |</span>
+<span id="L759" class="line"><a href="#L759">759</a> | Le compilateur accepte un point retiré | 1 (« à revoir ») |</span>
+<span id="L760" class="line"><a href="#L760">760</a> | Une attente part sans vérifier que la valeur se lit encore | 1 |</span>
+<span id="L761" class="line"><a href="#L761">761</a> | Une exécution commande une cible retirée qui a encore son nom | 1 |</span>
+<span id="L762" class="line"><a href="#L762">762</a> | Le client range son cache par place, sans la génération | 1 |</span>
+<span id="L763" class="line"><a href="#L763">763</a> | Au déménagement, les attentes ne suivent pas | 1 |</span>
+<span id="L764" class="line"><a href="#L764">764</a> | Au déménagement, les exécutions ne suivent pas leur cible | 1 |</span>
+<span id="L765" class="line"><a href="#L765">765</a> | Au déménagement, un point ne suit pas son appareil | 11 |</span>
+<span id="L766" class="line"><a href="#L766">766</a> | Une place libérée garde la valeur de son ancien occupant | 1 |</span>
+<span id="L767" class="line"><a href="#L767">767</a> </span>
+<span id="L768" class="line"><a href="#L768">768</a> ### 17.3 Ce que le banc a appris</span>
+<span id="L769" class="line"><a href="#L769">769</a> </span>
+<span id="L770" class="line"><a href="#L770">770</a> - **Une faute passait d&#x27;abord** : une place libérée qui garde la valeur de son ancien occupant.</span>
+<span id="L771" class="line"><a href="#L771">771</a>   Aucun test ne regardait un appareil neuf avant sa première nouvelle, et les deux copies, faisant</span>
+<span id="L772" class="line"><a href="#L772">772</a>   la même erreur, restaient identiques. Le test qui la détecte a été ajouté. La leçon de l&#x27;étude</span>
+<span id="L773" class="line"><a href="#L773">773</a>   mémoire se confirme : un test vert ne prouve rien s&#x27;il ne sait pas échouer.</span>
+<span id="L774" class="line"><a href="#L774">774</a> - **Un défaut réel du premier jet** : après le tassement du tiroir des noms, une place libérée</span>
+<span id="L775" class="line"><a href="#L775">775</a>   gardait l&#x27;ancien décalage de son nom. Lire l&#x27;annuaire tombait hors du tiroir. Seule la simulation</span>
+<span id="L776" class="line"><a href="#L776">776</a>   de vingt ans, qui tasse le tiroir, l&#x27;a trouvé ; un test unitaire le garde.</span>
+<span id="L777" class="line"><a href="#L777">777</a> - **L&#x27;état complet ne doit porter que les places nommées.** Le premier jet y mettait aussi les</span>
+<span id="L778" class="line"><a href="#L778">778</a>   places libres : il ne rétrécissait qu&#x27;au déménagement.</span>
+<span id="L779" class="line"><a href="#L779">779</a> </span>
+<span id="L780" class="line"><a href="#L780">780</a> ## 18. Ce que la proposition change</span>
+<span id="L781" class="line"><a href="#L781">781</a> </span>
+<span id="L782" class="line"><a href="#L782">782</a> Si elle est retenue ; rien n&#x27;est modifié dans ces documents aujourd&#x27;hui.</span>
+<span id="L783" class="line"><a href="#L783">783</a> </span>
+<span id="L784" class="line"><a href="#L784">784</a> | Document, section | Changement |</span>
+<span id="L785" class="line"><a href="#L785">785</a> |---|---|</span>
+<span id="L786" class="line"><a href="#L786">786</a> | Mémoire v2 § 4.1, point 4 | « un point retiré garde sa case, condamnée » devient : sa case attend le lot, qui la libère à la génération suivante ; **le numéro entier n&#x27;est jamais redonné** |</span>
+<span id="L787" class="line"><a href="#L787">787</a> | Mémoire v2 § 4.3 | le numéro typé porte sa génération : `Point(u32)` avec `place()` et `generation()` |</span>
+<span id="L788" class="line"><a href="#L788">788</a> | Mémoire v2 § 4.4 | `i` porte le numéro entier ; la règle « numéro inconnu → `meta/` » suffit |</span>
+<span id="L789" class="line"><a href="#L789">789</a> | Mémoire v2 § 8.5 | une attente revérifiée exige aussi que la valeur se lise encore |</span>
+<span id="L790" class="line"><a href="#L790">790</a> | Mémoire v2 § 11 | l&#x27;instantané porte générations, places libres et retraits |</span>
+<span id="L791" class="line"><a href="#L791">791</a> | Haute disponibilité v2 § 6.3 | trois sorties critiques de plus : statut, `meta/lot`, `meta/demenagement` |</span>
+<span id="L792" class="line"><a href="#L792">792</a> | Haute disponibilité v2 § 16.2 | l&#x27;annuaire avec ses générations ; les fiches des seules places nommées |</span>
+<span id="L793" class="line"><a href="#L793">793</a> | Code d&#x27;aujourd&#x27;hui | `remove_device` veut dire « absent » ; un geste « retirer » ; l&#x27;énergie s&#x27;arrête au retrait ; plus de fantômes dans les appareils connus |</span>
+<span id="L794" class="line"><a href="#L794">794</a> </span>
+<span id="L795" class="line"><a href="#L795">795</a> ## 19. Les choix</span>
+<span id="L796" class="line"><a href="#L796">796</a> </span>
+<span id="L797" class="line"><a href="#L797">797</a> Décidé ici, parce que la mesure, le code ou une décision antérieure le tranche :</span>
+<span id="L798" class="line"><a href="#L798">798</a> </span>
+<span id="L799" class="line"><a href="#L799">799</a> | Sujet | Décision | Pourquoi |</span>
+<span id="L800" class="line"><a href="#L800">800</a> |---|---|---|</span>
+<span id="L801" class="line"><a href="#L801">801</a> | Le numéro | une place (24 bits) et sa génération (7 bits) ; le numéro entier jamais redonné | § 6, § 7 ; la règle des exécutions de la v2 |</span>
+<span id="L802" class="line"><a href="#L802">802</a> | Absent ou retiré | deux états ; retirer est un geste | § 8 ; aujourd&#x27;hui, un pont qui redémarre ne doit rien casser |</span>
+<span id="L803" class="line"><a href="#L803">803</a> | Les trois rythmes | retirer au fil de l&#x27;eau, libérer par lots, déménager rarement | ta demande ; mesuré (§ 11, § 12) |</span>
+<span id="L804" class="line"><a href="#L804">804</a> | Le lot | la nuit, avec l&#x27;instantané, décidé par l&#x27;actif, une sortie critique | § 11, § 14 |</span>
+<span id="L805" class="line"><a href="#L805">805</a> | Les fiches | remises à zéro au lot et à la déclaration | une faute injectée (§ 17.3) |</span>
+<span id="L806" class="line"><a href="#L806">806</a> | Les attentes | revérifiées, et la valeur doit se lire encore | § 13 |</span>
+<span id="L807" class="line"><a href="#L807">807</a> | Ce qui dure | des noms, jamais des numéros | § 4.1 |</span>
+<span id="L808" class="line"><a href="#L808">808</a> | L&#x27;état complet | les fiches des seules places nommées | § 11.4 |</span>
+<span id="L809" class="line"><a href="#L809">809</a> </span>
+<span id="L810" class="line"><a href="#L810">810</a> Décidé par toi le 23 octobre :</span>
+<span id="L811" class="line"><a href="#L811">811</a> </span>
+<span id="L812" class="line"><a href="#L812">812</a> | Question | Ta réponse | Ce qui en découle |</span>
+<span id="L813" class="line"><a href="#L813">813</a> |---|---|---|</span>
+<span id="L814" class="line"><a href="#L814">814</a> | Le délai de grâce avant le lot | **30 jours** | un retrait s&#x27;annule pendant un mois ; le lot de nuit libère ensuite (§ 11) |</span>
+<span id="L815" class="line"><a href="#L815">815</a> | Le déménagement | **en fin de refonte, avec un seuil** | au geste « Terminer la refonte », au-delà d&#x27;un quart de places libres et de 64 Kio ; jamais dans la vie ordinaire (§ 12) |</span>
+<span id="L816" class="line"><a href="#L816">816</a> | Retirer tout seul après une longue absence ? | **non, un rappel** | après 30 jours d&#x27;absence, un rappel propose le retrait ; retirer reste un geste (§ 8) |</span>
+<span id="L817" class="line"><a href="#L817">817</a> | Des tickets pour les défauts d&#x27;aujourd&#x27;hui ? | **oui** | quatre tickets ouverts (§ 20, marche 1) |</span>
+<span id="L818" class="line"><a href="#L818">818</a> </span>
+<span id="L819" class="line"><a href="#L819">819</a> Reste à trancher :</span>
+<span id="L820" class="line"><a href="#L820">820</a> </span>
+<span id="L821" class="line"><a href="#L821">821</a> | Question | Recommandation |</span>
+<span id="L822" class="line"><a href="#L822">822</a> |---|---|</span>
+<span id="L823" class="line"><a href="#L823">823</a> | La succession garde-t-elle une seule courbe d&#x27;historique ? | un lien « suite de » dans le catalogue de la base, à décider avec D13 |</span>
+<span id="L824" class="line"><a href="#L824">824</a> | Les numéros de la base | les surveiller (alerte à la moitié) ; les réutiliser plus tard (§ 16) |</span>
+<span id="L825" class="line"><a href="#L825">825</a> </span>
+<span id="L826" class="line"><a href="#L826">826</a> ## 20. Le plan</span>
+<span id="L827" class="line"><a href="#L827">827</a> </span>
+<span id="L828" class="line"><a href="#L828">828</a> Chaque marche est utile seule, dans l&#x27;ordre :</span>
+<span id="L829" class="line"><a href="#L829">829</a> </span>
+<span id="L830" class="line"><a href="#L830">830</a> 1. **Aujourd&#x27;hui, sans attendre la mémoire v2** (quatre tickets, ouverts le 23 octobre) :</span>
+<span id="L831" class="line"><a href="#L831">831</a>    - absent et retiré deviennent deux états, avec un geste « retirer » et son rapport d&#x27;impact</span>
+<span id="L832" class="line"><a href="#L832">832</a>      (ticket « absent et retiré ») ;</span>
+<span id="L833" class="line"><a href="#L833">833</a>    - un appareil retiré sort aussitôt des appareils connus, et son remplaçant est admis ; son</span>
+<span id="L834" class="line"><a href="#L834">834</a>      étiquette et son état restauré partent après le délai de grâce (ticket « appareil connu ») ;</span>
+<span id="L835" class="line"><a href="#L835">835</a>    - l&#x27;énergie cesse de compter un appareil absent ou retiré (ticket « kWh fantômes ») ;</span>
+<span id="L836" class="line"><a href="#L836">836</a>    - un automatisme qui cite un appareil disparu le dit : une notification, une liste « à revoir »</span>
+<span id="L837" class="line"><a href="#L837">837</a>      (ticket « automatisme gelé »).</span>
+<span id="L838" class="line"><a href="#L838">838</a> 2. **La succession**, par les noms, dès aujourd&#x27;hui : remplacer un appareil, récrire ses</span>
+<span id="L839" class="line"><a href="#L839">839</a>    automatismes, passer étiquette, pièce, plan et compteur, en une validation.</span>
+<span id="L840" class="line"><a href="#L840">840</a> 3. **Avec la mémoire v2** : le numéro à génération, le registre et ses plages libres, les fiches</span>
+<span id="L841" class="line"><a href="#L841">841</a>    remises à zéro, l&#x27;attente qui exige une valeur lisible.</span>
+<span id="L842" class="line"><a href="#L842">842</a> 4. **Le lot de nuit**, avec l&#x27;instantané.</span>
+<span id="L843" class="line"><a href="#L843">843</a> 5. **Avec la haute disponibilité v2** : statut, lot et déménagement au rang `s` ; l&#x27;état complet par</span>
+<span id="L844" class="line"><a href="#L844">844</a>    places nommées.</span>
+<span id="L845" class="line"><a href="#L845">845</a> 6. **Le déménagement**, seulement si une maison en a besoin.</span>
+<span id="L846" class="line"><a href="#L846">846</a> 7. **La base** : surveiller ses espaces de numéros.</span>
+<span id="L847" class="line"><a href="#L847">847</a> </span>
+<span id="L848" class="line"><a href="#L848">848</a> ## Annexe A — Le banc</span>
+<span id="L849" class="line"><a href="#L849">849</a> </span>
+<span id="L850" class="line"><a href="#L850">850</a> ### A.1 Comment il a été joué</span>
+<span id="L851" class="line"><a href="#L851">851</a> </span>
+<span id="L852" class="line"><a href="#L852">852</a> - **Où** : `tools/nettoyage-banc/`, crate hors workspace. Il reprend tels quels, par inclusion de</span>
+<span id="L853" class="line"><a href="#L853">853</a>   fichiers, la maison, les fiches de la mémoire v2 (`Vif` 40 o, `Def` 16 o, `Sante` 20 o) et les</span>
+<span id="L854" class="line"><a href="#L854">854</a>   outils du banc mémoire.</span>
+<span id="L855" class="line"><a href="#L855">855</a> - **Le registre** (`src/numeros.rs`) : le numéro à génération, les statuts, les plages libres, le</span>
+<span id="L856" class="line"><a href="#L856">856</a>   tiroir des noms, le lot, le déménagement, l&#x27;annuaire de l&#x27;état complet.</span>
+<span id="L857" class="line"><a href="#L857">857</a> - **La mémoire** (`src/memoire.rs`) : les colonnes de la v2 rangées par place ; les sorties</span>
+<span id="L858" class="line"><a href="#L858">858</a>   critiques (déclaration, valeur, statut, lot, déménagement) ; l&#x27;état complet ; deux empreintes, la</span>
+<span id="L859" class="line"><a href="#L859">859</a>   brute et celle par les noms.</span>
+<span id="L860" class="line"><a href="#L860">860</a> - **Le moteur réduit** (`src/moteur.rs`) : programme compilé depuis les noms, exécutions, attentes</span>
+<span id="L861" class="line"><a href="#L861">861</a>   revérifiées, file des exécutions finies, client à cache.</span>
+<span id="L862" class="line"><a href="#L862">862</a> - **La refonte** (`src/refonte.rs`) et **les mesures** (`src/banc.rs`).</span>
+<span id="L863" class="line"><a href="#L863">863</a> - **La série** : Linux musl (`rust:1-alpine`), chaque mesure dans trois conteneurs neufs de 2 CPU et</span>
+<span id="L864" class="line"><a href="#L864">864</a>   128 Mio, sans échange ; la médiane des trois. 18 tests passent dans le conteneur de compilation.</span>
+<span id="L865" class="line"><a href="#L865">865</a>   La lecture a été rejouée seule, une première série ayant subi la charge de la machine. Rejouer :</span>
+<span id="L866" class="line"><a href="#L866">866</a>   `sh tools/nettoyage-banc/scripts/linux.sh` (quelques minutes) ; les fautes : `python3 -I</span>
+<span id="L867" class="line"><a href="#L867">867</a>   tools/nettoyage-banc/scripts/mutations.py`.</span>
+<span id="L868" class="line"><a href="#L868">868</a> </span>
+<span id="L869" class="line"><a href="#L869">869</a> ### A.2 Les limites</span>
+<span id="L870" class="line"><a href="#L870">870</a> </span>
+<span id="L871" class="line"><a href="#L871">871</a> - La machine de mesure est un Apple M4 partagé, chargé pendant la série : les durées varient du</span>
+<span id="L872" class="line"><a href="#L872">872</a>   simple au double d&#x27;un essai à l&#x27;autre. Les rapports tiennent ; les valeurs absolues sont à refaire</span>
+<span id="L873" class="line"><a href="#L873">873</a>   sur un Pi.</span>
+<span id="L874" class="line"><a href="#L874">874</a> - Le moteur est réduit : un déclencheur, une attente, un ordre par automatisme. Il porte ce qu&#x27;un</span>
+<span id="L875" class="line"><a href="#L875">875</a>   retrait peut casser, pas tout le moteur de la v2.</span>
+<span id="L876" class="line"><a href="#L876">876</a> - La recompilation du programme n&#x27;est pas remesurée : la mémoire v2 l&#x27;a mesurée (0,45 ms à ×1,</span>
+<span id="L877" class="line"><a href="#L877">877</a>   7,4 ms à ×10).</span>
+<span id="L878" class="line"><a href="#L878">878</a> - Les copies reçoivent les sorties en mémoire, sans courtier : le transport, les trous et la file</span>
+<span id="L879" class="line"><a href="#L879">879</a>   ont été joués par le banc de la haute disponibilité v2.</span>
+<span id="L880" class="line"><a href="#L880">880</a> - La vie de vingt ans est une simulation régulière ; une vraie maison change par à-coups, ce qui ne</span>
+<span id="L881" class="line"><a href="#L881">881</a>   change pas les conclusions : les lots suivent le pic, quel qu&#x27;il soit.</span>
+<span id="L882" class="line"><a href="#L882">882</a> </span>
+<span id="L883" class="line"><a href="#L883">883</a> ### A.3 Les résultats bruts</span>
+<span id="L884" class="line"><a href="#L884">884</a> </span>
+<span id="L885" class="line"><a href="#L885">885</a> Sortie brute — `lecture-x1.txt` :</span>
+<span id="L886" class="line"><a href="#L886">886</a> </span>
+<span id="L887" class="line"><a href="#L887">887</a> ```text</span>
+<span id="L888" class="line"><a href="#L888">888</a> RESULTAT|lecture|1|numero_adresse_v2|0.356|ns</span>
+<span id="L889" class="line"><a href="#L889">889</a> RESULTAT|lecture|1|place_et_generation|0.397|ns</span>
+<span id="L890" class="line"><a href="#L890">890</a> RESULTAT|lecture|1|place_et_generation_verifiee|0.519|ns</span>
+<span id="L891" class="line"><a href="#L891">891</a> RESULTAT|lecture|1|numero_fixe_par_une_table|0.438|ns</span>
+<span id="L892" class="line"><a href="#L892">892</a> RESULTAT|lecture|1|rss_fin|504.000|Kio</span>
+<span id="L893" class="line"><a href="#L893">893</a> CONTENEUR|false|0</span>
+<span id="L894" class="line"><a href="#L894">894</a> CONTENEUR|false|0</span>
+<span id="L895" class="line"><a href="#L895">895</a> CONTENEUR|false|0</span>
+<span id="L896" class="line"><a href="#L896">896</a> ```</span>
+<span id="L897" class="line"><a href="#L897">897</a> </span>
+<span id="L898" class="line"><a href="#L898">898</a> Sortie brute — `lecture-x10.txt` :</span>
+<span id="L899" class="line"><a href="#L899">899</a> </span>
+<span id="L900" class="line"><a href="#L900">900</a> ```text</span>
+<span id="L901" class="line"><a href="#L901">901</a> RESULTAT|lecture|10|numero_adresse_v2|0.539|ns</span>
+<span id="L902" class="line"><a href="#L902">902</a> RESULTAT|lecture|10|place_et_generation|0.539|ns</span>
+<span id="L903" class="line"><a href="#L903">903</a> RESULTAT|lecture|10|place_et_generation_verifiee|0.661|ns</span>
+<span id="L904" class="line"><a href="#L904">904</a> RESULTAT|lecture|10|numero_fixe_par_une_table|0.814|ns</span>
+<span id="L905" class="line"><a href="#L905">905</a> RESULTAT|lecture|10|rss_fin|504.000|Kio</span>
+<span id="L906" class="line"><a href="#L906">906</a> CONTENEUR|false|0</span>
+<span id="L907" class="line"><a href="#L907">907</a> CONTENEUR|false|0</span>
+<span id="L908" class="line"><a href="#L908">908</a> CONTENEUR|false|0</span>
+<span id="L909" class="line"><a href="#L909">909</a> ```</span>
+<span id="L910" class="line"><a href="#L910">910</a> </span>
+<span id="L911" class="line"><a href="#L911">911</a> Sortie brute — `lecture-x100.txt` :</span>
+<span id="L912" class="line"><a href="#L912">912</a> </span>
+<span id="L913" class="line"><a href="#L913">913</a> ```text</span>
+<span id="L914" class="line"><a href="#L914">914</a> RESULTAT|lecture|100|numero_adresse_v2|0.590|ns</span>
+<span id="L915" class="line"><a href="#L915">915</a> RESULTAT|lecture|100|place_et_generation|0.610|ns</span>
+<span id="L916" class="line"><a href="#L916">916</a> RESULTAT|lecture|100|place_et_generation_verifiee|0.916|ns</span>
+<span id="L917" class="line"><a href="#L917">917</a> RESULTAT|lecture|100|numero_fixe_par_une_table|0.966|ns</span>
+<span id="L918" class="line"><a href="#L918">918</a> RESULTAT|lecture|100|rss_fin|504.000|Kio</span>
+<span id="L919" class="line"><a href="#L919">919</a> CONTENEUR|false|0</span>
+<span id="L920" class="line"><a href="#L920">920</a> CONTENEUR|false|0</span>
+<span id="L921" class="line"><a href="#L921">921</a> CONTENEUR|false|0</span>
+<span id="L922" class="line"><a href="#L922">922</a> ```</span>
+<span id="L923" class="line"><a href="#L923">923</a> </span>
+<span id="L924" class="line"><a href="#L924">924</a> Sortie brute — `lot-x1.txt` :</span>
+<span id="L925" class="line"><a href="#L925">925</a> </span>
+<span id="L926" class="line"><a href="#L926">926</a> ```text</span>
+<span id="L927" class="line"><a href="#L927">927</a> RESULTAT|lot|1|points|2264.000|</span>
+<span id="L928" class="line"><a href="#L928">928</a> RESULTAT|lot|1|appareils_retires|141.000|</span>
+<span id="L929" class="line"><a href="#L929">929</a> RESULTAT|lot|1|memoire_avant_lot|322225.000|o</span>
+<span id="L930" class="line"><a href="#L930">930</a> RESULTAT|lot|1|noms_avant_lot|88280.000|o</span>
+<span id="L931" class="line"><a href="#L931">931</a> RESULTAT|lot|1|etat_complet_avant_lot|291189.000|o</span>
+<span id="L932" class="line"><a href="#L932">932</a> RESULTAT|lot|1|lot_duree|28.959|µs</span>
+<span id="L933" class="line"><a href="#L933">933</a> RESULTAT|lot|1|lot_points|648.000|</span>
+<span id="L934" class="line"><a href="#L934">934</a> RESULTAT|lot|1|lot_message|1616.000|o</span>
+<span id="L935" class="line"><a href="#L935">935</a> RESULTAT|lot|1|memoire_apres_lot|322710.000|o</span>
+<span id="L936" class="line"><a href="#L936">936</a> RESULTAT|lot|1|noms_apres_lot|63665.000|o</span>
+<span id="L937" class="line"><a href="#L937">937</a> RESULTAT|lot|1|etat_complet_apres_lot|206673.000|o</span>
+<span id="L938" class="line"><a href="#L938">938</a> RESULTAT|lot|1|plages_libres|100.000|</span>
+<span id="L939" class="line"><a href="#L939">939</a> RESULTAT|lot|1|demenagement_duree|113.041|µs</span>
+<span id="L940" class="line"><a href="#L940">940</a> RESULTAT|lot|1|demenagement_mouvements|1971.000|</span>
+<span id="L941" class="line"><a href="#L941">941</a> RESULTAT|lot|1|demenagement_message|15784.000|o</span>
+<span id="L942" class="line"><a href="#L942">942</a> RESULTAT|lot|1|colonnes_avant_demenagement|2264.000|places</span>
+<span id="L943" class="line"><a href="#L943">943</a> RESULTAT|lot|1|colonnes_apres_demenagement|1616.000|places</span>
+<span id="L944" class="line"><a href="#L944">944</a> RESULTAT|lot|1|memoire_apres_demenagement|268614.000|o</span>
+<span id="L945" class="line"><a href="#L945">945</a> RESULTAT|lot|1|etat_complet_apres_demenagement|205089.000|o</span>
+<span id="L946" class="line"><a href="#L946">946</a> RESULTAT|lot|1|declaration_dans_une_place_libre|0.709|µs</span>
+<span id="L947" class="line"><a href="#L947">947</a> RESULTAT|lot|1|places_ajoutees_au_bout|0.000|</span>
+<span id="L948" class="line"><a href="#L948">948</a> RESULTAT|lot|1|rss_fin|516.000|Kio</span>
+<span id="L949" class="line"><a href="#L949">949</a> CONTENEUR|false|0</span>
+<span id="L950" class="line"><a href="#L950">950</a> CONTENEUR|false|0</span>
+<span id="L951" class="line"><a href="#L951">951</a> CONTENEUR|false|0</span>
+<span id="L952" class="line"><a href="#L952">952</a> ```</span>
+<span id="L953" class="line"><a href="#L953">953</a> </span>
+<span id="L954" class="line"><a href="#L954">954</a> Sortie brute — `lot-x10.txt` :</span>
+<span id="L955" class="line"><a href="#L955">955</a> </span>
+<span id="L956" class="line"><a href="#L956">956</a> ```text</span>
+<span id="L957" class="line"><a href="#L957">957</a> RESULTAT|lot|10|points|22640.000|</span>
+<span id="L958" class="line"><a href="#L958">958</a> RESULTAT|lot|10|appareils_retires|1504.000|</span>
+<span id="L959" class="line"><a href="#L959">959</a> RESULTAT|lot|10|memoire_avant_lot|3207436.000|o</span>
+<span id="L960" class="line"><a href="#L960">960</a> RESULTAT|lot|10|noms_avant_lot|901608.000|o</span>
+<span id="L961" class="line"><a href="#L961">961</a> RESULTAT|lot|10|etat_complet_avant_lot|2939588.000|o</span>
+<span id="L962" class="line"><a href="#L962">962</a> RESULTAT|lot|10|lot_duree|328.834|µs</span>
+<span id="L963" class="line"><a href="#L963">963</a> RESULTAT|lot|10|lot_points|6868.000|</span>
+<span id="L964" class="line"><a href="#L964">964</a> RESULTAT|lot|10|lot_message|16720.000|o</span>
+<span id="L965" class="line"><a href="#L965">965</a> RESULTAT|lot|10|memoire_apres_lot|3202365.000|o</span>
+<span id="L966" class="line"><a href="#L966">966</a> RESULTAT|lot|10|noms_apres_lot|627513.000|o</span>
+<span id="L967" class="line"><a href="#L967">967</a> RESULTAT|lot|10|etat_complet_apres_lot|2027370.000|o</span>
+<span id="L968" class="line"><a href="#L968">968</a> RESULTAT|lot|10|plages_libres|1044.000|</span>
+<span id="L969" class="line"><a href="#L969">969</a> RESULTAT|lot|10|demenagement_duree|816.042|µs</span>
+<span id="L970" class="line"><a href="#L970">970</a> RESULTAT|lot|10|demenagement_mouvements|19228.000|</span>
+<span id="L971" class="line"><a href="#L971">971</a> RESULTAT|lot|10|demenagement_message|153840.000|o</span>
+<span id="L972" class="line"><a href="#L972">972</a> RESULTAT|lot|10|colonnes_avant_demenagement|22640.000|places</span>
+<span id="L973" class="line"><a href="#L973">973</a> RESULTAT|lot|10|colonnes_apres_demenagement|15772.000|places</span>
+<span id="L974" class="line"><a href="#L974">974</a> RESULTAT|lot|10|memoire_apres_demenagement|2574717.000|o</span>
+<span id="L975" class="line"><a href="#L975">975</a> RESULTAT|lot|10|etat_complet_apres_demenagement|2010682.000|o</span>
+<span id="L976" class="line"><a href="#L976">976</a> RESULTAT|lot|10|declaration_dans_une_place_libre|1.083|µs</span>
+<span id="L977" class="line"><a href="#L977">977</a> RESULTAT|lot|10|places_ajoutees_au_bout|0.000|</span>
+<span id="L978" class="line"><a href="#L978">978</a> RESULTAT|lot|10|rss_fin|572.000|Kio</span>
+<span id="L979" class="line"><a href="#L979">979</a> CONTENEUR|false|0</span>
+<span id="L980" class="line"><a href="#L980">980</a> CONTENEUR|false|0</span>
+<span id="L981" class="line"><a href="#L981">981</a> CONTENEUR|false|0</span>
+<span id="L982" class="line"><a href="#L982">982</a> ```</span>
+<span id="L983" class="line"><a href="#L983">983</a> </span>
+<span id="L984" class="line"><a href="#L984">984</a> Sortie brute — `lot-x100.txt` :</span>
+<span id="L985" class="line"><a href="#L985">985</a> </span>
+<span id="L986" class="line"><a href="#L986">986</a> ```text</span>
+<span id="L987" class="line"><a href="#L987">987</a> RESULTAT|lot|100|points|226400.000|</span>
+<span id="L988" class="line"><a href="#L988">988</a> RESULTAT|lot|100|appareils_retires|14879.000|</span>
+<span id="L989" class="line"><a href="#L989">989</a> RESULTAT|lot|100|memoire_avant_lot|31612578.000|o</span>
+<span id="L990" class="line"><a href="#L990">990</a> RESULTAT|lot|100|noms_avant_lot|8941120.000|o</span>
+<span id="L991" class="line"><a href="#L991">991</a> RESULTAT|lot|100|etat_complet_avant_lot|29295518.000|o</span>
+<span id="L992" class="line"><a href="#L992">992</a> RESULTAT|lot|100|lot_duree|3429.832|µs</span>
+<span id="L993" class="line"><a href="#L993">993</a> RESULTAT|lot|100|lot_points|67996.000|</span>
+<span id="L994" class="line"><a href="#L994">994</a> RESULTAT|lot|100|lot_message|167136.000|o</span>
+<span id="L995" class="line"><a href="#L995">995</a> RESULTAT|lot|100|memoire_apres_lot|31445713.000|o</span>
+<span id="L996" class="line"><a href="#L996">996</a> RESULTAT|lot|100|noms_apres_lot|6258166.000|o</span>
+<span id="L997" class="line"><a href="#L997">997</a> RESULTAT|lot|100|etat_complet_apres_lot|20304316.000|o</span>
+<span id="L998" class="line"><a href="#L998">998</a> RESULTAT|lot|100|plages_libres|10445.000|</span>
+<span id="L999" class="line"><a href="#L999">999</a> RESULTAT|lot|100|demenagement_duree|9016.205|µs</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> RESULTAT|lot|100|demenagement_mouvements|193125.000|</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a> RESULTAT|lot|100|demenagement_message|1545016.000|o</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a> RESULTAT|lot|100|colonnes_avant_demenagement|226396.000|places</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a> RESULTAT|lot|100|colonnes_apres_demenagement|158404.000|places</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a> RESULTAT|lot|100|memoire_apres_demenagement|25232325.000|o</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a> RESULTAT|lot|100|etat_complet_apres_demenagement|20137212.000|o</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a> RESULTAT|lot|100|declaration_dans_une_place_libre|3.500|µs</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> RESULTAT|lot|100|places_ajoutees_au_bout|0.000|</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a> RESULTAT|lot|100|rss_fin|1104.000|Kio</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a> CONTENEUR|false|0</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> CONTENEUR|false|0</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a> CONTENEUR|false|0</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> ```</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> </span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> Sortie brute — `machine.txt` :</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a> </span>
+<span id="L1016" class="line"><a href="#L1016">1016</a> ```text</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a> machine : Apple M4</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a> docker : 29.2.1 · 4 CPU · 8309014528 o</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a> conteneurs : 2 CPU, 128 Mio sans échange, trois essais par mesure (médiane ; le pire pour _max)</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> charge à la fin de la série : 7.24 8.34 7.50</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> ```</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a> </span>
+<span id="L1023" class="line"><a href="#L1023">1023</a> Sortie brute — `refonte-x1.txt` :</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a> </span>
+<span id="L1025" class="line"><a href="#L1025">1025</a> ```text</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a> RESULTAT|refonte|1|sorties|92106.000|</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a> RESULTAT|refonte|1|ordres|466.000|</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a> RESULTAT|refonte|1|ordres_vers_un_numero_inerte|0.000|</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> RESULTAT|refonte|1|executions_arrivees_sans_cible|30.000|</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a> RESULTAT|refonte|1|attentes_parties_sur_absent_ou_retire|0.000|</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a> RESULTAT|refonte|1|automatismes_a_revoir|16.000|</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a> RESULTAT|refonte|1|succession_automatismes_qui_commandent|25.000|</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a> RESULTAT|refonte|1|succession_automatismes|25.000|</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a> RESULTAT|refonte|1|lot_points|694.000|</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a> RESULTAT|refonte|1|lot_appareils|150.000|</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a> RESULTAT|refonte|1|lot_message|1712.000|o</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a> RESULTAT|refonte|1|lot_duree|200.875|µs</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a> RESULTAT|refonte|1|neufs_points|373.000|</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a> RESULTAT|refonte|1|neufs_dans_les_places_liberees|373.000|</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a> RESULTAT|refonte|1|neufs_avec_la_valeur_de_l_ancien|0.000|</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a> RESULTAT|refonte|1|numeros_redonnes|0.000|</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a> RESULTAT|refonte|1|client_erreurs|0.000|</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a> RESULTAT|refonte|1|client_demandes_meta|4510.000|</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a> RESULTAT|refonte|1|causes_au_nom_d_un_autre|0.000|</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a> RESULTAT|refonte|1|causes_d_un_appareil_libere|96.000|</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a> RESULTAT|refonte|1|demenagement_mouvements|2210.000|</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a> RESULTAT|refonte|1|demenagement_message|17696.000|o</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a> RESULTAT|refonte|1|demenagement_duree|131.333|µs</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a> RESULTAT|refonte|1|colonnes_avant_demenagement|2609.000|places</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a> RESULTAT|refonte|1|colonnes_apres_demenagement|2288.000|places</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a> RESULTAT|refonte|1|copies_conformes|1.000|</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a> RESULTAT|refonte|1|rss_fin|536.000|Kio</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a> CONTENEUR|false|0</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a> CONTENEUR|false|0</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a> CONTENEUR|false|0</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a> ```</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> </span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> Sortie brute — `tests.txt` :</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a> </span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> ```text</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a> test numeros::tests::l_annuaire_relu_est_identique ... ok</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a> test numeros::tests::une_copie_refuse_une_place_qui_n_est_pas_libre ... ok</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a> test numeros::tests::les_plages_se_recollent_et_le_bout_se_rogne ... ok</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a> test numeros::tests::une_place_liberee_sert_a_la_generation_suivante ... ok</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> test numeros::tests::une_generation_epuisee_condamne_la_place ... ok</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a> test numeros::tests::le_tiroir_des_noms_se_tasse_sans_rien_perdre ... ok</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a> test refonte::tests::la_cause_d_une_execution_ne_prend_jamais_un_autre_nom ... ok</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a> test refonte::tests::la_succession_reprend_les_automatismes ... ok</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a> test refonte::tests::aucun_ordre_ne_part_vers_un_appareil_retire ... ok</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a> test refonte::tests::le_client_en_cache_ne_confond_jamais_deux_appareils ... ok</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a> test refonte::tests::le_demenagement_garde_tout_par_les_noms ... ok</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a> test refonte::tests::le_lot_respecte_le_delai_de_grace_et_oublie_les_noms ... ok</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a> test refonte::tests::les_automatismes_d_un_appareil_retire_sont_a_revoir ... ok</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a> test refonte::tests::les_copies_restent_conformes ... ok</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a> test refonte::tests::les_places_liberees_servent_a_la_generation_suivante ... ok</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a> test refonte::tests::un_appareil_absent_revient_avec_ses_numeros ... ok</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a> test refonte::tests::un_appareil_neuf_ne_lit_jamais_la_valeur_de_l_ancien_occupant ... ok</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a> test refonte::tests::une_attente_ne_part_pas_sur_un_appareil_absent_ou_retire ... ok</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a> test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a> rustc 1.99.1 (58cf8f9c3 2026-10-13)</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a> ```</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a> </span>
+<span id="L1083" class="line"><a href="#L1083">1083</a> Sortie brute — `vie-x1.txt` :</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a> </span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> ```text</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a> RESULTAT|vie_jamais|1|an01_places|2474.000|</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a> RESULTAT|vie_jamais|1|an01_colonnes|2474.000|</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a> RESULTAT|vie_jamais|1|an01_en_service|2265.000|</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a> RESULTAT|vie_jamais|1|an02_places|2691.000|</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a> RESULTAT|vie_jamais|1|an02_colonnes|2691.000|</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a> RESULTAT|vie_jamais|1|an02_en_service|2261.000|</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a> RESULTAT|vie_jamais|1|an03_places|4017.000|</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a> RESULTAT|vie_jamais|1|an03_colonnes|4017.000|</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a> RESULTAT|vie_jamais|1|an03_en_service|2246.000|</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a> RESULTAT|vie_jamais|1|an04_places|4231.000|</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a> RESULTAT|vie_jamais|1|an04_colonnes|4231.000|</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a> RESULTAT|vie_jamais|1|an04_en_service|2245.000|</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a> RESULTAT|vie_jamais|1|an05_places|4449.000|</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a> RESULTAT|vie_jamais|1|an05_colonnes|4449.000|</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a> RESULTAT|vie_jamais|1|an05_en_service|2242.000|</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a> RESULTAT|vie_jamais|1|an06_places|4670.000|</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a> RESULTAT|vie_jamais|1|an06_colonnes|4670.000|</span>
+<span id="L1103" class="line"><a href="#L1103">1103</a> RESULTAT|vie_jamais|1|an06_en_service|2248.000|</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a> RESULTAT|vie_jamais|1|an07_places|4877.000|</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a> RESULTAT|vie_jamais|1|an07_colonnes|4877.000|</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a> RESULTAT|vie_jamais|1|an07_en_service|2255.000|</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a> RESULTAT|vie_jamais|1|an08_places|6218.000|</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a> RESULTAT|vie_jamais|1|an08_colonnes|6218.000|</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a> RESULTAT|vie_jamais|1|an08_en_service|2252.000|</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a> RESULTAT|vie_jamais|1|an09_places|6431.000|</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a> RESULTAT|vie_jamais|1|an09_colonnes|6431.000|</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a> RESULTAT|vie_jamais|1|an09_en_service|2253.000|</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a> RESULTAT|vie_jamais|1|an10_places|6653.000|</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a> RESULTAT|vie_jamais|1|an10_colonnes|6653.000|</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a> RESULTAT|vie_jamais|1|an10_en_service|2255.000|</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a> RESULTAT|vie_jamais|1|an11_places|6867.000|</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a> RESULTAT|vie_jamais|1|an11_colonnes|6867.000|</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a> RESULTAT|vie_jamais|1|an11_en_service|2249.000|</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a> RESULTAT|vie_jamais|1|an12_places|7084.000|</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a> RESULTAT|vie_jamais|1|an12_colonnes|7084.000|</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a> RESULTAT|vie_jamais|1|an12_en_service|2251.000|</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a> RESULTAT|vie_jamais|1|an13_places|8420.000|</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a> RESULTAT|vie_jamais|1|an13_colonnes|8420.000|</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a> RESULTAT|vie_jamais|1|an13_en_service|2248.000|</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a> RESULTAT|vie_jamais|1|an14_places|8634.000|</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a> RESULTAT|vie_jamais|1|an14_colonnes|8634.000|</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a> RESULTAT|vie_jamais|1|an14_en_service|2250.000|</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a> RESULTAT|vie_jamais|1|an15_places|8849.000|</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a> RESULTAT|vie_jamais|1|an15_colonnes|8849.000|</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a> RESULTAT|vie_jamais|1|an15_en_service|2255.000|</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a> RESULTAT|vie_jamais|1|an16_places|9062.000|</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a> RESULTAT|vie_jamais|1|an16_colonnes|9062.000|</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a> RESULTAT|vie_jamais|1|an16_en_service|2255.000|</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a> RESULTAT|vie_jamais|1|an17_places|9284.000|</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a> RESULTAT|vie_jamais|1|an17_colonnes|9284.000|</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a> RESULTAT|vie_jamais|1|an17_en_service|2264.000|</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a> RESULTAT|vie_jamais|1|an18_places|10615.000|</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a> RESULTAT|vie_jamais|1|an18_colonnes|10615.000|</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a> RESULTAT|vie_jamais|1|an18_en_service|2261.000|</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a> RESULTAT|vie_jamais|1|an19_places|10837.000|</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a> RESULTAT|vie_jamais|1|an19_colonnes|10837.000|</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a> RESULTAT|vie_jamais|1|an19_en_service|2264.000|</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a> RESULTAT|vie_jamais|1|an20_places|11063.000|</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a> RESULTAT|vie_jamais|1|an20_colonnes|11063.000|</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a> RESULTAT|vie_jamais|1|an20_en_service|2278.000|</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a> RESULTAT|vie_jamais|1|points_declares_en_vingt_ans|11063.000|</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a> RESULTAT|vie_jamais|1|memoire|2249744.000|o</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a> RESULTAT|vie_jamais|1|places|11063.000|</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a> RESULTAT|vie_jamais|1|colonnes|11063.000|</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a> RESULTAT|vie_jamais|1|noms_gardes|11063.000|</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a> RESULTAT|vie_jamais|1|noms_octets|260626.000|o</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a> RESULTAT|vie_jamais|1|etat_complet|1297259.000|o</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a> RESULTAT|vie_jamais|1|places_condamnees|0.000|</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a> RESULTAT|vie_lots|1|an01_places|2361.000|</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a> RESULTAT|vie_lots|1|an01_colonnes|2361.000|</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a> RESULTAT|vie_lots|1|an01_en_service|2265.000|</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a> RESULTAT|vie_lots|1|an02_places|2391.000|</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a> RESULTAT|vie_lots|1|an02_colonnes|2391.000|</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a> RESULTAT|vie_lots|1|an02_en_service|2261.000|</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a> RESULTAT|vie_lots|1|an03_places|3442.000|</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a> RESULTAT|vie_lots|1|an03_colonnes|3442.000|</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a> RESULTAT|vie_lots|1|an03_en_service|2246.000|</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a> RESULTAT|vie_lots|1|an04_places|3442.000|</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a> RESULTAT|vie_lots|1|an04_colonnes|3433.000|</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a> RESULTAT|vie_lots|1|an04_en_service|2245.000|</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a> RESULTAT|vie_lots|1|an05_places|3442.000|</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a> RESULTAT|vie_lots|1|an05_colonnes|3433.000|</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a> RESULTAT|vie_lots|1|an05_en_service|2242.000|</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a> RESULTAT|vie_lots|1|an06_places|3442.000|</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a> RESULTAT|vie_lots|1|an06_colonnes|3433.000|</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a> RESULTAT|vie_lots|1|an06_en_service|2248.000|</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a> RESULTAT|vie_lots|1|an07_places|3442.000|</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a> RESULTAT|vie_lots|1|an07_colonnes|3433.000|</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a> RESULTAT|vie_lots|1|an07_en_service|2255.000|</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a> RESULTAT|vie_lots|1|an08_places|3569.000|</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a> RESULTAT|vie_lots|1|an08_colonnes|3569.000|</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a> RESULTAT|vie_lots|1|an08_en_service|2252.000|</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a> RESULTAT|vie_lots|1|an09_places|3569.000|</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a> RESULTAT|vie_lots|1|an09_colonnes|3569.000|</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a> RESULTAT|vie_lots|1|an09_en_service|2253.000|</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a> RESULTAT|vie_lots|1|an10_places|3569.000|</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a> RESULTAT|vie_lots|1|an10_colonnes|3569.000|</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a> RESULTAT|vie_lots|1|an10_en_service|2255.000|</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a> RESULTAT|vie_lots|1|an11_places|3569.000|</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a> RESULTAT|vie_lots|1|an11_colonnes|3569.000|</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a> RESULTAT|vie_lots|1|an11_en_service|2249.000|</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a> RESULTAT|vie_lots|1|an12_places|3569.000|</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a> RESULTAT|vie_lots|1|an12_colonnes|3569.000|</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a> RESULTAT|vie_lots|1|an12_en_service|2251.000|</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a> RESULTAT|vie_lots|1|an13_places|3586.000|</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a> RESULTAT|vie_lots|1|an13_colonnes|3586.000|</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a> RESULTAT|vie_lots|1|an13_en_service|2248.000|</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a> RESULTAT|vie_lots|1|an14_places|3586.000|</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a> RESULTAT|vie_lots|1|an14_colonnes|3586.000|</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a> RESULTAT|vie_lots|1|an14_en_service|2250.000|</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a> RESULTAT|vie_lots|1|an15_places|3586.000|</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a> RESULTAT|vie_lots|1|an15_colonnes|3586.000|</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a> RESULTAT|vie_lots|1|an15_en_service|2255.000|</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a> RESULTAT|vie_lots|1|an16_places|3586.000|</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a> RESULTAT|vie_lots|1|an16_colonnes|3586.000|</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a> RESULTAT|vie_lots|1|an16_en_service|2255.000|</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a> RESULTAT|vie_lots|1|an17_places|3586.000|</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a> RESULTAT|vie_lots|1|an17_colonnes|3586.000|</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a> RESULTAT|vie_lots|1|an17_en_service|2264.000|</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a> RESULTAT|vie_lots|1|an18_places|3611.000|</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a> RESULTAT|vie_lots|1|an18_colonnes|3611.000|</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a> RESULTAT|vie_lots|1|an18_en_service|2261.000|</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a> RESULTAT|vie_lots|1|an19_places|3611.000|</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a> RESULTAT|vie_lots|1|an19_colonnes|3611.000|</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a> RESULTAT|vie_lots|1|an19_en_service|2264.000|</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a> RESULTAT|vie_lots|1|an20_places|3611.000|</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a> RESULTAT|vie_lots|1|an20_colonnes|3611.000|</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a> RESULTAT|vie_lots|1|an20_en_service|2278.000|</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a> RESULTAT|vie_lots|1|points_declares_en_vingt_ans|11063.000|</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a> RESULTAT|vie_lots|1|memoire|488710.000|o</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a> RESULTAT|vie_lots|1|places|3611.000|</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a> RESULTAT|vie_lots|1|colonnes|3611.000|</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a> RESULTAT|vie_lots|1|noms_gardes|2300.000|</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a> RESULTAT|vie_lots|1|noms_octets|45405.000|o</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a> RESULTAT|vie_lots|1|etat_complet|241317.000|o</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a> RESULTAT|vie_lots|1|places_condamnees|0.000|</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a> RESULTAT|vie_demenagement|1|an01_places|2361.000|</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a> RESULTAT|vie_demenagement|1|an01_colonnes|2361.000|</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a> RESULTAT|vie_demenagement|1|an01_en_service|2265.000|</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a> RESULTAT|vie_demenagement|1|an02_places|2391.000|</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a> RESULTAT|vie_demenagement|1|an02_colonnes|2391.000|</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a> RESULTAT|vie_demenagement|1|an02_en_service|2261.000|</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a> RESULTAT|vie_demenagement|1|an03_places|3442.000|</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a> RESULTAT|vie_demenagement|1|an03_colonnes|2291.000|</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a> RESULTAT|vie_demenagement|1|an03_en_service|2246.000|</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a> RESULTAT|vie_demenagement|1|an04_places|3442.000|</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a> RESULTAT|vie_demenagement|1|an04_colonnes|2316.000|</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a> RESULTAT|vie_demenagement|1|an04_en_service|2242.000|</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a> RESULTAT|vie_demenagement|1|an05_places|3442.000|</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a> RESULTAT|vie_demenagement|1|an05_colonnes|2331.000|</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a> RESULTAT|vie_demenagement|1|an05_en_service|2236.000|</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a> RESULTAT|vie_demenagement|1|an06_places|3442.000|</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a> RESULTAT|vie_demenagement|1|an06_colonnes|2351.000|</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a> RESULTAT|vie_demenagement|1|an06_en_service|2244.000|</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a> RESULTAT|vie_demenagement|1|an07_places|3442.000|</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a> RESULTAT|vie_demenagement|1|an07_colonnes|2361.000|</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a> RESULTAT|vie_demenagement|1|an07_en_service|2247.000|</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a> RESULTAT|vie_demenagement|1|an08_places|3443.000|</span>
+<span id="L1244" class="line"><a href="#L1244">1244</a> RESULTAT|vie_demenagement|1|an08_colonnes|2300.000|</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a> RESULTAT|vie_demenagement|1|an08_en_service|2253.000|</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a> RESULTAT|vie_demenagement|1|an09_places|3443.000|</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a> RESULTAT|vie_demenagement|1|an09_colonnes|2325.000|</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a> RESULTAT|vie_demenagement|1|an09_en_service|2256.000|</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a> RESULTAT|vie_demenagement|1|an10_places|3443.000|</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a> RESULTAT|vie_demenagement|1|an10_colonnes|2375.000|</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a> RESULTAT|vie_demenagement|1|an10_en_service|2261.000|</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a> RESULTAT|vie_demenagement|1|an11_places|3443.000|</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a> RESULTAT|vie_demenagement|1|an11_colonnes|2385.000|</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a> RESULTAT|vie_demenagement|1|an11_en_service|2255.000|</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a> RESULTAT|vie_demenagement|1|an12_places|3443.000|</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a> RESULTAT|vie_demenagement|1|an12_colonnes|2395.000|</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a> RESULTAT|vie_demenagement|1|an12_en_service|2259.000|</span>
+<span id="L1258" class="line"><a href="#L1258">1258</a> RESULTAT|vie_demenagement|1|an13_places|3446.000|</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a> RESULTAT|vie_demenagement|1|an13_colonnes|2295.000|</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a> RESULTAT|vie_demenagement|1|an13_en_service|2257.000|</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a> RESULTAT|vie_demenagement|1|an14_places|3446.000|</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a> RESULTAT|vie_demenagement|1|an14_colonnes|2325.000|</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a> RESULTAT|vie_demenagement|1|an14_en_service|2259.000|</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a> RESULTAT|vie_demenagement|1|an15_places|3446.000|</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a> RESULTAT|vie_demenagement|1|an15_colonnes|2370.000|</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a> RESULTAT|vie_demenagement|1|an15_en_service|2265.000|</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a> RESULTAT|vie_demenagement|1|an16_places|3446.000|</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a> RESULTAT|vie_demenagement|1|an16_colonnes|2370.000|</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a> RESULTAT|vie_demenagement|1|an16_en_service|2258.000|</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a> RESULTAT|vie_demenagement|1|an17_places|3446.000|</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a> RESULTAT|vie_demenagement|1|an17_colonnes|2390.000|</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a> RESULTAT|vie_demenagement|1|an17_en_service|2262.000|</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a> RESULTAT|vie_demenagement|1|an18_places|3456.000|</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a> RESULTAT|vie_demenagement|1|an18_colonnes|2305.000|</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a> RESULTAT|vie_demenagement|1|an18_en_service|2258.000|</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a> RESULTAT|vie_demenagement|1|an19_places|3456.000|</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a> RESULTAT|vie_demenagement|1|an19_colonnes|2355.000|</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a> RESULTAT|vie_demenagement|1|an19_en_service|2262.000|</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a> RESULTAT|vie_demenagement|1|an20_places|3456.000|</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a> RESULTAT|vie_demenagement|1|an20_colonnes|2390.000|</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a> RESULTAT|vie_demenagement|1|an20_en_service|2274.000|</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a> RESULTAT|vie_demenagement|1|points_declares_en_vingt_ans|11063.000|</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a> RESULTAT|vie_demenagement|1|memoire|400598.000|o</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a> RESULTAT|vie_demenagement|1|places|3456.000|</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a> RESULTAT|vie_demenagement|1|colonnes|2390.000|</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a> RESULTAT|vie_demenagement|1|noms_gardes|2295.000|</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a> RESULTAT|vie_demenagement|1|noms_octets|45633.000|o</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a> RESULTAT|vie_demenagement|1|etat_complet|238204.000|o</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a> RESULTAT|vie_demenagement|1|places_condamnees|0.000|</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a> RESULTAT|vie|1|rss_fin|512.000|Kio</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a> CONTENEUR|false|0</span>
+<span id="L1292" class="line"><a href="#L1292">1292</a> CONTENEUR|false|0</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a> CONTENEUR|false|0</span>
+<span id="L1294" class="line"><a href="#L1294">1294</a> ```</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a> </span>
+<span id="L1296" class="line"><a href="#L1296">1296</a> Sortie brute — `vie-x10.txt` :</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a> </span>
+<span id="L1298" class="line"><a href="#L1298">1298</a> ```text</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a> RESULTAT|vie_jamais|10|an01_places|24799.000|</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a> RESULTAT|vie_jamais|10|an01_colonnes|24799.000|</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a> RESULTAT|vie_jamais|10|an01_en_service|22621.000|</span>
+<span id="L1302" class="line"><a href="#L1302">1302</a> RESULTAT|vie_jamais|10|an02_places|26980.000|</span>
+<span id="L1303" class="line"><a href="#L1303">1303</a> RESULTAT|vie_jamais|10|an02_colonnes|26980.000|</span>
+<span id="L1304" class="line"><a href="#L1304">1304</a> RESULTAT|vie_jamais|10|an02_en_service|22623.000|</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a> RESULTAT|vie_jamais|10|an03_places|40293.000|</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a> RESULTAT|vie_jamais|10|an03_colonnes|40293.000|</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a> RESULTAT|vie_jamais|10|an03_en_service|22592.000|</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a> RESULTAT|vie_jamais|10|an04_places|42457.000|</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a> RESULTAT|vie_jamais|10|an04_colonnes|42457.000|</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a> RESULTAT|vie_jamais|10|an04_en_service|22601.000|</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a> RESULTAT|vie_jamais|10|an05_places|44635.000|</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a> RESULTAT|vie_jamais|10|an05_colonnes|44635.000|</span>
+<span id="L1313" class="line"><a href="#L1313">1313</a> RESULTAT|vie_jamais|10|an05_en_service|22605.000|</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a> RESULTAT|vie_jamais|10|an06_places|46819.000|</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a> RESULTAT|vie_jamais|10|an06_colonnes|46819.000|</span>
+<span id="L1316" class="line"><a href="#L1316">1316</a> RESULTAT|vie_jamais|10|an06_en_service|22612.000|</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a> RESULTAT|vie_jamais|10|an07_places|48991.000|</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a> RESULTAT|vie_jamais|10|an07_colonnes|48991.000|</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a> RESULTAT|vie_jamais|10|an07_en_service|22602.000|</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a> RESULTAT|vie_jamais|10|an08_places|62340.000|</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a> RESULTAT|vie_jamais|10|an08_colonnes|62340.000|</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a> RESULTAT|vie_jamais|10|an08_en_service|22553.000|</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a> RESULTAT|vie_jamais|10|an09_places|64509.000|</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a> RESULTAT|vie_jamais|10|an09_colonnes|64509.000|</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a> RESULTAT|vie_jamais|10|an09_en_service|22543.000|</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a> RESULTAT|vie_jamais|10|an10_places|66684.000|</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a> RESULTAT|vie_jamais|10|an10_colonnes|66684.000|</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a> RESULTAT|vie_jamais|10|an10_en_service|22552.000|</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a> RESULTAT|vie_jamais|10|an11_places|68840.000|</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a> RESULTAT|vie_jamais|10|an11_colonnes|68840.000|</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a> RESULTAT|vie_jamais|10|an11_en_service|22553.000|</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a> RESULTAT|vie_jamais|10|an12_places|71020.000|</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a> RESULTAT|vie_jamais|10|an12_colonnes|71020.000|</span>
+<span id="L1334" class="line"><a href="#L1334">1334</a> RESULTAT|vie_jamais|10|an12_en_service|22561.000|</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a> RESULTAT|vie_jamais|10|an13_places|84401.000|</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a> RESULTAT|vie_jamais|10|an13_colonnes|84401.000|</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a> RESULTAT|vie_jamais|10|an13_en_service|22601.000|</span>
+<span id="L1338" class="line"><a href="#L1338">1338</a> RESULTAT|vie_jamais|10|an14_places|86555.000|</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a> RESULTAT|vie_jamais|10|an14_colonnes|86555.000|</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a> RESULTAT|vie_jamais|10|an14_en_service|22591.000|</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a> RESULTAT|vie_jamais|10|an15_places|88729.000|</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a> RESULTAT|vie_jamais|10|an15_colonnes|88729.000|</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a> RESULTAT|vie_jamais|10|an15_en_service|22582.000|</span>
+<span id="L1344" class="line"><a href="#L1344">1344</a> RESULTAT|vie_jamais|10|an16_places|90897.000|</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a> RESULTAT|vie_jamais|10|an16_colonnes|90897.000|</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a> RESULTAT|vie_jamais|10|an16_en_service|22593.000|</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a> RESULTAT|vie_jamais|10|an17_places|93067.000|</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a> RESULTAT|vie_jamais|10|an17_colonnes|93067.000|</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a> RESULTAT|vie_jamais|10|an17_en_service|22612.000|</span>
+<span id="L1350" class="line"><a href="#L1350">1350</a> RESULTAT|vie_jamais|10|an18_places|106473.000|</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a> RESULTAT|vie_jamais|10|an18_colonnes|106473.000|</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a> RESULTAT|vie_jamais|10|an18_en_service|22647.000|</span>
+<span id="L1353" class="line"><a href="#L1353">1353</a> RESULTAT|vie_jamais|10|an19_places|108630.000|</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a> RESULTAT|vie_jamais|10|an19_colonnes|108630.000|</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a> RESULTAT|vie_jamais|10|an19_en_service|22644.000|</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a> RESULTAT|vie_jamais|10|an20_places|110782.000|</span>
+<span id="L1357" class="line"><a href="#L1357">1357</a> RESULTAT|vie_jamais|10|an20_colonnes|110782.000|</span>
+<span id="L1358" class="line"><a href="#L1358">1358</a> RESULTAT|vie_jamais|10|an20_en_service|22616.000|</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a> RESULTAT|vie_jamais|10|points_declares_en_vingt_ans|110782.000|</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a> RESULTAT|vie_jamais|10|memoire|17728528.000|o</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a> RESULTAT|vie_jamais|10|places|110782.000|</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a> RESULTAT|vie_jamais|10|colonnes|110782.000|</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a> RESULTAT|vie_jamais|10|noms_gardes|110782.000|</span>
+<span id="L1364" class="line"><a href="#L1364">1364</a> RESULTAT|vie_jamais|10|noms_octets|2642417.000|o</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a> RESULTAT|vie_jamais|10|etat_complet|13026474.000|o</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a> RESULTAT|vie_jamais|10|places_condamnees|0.000|</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a> RESULTAT|vie_lots|10|an01_places|23104.000|</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a> RESULTAT|vie_lots|10|an01_colonnes|23104.000|</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a> RESULTAT|vie_lots|10|an01_en_service|22621.000|</span>
+<span id="L1370" class="line"><a href="#L1370">1370</a> RESULTAT|vie_lots|10|an02_places|23254.000|</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a> RESULTAT|vie_lots|10|an02_colonnes|23254.000|</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a> RESULTAT|vie_lots|10|an02_en_service|22623.000|</span>
+<span id="L1373" class="line"><a href="#L1373">1373</a> RESULTAT|vie_lots|10|an03_places|34296.000|</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a> RESULTAT|vie_lots|10|an03_colonnes|34296.000|</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a> RESULTAT|vie_lots|10|an03_en_service|22592.000|</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a> RESULTAT|vie_lots|10|an04_places|34296.000|</span>
+<span id="L1377" class="line"><a href="#L1377">1377</a> RESULTAT|vie_lots|10|an04_colonnes|34296.000|</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a> RESULTAT|vie_lots|10|an04_en_service|22601.000|</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a> RESULTAT|vie_lots|10|an05_places|34296.000|</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a> RESULTAT|vie_lots|10|an05_colonnes|34296.000|</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a> RESULTAT|vie_lots|10|an05_en_service|22605.000|</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a> RESULTAT|vie_lots|10|an06_places|34296.000|</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a> RESULTAT|vie_lots|10|an06_colonnes|34296.000|</span>
+<span id="L1384" class="line"><a href="#L1384">1384</a> RESULTAT|vie_lots|10|an06_en_service|22612.000|</span>
+<span id="L1385" class="line"><a href="#L1385">1385</a> RESULTAT|vie_lots|10|an07_places|34296.000|</span>
+<span id="L1386" class="line"><a href="#L1386">1386</a> RESULTAT|vie_lots|10|an07_colonnes|34296.000|</span>
+<span id="L1387" class="line"><a href="#L1387">1387</a> RESULTAT|vie_lots|10|an07_en_service|22602.000|</span>
+<span id="L1388" class="line"><a href="#L1388">1388</a> RESULTAT|vie_lots|10|an08_places|35532.000|</span>
+<span id="L1389" class="line"><a href="#L1389">1389</a> RESULTAT|vie_lots|10|an08_colonnes|35532.000|</span>
+<span id="L1390" class="line"><a href="#L1390">1390</a> RESULTAT|vie_lots|10|an08_en_service|22553.000|</span>
+<span id="L1391" class="line"><a href="#L1391">1391</a> RESULTAT|vie_lots|10|an09_places|35532.000|</span>
+<span id="L1392" class="line"><a href="#L1392">1392</a> RESULTAT|vie_lots|10|an09_colonnes|35532.000|</span>
+<span id="L1393" class="line"><a href="#L1393">1393</a> RESULTAT|vie_lots|10|an09_en_service|22543.000|</span>
+<span id="L1394" class="line"><a href="#L1394">1394</a> RESULTAT|vie_lots|10|an10_places|35532.000|</span>
+<span id="L1395" class="line"><a href="#L1395">1395</a> RESULTAT|vie_lots|10|an10_colonnes|35532.000|</span>
+<span id="L1396" class="line"><a href="#L1396">1396</a> RESULTAT|vie_lots|10|an10_en_service|22552.000|</span>
+<span id="L1397" class="line"><a href="#L1397">1397</a> RESULTAT|vie_lots|10|an11_places|35532.000|</span>
+<span id="L1398" class="line"><a href="#L1398">1398</a> RESULTAT|vie_lots|10|an11_colonnes|35527.000|</span>
+<span id="L1399" class="line"><a href="#L1399">1399</a> RESULTAT|vie_lots|10|an11_en_service|22553.000|</span>
+<span id="L1400" class="line"><a href="#L1400">1400</a> RESULTAT|vie_lots|10|an12_places|35532.000|</span>
+<span id="L1401" class="line"><a href="#L1401">1401</a> RESULTAT|vie_lots|10|an12_colonnes|35523.000|</span>
+<span id="L1402" class="line"><a href="#L1402">1402</a> RESULTAT|vie_lots|10|an12_en_service|22561.000|</span>
+<span id="L1403" class="line"><a href="#L1403">1403</a> RESULTAT|vie_lots|10|an13_places|35999.000|</span>
+<span id="L1404" class="line"><a href="#L1404">1404</a> RESULTAT|vie_lots|10|an13_colonnes|35999.000|</span>
+<span id="L1405" class="line"><a href="#L1405">1405</a> RESULTAT|vie_lots|10|an13_en_service|22601.000|</span>
+<span id="L1406" class="line"><a href="#L1406">1406</a> RESULTAT|vie_lots|10|an14_places|35999.000|</span>
+<span id="L1407" class="line"><a href="#L1407">1407</a> RESULTAT|vie_lots|10|an14_colonnes|35999.000|</span>
+<span id="L1408" class="line"><a href="#L1408">1408</a> RESULTAT|vie_lots|10|an14_en_service|22591.000|</span>
+<span id="L1409" class="line"><a href="#L1409">1409</a> RESULTAT|vie_lots|10|an15_places|35999.000|</span>
+<span id="L1410" class="line"><a href="#L1410">1410</a> RESULTAT|vie_lots|10|an15_colonnes|35999.000|</span>
+<span id="L1411" class="line"><a href="#L1411">1411</a> RESULTAT|vie_lots|10|an15_en_service|22582.000|</span>
+<span id="L1412" class="line"><a href="#L1412">1412</a> RESULTAT|vie_lots|10|an16_places|35999.000|</span>
+<span id="L1413" class="line"><a href="#L1413">1413</a> RESULTAT|vie_lots|10|an16_colonnes|35999.000|</span>
+<span id="L1414" class="line"><a href="#L1414">1414</a> RESULTAT|vie_lots|10|an16_en_service|22593.000|</span>
+<span id="L1415" class="line"><a href="#L1415">1415</a> RESULTAT|vie_lots|10|an17_places|35999.000|</span>
+<span id="L1416" class="line"><a href="#L1416">1416</a> RESULTAT|vie_lots|10|an17_colonnes|35999.000|</span>
+<span id="L1417" class="line"><a href="#L1417">1417</a> RESULTAT|vie_lots|10|an17_en_service|22612.000|</span>
+<span id="L1418" class="line"><a href="#L1418">1418</a> RESULTAT|vie_lots|10|an18_places|36115.000|</span>
+<span id="L1419" class="line"><a href="#L1419">1419</a> RESULTAT|vie_lots|10|an18_colonnes|36115.000|</span>
+<span id="L1420" class="line"><a href="#L1420">1420</a> RESULTAT|vie_lots|10|an18_en_service|22647.000|</span>
+<span id="L1421" class="line"><a href="#L1421">1421</a> RESULTAT|vie_lots|10|an19_places|36115.000|</span>
+<span id="L1422" class="line"><a href="#L1422">1422</a> RESULTAT|vie_lots|10|an19_colonnes|36115.000|</span>
+<span id="L1423" class="line"><a href="#L1423">1423</a> RESULTAT|vie_lots|10|an19_en_service|22644.000|</span>
+<span id="L1424" class="line"><a href="#L1424">1424</a> RESULTAT|vie_lots|10|an20_places|36115.000|</span>
+<span id="L1425" class="line"><a href="#L1425">1425</a> RESULTAT|vie_lots|10|an20_colonnes|36115.000|</span>
+<span id="L1426" class="line"><a href="#L1426">1426</a> RESULTAT|vie_lots|10|an20_en_service|22616.000|</span>
+<span id="L1427" class="line"><a href="#L1427">1427</a> RESULTAT|vie_lots|10|points_declares_en_vingt_ans|110782.000|</span>
+<span id="L1428" class="line"><a href="#L1428">1428</a> RESULTAT|vie_lots|10|memoire|4936218.000|o</span>
+<span id="L1429" class="line"><a href="#L1429">1429</a> RESULTAT|vie_lots|10|places|36115.000|</span>
+<span id="L1430" class="line"><a href="#L1430">1430</a> RESULTAT|vie_lots|10|colonnes|36115.000|</span>
+<span id="L1431" class="line"><a href="#L1431">1431</a> RESULTAT|vie_lots|10|noms_gardes|22800.000|</span>
+<span id="L1432" class="line"><a href="#L1432">1432</a> RESULTAT|vie_lots|10|noms_octets|454873.000|o</span>
+<span id="L1433" class="line"><a href="#L1433">1433</a> RESULTAT|vie_lots|10|etat_complet|2399043.000|o</span>
+<span id="L1434" class="line"><a href="#L1434">1434</a> RESULTAT|vie_lots|10|places_condamnees|0.000|</span>
+<span id="L1435" class="line"><a href="#L1435">1435</a> RESULTAT|vie_demenagement|10|an01_places|23104.000|</span>
+<span id="L1436" class="line"><a href="#L1436">1436</a> RESULTAT|vie_demenagement|10|an01_colonnes|23104.000|</span>
+<span id="L1437" class="line"><a href="#L1437">1437</a> RESULTAT|vie_demenagement|10|an01_en_service|22621.000|</span>
+<span id="L1438" class="line"><a href="#L1438">1438</a> RESULTAT|vie_demenagement|10|an02_places|23254.000|</span>
+<span id="L1439" class="line"><a href="#L1439">1439</a> RESULTAT|vie_demenagement|10|an02_colonnes|23254.000|</span>
+<span id="L1440" class="line"><a href="#L1440">1440</a> RESULTAT|vie_demenagement|10|an02_en_service|22623.000|</span>
+<span id="L1441" class="line"><a href="#L1441">1441</a> RESULTAT|vie_demenagement|10|an03_places|34296.000|</span>
+<span id="L1442" class="line"><a href="#L1442">1442</a> RESULTAT|vie_demenagement|10|an03_colonnes|23008.000|</span>
+<span id="L1443" class="line"><a href="#L1443">1443</a> RESULTAT|vie_demenagement|10|an03_en_service|22599.000|</span>
+<span id="L1444" class="line"><a href="#L1444">1444</a> RESULTAT|vie_demenagement|10|an04_places|34296.000|</span>
+<span id="L1445" class="line"><a href="#L1445">1445</a> RESULTAT|vie_demenagement|10|an04_colonnes|23173.000|</span>
+<span id="L1446" class="line"><a href="#L1446">1446</a> RESULTAT|vie_demenagement|10|an04_en_service|22605.000|</span>
+<span id="L1447" class="line"><a href="#L1447">1447</a> RESULTAT|vie_demenagement|10|an05_places|34296.000|</span>
+<span id="L1448" class="line"><a href="#L1448">1448</a> RESULTAT|vie_demenagement|10|an05_colonnes|23268.000|</span>
+<span id="L1449" class="line"><a href="#L1449">1449</a> RESULTAT|vie_demenagement|10|an05_en_service|22591.000|</span>
+<span id="L1450" class="line"><a href="#L1450">1450</a> RESULTAT|vie_demenagement|10|an06_places|34296.000|</span>
+<span id="L1451" class="line"><a href="#L1451">1451</a> RESULTAT|vie_demenagement|10|an06_colonnes|23428.000|</span>
+<span id="L1452" class="line"><a href="#L1452">1452</a> RESULTAT|vie_demenagement|10|an06_en_service|22617.000|</span>
+<span id="L1453" class="line"><a href="#L1453">1453</a> RESULTAT|vie_demenagement|10|an07_places|34296.000|</span>
+<span id="L1454" class="line"><a href="#L1454">1454</a> RESULTAT|vie_demenagement|10|an07_colonnes|23483.000|</span>
+<span id="L1455" class="line"><a href="#L1455">1455</a> RESULTAT|vie_demenagement|10|an07_en_service|22608.000|</span>
+<span id="L1456" class="line"><a href="#L1456">1456</a> RESULTAT|vie_demenagement|10|an08_places|34330.000|</span>
+<span id="L1457" class="line"><a href="#L1457">1457</a> RESULTAT|vie_demenagement|10|an08_colonnes|23041.000|</span>
+<span id="L1458" class="line"><a href="#L1458">1458</a> RESULTAT|vie_demenagement|10|an08_en_service|22613.000|</span>
+<span id="L1459" class="line"><a href="#L1459">1459</a> RESULTAT|vie_demenagement|10|an09_places|34330.000|</span>
+<span id="L1460" class="line"><a href="#L1460">1460</a> RESULTAT|vie_demenagement|10|an09_colonnes|23166.000|</span>
+<span id="L1461" class="line"><a href="#L1461">1461</a> RESULTAT|vie_demenagement|10|an09_en_service|22599.000|</span>
+<span id="L1462" class="line"><a href="#L1462">1462</a> RESULTAT|vie_demenagement|10|an10_places|34330.000|</span>
+<span id="L1463" class="line"><a href="#L1463">1463</a> RESULTAT|vie_demenagement|10|an10_colonnes|23286.000|</span>
+<span id="L1464" class="line"><a href="#L1464">1464</a> RESULTAT|vie_demenagement|10|an10_en_service|22609.000|</span>
+<span id="L1465" class="line"><a href="#L1465">1465</a> RESULTAT|vie_demenagement|10|an11_places|34330.000|</span>
+<span id="L1466" class="line"><a href="#L1466">1466</a> RESULTAT|vie_demenagement|10|an11_colonnes|23381.000|</span>
+<span id="L1467" class="line"><a href="#L1467">1467</a> RESULTAT|vie_demenagement|10|an11_en_service|22610.000|</span>
+<span id="L1468" class="line"><a href="#L1468">1468</a> RESULTAT|vie_demenagement|10|an12_places|34330.000|</span>
+<span id="L1469" class="line"><a href="#L1469">1469</a> RESULTAT|vie_demenagement|10|an12_colonnes|23466.000|</span>
+<span id="L1470" class="line"><a href="#L1470">1470</a> RESULTAT|vie_demenagement|10|an12_en_service|22616.000|</span>
+<span id="L1471" class="line"><a href="#L1471">1471</a> RESULTAT|vie_demenagement|10|an13_places|34384.000|</span>
+<span id="L1472" class="line"><a href="#L1472">1472</a> RESULTAT|vie_demenagement|10|an13_colonnes|23007.000|</span>
+<span id="L1473" class="line"><a href="#L1473">1473</a> RESULTAT|vie_demenagement|10|an13_en_service|22616.000|</span>
+<span id="L1474" class="line"><a href="#L1474">1474</a> RESULTAT|vie_demenagement|10|an14_places|34384.000|</span>
+<span id="L1475" class="line"><a href="#L1475">1475</a> RESULTAT|vie_demenagement|10|an14_colonnes|23162.000|</span>
+<span id="L1476" class="line"><a href="#L1476">1476</a> RESULTAT|vie_demenagement|10|an14_en_service|22615.000|</span>
+<span id="L1477" class="line"><a href="#L1477">1477</a> RESULTAT|vie_demenagement|10|an15_places|34384.000|</span>
+<span id="L1478" class="line"><a href="#L1478">1478</a> RESULTAT|vie_demenagement|10|an15_colonnes|23297.000|</span>
+<span id="L1479" class="line"><a href="#L1479">1479</a> RESULTAT|vie_demenagement|10|an15_en_service|22629.000|</span>
+<span id="L1480" class="line"><a href="#L1480">1480</a> RESULTAT|vie_demenagement|10|an16_places|34384.000|</span>
+<span id="L1481" class="line"><a href="#L1481">1481</a> RESULTAT|vie_demenagement|10|an16_colonnes|23402.000|</span>
+<span id="L1482" class="line"><a href="#L1482">1482</a> RESULTAT|vie_demenagement|10|an16_en_service|22624.000|</span>
+<span id="L1483" class="line"><a href="#L1483">1483</a> RESULTAT|vie_demenagement|10|an17_places|34384.000|</span>
+<span id="L1484" class="line"><a href="#L1484">1484</a> RESULTAT|vie_demenagement|10|an17_colonnes|23442.000|</span>
+<span id="L1485" class="line"><a href="#L1485">1485</a> RESULTAT|vie_demenagement|10|an17_en_service|22629.000|</span>
+<span id="L1486" class="line"><a href="#L1486">1486</a> RESULTAT|vie_demenagement|10|an18_places|34386.000|</span>
+<span id="L1487" class="line"><a href="#L1487">1487</a> RESULTAT|vie_demenagement|10|an18_colonnes|23030.000|</span>
+<span id="L1488" class="line"><a href="#L1488">1488</a> RESULTAT|vie_demenagement|10|an18_en_service|22635.000|</span>
+<span id="L1489" class="line"><a href="#L1489">1489</a> RESULTAT|vie_demenagement|10|an19_places|34386.000|</span>
+<span id="L1490" class="line"><a href="#L1490">1490</a> RESULTAT|vie_demenagement|10|an19_colonnes|23125.000|</span>
+<span id="L1491" class="line"><a href="#L1491">1491</a> RESULTAT|vie_demenagement|10|an19_en_service|22612.000|</span>
+<span id="L1492" class="line"><a href="#L1492">1492</a> RESULTAT|vie_demenagement|10|an20_places|34386.000|</span>
+<span id="L1493" class="line"><a href="#L1493">1493</a> RESULTAT|vie_demenagement|10|an20_colonnes|23170.000|</span>
+<span id="L1494" class="line"><a href="#L1494">1494</a> RESULTAT|vie_demenagement|10|an20_en_service|22594.000|</span>
+<span id="L1495" class="line"><a href="#L1495">1495</a> RESULTAT|vie_demenagement|10|points_declares_en_vingt_ans|110782.000|</span>
+<span id="L1496" class="line"><a href="#L1496">1496</a> RESULTAT|vie_demenagement|10|memoire|3996338.000|o</span>
+<span id="L1497" class="line"><a href="#L1497">1497</a> RESULTAT|vie_demenagement|10|places|34386.000|</span>
+<span id="L1498" class="line"><a href="#L1498">1498</a> RESULTAT|vie_demenagement|10|colonnes|23170.000|</span>
+<span id="L1499" class="line"><a href="#L1499">1499</a> RESULTAT|vie_demenagement|10|noms_gardes|22775.000|</span>
+<span id="L1500" class="line"><a href="#L1500">1500</a> RESULTAT|vie_demenagement|10|noms_octets|453885.000|o</span>
+<span id="L1501" class="line"><a href="#L1501">1501</a> RESULTAT|vie_demenagement|10|etat_complet|2364509.000|o</span>
+<span id="L1502" class="line"><a href="#L1502">1502</a> RESULTAT|vie_demenagement|10|places_condamnees|0.000|</span>
+<span id="L1503" class="line"><a href="#L1503">1503</a> RESULTAT|vie|10|rss_fin|588.000|Kio</span>
+<span id="L1504" class="line"><a href="#L1504">1504</a> CONTENEUR|false|0</span>
+<span id="L1505" class="line"><a href="#L1505">1505</a> CONTENEUR|false|0</span>
+<span id="L1506" class="line"><a href="#L1506">1506</a> CONTENEUR|false|0</span>
+<span id="L1507" class="line"><a href="#L1507">1507</a> ```</span>
+<span id="L1508" class="line"><a href="#L1508">1508</a> </span></pre></body></html>

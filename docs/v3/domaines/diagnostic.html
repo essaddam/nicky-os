@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Voir ce qui ralentit et ce que les mesures prouvent · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="diagnostic.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#architecture">Architecture</a><a class="h2" href="#fonctionnement">Fonctionnement</a><a class="h2" href="#parcours">Parcours</a><a class="h2" href="#exemple">Exemple</a><a class="h2" href="#mesurer-la-maison-le-processus-et-le-module-sans-les-perturber">Mesurer la maison, le processus et le module sans les perturber</a><a class="h3" href="#le-monitoring-proposé-part-des-compteurs-du-noyau">Le monitoring proposé part des compteurs du noyau</a><a class="h3" href="#le-cpu-propre-du-module-exige-une-identité-dexécution">Le CPU propre du module exige une identité d’exécution</a><a class="h3" href="#la-mémoire-partagée-na-pas-un-propriétaire-mesurable-par-simple-soustraction">La mémoire partagée n’a pas un propriétaire mesurable par simple soustraction</a><a class="h3" href="#compter-les-rafales-et-grouper-les-alertes-techniques">Compter les rafales et grouper les alertes techniques</a><a class="h3" href="#changer-la-place-dun-module--arrêt-puis-départ-jamais-deux-écrivains">Changer la place d’un module : arrêt puis départ, jamais deux écrivains</a><a class="h2" href="#la-réactivité-la-mémoire-et-les-budgets-qui-encadrent-la-cible">La réactivité, la mémoire et les budgets qui encadrent la cible</a><a class="h3" href="#le-budget-porte-sur-la-mémoire-anonyme-et-le-repos-réel">Le budget porte sur la mémoire anonyme et le repos réel</a><a class="h3" href="#118-mio-décrit-un-prototype-optimisé-pas-le-produit-complet">11,8 Mio décrit un prototype optimisé, pas le produit complet</a><a class="h3" href="#compacter-les-identités-et-les-valeurs-diminue-les-copies">Compacter les identités et les valeurs diminue les copies</a><a class="h3" href="#mqtt-ajoute-du-travail--il-ne-résout-pas-la-réactivité-à-lui-seul">MQTT ajoute du travail ; il ne résout pas la réactivité à lui seul</a><a class="h3" href="#websocket-est-choisi-pour-unifier-les-échanges">WebSocket est choisi pour unifier les échanges</a><a class="h3" href="#la-ram-sert-les-décisions--les-courbes-restent-bornées-hors-mqtt">La RAM sert les décisions ; les courbes restent bornées hors MQTT</a><a class="h2" href="#ce-que-le-runtime-protège-déjà-et-ce-qui-reste-exposé">Ce que le runtime protège déjà, et ce qui reste exposé</a><a class="h3" href="#une-panique-de-pilote-est-capturée-et-relancée">Une panique de pilote est capturée et relancée</a><a class="h3" href="#deux-tâches-bloquantes-peuvent-encore-retenir-le-cœur">Deux tâches bloquantes peuvent encore retenir le cœur</a><a class="h3" href="#la-file-bornée-et-le-permis-démission-existent-déjà">La file bornée et le permis d’émission existent déjà</a><a class="h3" href="#un-consommateur-lent-ne-bloque-pas-les-autres">Un consommateur lent ne bloque pas les autres</a><a class="h3" href="#les-tâches-métier-demandent-une-surveillance-propre">Les tâches métier demandent une surveillance propre</a><a class="h3" href="#une-donnée-corrompue-peut-empêcher-le-démarrage-global">Une donnée corrompue peut empêcher le démarrage global</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="voir-ce-qui-ralentit-et-ce-que-les-mesures-prouvent">Voir ce qui ralentit et ce que les mesures prouvent</h1>
+<p>Le diagnostic distingue l’appareil, le module et le processus. Vous pouvez ainsi comprendre une panne locale sans conclure que toute la maison est lente ou indisponible.</p>
+<blockquote>
+<p>Conception consolidée du 24 octobre, reprise en V3. Les statuts historiques ne constituent pas une nouvelle qualification. Les livraisons ultérieures et les limites courantes figurent dans la <a href="../synthese.html">synthèse</a> et les <a href="../tests/README.html">tests</a>.</p>
+</blockquote>
+<h2 id="architecture">Architecture</h2>
+<p>La supervision actuelle capture les paniques ordinaires des pilotes, marque leurs appareils hors ligne et relance avec recul progressif. Elle ne préempte pas un calcul bloquant et ne protège pas contre toutes les fautes du processus. Les threads dédiés, la surveillance des briques métier et le courtier contrôlé décrivent les protections supplémentaires de la cible.</p>
+<p>Le monitoring projeté sépare santé des équipements, activité des modules et coût du processus. Les limites de messages et d’octets s’appliquent ensemble ; les plafonds ne réservent pas automatiquement de mémoire. Une brique inactive reste dormante. Mémoire allouée, mémoire anonyme et mémoire totale du processus mesurent des objets différents.</p>
+<h2 id="fonctionnement">Fonctionnement</h2>
+<p>Lorsqu’une file sature, l’admission refuse ou signale une perte visible. Une mesure remplaçable peut être fusionnée, mais une transition significative ou une occurrence conserve son identité et son ordre. Le consommateur critique se réconcilie après un trou ; un instantané final ne prouve pas toutes les transitions intermédiaires.</p>
+<p>Pour évaluer un changement, vous rattachez les chiffres au banc, à la date, au matériel et au scénario mesurés. Les prototypes montrent l’intérêt d’un mécanisme sans prouver son coût dans le produit assemblé. Les budgets existants restent la référence ; cette revue ne transforme pas une projection en nouvelle mesure ni en garantie matérielle.</p>
+<h2 id="parcours">Parcours</h2>
+<ol>
+<li>Identifier le niveau réellement en défaut</li>
+<li>Observer files, latences et mémoire</li>
+<li>Rendre refus et pertes visibles</li>
+<li>Comparer aux preuves et budgets existants</li>
+</ol>
+<h2 id="exemple">Exemple</h2>
+<p>Une panique peut être récupérée, mais un calcul qui ne rend pas la main demande une autre protection. La cible le sépare du cœur ; le diagnostic doit encore signaler que ce module ne répond plus.</p>
+<h2 id="mesurer-la-maison-le-processus-et-le-module-sans-les-perturber">Mesurer la maison, le processus et le module sans les perturber</h2>
+<p>La proposition de monitoring distingue trois questions : la machine est-elle saturée, quel processus consomme, et quelle part revient à un module ? Le dépôt expose déjà des statistiques et des sondes d’équipement, mais pas l’observatoire ni les mesures par module imaginés ici. Les estimations et les mesures exactes doivent rester reconnaissables à l’écran.</p>
+<p><a id="runtime-observatoire"></a></p>
+<h3 id="le-monitoring-proposé-part-des-compteurs-du-noyau">Le monitoring proposé part des compteurs du noyau</h3>
+<p><strong>Repère <code>runtime-observatoire</code> · Cible proposée.</strong></p>
+<p>Proposition du 23 octobre, explicitement sans modification de code.</p>
+<p>La machine serait lue dans /proc et /sys, le processus dans /proc/<pid>, et le module selon sa place. L’observatoire calculerait CPU, débits et tendances par différence de compteurs monotones, sans demander au module de se mesurer lui-même.</pid></p>
+<p>L’équipement fournit CPU, mémoire disponible, températures, réseau, puis pression, écritures et bridage si disponibles. Le processus fournit mémoire anonyme, pages partagées, descripteurs, disque et sorties.</p>
+<p>Le relevé serait chaque minute, accéléré à 10 s seulement quand la page Système est regardée. Une lecture smaps_rollup plus coûteuse n’aurait lieu que toutes les cinq minutes.</p>
+<p>Le dépôt lit aujourd’hui VmRSS, qui comprend des pages de fichier ; il ne faut pas appeler ce chiffre le respect du budget anonyme du cgroup.</p>
+<p><strong>Suite et conséquences.</strong> D8 prévoyait TaskMonitor ; monitoring propose un observatoire plus large, sans confondre son rôle avec celui du superviseur.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les accès /proc ont été vérifiés par l’auteur dans un conteneur, pas sur le Pi de destination.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L146">docs/proposition/monitoring.md:146</a> Inventaire de l’existant et mesures absentes.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L265">docs/proposition/monitoring.md:265</a> Mesure des processus et restrictions cgroups.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/stats.rs.html#L14">crates/moli-runtime/src/stats.rs:14</a> rss_bytes lit VmRSS.</li>
+<li><a href="../preuves/code/crates/moli-api/src/system.rs.html#L92">crates/moli-api/src/system.rs:92</a> Réponse actuelle : stats, drivers, bricks et perf.</li>
+</ul>
+<p><a id="runtime-cpu-module"></a></p>
+<h3 id="le-cpu-propre-du-module-exige-une-identité-dexécution">Le CPU propre du module exige une identité d’exécution</h3>
+<p><strong>Repère <code>runtime-cpu-module</code> · Cible proposée.</strong></p>
+<p>Dépend du thread dédié ; TaskMonitor serait une approximation intermédiaire.</p>
+<p>Avec un runtime partagé, le noyau mesure ses workers et ne sait pas attribuer le CPU à chaque pilote. Un thread dédié permettrait de lire son temps noyau et les réveils du runtime, tout en séparant le coût induit dans le hub ou le courtier.</p>
+<p>Le kit note le tid du thread puis l’observatoire lit schedstat sans réveiller le pilote. Les compteurs du runtime permettent de vérifier l’objectif zéro réveil quand il n’a rien à faire.</p>
+<p>Avant cette séparation, les temps de poll peuvent être instrumentés mais comptent aussi une attente bloquante ou une déscheduling système ; ils ne sont pas du CPU exact.</p>
+<p>Un module bavard fait travailler d’autres composants. L’écran doit présenter messages × coût unitaire comme estimation induite, séparée du CPU réellement passé sur son propre thread.</p>
+<p><strong>Suite et conséquences.</strong> D8 n’a pas été livré selon l’étude et la recherche de dépendances ; monitoring prend appui sur le futur thread de V7.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Le coût CPU d’éventuelles tâches auxiliaires hors thread ne devient pas automatiquement attribuable au module.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L311">docs/proposition/monitoring.md:311</a> CPU par thread, métriques Tokio et coût induit.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/supervisor.rs.html#L31">crates/moli-runtime/src/supervisor.rs:31</a> Les pilotes utilisent encore le runtime partagé.</li>
+</ul>
+<p><a id="runtime-memoire-module"></a></p>
+<h3 id="la-mémoire-partagée-na-pas-un-propriétaire-mesurable-par-simple-soustraction">La mémoire partagée n’a pas un propriétaire mesurable par simple soustraction</h3>
+<p><strong>Repère <code>runtime-memoire-module</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Cible arrêtée : mémoire connue du kit et part non attribuée en production ; étiquette seulement dans un binaire de mesure séparé.</p>
+<p>Une allocation créée par un module peut être gardée puis libérée par le courtier. Un compteur par thread se trompe alors sur la mémoire vivante ; la proposition distingue mémoire tenue par le kit, mémoire étiquetée et mesure de processus isolé.</p>
+<p>Toujours : additionner files, voies et caches connus, annoncer « estimée », puis montrer la part totale qui n’est pas expliquée. Une hausse persistante guide une investigation sans accuser arbitrairement un module.</p>
+<p>Le binaire de mesure est construit avec une étiquette d’allocation ; celle-ci n’est jamais activée en marche sur des blocs antérieurs. Sa crate isolée et auditée porte l’exception unsafe ; le binaire de production garde unsafe_code=forbid sans exception. Les comptes suivent le groupe d’allocation, quel que soit le thread de libération.</p>
+<p>À la demande : relancer isolé et lire Pss_Anon ; ce chiffre mesure alors son processus, y compris sa structure propre, pas exactement ce qu’il coûterait dans le cœur partagé.</p>
+<p><strong>Suite et conséquences.</strong> V7 garde mallocng ; monitoring écarte l’allocateur alternatif et propose l’étiquette en binaire de mesure, avec exception dédiée ou dépendance.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>La somme des étiquettes suit les allocations ; elle ne couvre pas automatiquement piles, fragmentation, runtime et toutes les pages anonymes.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L346">docs/proposition/monitoring.md:346</a> Options de mémoire partagée et limites de propriété.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L382">docs/proposition/monitoring.md:382</a> Exception unsafe et esquisse de l’étiquette.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L735">docs/proposition/monitoring.md:735</a> Arbitrages encore ouverts.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/Cargo.toml.html#L110">Cargo.toml:110</a> unsafe_code=forbid dans le workspace actuel.</li>
+</ul>
+<p><a id="runtime-messages-alertes"></a></p>
+<h3 id="compter-les-rafales-et-grouper-les-alertes-techniques">Compter les rafales et grouper les alertes techniques</h3>
+<p><strong>Repère <code>runtime-messages-alertes</code> · Cible proposée.</strong></p>
+<p>Courbes, alertes et budgets par module proposés ; seuils fixés dans la synthèse.</p>
+<p>Le courtier compterait les connexions isolées et le kit compterait les modules internes qui partagent un lien. En plus du débit, l’observatoire garderait la plus forte rafale sur 100 ms, car une pointe instantanée peut remplir le bus malgré une moyenne faible.</p>
+<p>Les totaux de messages, octets, erreurs, connexions et issues ne font que monter ; les courbes dérivent des différences. Toute perte chiffrée déclenche une alerte dès la première.</p>
+<p>Le fin reste en mémoire 24 h et les agrégats de 15 min rejoignent diagnostic sept jours, sans archive : environ 342 Kio de courbes pour 40 modules et 23 040 lignes par jour selon le calcul proposé.</p>
+<p>Les incidents sont groupés pour l’astreinte propriétaire par notice ; Telegram n’est utilisé qu’après activation explicite de ce canal par le propriétaire. Pendant les heures calmes, les alertes ordinaires attendent ; perte de messages critique, alarme, serrure ou détecteur de fumée restent immédiats pour l’astreinte, sans diffusion aux invités ni à la famille entière.</p>
+<p>Seuils de synthèse : trois relances en dix minutes, CPU ou mémoire au-dessus du budget pendant quinze minutes, mémoire à deux fois le budget pour retrait du cœur, pression avg60 supérieure à 20 % pendant cinq minutes, mémoire disponible sous 15 %, toute perte de flux critique et toute saturation de file. Les budgets par module sont déclarés dans le paquet, puis ajustés par acceptation humaine des mesures après sept jours.</p>
+<p><strong>Suite et conséquences.</strong> V4 établit la profondeur de rafale ; V7 demande des compteurs et signaux fiables ; monitoring leur donne courbes et règles opérationnelles.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>L’estimation de coût 0,015 % CPU sur Pi n’est pas une mesure ; M1–M6 doivent la qualifier.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L404">docs/proposition/monitoring.md:404</a> Comptage courtier/kit et rafale sur 100 ms.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L465">docs/proposition/monitoring.md:465</a> Budget des relevés et courbes.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L522">docs/proposition/monitoring.md:522</a> Alertes techniques et seuils de départ.</li>
+</ul>
+<p><a id="runtime-placement"></a></p>
+<h3 id="changer-la-place-dun-module--arrêt-puis-départ-jamais-deux-écrivains">Changer la place d’un module : arrêt puis départ, jamais deux écrivains</h3>
+<p><strong>Repère <code>runtime-placement</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Cible de synthèse : autorisation d’essai puis sept jours isolé et promotion humaine ; retour isolé sur incident, livraison non démontrée.</p>
+<p>La cible exécute une nouvelle version dans un processus limité après autorisation humaine d’essai ; elle peut rejoindre le cœur après sept jours sans incident et respect du budget, avec un PIN. Le changement de place retient les ordres, termine l’instance ancienne puis démarre la nouvelle, sans double écrivain.</p>
+<p>Le hub marque « en bascule », conserve les échéances des commandes et suspend le défaut de silence pendant au plus 10 s. L’ancien finit l’ordre en vol en une seconde, sinon son résultat devient incertain.</p>
+<p>Après vidage de ses sorties, l’instance rend au plus 4 Kio sans secret, s’arrête complètement puis la nouvelle démarre et relit son coffre. Le hub libère seulement les commandes encore valables.</p>
+<p>La nouvelle instance doit être prête avant trente secondes, sinon le gardien l’arrête complètement et relance la précédente dans son ancienne place. Le changement attend la vidange de la rafale d’entrée ; aucune instance nouvelle ne prend le droit d’agir avant l’arrêt confirmé de l’ancienne. Entrer dans le cœur exige un PIN ; les conditions de retrait automatique sont fixées ci-dessous.</p>
+<p>Paramètres retenus dans la synthèse : sept jours isolé sans incident, passage dans le cœur uniquement sur PIN, nouvelle version remise en observation ; retour isolé après trois relances en dix minutes ou dépassement de deux fois le budget. L’indisponibilité est déclarée si la bascule dépasse dix secondes, et le retour automatique est tenté à trente secondes sans instance prête.</p>
+<p><strong>Suite et conséquences.</strong> V7 fournit thread/processus ; monitoring ajoute sept jours d’observation, budgets, changement à chaud et gardien comme parent des processus.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Sept jours sans incident ne démontrent pas une absence de faute mémoire ; l’essai de bascule doit vérifier droits, échéances, arrêt de l’ancienne instance et retour automatique.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L565">docs/proposition/monitoring.md:565</a> Règle de placement et exclusions des passerelles partagées.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L609">docs/proposition/monitoring.md:609</a> Protocole Retenir, Finir, Passer, Lancer, Reprendre.</li>
+<li><a href="../preuves/code/docs/proposition/monitoring.md.html#L686">docs/proposition/monitoring.md:686</a> Repli en 30 s et absence de chevauchement.</li>
+</ul>
+<h2 id="la-réactivité-la-mémoire-et-les-budgets-qui-encadrent-la-cible">La réactivité, la mémoire et les budgets qui encadrent la cible</h2>
+<p>Les études chiffrent plusieurs périmètres différents : un algorithme, un état vif, un courtier ou un scénario de reprise. Le budget de livraison s’applique au cœur complet en conditions réelles. Les gains de représentation sont prometteurs, mais leur lecture exige de conserver la charge, l’allocateur et les postes exclus de chaque banc.</p>
+<p><a id="runtime-budgets"></a></p>
+<h3 id="le-budget-porte-sur-la-mémoire-anonyme-et-le-repos-réel">Le budget porte sur la mémoire anonyme et le repos réel</h3>
+<p><strong>Repère <code>runtime-budgets</code> · Documenté comme livré au 24 octobre.</strong></p>
+<p>Règle de projet explicite ; pas une certification du dernier binaire.</p>
+<p>Le budget est de 32 Mio de mémoire anonyme, 0,5 % de CPU au repos, 40 Mo d’image, 25 ms au p95 des listes et 5 ms pour la santé. La définition du repos exclut les écrans connectés, et le plafond du conteneur reste 128 Mio.</p>
+<p>La comparaison de livraison utilise la même mémoire anonyme du cgroup pour Moli et son étalon ; RSS et cache de fichiers sont distingués.</p>
+<p>Un relevé CPU couvre 30 s ; les mesures en usage restent annotées sans être jugées contre le repos. Une dégradation de plus de 20 % doit être expliquée ou corrigée.</p>
+<p>Les historiques de début octobre illustrent des erreurs de mesure réelles : caméra restée ouverte, hôte chargé ou cache de fichiers variable. Ils ne décrivent pas automatiquement l’état de fin octobre.</p>
+<p><strong>Suite et conséquences.</strong> Le budget d’image passe de 25 à 40 Mo le 17 octobre pour D13 ; le budget mémoire reste 32 Mio.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Le script hôte et les mesures récentes d’une installation ne sont pas dans le dépôt.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/PERFORMANCE.md.html#L3">docs/PERFORMANCE.md:3</a> Mesure par script hôte externe et alerte de régression.</li>
+<li><a href="../preuves/code/docs/PERFORMANCE.md.html#L14">docs/PERFORMANCE.md:14</a> Budgets et définition de chaque grandeur.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-api/src/system.rs.html#L94">crates/moli-api/src/system.rs:94</a> Le système expose stats et historique perf ; il ne réalise pas cette comparaison lui-même.</li>
+</ul>
+<p><a id="runtime-perimetre-memoire"></a></p>
+<h3 id="118-mio-décrit-un-prototype-optimisé-pas-le-produit-complet">11,8 Mio décrit un prototype optimisé, pas le produit complet</h3>
+<p><strong>Repère <code>runtime-perimetre-memoire</code> · Qualification restante.</strong></p>
+<p>Résultat de banc V6/V7 ; intégration et marge à mesurer.</p>
+<p>Le prototype V7 optimisé prend 6,5 Mio à ×1, 11,8 Mio à ×3 et 27 Mio à ×10 pour son périmètre. Le tableau exclut pilotes, bases, connexions d’écrans et historique en mémoire : ces chiffres ne suffisent donc pas à conclure que le cœur livré tient son budget.</p>
+<p>La charge de base représente 496 appareils, 2 264 valeurs et 400 automatismes ; le nombre d’automatismes est une hypothèse de banc, pas le compte réel actif des deux installations agrégées.</p>
+<p>La représentation naïve atteint 46,7 Mio à ×3, et les sujets uniques de demande font croître les caches. Les gains dépendent donc du format compact, des sujets stables et de l’absence de retenus.</p>
+<p>Le total final doit ajouter les modules, HTTP, bases, courbes et tampons, puis être mesuré dans le cgroup réel. ×10 peut tenir dans 128 Mio sans tenir dans 32 Mio.</p>
+<p><strong>Suite et conséquences.</strong> V4 estimait 6,3 Mio pour l’état vif avec des tâches permanentes ; V5 corrige à 3,7 Mio avec voies paresseuses ; V6/V7 ajoutent le courtier et détaillent un autre périmètre.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Ne pas additionner directement des sous-totaux de versions qui comptent des objets différents.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1768">docs/proposition/isolation-reactivite-runtime-v7.md:1768</a> Charge de référence, hypothèses et nombres.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1878">docs/proposition/isolation-reactivite-runtime-v7.md:1878</a> Périmètre exact et mesure du prototype.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1918">docs/proposition/isolation-reactivite-runtime-v7.md:1918</a> Postes exclus à ajouter.</li>
+</ul>
+<p><a id="runtime-colonnes"></a></p>
+<h3 id="compacter-les-identités-et-les-valeurs-diminue-les-copies">Compacter les identités et les valeurs diminue les copies</h3>
+<p><strong>Repère <code>runtime-colonnes</code> · Historique.</strong></p>
+<p>Représentation prototypée ; portage du hub restant à faire.</p>
+<p>Contrat regroupé dans <a href="valeurs.html#donnees-adresse">donnees-adresse</a>. Les formulations antérieures restent dans les pièces de provenance.</p>
+<p><strong>Suite et conséquences.</strong> Un seul contrat consolidé fait référence pour ce mécanisme.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les sous-nanosecondes sont un microbanc d’accès par index, pas une latence bout en bout de commande.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1790">docs/proposition/isolation-reactivite-runtime-v7.md:1790</a> Format vif de 40 o et santé de 20 o.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1928">docs/proposition/isolation-reactivite-runtime-v7.md:1928</a> Optimisations ordonnées par gain et effort.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L2443">crates/moli-runtime/src/hub.rs:2443</a> Modèle courant encore rangé dans les maps d’états et Sample.</li>
+</ul>
+<p><a id="runtime-cout-mqtt"></a></p>
+<h3 id="mqtt-ajoute-du-travail--il-ne-résout-pas-la-réactivité-à-lui-seul">MQTT ajoute du travail ; il ne résout pas la réactivité à lui seul</h3>
+<p><strong>Repère <code>runtime-cout-mqtt</code> · Qualification restante.</strong></p>
+<p>Mesures disponibles, justification architecturale distincte de la performance.</p>
+<p>Le passage local par le courtier coûte environ 26 µs de médiane dans le banc, contre environ 10 µs pour le bus actuel. Le choix central répond surtout à l’unification des modules et à leur déplacement en processus, en acceptant sérialisation et sauts supplémentaires.</p>
+<p>Une observation passe au moins par in/ puis val/ ; une demande traverse req/, cmd/ et res/. Il faut compter aussi les livraisons aux abonnés, pas seulement les publications.</p>
+<p>Le banc mesure 3,3 µs de CPU du routeur par message à forte charge, et des ACL de quelques dizaines à une centaine de nanosecondes. Le coût au faible débit ne se déduit pas exactement du coût à 50 000/s.</p>
+<p>Le trafic moyen de la maison reste faible ; le modèle Pi à la pointe est une estimation. La validation doit chercher les pics et la contention, même si la moyenne paraît invisible.</p>
+<p><strong>Suite et conséquences.</strong> V5 juge MQTT inutile pour gagner de la réactivité ; V6/V7 l’adoptent pour d’autres bénéfices en gardant ce constat.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les coûts de TLS, du réseau réel et du matériel Pi ne sont pas mesurés dans ces chiffres.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L149">docs/proposition/isolation-reactivite-runtime-v7.md:149</a> Bénéfices et prix du centre MQTT.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1997">docs/proposition/isolation-reactivite-runtime-v7.md:1997</a> Mesures CPU, latence et extrapolation Pi.</li>
+</ul>
+<p><a id="runtime-ecrans"></a></p>
+<h3 id="websocket-est-choisi-pour-unifier-les-échanges">WebSocket est choisi pour unifier les échanges</h3>
+<p><strong>Repère <code>runtime-ecrans</code> · Cible proposée.</strong></p>
+<p>Module et protocole esquissés ; SSE actuel conservé pendant migration.</p>
+<p>La cible donne à chaque écran une connexion WebSocket pour l’état, le direct, les issues d’ordres et les courbes. Le choix unifie les échanges et l’annulation des demandes ; il ne suppose pas une économie indispensable par rapport au SSE actuel.</p>
+<p>Un abonné global au courtier filtre selon chaque écran, garde les plafonds 8 par appelant et 64 au total, puis envoie l’état initial en blocs.</p>
+<p>Chaque file d’écran est bornée ; en retard, l’écran reçoit une resynchronisation. Le direct passe avant les blocs d’historique et un seul bloc de 64 Kio peut être en vol.</p>
+<p>Le réglage des tampons compte davantage que l’étiquette du protocole : le banc passe d’environ 138 Kio par WebSocket par défaut à 11 Kio réglée ; une grande trame peut laisser un tampon gonflé.</p>
+<p><strong>Suite et conséquences.</strong> V5 mesure SSE/REST et WebSocket ; V6 décide le module ; V7 reprend les chiffres et les droits des invités.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Banc serveur sans TLS ni parcours réel vers téléphone ; le palier de 1 000 WebSocket par défaut a atteint l’OOM du cgroup du banc.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2395">docs/proposition/isolation-reactivite-runtime-v7.md:2395</a> Rôle, droits et protocole du module WebSocket.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2450">docs/proposition/isolation-reactivite-runtime-v7.md:2450</a> Bornes de trames et mémoire des tampons.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2542">docs/proposition/isolation-reactivite-runtime-v7.md:2542</a> Coût des connexions mesuré.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-api/src/sse.rs.html#L103">crates/moli-api/src/sse.rs:103</a> Le flux SSE actuel sert encore instantané puis événements filtrés.</li>
+</ul>
+<p><a id="runtime-stockage"></a></p>
+<h3 id="la-ram-sert-les-décisions--les-courbes-restent-bornées-hors-mqtt">La RAM sert les décisions ; les courbes restent bornées hors MQTT</h3>
+<p><strong>Repère <code>runtime-stockage</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Cible arrêtée : état vif unique, copie compacte des points observés, récent et archive durables ; reprise des exécutions par file/relais/pairs sans journal disque.</p>
+<p>Le noyau vif fournit les conditions et les agrégats, avec une copie compacte des seuls points lus par le moteur. Les courbes restent dans le stockage récent et l’archive, servies en 2 000 points maximum par API ou blocs WebSocket ; aucun historique intégral permanent en RAM ni série géante sur MQTT n’est requis.</p>
+<p>Le hub possède l’état vif et son unique rédacteur ; le moteur conserve seulement les valeurs nécessaires à ses règles. Les anciens profils 24 h, sept jours et trente jours en RAM restent des comparaisons historiques de coût, pas trois architectures concurrentes de la cible.</p>
+<p>La durabilité de l’historique et de l’énergie suit leur propriétaire et l’export D13 ; le journal d’audit reste distinct et durable. La reprise des dossiers et exécutions passe par file/relais du gardien et copie vers les pairs, sans journal disque de ces dossiers ou exécutions.</p>
+<p>L’instantané complet est écrit toutes les heures avec un pair à jour ; sans pair à jour, toutes les quinze minutes. L’arrêt prévu et l’avant-mise-à-jour imposent aussi un instantané. Seul le contenu nécessaire à la reprise entre dans le relais ; aucune mémoire de courbes intégrales n’est réintroduite comme prérequis.</p>
+<p>Les rapports présents comparent environ 3,10 Go/j pour le chemin D13 simulé à 0,22–0,26 Go/j pour les opérations compactes. SQLite remplace Turso dans ce banc et synchronous=OFF exclut une preuve fsync : ces résultats ne modifient pas le contrat durable sans qualification du chemin réellement porté.</p>
+<p><strong>Suite et conséquences.</strong> V3 structure les étages ; V5 les recoupe avec les transports ; V7 les conserve ; la proposition restart plus récente retire ensuite le journal local de reprise en faveur des pairs et d’un relais.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les tailles Parquet et gains d’écriture restent des preuves de leurs bancs et de leurs valeurs synthétiques ; les mesures du stockage intégré, du support réel et du budget global restent à produire.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2098">docs/proposition/isolation-reactivite-runtime-v7.md:2098</a> Étages et journal de reprise proposés.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2207">docs/proposition/isolation-reactivite-runtime-v7.md:2207</a> Historique borné et gros messages.</li>
+<li><a href="../preuves/code/docs/reports/mesure-ecritures-2026-10-21T114647Z.md.html#L33">docs/reports/mesure-ecritures-2026-10-21T114647Z.md:33</a> Méthode SQLite et mesure des octets.</li>
+<li><a href="../preuves/code/docs/reports/formes-parquet-2026-10-21T200551Z.md.html#L22">docs/reports/formes-parquet-2026-10-21T200551Z.md:22</a> Valeurs synthétiques et formes comparées.</li>
+</ul>
+<h2 id="ce-que-le-runtime-protège-déjà-et-ce-qui-reste-exposé">Ce que le runtime protège déjà, et ce qui reste exposé</h2>
+<p>Aujourd’hui, un hub en mémoire reçoit les valeurs des pilotes et distribue leurs événements sur un bus borné. Il valide les commandes et applique la garde avant de les remettre au pilote. La supervision contient les paniques ordinaires, mais les propositions demandent des cloisons supplémentaires pour les blocages, les pannes des briques et les fautes de processus.</p>
+<p><a id="runtime-panic"></a></p>
+<h3 id="une-panique-de-pilote-est-capturée-et-relancée">Une panique de pilote est capturée et relancée</h3>
+<p><strong>Repère <code>runtime-panic</code> · Documenté comme livré au 24 octobre.</strong></p>
+<p>Contrat existant D1, vérifié dans le superviseur actuel.</p>
+<p>Un pilote qui retourne une erreur, s’arrête sans raison ou panique ne fait pas sortir la boucle de supervision. Le superviseur vide ses commandes en attente, marque ses appareils hors ligne, publie le motif puis relance avec une attente croissante.</p>
+<p>Le pilote est enregistré une seule fois ; le même contexte de commandes survit aux essais suivants. Cela évite de changer de file à chaque reprise.</p>
+<p>L’attente commence à 1 s, double jusqu’à 60 s et revient à 1 s après 60 s de fonctionnement. Une annulation arrête la boucle et publie stopped.</p>
+<p>Cette protection utilise catch_unwind : elle intercepte une panique qui déroule la pile, pas un abort ou un blocage sans suspension.</p>
+<p><strong>Suite et conséquences.</strong> V1 établit cette protection par E1 ; V2 à V7 la conservent comme socle du futur isolement.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Les délais et le taux de réussite E1 sont ceux du banc, pas une mesure récente de production.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime.md.html#L57">docs/proposition/isolation-reactivite-runtime.md:57</a> Protection initiale et expérience E1.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/supervisor.rs.html#L16">crates/moli-runtime/src/supervisor.rs:16</a> Bornes 1–60 s et seuil de bonne santé.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/supervisor.rs.html#L31">crates/moli-runtime/src/supervisor.rs:31</a> Tâche Tokio, capture, drain, hors ligne et publication du backoff.</li>
+</ul>
+<p><a id="runtime-runtime-partage"></a></p>
+<h3 id="deux-tâches-bloquantes-peuvent-encore-retenir-le-cœur">Deux tâches bloquantes peuvent encore retenir le cœur</h3>
+<p><strong>Repère <code>runtime-runtime-partage</code> · Raccordement partiel.</strong></p>
+<p>Panique isolée livrée ; isolement par thread recommandé, non livré.</p>
+<p>Les pilotes sont lancés par tokio::spawn sur le runtime de service partagé. Un timeout ne peut pas interrompre un calcul qui ne rend jamais la main : les bancs V1 puis V4 montrent pourquoi deux workers occupés suffisent à retarder toute la maison.</p>
+<p>Au départ, le service construit un runtime multithread ; la configuration propose deux workers par défaut. La supervision n’ajoute aucun thread dédié.</p>
+<p>Le banc Linux V4 injecte deux pilotes bloquants : médiane des ordres 202 ms, et minuterie de 10 ms retardée jusqu’à 405 ms. Six pilotes sur des threads distincts laissent le cœur répondre bien plus vite.</p>
+<p>La proposition garde le superviseur mais déplace chaque run sur un runtime current_thread propre au pilote ; les calculs lourds et décodeurs hostiles restent à borner.</p>
+<p><strong>Suite et conséquences.</strong> V1 recommandait notamment spawn_blocking et un détecteur ; V2 choisit les threads, V4 confirme leur intérêt en Linux musl, V7 reprend cette couche.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Le conteneur du banc tourne sur un Mac arm64 ; aucune durée physique sur Pi Zero 2 W n’est démontrée.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v4.md.html#L77">docs/proposition/isolation-reactivite-runtime-v4.md:77</a> Comparaison Linux/Mac et blocages partagés.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1449">docs/proposition/isolation-reactivite-runtime-v7.md:1449</a> Rôle du thread dédié et maintien des tâches du hub sur le cœur.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/supervisor.rs.html#L31">crates/moli-runtime/src/supervisor.rs:31</a> Lancement partagé toujours présent.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L355">crates/moli-os/src/main.rs:355</a> Construction du runtime de service.</li>
+<li><a href="../preuves/code/crates/moli-os/src/config.rs.html#L179">crates/moli-os/src/config.rs:179</a> Deux workers par défaut.</li>
+</ul>
+<p><a id="runtime-admission"></a></p>
+<h3 id="la-file-bornée-et-le-permis-démission-existent-déjà">La file bornée et le permis d’émission existent déjà</h3>
+<p><strong>Repère <code>runtime-admission</code> · Documenté comme livré au 24 octobre.</strong></p>
+<p>Garanties du cœur livrées ; leur application complète reste à vérifier pilote par pilote.</p>
+<p>Le hub refuse immédiatement une file pleine et porte une échéance de cinq secondes dans chaque commande. Le pilote dispose d’un permis qui revérifie la présence de l’appelant, l’autorisation vivante et le délai juste avant de transmettre au transport.</p>
+<p>Après validation et garde, le hub crée une réponse oneshot et utilise try_send vers la file du pilote, limitée à 64. Une saturation rend Busy ; une file fermée rend DriverUnavailable.</p>
+<p>La prise de l’ordre et son abandon sont arbitrés atomiquement. Un appelant qui part après la prise marque l’ordre LEFT ; le contrôle de wanted doit alors empêcher une émission encore évitable.</p>
+<p>begin_send doit être adjacent à la remise au transport, sans await entre les deux. Cette frontière donne un sens à « non envoyé » ; elle ne peut pas annuler un effet déjà émis.</p>
+<p><strong>Suite et conséquences.</strong> V1 identifie neuf usages incomplets ; le crible V7 en rapporte dix-sept parmi vingt-sept pilotes qui émettent. Le mécanisme commun existe, sa généralisation est proposée.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Un helper disponible ne prouve pas que chaque pilote le consulte au bon moment.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L3766">docs/proposition/isolation-reactivite-runtime-v7.md:3766</a> Corrections de portage, dont revérification avant émission.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L64">crates/moli-runtime/src/hub.rs:64</a> File de 64 commandes.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L1813">crates/moli-runtime/src/hub.rs:1813</a> Échéance, try_send et refus explicites.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/driver.rs.html#L121">crates/moli-runtime/src/driver.rs:121</a> wanted et begin_send.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/driver.rs.html#L157">crates/moli-runtime/src/driver.rs:157</a> Contrôles de délai, appelant et permis.</li>
+</ul>
+<p><a id="runtime-bus-sse"></a></p>
+<h3 id="un-consommateur-lent-ne-bloque-pas-les-autres">Un consommateur lent ne bloque pas les autres</h3>
+<p><strong>Repère <code>runtime-bus-sse</code> · Documenté comme livré au 24 octobre.</strong></p>
+<p>Diffusion bornée et reprise SSE actuelles vérifiées.</p>
+<p>Le hub utilise toujours un broadcast dont la capacité par défaut est de 1 024 événements. Le flux SSE commence par un instantané et, s’il prend du retard, renvoie un nouvel instantané plutôt que ralentir les producteurs.</p>
+<p>Le pilote met à jour le modèle en mémoire ; seuls les changements ordinaires créent un événement State. Les occurrences suivent un chemin distinct pour préserver les appuis répétés.</p>
+<p>Chaque écran possède son récepteur. En cas de Lagged, le serveur filtre puis ressert l’état autorisé : une vue invitée reste limitée à ses pièces.</p>
+<p>Ce comportement restaure l’état visible ; il ne reconstitue pas toutes les transitions intermédiaires d’un moteur d’automatismes.</p>
+<p><strong>Suite et conséquences.</strong> V1 E5 mesure l’absence de blocage des abonnés rapides ; V5 compare SSE et WebSocket ; V7 propose une migration progressive, sans prétendre que SSE interroge périodiquement.</p>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime.md.html#L326">docs/proposition/isolation-reactivite-runtime.md:326</a> Chemin actuel et expérience de consommateur lent.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L2397">docs/proposition/isolation-reactivite-runtime-v7.md:2397</a> SSE et REST actuels comparés au module WebSocket proposé.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L121">crates/moli-runtime/src/hub.rs:121</a> Capacité par défaut du broadcast.</li>
+<li><a href="../preuves/code/crates/moli-runtime/src/hub.rs.html#L2443">crates/moli-runtime/src/hub.rs:2443</a> Émission State seulement si changement.</li>
+<li><a href="../preuves/code/crates/moli-api/src/sse.rs.html#L103">crates/moli-api/src/sse.rs:103</a> Instantané initial et filtrage.</li>
+<li><a href="../preuves/code/crates/moli-api/src/sse.rs.html#L128">crates/moli-api/src/sse.rs:128</a> Instantané de reprise sur Lagged.</li>
+</ul>
+<p><a id="runtime-briques"></a></p>
+<h3 id="les-tâches-métier-demandent-une-surveillance-propre">Les tâches métier demandent une surveillance propre</h3>
+<p><strong>Repère <code>runtime-briques</code> · Cible proposée.</strong></p>
+<p>Cible arrêtée : surveillance active de toutes les tâches métier ; relance des seules briques reconstructibles, verrou d’activation sinon.</p>
+<p>La cible surveille activement les tâches métier, au-delà de la protection actuelle des pilotes. Toute sortie inattendue devient un défaut visible ; seules les briques capables de reconstruire un état cohérent sont relancées, les autres verrouillent les activations qui dépendent d’elles.</p>
+<p>Une sentinelle consomme les fins des tâches pendant le service. À chaque sortie inattendue, elle inscrit un événement d’audit, publie la cause et dégrade la santé avant toute tentative de reprise.</p>
+<p>Une brique déclarée reconstructible repart avec un backoff de 1 s doublé jusqu’à 60 s : réabonnement, restauration cohérente puis rattrapage précèdent sa remise en service. Une brique non reconstructible ferme l’admission de ses fonctions dépendantes jusqu’à une réparation authentifiée ; elle ne redémarre jamais aveuglément.</p>
+<p>Les fonctions indépendantes continuent. Une incohérence de sécurité, droits, coffre ou identité active interdit toute activation physique et limite le service au diagnostic authentifié. Les handles actuellement attendus à l’arrêt restent un constat d’existant, distinct de cette surveillance cible.</p>
+<p><strong>Suite et conséquences.</strong> La sentinelle de V1 reste une protection transversale dans V3 et V7 ; le monitoring lui donne une visibilité mais ne remplace pas cette supervision.</p>
+<p><strong>Limites.</strong></p>
+<ul>
+<li>Ne pas étendre à toutes les sous-tâches les garanties du seul catch_unwind des pilotes.</li>
+</ul>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime.md.html#L242">docs/proposition/isolation-reactivite-runtime.md:242</a> Briques hors superviseur, options sentinelle et relance.</li>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime-v7.md.html#L1493">docs/proposition/isolation-reactivite-runtime-v7.md:1493</a> Surveillance transversale ajoutée aux sept couches.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L488">crates/moli-os/src/main.rs:488</a> Annulation puis attente des tâches au terme du service.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L928">crates/moli-os/src/main.rs:928</a> Entretien lancé par tokio::spawn.</li>
+</ul>
+<p><a id="runtime-demarrage"></a></p>
+<h3 id="une-donnée-corrompue-peut-empêcher-le-démarrage-global">Une donnée corrompue peut empêcher le démarrage global</h3>
+<p><strong>Repère <code>runtime-demarrage</code> · Arbitrage éditorial de la revue.</strong></p>
+<p>Cible arrêtée : diagnostic authentifié sans activation si sécurité incohérente ; dégradation locale pour historique, énergie et module indisponibles.</p>
+<p>Le démarrage cible classe les défauts avant toute activation. Une incohérence de sécurité, droits, coffre ou identité active ferme toutes les commandes ; une indisponibilité d’historique, d’énergie ou de module laisse fonctionner les fonctions indépendantes avec une couverture explicitement inconnue.</p>
+<p>Le démarrage vérifie identité active, garde, droits et coffre avant de lancer les pilotes. Un défaut dans ces domaines ouvre uniquement le diagnostic authentifié, sans activation, sans restauration de commande et sans mode permissif de secours.</p>
+<p>Un module indisponible est inscrit en attente avec sa cause ; ses appareils et fonctions dépendantes sont indisponibles. Les autres modules démarrent si leurs propres prérequis et droits sont cohérents.</p>
+<p>L’historique ou l’énergie indisponibles interrompent leur continuité : couverture inconnue, intervalles manquants et lectures indisponibles sont visibles. Les fonctions indépendantes continuent, mais un automatisme exigeant cette donnée ne reçoit ni zéro fictif ni fausse preuve de continuité.</p>
+<p>Le code actuel propage encore les erreurs d’ouverture avant le bind HTTP. Cette observation détermine le portage à réaliser ; elle ne modifie pas le contrat cible de diagnostic et de dégradation locale.</p>
+<p><strong>Suite et conséquences.</strong> V1 sépare cette question du confinement des paniques ; elle reste un préalable à un démarrage et un retour arrière réellement opérables.</p>
+<p><strong>Fondements documentaires</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/docs/proposition/isolation-reactivite-runtime.md.html#L301">docs/proposition/isolation-reactivite-runtime.md:301</a> Démarrage couplé et distinction configuration/données.</li>
+</ul>
+<p><strong>Repères de code</strong> (repères transmis par la revue, à lire avec leur date)</p>
+<ul>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L424">crates/moli-os/src/main.rs:424</a> Ouverture de l’historique avant les pilotes.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L436">crates/moli-os/src/main.rs:436</a> Propagation de la construction des pilotes.</li>
+<li><a href="../preuves/code/crates/moli-os/src/main.rs.html#L448">crates/moli-os/src/main.rs:448</a> Écouteur ouvert après ces constructions.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="diagnostic.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

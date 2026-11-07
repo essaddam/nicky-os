@@ -1,0 +1,293 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-demo/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-demo/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>ab5b1b6551ca743c2d79cb23412132e6bb9b5ea8305a8b72a0ad313bc7cdb4ab</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Demo driver: a house without hardware.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! It publishes devices read from a file, exactly as a real driver would</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! (same points, same states: the dashboard cannot tell), then makes them</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! live: orders are obeyed at once, sensors drift around their value,</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! meters turn with the power drawn, motion comes and goes, a printer</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! prints, daylight follows the clock. One instance per imitated driver,</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! named like it (`hue`, `tuya`…), so ids look the same as in a real house.</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! ```toml</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! [[driver]]</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! id = &quot;hue&quot;</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! kind = &quot;demo&quot;</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! [driver.options]</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! fixture = &quot;/demo/villa/devices/hue.json&quot;</span>
+<span id="L16" class="line"><a href="#L16">16</a> //! ```</span>
+<span id="L17" class="line"><a href="#L17">17</a> //!</span>
+<span id="L18" class="line"><a href="#L18">18</a> //! The file: `{ &quot;imitates&quot;: &quot;hue&quot;, &quot;devices&quot;: [ &lt;device as GET /api/devices</span>
+<span id="L19" class="line"><a href="#L19">19</a> //! returns it, with &quot;state&quot;: { key: value }, optional &quot;online&quot; and</span>
+<span id="L20" class="line"><a href="#L20">20</a> //! &quot;snapshot&quot; (an image next to the file, for a camera)&gt; ] }`.</span>
+<span id="L21" class="line"><a href="#L21">21</a> //!</span>
+<span id="L22" class="line"><a href="#L22">22</a> //! Nothing here reaches the network: a demo can be opened to anyone.</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> pub mod history;</span>
+<span id="L25" class="line"><a href="#L25">25</a> mod sim;</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> use std::collections::BTreeMap;</span>
+<span id="L28" class="line"><a href="#L28">28</a> use std::path::{Path, PathBuf};</span>
+<span id="L29" class="line"><a href="#L29">29</a> use std::sync::Arc;</span>
+<span id="L30" class="line"><a href="#L30">30</a> use std::time::Duration;</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> use anyhow::{Context, ensure};</span>
+<span id="L33" class="line"><a href="#L33">33</a> use moli_core::{Device, DeviceId, Value};</span>
+<span id="L34" class="line"><a href="#L34">34</a> use moli_runtime::media::{Image, SnapshotSource};</span>
+<span id="L35" class="line"><a href="#L35">35</a> use moli_runtime::{BoxFuture, Driver, DriverCtx};</span>
+<span id="L36" class="line"><a href="#L36">36</a> use serde::Deserialize;</span>
+<span id="L37" class="line"><a href="#L37">37</a> </span>
+<span id="L38" class="line"><a href="#L38">38</a> pub use sim::Clock;</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L41" class="line"><a href="#L41">41</a> #[serde(deny_unknown_fields)]</span>
+<span id="L42" class="line"><a href="#L42">42</a> pub struct Config {</span>
+<span id="L43" class="line"><a href="#L43">43</a>     /// The devices to play (see the module&#x27;s documentation).</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub fixture: PathBuf,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     /// Seconds between two steps of the simulation.</span>
+<span id="L46" class="line"><a href="#L46">46</a>     #[serde(default = &quot;default_tick&quot;)]</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub tick_s: u64,</span>
+<span id="L48" class="line"><a href="#L48">48</a>     /// The house&#x27;s time zone: daylight, the day&#x27;s consumption curve.</span>
+<span id="L49" class="line"><a href="#L49">49</a>     #[serde(default = &quot;default_timezone&quot;)]</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub timezone: String,</span>
+<span id="L51" class="line"><a href="#L51">51</a> }</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> fn default_tick() -&gt; u64 {</span>
+<span id="L54" class="line"><a href="#L54">54</a>     15</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> fn default_timezone() -&gt; String {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     &quot;Europe/Paris&quot;.to_owned()</span>
+<span id="L59" class="line"><a href="#L59">59</a> }</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> /// Driver kinds a demo may pass for (`imitates`): what the dashboard shows.</span>
+<span id="L62" class="line"><a href="#L62">62</a> const IMITABLE: &amp;[&amp;str] = &amp;[</span>
+<span id="L63" class="line"><a href="#L63">63</a>     &quot;z2m&quot;,</span>
+<span id="L64" class="line"><a href="#L64">64</a>     &quot;hue&quot;,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     &quot;tuya&quot;,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     &quot;reolink&quot;,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     &quot;sonos&quot;,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     &quot;philips&quot;,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     &quot;frigate&quot;,</span>
+<span id="L70" class="line"><a href="#L70">70</a>     &quot;bambu&quot;,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     &quot;tapo&quot;,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     &quot;igd&quot;,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     &quot;moonraker&quot;,</span>
+<span id="L74" class="line"><a href="#L74">74</a>     &quot;ipp&quot;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     &quot;host&quot;,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     &quot;profile&quot;,</span>
+<span id="L77" class="line"><a href="#L77">77</a>     &quot;presence&quot;,</span>
+<span id="L78" class="line"><a href="#L78">78</a>     &quot;phones&quot;,</span>
+<span id="L79" class="line"><a href="#L79">79</a>     &quot;telegram&quot;,</span>
+<span id="L80" class="line"><a href="#L80">80</a> ];</span>
+<span id="L81" class="line"><a href="#L81">81</a> </span>
+<span id="L82" class="line"><a href="#L82">82</a> #[derive(Debug, Deserialize)]</span>
+<span id="L83" class="line"><a href="#L83">83</a> #[serde(deny_unknown_fields)]</span>
+<span id="L84" class="line"><a href="#L84">84</a> struct Fixture {</span>
+<span id="L85" class="line"><a href="#L85">85</a>     #[serde(default)]</span>
+<span id="L86" class="line"><a href="#L86">86</a>     imitates: Option&lt;String&gt;,</span>
+<span id="L87" class="line"><a href="#L87">87</a>     devices: Vec&lt;FixtureDevice&gt;,</span>
+<span id="L88" class="line"><a href="#L88">88</a> }</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> #[derive(Debug, Deserialize)]</span>
+<span id="L91" class="line"><a href="#L91">91</a> struct FixtureDevice {</span>
+<span id="L92" class="line"><a href="#L92">92</a>     #[serde(flatten)]</span>
+<span id="L93" class="line"><a href="#L93">93</a>     device: Device,</span>
+<span id="L94" class="line"><a href="#L94">94</a>     #[serde(default)]</span>
+<span id="L95" class="line"><a href="#L95">95</a>     state: BTreeMap&lt;String, serde_json::Value&gt;,</span>
+<span id="L96" class="line"><a href="#L96">96</a>     #[serde(default)]</span>
+<span id="L97" class="line"><a href="#L97">97</a>     online: Option&lt;bool&gt;,</span>
+<span id="L98" class="line"><a href="#L98">98</a>     #[serde(default)]</span>
+<span id="L99" class="line"><a href="#L99">99</a>     snapshot: Option&lt;String&gt;,</span>
+<span id="L100" class="line"><a href="#L100">100</a> }</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a> /// A device as played: what to publish, where it starts.</span>
+<span id="L103" class="line"><a href="#L103">103</a> #[derive(Debug, Clone)]</span>
+<span id="L104" class="line"><a href="#L104">104</a> pub(crate) struct Played {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub(crate) native: String,</span>
+<span id="L106" class="line"><a href="#L106">106</a>     pub(crate) device: Device,</span>
+<span id="L107" class="line"><a href="#L107">107</a>     pub(crate) state: BTreeMap&lt;String, Value&gt;,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub(crate) online: bool,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub(crate) snapshot: Option&lt;Arc&lt;Image&gt;&gt;,</span>
+<span id="L110" class="line"><a href="#L110">110</a> }</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> #[derive(Debug)]</span>
+<span id="L113" class="line"><a href="#L113">113</a> pub struct Demo {</span>
+<span id="L114" class="line"><a href="#L114">114</a>     config: Config,</span>
+<span id="L115" class="line"><a href="#L115">115</a>     kind: &amp;&#x27;static str,</span>
+<span id="L116" class="line"><a href="#L116">116</a>     devices: Vec&lt;Played&gt;,</span>
+<span id="L117" class="line"><a href="#L117">117</a>     tz: jiff::tz::TimeZone,</span>
+<span id="L118" class="line"><a href="#L118">118</a> }</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a> /// A state value as the file gives it: plain, or `{ &quot;value&quot;: …, &quot;ts&quot;: … }`</span>
+<span id="L121" class="line"><a href="#L121">121</a> /// as `GET /api/devices` returns it.</span>
+<span id="L122" class="line"><a href="#L122">122</a> fn value(json: &amp;serde_json::Value) -&gt; Value {</span>
+<span id="L123" class="line"><a href="#L123">123</a>     match json {</span>
+<span id="L124" class="line"><a href="#L124">124</a>         serde_json::Value::Object(o) =&gt; o.get(&quot;value&quot;).map_or(Value::Null, Value::from_json),</span>
+<span id="L125" class="line"><a href="#L125">125</a>         other =&gt; Value::from_json(other),</span>
+<span id="L126" class="line"><a href="#L126">126</a>     }</span>
+<span id="L127" class="line"><a href="#L127">127</a> }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> fn content_type(path: &amp;Path) -&gt; &amp;&#x27;static str {</span>
+<span id="L130" class="line"><a href="#L130">130</a>     match path</span>
+<span id="L131" class="line"><a href="#L131">131</a>         .extension()</span>
+<span id="L132" class="line"><a href="#L132">132</a>         .and_then(|e| e.to_str())</span>
+<span id="L133" class="line"><a href="#L133">133</a>         .map(str::to_ascii_lowercase)</span>
+<span id="L134" class="line"><a href="#L134">134</a>         .as_deref()</span>
+<span id="L135" class="line"><a href="#L135">135</a>     {</span>
+<span id="L136" class="line"><a href="#L136">136</a>         Some(&quot;png&quot;) =&gt; &quot;image/png&quot;,</span>
+<span id="L137" class="line"><a href="#L137">137</a>         Some(&quot;webp&quot;) =&gt; &quot;image/webp&quot;,</span>
+<span id="L138" class="line"><a href="#L138">138</a>         _ =&gt; &quot;image/jpeg&quot;,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     }</span>
+<span id="L140" class="line"><a href="#L140">140</a> }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a> impl Demo {</span>
+<span id="L143" class="line"><a href="#L143">143</a>     /// Reads and checks the file (and the cameras&#x27; images next to it).</span>
+<span id="L144" class="line"><a href="#L144">144</a>     pub fn new(config: Config) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L145" class="line"><a href="#L145">145</a>         ensure!(config.tick_s &gt;= 1, &quot;tick_s: one second at least&quot;);</span>
+<span id="L146" class="line"><a href="#L146">146</a>         let tz = jiff::tz::TimeZone::get(&amp;config.timezone)</span>
+<span id="L147" class="line"><a href="#L147">147</a>             .with_context(|| format!(&quot;unknown time zone {:?}&quot;, config.timezone))?;</span>
+<span id="L148" class="line"><a href="#L148">148</a>         let raw = std::fs::read(&amp;config.fixture)</span>
+<span id="L149" class="line"><a href="#L149">149</a>             .with_context(|| format!(&quot;cannot read {}&quot;, config.fixture.display()))?;</span>
+<span id="L150" class="line"><a href="#L150">150</a>         let fixture: Fixture = serde_json::from_slice(&amp;raw)</span>
+<span id="L151" class="line"><a href="#L151">151</a>             .with_context(|| format!(&quot;{} is not a demo file&quot;, config.fixture.display()))?;</span>
+<span id="L152" class="line"><a href="#L152">152</a>         let kind = match fixture.imitates.as_deref() {</span>
+<span id="L153" class="line"><a href="#L153">153</a>             None =&gt; &quot;demo&quot;,</span>
+<span id="L154" class="line"><a href="#L154">154</a>             Some(k) =&gt; IMITABLE</span>
+<span id="L155" class="line"><a href="#L155">155</a>                 .iter()</span>
+<span id="L156" class="line"><a href="#L156">156</a>                 .copied()</span>
+<span id="L157" class="line"><a href="#L157">157</a>                 .find(|known| *known == k)</span>
+<span id="L158" class="line"><a href="#L158">158</a>                 .with_context(|| format!(&quot;imitates {k:?}: not a driver kind&quot;))?,</span>
+<span id="L159" class="line"><a href="#L159">159</a>         };</span>
+<span id="L160" class="line"><a href="#L160">160</a>         let dir = config.fixture.parent().unwrap_or(Path::new(&quot;.&quot;));</span>
+<span id="L161" class="line"><a href="#L161">161</a>         let mut devices = Vec::with_capacity(fixture.devices.len());</span>
+<span id="L162" class="line"><a href="#L162">162</a>         let mut seen = std::collections::HashSet::new();</span>
+<span id="L163" class="line"><a href="#L163">163</a>         for d in fixture.devices {</span>
+<span id="L164" class="line"><a href="#L164">164</a>             let id = d.device.id.as_str();</span>
+<span id="L165" class="line"><a href="#L165">165</a>             let native = id.split_once(&#x27;:&#x27;).map_or(id, |(_, n)| n).to_owned();</span>
+<span id="L166" class="line"><a href="#L166">166</a>             ensure!(!native.is_empty(), &quot;device {id:?}: empty id&quot;);</span>
+<span id="L167" class="line"><a href="#L167">167</a>             ensure!(seen.insert(native.clone()), &quot;device {id:?} twice&quot;);</span>
+<span id="L168" class="line"><a href="#L168">168</a>             let mut state = BTreeMap::new();</span>
+<span id="L169" class="line"><a href="#L169">169</a>             for (key, json) in &amp;d.state {</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 let v = value(json);</span>
+<span id="L171" class="line"><a href="#L171">171</a>                 if let Some(spec) = d.device.point(key)</span>
+<span id="L172" class="line"><a href="#L172">172</a>                     &amp;&amp; v != Value::Null</span>
+<span id="L173" class="line"><a href="#L173">173</a>                 {</span>
+<span id="L174" class="line"><a href="#L174">174</a>                     let v = moli_core::validate(&amp;spec.kind, &amp;v)</span>
+<span id="L175" class="line"><a href="#L175">175</a>                         .map_err(|e| anyhow::anyhow!(&quot;{id} {key}: {e}&quot;))?;</span>
+<span id="L176" class="line"><a href="#L176">176</a>                     state.insert(key.clone(), v);</span>
+<span id="L177" class="line"><a href="#L177">177</a>                 }</span>
+<span id="L178" class="line"><a href="#L178">178</a>             }</span>
+<span id="L179" class="line"><a href="#L179">179</a>             let snapshot = match &amp;d.snapshot {</span>
+<span id="L180" class="line"><a href="#L180">180</a>                 None =&gt; None,</span>
+<span id="L181" class="line"><a href="#L181">181</a>                 Some(name) =&gt; {</span>
+<span id="L182" class="line"><a href="#L182">182</a>                     ensure!(</span>
+<span id="L183" class="line"><a href="#L183">183</a>                         !name.contains(&quot;..&quot;) &amp;&amp; !name.starts_with([&#x27;/&#x27;, &#x27;\\&#x27;]),</span>
+<span id="L184" class="line"><a href="#L184">184</a>                         &quot;{id}: snapshot {name:?} must stay next to the file&quot;</span>
+<span id="L185" class="line"><a href="#L185">185</a>                     );</span>
+<span id="L186" class="line"><a href="#L186">186</a>                     let path = dir.join(name);</span>
+<span id="L187" class="line"><a href="#L187">187</a>                     let bytes = std::fs::read(&amp;path)</span>
+<span id="L188" class="line"><a href="#L188">188</a>                         .with_context(|| format!(&quot;{id}: cannot read {}&quot;, path.display()))?;</span>
+<span id="L189" class="line"><a href="#L189">189</a>                     Some(Arc::new(Image {</span>
+<span id="L190" class="line"><a href="#L190">190</a>                         content_type: content_type(&amp;path).to_owned(),</span>
+<span id="L191" class="line"><a href="#L191">191</a>                         bytes,</span>
+<span id="L192" class="line"><a href="#L192">192</a>                     }))</span>
+<span id="L193" class="line"><a href="#L193">193</a>                 }</span>
+<span id="L194" class="line"><a href="#L194">194</a>             };</span>
+<span id="L195" class="line"><a href="#L195">195</a>             devices.push(Played {</span>
+<span id="L196" class="line"><a href="#L196">196</a>                 native,</span>
+<span id="L197" class="line"><a href="#L197">197</a>                 device: d.device,</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 state,</span>
+<span id="L199" class="line"><a href="#L199">199</a>                 online: d.online.unwrap_or(true),</span>
+<span id="L200" class="line"><a href="#L200">200</a>                 snapshot,</span>
+<span id="L201" class="line"><a href="#L201">201</a>             });</span>
+<span id="L202" class="line"><a href="#L202">202</a>         }</span>
+<span id="L203" class="line"><a href="#L203">203</a>         Ok(Self {</span>
+<span id="L204" class="line"><a href="#L204">204</a>             config,</span>
+<span id="L205" class="line"><a href="#L205">205</a>             kind,</span>
+<span id="L206" class="line"><a href="#L206">206</a>             devices,</span>
+<span id="L207" class="line"><a href="#L207">207</a>             tz,</span>
+<span id="L208" class="line"><a href="#L208">208</a>         })</span>
+<span id="L209" class="line"><a href="#L209">209</a>     }</span>
+<span id="L210" class="line"><a href="#L210">210</a> </span>
+<span id="L211" class="line"><a href="#L211">211</a>     /// How many devices it plays.</span>
+<span id="L212" class="line"><a href="#L212">212</a>     #[must_use]</span>
+<span id="L213" class="line"><a href="#L213">213</a>     pub fn len(&amp;self) -&gt; usize {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         self.devices.len()</span>
+<span id="L215" class="line"><a href="#L215">215</a>     }</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a>     #[must_use]</span>
+<span id="L218" class="line"><a href="#L218">218</a>     pub fn is_empty(&amp;self) -&gt; bool {</span>
+<span id="L219" class="line"><a href="#L219">219</a>         self.devices.is_empty()</span>
+<span id="L220" class="line"><a href="#L220">220</a>     }</span>
+<span id="L221" class="line"><a href="#L221">221</a> }</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a> #[derive(Debug)]</span>
+<span id="L224" class="line"><a href="#L224">224</a> struct Still(Arc&lt;Image&gt;);</span>
+<span id="L225" class="line"><a href="#L225">225</a> </span>
+<span id="L226" class="line"><a href="#L226">226</a> impl SnapshotSource for Still {</span>
+<span id="L227" class="line"><a href="#L227">227</a>     fn snapshot(&amp;self) -&gt; BoxFuture&lt;&#x27;_, anyhow::Result&lt;Image&gt;&gt; {</span>
+<span id="L228" class="line"><a href="#L228">228</a>         let image = Image {</span>
+<span id="L229" class="line"><a href="#L229">229</a>             content_type: self.0.content_type.clone(),</span>
+<span id="L230" class="line"><a href="#L230">230</a>             bytes: self.0.bytes.clone(),</span>
+<span id="L231" class="line"><a href="#L231">231</a>         };</span>
+<span id="L232" class="line"><a href="#L232">232</a>         Box::pin(async move { Ok(image) })</span>
+<span id="L233" class="line"><a href="#L233">233</a>     }</span>
+<span id="L234" class="line"><a href="#L234">234</a> }</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a> impl Driver for Demo {</span>
+<span id="L237" class="line"><a href="#L237">237</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L238" class="line"><a href="#L238">238</a>         self.kind</span>
+<span id="L239" class="line"><a href="#L239">239</a>     }</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L242" class="line"><a href="#L242">242</a>         Box::pin(async move {</span>
+<span id="L243" class="line"><a href="#L243">243</a>             let mut ids: Vec&lt;DeviceId&gt; = Vec::with_capacity(self.devices.len());</span>
+<span id="L244" class="line"><a href="#L244">244</a>             for played in &amp;self.devices {</span>
+<span id="L245" class="line"><a href="#L245">245</a>                 let id = ctx.device_id(&amp;played.native);</span>
+<span id="L246" class="line"><a href="#L246">246</a>                 let mut device = played.device.clone();</span>
+<span id="L247" class="line"><a href="#L247">247</a>                 device.id = id.clone();</span>
+<span id="L248" class="line"><a href="#L248">248</a>                 device.instance = ctx.instance().clone();</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 device.members = device</span>
+<span id="L250" class="line"><a href="#L250">250</a>                     .members</span>
+<span id="L251" class="line"><a href="#L251">251</a>                     .iter()</span>
+<span id="L252" class="line"><a href="#L252">252</a>                     .map(|m| {</span>
+<span id="L253" class="line"><a href="#L253">253</a>                         let s = m.as_str();</span>
+<span id="L254" class="line"><a href="#L254">254</a>                         ctx.device_id(s.split_once(&#x27;:&#x27;).map_or(s, |(_, n)| n))</span>
+<span id="L255" class="line"><a href="#L255">255</a>                     })</span>
+<span id="L256" class="line"><a href="#L256">256</a>                     .collect();</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 ctx.upsert_device(device);</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 // A demo starts where its file says, every time.</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 for (key, v) in &amp;played.state {</span>
+<span id="L260" class="line"><a href="#L260">260</a>                     ctx.set_state(&amp;id, key, v.clone());</span>
+<span id="L261" class="line"><a href="#L261">261</a>                 }</span>
+<span id="L262" class="line"><a href="#L262">262</a>                 if let Some(image) = &amp;played.snapshot {</span>
+<span id="L263" class="line"><a href="#L263">263</a>                     ctx.provide_snapshots(&amp;id, Arc::new(Still(image.clone())));</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 }</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 ctx.set_availability(&amp;id, played.online);</span>
+<span id="L266" class="line"><a href="#L266">266</a>                 ids.push(id);</span>
+<span id="L267" class="line"><a href="#L267">267</a>             }</span>
+<span id="L268" class="line"><a href="#L268">268</a>             ctx.ready();</span>
+<span id="L269" class="line"><a href="#L269">269</a>             let mut world = sim::World::new(&amp;self.devices, &amp;ids, self.tz.clone());</span>
+<span id="L270" class="line"><a href="#L270">270</a>             world.step(ctx, 0.0);</span>
+<span id="L271" class="line"><a href="#L271">271</a>             let mut tick = tokio::time::interval(Duration::from_secs(self.config.tick_s));</span>
+<span id="L272" class="line"><a href="#L272">272</a>             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L273" class="line"><a href="#L273">273</a>             tick.tick().await;</span>
+<span id="L274" class="line"><a href="#L274">274</a>             loop {</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 tokio::select! {</span>
+<span id="L276" class="line"><a href="#L276">276</a>                     command = ctx.next_command() =&gt; {</span>
+<span id="L277" class="line"><a href="#L277">277</a>                         let Some(command) = command else { break };</span>
+<span id="L278" class="line"><a href="#L278">278</a>                         world.obey(ctx, &amp;command.device.id, &amp;command.key, &amp;command.value);</span>
+<span id="L279" class="line"><a href="#L279">279</a>                         command.reply(Ok(()));</span>
+<span id="L280" class="line"><a href="#L280">280</a>                     }</span>
+<span id="L281" class="line"><a href="#L281">281</a>                     _ = tick.tick() =&gt; {</span>
+<span id="L282" class="line"><a href="#L282">282</a>                         #[allow(clippy::cast_precision_loss)]</span>
+<span id="L283" class="line"><a href="#L283">283</a>                         world.step(ctx, self.config.tick_s as f64);</span>
+<span id="L284" class="line"><a href="#L284">284</a>                     }</span>
+<span id="L285" class="line"><a href="#L285">285</a>                 }</span>
+<span id="L286" class="line"><a href="#L286">286</a>             }</span>
+<span id="L287" class="line"><a href="#L287">287</a>             Ok(())</span>
+<span id="L288" class="line"><a href="#L288">288</a>         })</span>
+<span id="L289" class="line"><a href="#L289">289</a>     }</span>
+<span id="L290" class="line"><a href="#L290">290</a> }</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> #[cfg(test)]</span>
+<span id="L293" class="line"><a href="#L293">293</a> mod tests;</span></pre></body></html>

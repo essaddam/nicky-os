@@ -1,0 +1,852 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-host/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-host/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>4f986be84161fe51333fdae2519fbda4104dfeb44331d594dafb852aec39608a</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! The machine Moli runs on (a mini-PC, a Pi…): how busy its</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! processor is, its memory, its temperatures, its network, since when it</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! runs. Linux only, by reading `/proc` and `/sys` (no privilege, nothing to</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! install). Disks and containers are a host script&#x27;s (`data/infra.json`): Moli</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! has no business holding Docker&#x27;s socket. The house&#x27;s other computers:</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! awake or not, woken by Wake-on-LAN, and with the Moli agent ([`agents`])</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! everything they do, and orders back.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> pub mod agents;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> use std::path::{Path, PathBuf};</span>
+<span id="L12" class="line"><a href="#L12">12</a> use std::time::{Duration, Instant};</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> use agents::{Agents, Report};</span>
+<span id="L15" class="line"><a href="#L15">15</a> use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};</span>
+<span id="L16" class="line"><a href="#L16">16</a> use moli_runtime::{BoxFuture, Driver, DriverCtx};</span>
+<span id="L17" class="line"><a href="#L17">17</a> use serde::Deserialize;</span>
+<span id="L18" class="line"><a href="#L18">18</a> use serde_json::Value as Json;</span>
+<span id="L19" class="line"><a href="#L19">19</a> use tokio::sync::mpsc;</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> const POLL: Duration = Duration::from_secs(15);</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> #[derive(Clone, Debug, Default, Deserialize)]</span>
+<span id="L24" class="line"><a href="#L24">24</a> #[serde(deny_unknown_fields)]</span>
+<span id="L25" class="line"><a href="#L25">25</a> pub struct Config {</span>
+<span id="L26" class="line"><a href="#L26">26</a>     /// The machine&#x27;s name (default: its host name).</span>
+<span id="L27" class="line"><a href="#L27">27</a>     #[serde(default)]</span>
+<span id="L28" class="line"><a href="#L28">28</a>     pub name: Option&lt;String&gt;,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     /// The network interface to follow (default: the busiest one).</span>
+<span id="L30" class="line"><a href="#L30">30</a>     #[serde(default)]</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub interface: Option&lt;String&gt;,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     /// Where `/proc` and `/sys` are (tests read fixtures).</span>
+<span id="L33" class="line"><a href="#L33">33</a>     #[serde(default)]</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub root: Option&lt;PathBuf&gt;,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// The house&#x27;s other computers: seen awake on the network, woken from it.</span>
+<span id="L36" class="line"><a href="#L36">36</a>     #[serde(default)]</span>
+<span id="L37" class="line"><a href="#L37">37</a>     pub machines: Vec&lt;Machine&gt;,</span>
+<span id="L38" class="line"><a href="#L38">38</a> }</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> /// A computer of the house (a PC, a console).</span>
+<span id="L41" class="line"><a href="#L41">41</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L42" class="line"><a href="#L42">42</a> #[serde(deny_unknown_fields)]</span>
+<span id="L43" class="line"><a href="#L43">43</a> pub struct Machine {</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub id: String,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub name: String,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     /// Its address on the network.</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub host: String,</span>
+<span id="L48" class="line"><a href="#L48">48</a>     /// For Wake-on-LAN (none: it cannot be switched on from here).</span>
+<span id="L49" class="line"><a href="#L49">49</a>     #[serde(default)]</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub mac: Option&lt;String&gt;,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     /// A port it answers on while awake (Windows: 135).</span>
+<span id="L52" class="line"><a href="#L52">52</a>     #[serde(default = &quot;default_probe&quot;)]</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub port: u16,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     /// The SHA-256 of its Moli agent&#x27;s token (the token stays on the PC).</span>
+<span id="L55" class="line"><a href="#L55">55</a>     #[serde(default)]</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub agent_sha256: Option&lt;String&gt;,</span>
+<span id="L57" class="line"><a href="#L57">57</a> }</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> fn default_probe() -&gt; u16 {</span>
+<span id="L60" class="line"><a href="#L60">60</a>     135</span>
+<span id="L61" class="line"><a href="#L61">61</a> }</span>
+<span id="L62" class="line"><a href="#L62">62</a> </span>
+<span id="L63" class="line"><a href="#L63">63</a> #[derive(Debug)]</span>
+<span id="L64" class="line"><a href="#L64">64</a> pub struct Host {</span>
+<span id="L65" class="line"><a href="#L65">65</a>     config: Config,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     agents: Agents,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     reports: tokio::sync::Mutex&lt;mpsc::Receiver&lt;Report&gt;&gt;,</span>
+<span id="L68" class="line"><a href="#L68">68</a> }</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> impl Host {</span>
+<span id="L71" class="line"><a href="#L71">71</a>     #[must_use]</span>
+<span id="L72" class="line"><a href="#L72">72</a>     pub fn new(config: Config) -&gt; Self {</span>
+<span id="L73" class="line"><a href="#L73">73</a>         open(config).1</span>
+<span id="L74" class="line"><a href="#L74">74</a>     }</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> /// The driver and what the API shares with it (the agents&#x27; reports and</span>
+<span id="L78" class="line"><a href="#L78">78</a> /// orders).</span>
+<span id="L79" class="line"><a href="#L79">79</a> #[must_use]</span>
+<span id="L80" class="line"><a href="#L80">80</a> pub fn open(config: Config) -&gt; (Agents, Host) {</span>
+<span id="L81" class="line"><a href="#L81">81</a>     let (agents, reports) = Agents::new(</span>
+<span id="L82" class="line"><a href="#L82">82</a>         config</span>
+<span id="L83" class="line"><a href="#L83">83</a>             .machines</span>
+<span id="L84" class="line"><a href="#L84">84</a>             .iter()</span>
+<span id="L85" class="line"><a href="#L85">85</a>             .filter_map(|m| Some((m.id.clone(), m.agent_sha256.clone()?))),</span>
+<span id="L86" class="line"><a href="#L86">86</a>     );</span>
+<span id="L87" class="line"><a href="#L87">87</a>     (</span>
+<span id="L88" class="line"><a href="#L88">88</a>         agents.clone(),</span>
+<span id="L89" class="line"><a href="#L89">89</a>         Host {</span>
+<span id="L90" class="line"><a href="#L90">90</a>             config,</span>
+<span id="L91" class="line"><a href="#L91">91</a>             agents,</span>
+<span id="L92" class="line"><a href="#L92">92</a>             reports: tokio::sync::Mutex::new(reports),</span>
+<span id="L93" class="line"><a href="#L93">93</a>         },</span>
+<span id="L94" class="line"><a href="#L94">94</a>     )</span>
+<span id="L95" class="line"><a href="#L95">95</a> }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> impl Driver for Host {</span>
+<span id="L98" class="line"><a href="#L98">98</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L99" class="line"><a href="#L99">99</a>         &quot;host&quot;</span>
+<span id="L100" class="line"><a href="#L100">100</a>     }</span>
+<span id="L101" class="line"><a href="#L101">101</a> </span>
+<span id="L102" class="line"><a href="#L102">102</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L103" class="line"><a href="#L103">103</a>         Box::pin(async move {</span>
+<span id="L104" class="line"><a href="#L104">104</a>             let mut reports = self.reports.lock().await;</span>
+<span id="L105" class="line"><a href="#L105">105</a>             run(&amp;self.config, &amp;self.agents, &amp;mut reports, ctx).await</span>
+<span id="L106" class="line"><a href="#L106">106</a>         })</span>
+<span id="L107" class="line"><a href="#L107">107</a>     }</span>
+<span id="L108" class="line"><a href="#L108">108</a> }</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> // ---- reading the kernel&#x27;s files (pure, tested) ----------------------------------------------</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a> /// `/proc/stat`&#x27;s first line: (busy, total) jiffies.</span>
+<span id="L113" class="line"><a href="#L113">113</a> fn cpu_times(stat: &amp;str) -&gt; Option&lt;(u64, u64)&gt; {</span>
+<span id="L114" class="line"><a href="#L114">114</a>     let line = stat.lines().find(|l| l.starts_with(&quot;cpu &quot;))?;</span>
+<span id="L115" class="line"><a href="#L115">115</a>     let n: Vec&lt;u64&gt; = line</span>
+<span id="L116" class="line"><a href="#L116">116</a>         .split_whitespace()</span>
+<span id="L117" class="line"><a href="#L117">117</a>         .skip(1)</span>
+<span id="L118" class="line"><a href="#L118">118</a>         .filter_map(|v| v.parse().ok())</span>
+<span id="L119" class="line"><a href="#L119">119</a>         .collect();</span>
+<span id="L120" class="line"><a href="#L120">120</a>     if n.len() &lt; 4 {</span>
+<span id="L121" class="line"><a href="#L121">121</a>         return None;</span>
+<span id="L122" class="line"><a href="#L122">122</a>     }</span>
+<span id="L123" class="line"><a href="#L123">123</a>     let total: u64 = n.iter().take(8).sum();</span>
+<span id="L124" class="line"><a href="#L124">124</a>     // Idle and waiting on disks.</span>
+<span id="L125" class="line"><a href="#L125">125</a>     let idle = n[3] + n.get(4).copied().unwrap_or(0);</span>
+<span id="L126" class="line"><a href="#L126">126</a>     Some((total.saturating_sub(idle), total))</span>
+<span id="L127" class="line"><a href="#L127">127</a> }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a> /// `/proc/meminfo`: (total, available, swap total, swap free), in kB.</span>
+<span id="L130" class="line"><a href="#L130">130</a> fn memory(meminfo: &amp;str) -&gt; Option&lt;(u64, u64, u64, u64)&gt; {</span>
+<span id="L131" class="line"><a href="#L131">131</a>     let field = |name: &amp;str| {</span>
+<span id="L132" class="line"><a href="#L132">132</a>         meminfo</span>
+<span id="L133" class="line"><a href="#L133">133</a>             .lines()</span>
+<span id="L134" class="line"><a href="#L134">134</a>             .find(|l| l.starts_with(name) &amp;&amp; l[name.len()..].starts_with(&#x27;:&#x27;))</span>
+<span id="L135" class="line"><a href="#L135">135</a>             .and_then(|l| l.split_whitespace().nth(1))</span>
+<span id="L136" class="line"><a href="#L136">136</a>             .and_then(|v| v.parse::&lt;u64&gt;().ok())</span>
+<span id="L137" class="line"><a href="#L137">137</a>     };</span>
+<span id="L138" class="line"><a href="#L138">138</a>     Some((</span>
+<span id="L139" class="line"><a href="#L139">139</a>         field(&quot;MemTotal&quot;)?,</span>
+<span id="L140" class="line"><a href="#L140">140</a>         field(&quot;MemAvailable&quot;)?,</span>
+<span id="L141" class="line"><a href="#L141">141</a>         field(&quot;SwapTotal&quot;).unwrap_or(0),</span>
+<span id="L142" class="line"><a href="#L142">142</a>         field(&quot;SwapFree&quot;).unwrap_or(0),</span>
+<span id="L143" class="line"><a href="#L143">143</a>     ))</span>
+<span id="L144" class="line"><a href="#L144">144</a> }</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a> /// `/proc/net/dev`: bytes (received, sent) of `interface`, or of the busiest</span>
+<span id="L147" class="line"><a href="#L147">147</a> /// real interface (not the loopback, not Docker&#x27;s bridges).</span>
+<span id="L148" class="line"><a href="#L148">148</a> fn network(dev: &amp;str, interface: Option&lt;&amp;str&gt;) -&gt; Option&lt;(String, u64, u64)&gt; {</span>
+<span id="L149" class="line"><a href="#L149">149</a>     dev.lines()</span>
+<span id="L150" class="line"><a href="#L150">150</a>         .skip(2)</span>
+<span id="L151" class="line"><a href="#L151">151</a>         .filter_map(|l| {</span>
+<span id="L152" class="line"><a href="#L152">152</a>             let (name, rest) = l.split_once(&#x27;:&#x27;)?;</span>
+<span id="L153" class="line"><a href="#L153">153</a>             let name = name.trim();</span>
+<span id="L154" class="line"><a href="#L154">154</a>             let n: Vec&lt;u64&gt; = rest</span>
+<span id="L155" class="line"><a href="#L155">155</a>                 .split_whitespace()</span>
+<span id="L156" class="line"><a href="#L156">156</a>                 .filter_map(|v| v.parse().ok())</span>
+<span id="L157" class="line"><a href="#L157">157</a>                 .collect();</span>
+<span id="L158" class="line"><a href="#L158">158</a>             Some((name.to_owned(), *n.first()?, *n.get(8)?))</span>
+<span id="L159" class="line"><a href="#L159">159</a>         })</span>
+<span id="L160" class="line"><a href="#L160">160</a>         .filter(|(name, _, _)| match interface {</span>
+<span id="L161" class="line"><a href="#L161">161</a>             Some(wanted) =&gt; name == wanted,</span>
+<span id="L162" class="line"><a href="#L162">162</a>             None =&gt; {</span>
+<span id="L163" class="line"><a href="#L163">163</a>                 name != &quot;lo&quot;</span>
+<span id="L164" class="line"><a href="#L164">164</a>                     &amp;&amp; !name.starts_with(&quot;docker&quot;)</span>
+<span id="L165" class="line"><a href="#L165">165</a>                     &amp;&amp; !name.starts_with(&quot;br-&quot;)</span>
+<span id="L166" class="line"><a href="#L166">166</a>                     &amp;&amp; !name.starts_with(&quot;veth&quot;)</span>
+<span id="L167" class="line"><a href="#L167">167</a>             }</span>
+<span id="L168" class="line"><a href="#L168">168</a>         })</span>
+<span id="L169" class="line"><a href="#L169">169</a>         .max_by_key(|(_, rx, tx)| rx + tx)</span>
+<span id="L170" class="line"><a href="#L170">170</a> }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a> fn percent(part: f64, whole: f64) -&gt; Option&lt;f64&gt; {</span>
+<span id="L173" class="line"><a href="#L173">173</a>     (whole &gt; 0.0).then(|| (part / whole * 1000.0).round() / 10.0)</span>
+<span id="L174" class="line"><a href="#L174">174</a> }</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> /// The temperatures under `/sys/class/hwmon`: (processor, disk), in °C. The</span>
+<span id="L177" class="line"><a href="#L177">177</a> /// processor&#x27;s package (`coretemp`, `k10temp`, a Pi&#x27;s `cpu_thermal`), the</span>
+<span id="L178" class="line"><a href="#L178">178</a> /// NVMe&#x27;s composite.</span>
+<span id="L179" class="line"><a href="#L179">179</a> fn temperatures(sys: &amp;Path) -&gt; (Option&lt;f64&gt;, Option&lt;f64&gt;) {</span>
+<span id="L180" class="line"><a href="#L180">180</a>     let mut cpu = None;</span>
+<span id="L181" class="line"><a href="#L181">181</a>     let mut disk = None;</span>
+<span id="L182" class="line"><a href="#L182">182</a>     let Ok(dirs) = std::fs::read_dir(sys.join(&quot;class/hwmon&quot;)) else {</span>
+<span id="L183" class="line"><a href="#L183">183</a>         return (None, None);</span>
+<span id="L184" class="line"><a href="#L184">184</a>     };</span>
+<span id="L185" class="line"><a href="#L185">185</a>     for dir in dirs.flatten() {</span>
+<span id="L186" class="line"><a href="#L186">186</a>         let dir = dir.path();</span>
+<span id="L187" class="line"><a href="#L187">187</a>         let name = std::fs::read_to_string(dir.join(&quot;name&quot;)).unwrap_or_default();</span>
+<span id="L188" class="line"><a href="#L188">188</a>         let read = |n: u32| {</span>
+<span id="L189" class="line"><a href="#L189">189</a>             std::fs::read_to_string(dir.join(format!(&quot;temp{n}_input&quot;)))</span>
+<span id="L190" class="line"><a href="#L190">190</a>                 .ok()</span>
+<span id="L191" class="line"><a href="#L191">191</a>                 .and_then(|v| v.trim().parse::&lt;f64&gt;().ok())</span>
+<span id="L192" class="line"><a href="#L192">192</a>                 .map(|milli| (milli / 100.0).round() / 10.0)</span>
+<span id="L193" class="line"><a href="#L193">193</a>         };</span>
+<span id="L194" class="line"><a href="#L194">194</a>         let label = |n: u32| {</span>
+<span id="L195" class="line"><a href="#L195">195</a>             std::fs::read_to_string(dir.join(format!(&quot;temp{n}_label&quot;))).unwrap_or_default()</span>
+<span id="L196" class="line"><a href="#L196">196</a>         };</span>
+<span id="L197" class="line"><a href="#L197">197</a>         match name.trim() {</span>
+<span id="L198" class="line"><a href="#L198">198</a>             &quot;coretemp&quot; | &quot;k10temp&quot; | &quot;zenpower&quot; | &quot;cpu_thermal&quot; =&gt; {</span>
+<span id="L199" class="line"><a href="#L199">199</a>                 // The package (or Tctl) when labelled, else the first.</span>
+<span id="L200" class="line"><a href="#L200">200</a>                 let n = (1..=16)</span>
+<span id="L201" class="line"><a href="#L201">201</a>                     .find(|&amp;n| {</span>
+<span id="L202" class="line"><a href="#L202">202</a>                         let l = label(n);</span>
+<span id="L203" class="line"><a href="#L203">203</a>                         l.starts_with(&quot;Package&quot;) || l.starts_with(&quot;Tctl&quot;) || l.starts_with(&quot;Tdie&quot;)</span>
+<span id="L204" class="line"><a href="#L204">204</a>                     })</span>
+<span id="L205" class="line"><a href="#L205">205</a>                     .unwrap_or(1);</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 cpu = cpu.or_else(|| read(n));</span>
+<span id="L207" class="line"><a href="#L207">207</a>             }</span>
+<span id="L208" class="line"><a href="#L208">208</a>             &quot;nvme&quot; | &quot;drivetemp&quot; =&gt; disk = disk.or_else(|| read(1)),</span>
+<span id="L209" class="line"><a href="#L209">209</a>             _ =&gt; {}</span>
+<span id="L210" class="line"><a href="#L210">210</a>         }</span>
+<span id="L211" class="line"><a href="#L211">211</a>     }</span>
+<span id="L212" class="line"><a href="#L212">212</a>     (cpu, disk)</span>
+<span id="L213" class="line"><a href="#L213">213</a> }</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a> // ---- the device ---------------------------------------------------------------------------------</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> fn spec(key: &amp;str, label: &amp;str, unit: Option&lt;Unit&gt;, max: Option&lt;f64&gt;) -&gt; PointSpec {</span>
+<span id="L218" class="line"><a href="#L218">218</a>     PointSpec {</span>
+<span id="L219" class="line"><a href="#L219">219</a>         key: key.into(),</span>
+<span id="L220" class="line"><a href="#L220">220</a>         label: label.into(),</span>
+<span id="L221" class="line"><a href="#L221">221</a>         // Not a room&#x27;s temperature, not a power to count: the machine&#x27;s own.</span>
+<span id="L222" class="line"><a href="#L222">222</a>         semantic: Semantic::Other,</span>
+<span id="L223" class="line"><a href="#L223">223</a>         kind: Kind::Numeric {</span>
+<span id="L224" class="line"><a href="#L224">224</a>             min: Some(0.0),</span>
+<span id="L225" class="line"><a href="#L225">225</a>             max,</span>
+<span id="L226" class="line"><a href="#L226">226</a>             step: None,</span>
+<span id="L227" class="line"><a href="#L227">227</a>         },</span>
+<span id="L228" class="line"><a href="#L228">228</a>         access: Access {</span>
+<span id="L229" class="line"><a href="#L229">229</a>             read: true,</span>
+<span id="L230" class="line"><a href="#L230">230</a>             write: false,</span>
+<span id="L231" class="line"><a href="#L231">231</a>         },</span>
+<span id="L232" class="line"><a href="#L232">232</a>         unit,</span>
+<span id="L233" class="line"><a href="#L233">233</a>     }</span>
+<span id="L234" class="line"><a href="#L234">234</a> }</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a> fn device(ctx: &amp;DriverCtx, id: &amp;DeviceId, name: &amp;str) -&gt; Device {</span>
+<span id="L237" class="line"><a href="#L237">237</a>     let mbps = Unit::parse(&quot;Mbit/s&quot;);</span>
+<span id="L238" class="line"><a href="#L238">238</a>     Device {</span>
+<span id="L239" class="line"><a href="#L239">239</a>         id: id.clone(),</span>
+<span id="L240" class="line"><a href="#L240">240</a>         instance: ctx.instance().clone(),</span>
+<span id="L241" class="line"><a href="#L241">241</a>         native_name: name.into(),</span>
+<span id="L242" class="line"><a href="#L242">242</a>         manufacturer: None,</span>
+<span id="L243" class="line"><a href="#L243">243</a>         // An identifier the dashboard recognizes the server by: never translated.</span>
+<span id="L244" class="line"><a href="#L244">244</a>         model: Some(&quot;Serveur de la maison&quot;.into()),</span>
+<span id="L245" class="line"><a href="#L245">245</a>         description: None,</span>
+<span id="L246" class="line"><a href="#L246">246</a>         native_room: None,</span>
+<span id="L247" class="line"><a href="#L247">247</a>         members: Vec::new(),</span>
+<span id="L248" class="line"><a href="#L248">248</a>         points: vec![</span>
+<span id="L249" class="line"><a href="#L249">249</a>             spec(</span>
+<span id="L250" class="line"><a href="#L250">250</a>                 &quot;cpu&quot;,</span>
+<span id="L251" class="line"><a href="#L251">251</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.processeur&quot;),</span>
+<span id="L252" class="line"><a href="#L252">252</a>                 Some(Unit::Percent),</span>
+<span id="L253" class="line"><a href="#L253">253</a>                 Some(100.0),</span>
+<span id="L254" class="line"><a href="#L254">254</a>             ),</span>
+<span id="L255" class="line"><a href="#L255">255</a>             spec(&quot;load&quot;, &amp;moli_i18n::tr!(&quot;pilotes.host.charge&quot;), None, None),</span>
+<span id="L256" class="line"><a href="#L256">256</a>             spec(</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 &quot;ram&quot;,</span>
+<span id="L258" class="line"><a href="#L258">258</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.memoire&quot;),</span>
+<span id="L259" class="line"><a href="#L259">259</a>                 Some(Unit::Percent),</span>
+<span id="L260" class="line"><a href="#L260">260</a>                 Some(100.0),</span>
+<span id="L261" class="line"><a href="#L261">261</a>             ),</span>
+<span id="L262" class="line"><a href="#L262">262</a>             spec(</span>
+<span id="L263" class="line"><a href="#L263">263</a>                 &quot;ram_used&quot;,</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.memoire_utilisee&quot;),</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 Unit::parse(&quot;Go&quot;),</span>
+<span id="L266" class="line"><a href="#L266">266</a>                 None,</span>
+<span id="L267" class="line"><a href="#L267">267</a>             ),</span>
+<span id="L268" class="line"><a href="#L268">268</a>             spec(</span>
+<span id="L269" class="line"><a href="#L269">269</a>                 &quot;ram_total&quot;,</span>
+<span id="L270" class="line"><a href="#L270">270</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.memoire_totale&quot;),</span>
+<span id="L271" class="line"><a href="#L271">271</a>                 Unit::parse(&quot;Go&quot;),</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 None,</span>
+<span id="L273" class="line"><a href="#L273">273</a>             ),</span>
+<span id="L274" class="line"><a href="#L274">274</a>             spec(</span>
+<span id="L275" class="line"><a href="#L275">275</a>                 &quot;swap&quot;,</span>
+<span id="L276" class="line"><a href="#L276">276</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.memoire_echange&quot;),</span>
+<span id="L277" class="line"><a href="#L277">277</a>                 Some(Unit::Percent),</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 Some(100.0),</span>
+<span id="L279" class="line"><a href="#L279">279</a>             ),</span>
+<span id="L280" class="line"><a href="#L280">280</a>             spec(</span>
+<span id="L281" class="line"><a href="#L281">281</a>                 &quot;cpu_temperature&quot;,</span>
+<span id="L282" class="line"><a href="#L282">282</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.temperature_processeur&quot;),</span>
+<span id="L283" class="line"><a href="#L283">283</a>                 Some(Unit::Celsius),</span>
+<span id="L284" class="line"><a href="#L284">284</a>                 None,</span>
+<span id="L285" class="line"><a href="#L285">285</a>             ),</span>
+<span id="L286" class="line"><a href="#L286">286</a>             spec(</span>
+<span id="L287" class="line"><a href="#L287">287</a>                 &quot;disk_temperature&quot;,</span>
+<span id="L288" class="line"><a href="#L288">288</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.temperature_disque&quot;),</span>
+<span id="L289" class="line"><a href="#L289">289</a>                 Some(Unit::Celsius),</span>
+<span id="L290" class="line"><a href="#L290">290</a>                 None,</span>
+<span id="L291" class="line"><a href="#L291">291</a>             ),</span>
+<span id="L292" class="line"><a href="#L292">292</a>             spec(</span>
+<span id="L293" class="line"><a href="#L293">293</a>                 &quot;net_down&quot;,</span>
+<span id="L294" class="line"><a href="#L294">294</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.reseau_reception&quot;),</span>
+<span id="L295" class="line"><a href="#L295">295</a>                 mbps.clone(),</span>
+<span id="L296" class="line"><a href="#L296">296</a>                 None,</span>
+<span id="L297" class="line"><a href="#L297">297</a>             ),</span>
+<span id="L298" class="line"><a href="#L298">298</a>             spec(</span>
+<span id="L299" class="line"><a href="#L299">299</a>                 &quot;net_up&quot;,</span>
+<span id="L300" class="line"><a href="#L300">300</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.reseau_emission&quot;),</span>
+<span id="L301" class="line"><a href="#L301">301</a>                 mbps,</span>
+<span id="L302" class="line"><a href="#L302">302</a>                 None,</span>
+<span id="L303" class="line"><a href="#L303">303</a>             ),</span>
+<span id="L304" class="line"><a href="#L304">304</a>             spec(</span>
+<span id="L305" class="line"><a href="#L305">305</a>                 &quot;uptime&quot;,</span>
+<span id="L306" class="line"><a href="#L306">306</a>                 &amp;moli_i18n::tr!(&quot;pilotes.host.allume_depuis&quot;),</span>
+<span id="L307" class="line"><a href="#L307">307</a>                 Some(Unit::Second),</span>
+<span id="L308" class="line"><a href="#L308">308</a>                 None,</span>
+<span id="L309" class="line"><a href="#L309">309</a>             ),</span>
+<span id="L310" class="line"><a href="#L310">310</a>             spec(&quot;cores&quot;, &amp;moli_i18n::tr!(&quot;pilotes.host.coeurs&quot;), None, None),</span>
+<span id="L311" class="line"><a href="#L311">311</a>         ],</span>
+<span id="L312" class="line"><a href="#L312">312</a>     }</span>
+<span id="L313" class="line"><a href="#L313">313</a> }</span>
+<span id="L314" class="line"><a href="#L314">314</a> </span>
+<span id="L315" class="line"><a href="#L315">315</a> /// How a machine&#x27;s figure is shown.</span>
+<span id="L316" class="line"><a href="#L316">316</a> #[derive(Clone, Copy)]</span>
+<span id="L317" class="line"><a href="#L317">317</a> enum Shape {</span>
+<span id="L318" class="line"><a href="#L318">318</a>     Percent,</span>
+<span id="L319" class="line"><a href="#L319">319</a>     Number,</span>
+<span id="L320" class="line"><a href="#L320">320</a>     Flag,</span>
+<span id="L321" class="line"><a href="#L321">321</a> }</span>
+<span id="L322" class="line"><a href="#L322">322</a> </span>
+<span id="L323" class="line"><a href="#L323">323</a> /// What the agent reports, as points: key, label (its key in the catalogue),</span>
+<span id="L324" class="line"><a href="#L324">324</a> /// shape, unit.</span>
+<span id="L325" class="line"><a href="#L325">325</a> const AGENT_POINTS: &amp;[(&amp;str, &amp;str, Shape, &amp;str)] = &amp;[</span>
+<span id="L326" class="line"><a href="#L326">326</a>     (&quot;agent&quot;, &quot;pilotes.host.agent_connecte&quot;, Shape::Flag, &quot;&quot;),</span>
+<span id="L327" class="line"><a href="#L327">327</a>     (&quot;cpu&quot;, &quot;pilotes.host.processeur&quot;, Shape::Percent, &quot;%&quot;),</span>
+<span id="L328" class="line"><a href="#L328">328</a>     (</span>
+<span id="L329" class="line"><a href="#L329">329</a>         &quot;cpu_temperature&quot;,</span>
+<span id="L330" class="line"><a href="#L330">330</a>         &quot;pilotes.host.temperature_processeur&quot;,</span>
+<span id="L331" class="line"><a href="#L331">331</a>         Shape::Number,</span>
+<span id="L332" class="line"><a href="#L332">332</a>         &quot;°C&quot;,</span>
+<span id="L333" class="line"><a href="#L333">333</a>     ),</span>
+<span id="L334" class="line"><a href="#L334">334</a>     (&quot;ram&quot;, &quot;pilotes.host.memoire&quot;, Shape::Percent, &quot;%&quot;),</span>
+<span id="L335" class="line"><a href="#L335">335</a>     (</span>
+<span id="L336" class="line"><a href="#L336">336</a>         &quot;ram_used&quot;,</span>
+<span id="L337" class="line"><a href="#L337">337</a>         &quot;pilotes.host.memoire_utilisee&quot;,</span>
+<span id="L338" class="line"><a href="#L338">338</a>         Shape::Number,</span>
+<span id="L339" class="line"><a href="#L339">339</a>         &quot;Go&quot;,</span>
+<span id="L340" class="line"><a href="#L340">340</a>     ),</span>
+<span id="L341" class="line"><a href="#L341">341</a>     (</span>
+<span id="L342" class="line"><a href="#L342">342</a>         &quot;ram_total&quot;,</span>
+<span id="L343" class="line"><a href="#L343">343</a>         &quot;pilotes.host.memoire_totale&quot;,</span>
+<span id="L344" class="line"><a href="#L344">344</a>         Shape::Number,</span>
+<span id="L345" class="line"><a href="#L345">345</a>         &quot;Go&quot;,</span>
+<span id="L346" class="line"><a href="#L346">346</a>     ),</span>
+<span id="L347" class="line"><a href="#L347">347</a>     (</span>
+<span id="L348" class="line"><a href="#L348">348</a>         &quot;gpu_load&quot;,</span>
+<span id="L349" class="line"><a href="#L349">349</a>         &quot;pilotes.host.carte_graphique&quot;,</span>
+<span id="L350" class="line"><a href="#L350">350</a>         Shape::Percent,</span>
+<span id="L351" class="line"><a href="#L351">351</a>         &quot;%&quot;,</span>
+<span id="L352" class="line"><a href="#L352">352</a>     ),</span>
+<span id="L353" class="line"><a href="#L353">353</a>     (</span>
+<span id="L354" class="line"><a href="#L354">354</a>         &quot;gpu_temperature&quot;,</span>
+<span id="L355" class="line"><a href="#L355">355</a>         &quot;pilotes.host.temperature_carte_graphique&quot;,</span>
+<span id="L356" class="line"><a href="#L356">356</a>         Shape::Number,</span>
+<span id="L357" class="line"><a href="#L357">357</a>         &quot;°C&quot;,</span>
+<span id="L358" class="line"><a href="#L358">358</a>     ),</span>
+<span id="L359" class="line"><a href="#L359">359</a>     (</span>
+<span id="L360" class="line"><a href="#L360">360</a>         &quot;gpu_memory&quot;,</span>
+<span id="L361" class="line"><a href="#L361">361</a>         &quot;pilotes.host.memoire_graphique_utilisee&quot;,</span>
+<span id="L362" class="line"><a href="#L362">362</a>         Shape::Number,</span>
+<span id="L363" class="line"><a href="#L363">363</a>         &quot;Go&quot;,</span>
+<span id="L364" class="line"><a href="#L364">364</a>     ),</span>
+<span id="L365" class="line"><a href="#L365">365</a>     (</span>
+<span id="L366" class="line"><a href="#L366">366</a>         &quot;gpu_memory_total&quot;,</span>
+<span id="L367" class="line"><a href="#L367">367</a>         &quot;pilotes.host.memoire_graphique&quot;,</span>
+<span id="L368" class="line"><a href="#L368">368</a>         Shape::Number,</span>
+<span id="L369" class="line"><a href="#L369">369</a>         &quot;Go&quot;,</span>
+<span id="L370" class="line"><a href="#L370">370</a>     ),</span>
+<span id="L371" class="line"><a href="#L371">371</a>     (</span>
+<span id="L372" class="line"><a href="#L372">372</a>         &quot;gpu_power&quot;,</span>
+<span id="L373" class="line"><a href="#L373">373</a>         &quot;pilotes.host.consommation_carte_graphique&quot;,</span>
+<span id="L374" class="line"><a href="#L374">374</a>         Shape::Number,</span>
+<span id="L375" class="line"><a href="#L375">375</a>         &quot;W&quot;,</span>
+<span id="L376" class="line"><a href="#L376">376</a>     ),</span>
+<span id="L377" class="line"><a href="#L377">377</a>     (&quot;disk&quot;, &quot;pilotes.host.disque_systeme&quot;, Shape::Percent, &quot;%&quot;),</span>
+<span id="L378" class="line"><a href="#L378">378</a>     (</span>
+<span id="L379" class="line"><a href="#L379">379</a>         &quot;net_down&quot;,</span>
+<span id="L380" class="line"><a href="#L380">380</a>         &quot;pilotes.host.reseau_reception&quot;,</span>
+<span id="L381" class="line"><a href="#L381">381</a>         Shape::Number,</span>
+<span id="L382" class="line"><a href="#L382">382</a>         &quot;Mbit/s&quot;,</span>
+<span id="L383" class="line"><a href="#L383">383</a>     ),</span>
+<span id="L384" class="line"><a href="#L384">384</a>     (</span>
+<span id="L385" class="line"><a href="#L385">385</a>         &quot;net_up&quot;,</span>
+<span id="L386" class="line"><a href="#L386">386</a>         &quot;pilotes.host.reseau_emission&quot;,</span>
+<span id="L387" class="line"><a href="#L387">387</a>         Shape::Number,</span>
+<span id="L388" class="line"><a href="#L388">388</a>         &quot;Mbit/s&quot;,</span>
+<span id="L389" class="line"><a href="#L389">389</a>     ),</span>
+<span id="L390" class="line"><a href="#L390">390</a>     (&quot;uptime&quot;, &quot;pilotes.host.allume_depuis&quot;, Shape::Number, &quot;s&quot;),</span>
+<span id="L391" class="line"><a href="#L391">391</a>     (&quot;claude_app&quot;, &quot;pilotes.host.claude_ouvert&quot;, Shape::Flag, &quot;&quot;),</span>
+<span id="L392" class="line"><a href="#L392">392</a>     (&quot;codex_app&quot;, &quot;pilotes.host.codex_ouvert&quot;, Shape::Flag, &quot;&quot;),</span>
+<span id="L393" class="line"><a href="#L393">393</a> ];</span>
+<span id="L394" class="line"><a href="#L394">394</a> </span>
+<span id="L395" class="line"><a href="#L395">395</a> /// Orders for the agent: an agent (Moli, a script) asking gets a human&#x27;s</span>
+<span id="L396" class="line"><a href="#L396">396</a> /// approval first (Control). Key, label (its key in the catalogue), shape.</span>
+<span id="L397" class="line"><a href="#L397">397</a> const AGENT_ORDERS: &amp;[(&amp;str, &amp;str, Shape)] = &amp;[</span>
+<span id="L398" class="line"><a href="#L398">398</a>     (&quot;restart&quot;, &quot;pilotes.host.redemarrer&quot;, Shape::Flag),</span>
+<span id="L399" class="line"><a href="#L399">399</a>     (&quot;sleep&quot;, &quot;pilotes.host.mettre_en_veille&quot;, Shape::Flag),</span>
+<span id="L400" class="line"><a href="#L400">400</a> ];</span>
+<span id="L401" class="line"><a href="#L401">401</a> </span>
+<span id="L402" class="line"><a href="#L402">402</a> fn machine_point(</span>
+<span id="L403" class="line"><a href="#L403">403</a>     key: &amp;str,</span>
+<span id="L404" class="line"><a href="#L404">404</a>     label: &amp;str,</span>
+<span id="L405" class="line"><a href="#L405">405</a>     shape: Shape,</span>
+<span id="L406" class="line"><a href="#L406">406</a>     unit: &amp;str,</span>
+<span id="L407" class="line"><a href="#L407">407</a>     write: bool,</span>
+<span id="L408" class="line"><a href="#L408">408</a>     semantic: Semantic,</span>
+<span id="L409" class="line"><a href="#L409">409</a> ) -&gt; PointSpec {</span>
+<span id="L410" class="line"><a href="#L410">410</a>     let kind = match shape {</span>
+<span id="L411" class="line"><a href="#L411">411</a>         Shape::Percent =&gt; Kind::Numeric {</span>
+<span id="L412" class="line"><a href="#L412">412</a>             min: Some(0.0),</span>
+<span id="L413" class="line"><a href="#L413">413</a>             max: Some(100.0),</span>
+<span id="L414" class="line"><a href="#L414">414</a>             step: None,</span>
+<span id="L415" class="line"><a href="#L415">415</a>         },</span>
+<span id="L416" class="line"><a href="#L416">416</a>         Shape::Number =&gt; Kind::Numeric {</span>
+<span id="L417" class="line"><a href="#L417">417</a>             min: Some(0.0),</span>
+<span id="L418" class="line"><a href="#L418">418</a>             max: None,</span>
+<span id="L419" class="line"><a href="#L419">419</a>             step: None,</span>
+<span id="L420" class="line"><a href="#L420">420</a>         },</span>
+<span id="L421" class="line"><a href="#L421">421</a>         Shape::Flag =&gt; Kind::Binary,</span>
+<span id="L422" class="line"><a href="#L422">422</a>     };</span>
+<span id="L423" class="line"><a href="#L423">423</a>     PointSpec {</span>
+<span id="L424" class="line"><a href="#L424">424</a>         key: key.into(),</span>
+<span id="L425" class="line"><a href="#L425">425</a>         label: label.into(),</span>
+<span id="L426" class="line"><a href="#L426">426</a>         semantic,</span>
+<span id="L427" class="line"><a href="#L427">427</a>         kind,</span>
+<span id="L428" class="line"><a href="#L428">428</a>         access: Access { read: true, write },</span>
+<span id="L429" class="line"><a href="#L429">429</a>         unit: Unit::parse(unit),</span>
+<span id="L430" class="line"><a href="#L430">430</a>     }</span>
+<span id="L431" class="line"><a href="#L431">431</a> }</span>
+<span id="L432" class="line"><a href="#L432">432</a> </span>
+<span id="L433" class="line"><a href="#L433">433</a> fn machine_device(ctx: &amp;DriverCtx, id: &amp;DeviceId, machine: &amp;Machine) -&gt; Device {</span>
+<span id="L434" class="line"><a href="#L434">434</a>     let agent = machine.agent_sha256.is_some();</span>
+<span id="L435" class="line"><a href="#L435">435</a>     // Not a switch of the room; switching off asks the PC&#x27;s agent, and an</span>
+<span id="L436" class="line"><a href="#L436">436</a>     // agent (Moli, a script) asking gets a human&#x27;s approval first.</span>
+<span id="L437" class="line"><a href="#L437">437</a>     let mut points = vec![machine_point(</span>
+<span id="L438" class="line"><a href="#L438">438</a>         &quot;power&quot;,</span>
+<span id="L439" class="line"><a href="#L439">439</a>         &amp;moli_i18n::tr!(&quot;pilotes.host.allume&quot;),</span>
+<span id="L440" class="line"><a href="#L440">440</a>         Shape::Flag,</span>
+<span id="L441" class="line"><a href="#L441">441</a>         &quot;&quot;,</span>
+<span id="L442" class="line"><a href="#L442">442</a>         machine.mac.is_some() || agent,</span>
+<span id="L443" class="line"><a href="#L443">443</a>         Semantic::Control,</span>
+<span id="L444" class="line"><a href="#L444">444</a>     )];</span>
+<span id="L445" class="line"><a href="#L445">445</a>     if agent {</span>
+<span id="L446" class="line"><a href="#L446">446</a>         points.extend(AGENT_POINTS.iter().map(|&amp;(key, label, shape, unit)| {</span>
+<span id="L447" class="line"><a href="#L447">447</a>             machine_point(</span>
+<span id="L448" class="line"><a href="#L448">448</a>                 key,</span>
+<span id="L449" class="line"><a href="#L449">449</a>                 &amp;moli_i18n::tr(label),</span>
+<span id="L450" class="line"><a href="#L450">450</a>                 shape,</span>
+<span id="L451" class="line"><a href="#L451">451</a>                 unit,</span>
+<span id="L452" class="line"><a href="#L452">452</a>                 false,</span>
+<span id="L453" class="line"><a href="#L453">453</a>                 Semantic::Other,</span>
+<span id="L454" class="line"><a href="#L454">454</a>             )</span>
+<span id="L455" class="line"><a href="#L455">455</a>         }));</span>
+<span id="L456" class="line"><a href="#L456">456</a>         points.extend(AGENT_ORDERS.iter().map(|&amp;(key, label, shape)| {</span>
+<span id="L457" class="line"><a href="#L457">457</a>             machine_point(</span>
+<span id="L458" class="line"><a href="#L458">458</a>                 key,</span>
+<span id="L459" class="line"><a href="#L459">459</a>                 &amp;moli_i18n::tr(label),</span>
+<span id="L460" class="line"><a href="#L460">460</a>                 shape,</span>
+<span id="L461" class="line"><a href="#L461">461</a>                 &quot;&quot;,</span>
+<span id="L462" class="line"><a href="#L462">462</a>                 true,</span>
+<span id="L463" class="line"><a href="#L463">463</a>                 Semantic::Control,</span>
+<span id="L464" class="line"><a href="#L464">464</a>             )</span>
+<span id="L465" class="line"><a href="#L465">465</a>         }));</span>
+<span id="L466" class="line"><a href="#L466">466</a>     }</span>
+<span id="L467" class="line"><a href="#L467">467</a>     Device {</span>
+<span id="L468" class="line"><a href="#L468">468</a>         id: id.clone(),</span>
+<span id="L469" class="line"><a href="#L469">469</a>         instance: ctx.instance().clone(),</span>
+<span id="L470" class="line"><a href="#L470">470</a>         native_name: machine.name.as_str().into(),</span>
+<span id="L471" class="line"><a href="#L471">471</a>         manufacturer: None,</span>
+<span id="L472" class="line"><a href="#L472">472</a>         // An identifier the dashboard recognizes the computers by: never translated.</span>
+<span id="L473" class="line"><a href="#L473">473</a>         model: Some(&quot;Ordinateur&quot;.into()),</span>
+<span id="L474" class="line"><a href="#L474">474</a>         description: None,</span>
+<span id="L475" class="line"><a href="#L475">475</a>         native_room: None,</span>
+<span id="L476" class="line"><a href="#L476">476</a>         members: Vec::new(),</span>
+<span id="L477" class="line"><a href="#L477">477</a>         points,</span>
+<span id="L478" class="line"><a href="#L478">478</a>     }</span>
+<span id="L479" class="line"><a href="#L479">479</a> }</span>
+<span id="L480" class="line"><a href="#L480">480</a> </span>
+<span id="L481" class="line"><a href="#L481">481</a> /// The address the network last saw `mac` at (`/proc/net/arp`).</span>
+<span id="L482" class="line"><a href="#L482">482</a> fn arp_address(arp: &amp;str, mac: &amp;str) -&gt; Option&lt;String&gt; {</span>
+<span id="L483" class="line"><a href="#L483">483</a>     let wanted = mac.replace(&#x27;-&#x27;, &quot;:&quot;).to_lowercase();</span>
+<span id="L484" class="line"><a href="#L484">484</a>     arp.lines()</span>
+<span id="L485" class="line"><a href="#L485">485</a>         .skip(1)</span>
+<span id="L486" class="line"><a href="#L486">486</a>         .map(str::split_whitespace)</span>
+<span id="L487" class="line"><a href="#L487">487</a>         .filter_map(|mut f| Some((f.next()?, f.nth(2)?)))</span>
+<span id="L488" class="line"><a href="#L488">488</a>         .find(|(_, m)| m.to_lowercase() == wanted)</span>
+<span id="L489" class="line"><a href="#L489">489</a>         .map(|(ip, _)| ip.to_owned())</span>
+<span id="L490" class="line"><a href="#L490">490</a> }</span>
+<span id="L491" class="line"><a href="#L491">491</a> </span>
+<span id="L492" class="line"><a href="#L492">492</a> async fn answers(host: &amp;str, port: u16) -&gt; bool {</span>
+<span id="L493" class="line"><a href="#L493">493</a>     matches!(</span>
+<span id="L494" class="line"><a href="#L494">494</a>         tokio::time::timeout(</span>
+<span id="L495" class="line"><a href="#L495">495</a>             Duration::from_millis(1500),</span>
+<span id="L496" class="line"><a href="#L496">496</a>             tokio::net::TcpStream::connect((host, port)),</span>
+<span id="L497" class="line"><a href="#L497">497</a>         )</span>
+<span id="L498" class="line"><a href="#L498">498</a>         .await,</span>
+<span id="L499" class="line"><a href="#L499">499</a>         Ok(Ok(_))</span>
+<span id="L500" class="line"><a href="#L500">500</a>     )</span>
+<span id="L501" class="line"><a href="#L501">501</a> }</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a> /// Whether the machine answers on its port: at its configured address, or</span>
+<span id="L504" class="line"><a href="#L504">504</a> /// where the network last saw its MAC (the box may have given it another).</span>
+<span id="L505" class="line"><a href="#L505">505</a> async fn awake(machine: &amp;Machine, arp: &amp;str) -&gt; bool {</span>
+<span id="L506" class="line"><a href="#L506">506</a>     if answers(&amp;machine.host, machine.port).await {</span>
+<span id="L507" class="line"><a href="#L507">507</a>         return true;</span>
+<span id="L508" class="line"><a href="#L508">508</a>     }</span>
+<span id="L509" class="line"><a href="#L509">509</a>     match machine.mac.as_deref().and_then(|mac| arp_address(arp, mac)) {</span>
+<span id="L510" class="line"><a href="#L510">510</a>         Some(ip) if ip != machine.host =&gt; answers(&amp;ip, machine.port).await,</span>
+<span id="L511" class="line"><a href="#L511">511</a>         _ =&gt; false,</span>
+<span id="L512" class="line"><a href="#L512">512</a>     }</span>
+<span id="L513" class="line"><a href="#L513">513</a> }</span>
+<span id="L514" class="line"><a href="#L514">514</a> </span>
+<span id="L515" class="line"><a href="#L515">515</a> /// Wake-on-LAN.</span>
+<span id="L516" class="line"><a href="#L516">516</a> async fn wake(machine: &amp;Machine) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L517" class="line"><a href="#L517">517</a>     let mac = machine</span>
+<span id="L518" class="line"><a href="#L518">518</a>         .mac</span>
+<span id="L519" class="line"><a href="#L519">519</a>         .as_deref()</span>
+<span id="L520" class="line"><a href="#L520">520</a>         .ok_or_else(|| moli_i18n::tr!(&quot;pilotes.host.sans_mac&quot;, name = machine.name))?;</span>
+<span id="L521" class="line"><a href="#L521">521</a>     moli_net::wol::wake(mac, Some(&amp;machine.host))</span>
+<span id="L522" class="line"><a href="#L522">522</a>         .await</span>
+<span id="L523" class="line"><a href="#L523">523</a>         .map_err(|e| moli_i18n::tr!(&quot;pilotes.host.reveil&quot;, error = format!(&quot;{e:#}&quot;)))?;</span>
+<span id="L524" class="line"><a href="#L524">524</a>     tracing::info!(machine = %machine.name, &quot;wake-on-lan sent&quot;);</span>
+<span id="L525" class="line"><a href="#L525">525</a>     Ok(())</span>
+<span id="L526" class="line"><a href="#L526">526</a> }</span>
+<span id="L527" class="line"><a href="#L527">527</a> </span>
+<span id="L528" class="line"><a href="#L528">528</a> /// An order to a machine: on is Wake-on-LAN; off, restart and sleep go to</span>
+<span id="L529" class="line"><a href="#L529">529</a> /// its agent (at its next report). The remote mode has its own route (PIN).</span>
+<span id="L530" class="line"><a href="#L530">530</a> async fn command_machine(</span>
+<span id="L531" class="line"><a href="#L531">531</a>     machine: &amp;Machine,</span>
+<span id="L532" class="line"><a href="#L532">532</a>     agents: &amp;Agents,</span>
+<span id="L533" class="line"><a href="#L533">533</a>     key: &amp;str,</span>
+<span id="L534" class="line"><a href="#L534">534</a>     value: &amp;Value,</span>
+<span id="L535" class="line"><a href="#L535">535</a> ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L536" class="line"><a href="#L536">536</a>     let ask = |order: Json| -&gt; Result&lt;(), String&gt; {</span>
+<span id="L537" class="line"><a href="#L537">537</a>         if !agents.connected(&amp;machine.id) {</span>
+<span id="L538" class="line"><a href="#L538">538</a>             return Err(moli_i18n::tr!(</span>
+<span id="L539" class="line"><a href="#L539">539</a>                 &quot;pilotes.host.agent_muet&quot;,</span>
+<span id="L540" class="line"><a href="#L540">540</a>                 name = machine.name</span>
+<span id="L541" class="line"><a href="#L541">541</a>             ));</span>
+<span id="L542" class="line"><a href="#L542">542</a>         }</span>
+<span id="L543" class="line"><a href="#L543">543</a>         agents</span>
+<span id="L544" class="line"><a href="#L544">544</a>             .order(&amp;machine.id, order)</span>
+<span id="L545" class="line"><a href="#L545">545</a>             .map(|_| ())</span>
+<span id="L546" class="line"><a href="#L546">546</a>             .map_err(|e| format!(&quot;{e:#}&quot;))</span>
+<span id="L547" class="line"><a href="#L547">547</a>     };</span>
+<span id="L548" class="line"><a href="#L548">548</a>     match (key, value) {</span>
+<span id="L549" class="line"><a href="#L549">549</a>         (&quot;power&quot;, Value::Bool(true)) =&gt; wake(machine).await,</span>
+<span id="L550" class="line"><a href="#L550">550</a>         (&quot;power&quot;, Value::Bool(false)) if agents.has(&amp;machine.id) =&gt; {</span>
+<span id="L551" class="line"><a href="#L551">551</a>             ask(serde_json::json!({ &quot;kind&quot;: &quot;shutdown&quot; }))</span>
+<span id="L552" class="line"><a href="#L552">552</a>         }</span>
+<span id="L553" class="line"><a href="#L553">553</a>         (&quot;power&quot;, Value::Bool(false)) =&gt; Err(moli_i18n::tr!(</span>
+<span id="L554" class="line"><a href="#L554">554</a>             &quot;pilotes.host.eteindre_demande_agent&quot;,</span>
+<span id="L555" class="line"><a href="#L555">555</a>             name = machine.name</span>
+<span id="L556" class="line"><a href="#L556">556</a>         )),</span>
+<span id="L557" class="line"><a href="#L557">557</a>         (&quot;restart&quot;, Value::Bool(true)) =&gt; ask(serde_json::json!({ &quot;kind&quot;: &quot;restart&quot; })),</span>
+<span id="L558" class="line"><a href="#L558">558</a>         (&quot;sleep&quot;, Value::Bool(true)) =&gt; ask(serde_json::json!({ &quot;kind&quot;: &quot;sleep&quot; })),</span>
+<span id="L559" class="line"><a href="#L559">559</a>         // Buttons: releasing them does nothing.</span>
+<span id="L560" class="line"><a href="#L560">560</a>         (&quot;restart&quot; | &quot;sleep&quot;, Value::Bool(false)) =&gt; Ok(()),</span>
+<span id="L561" class="line"><a href="#L561">561</a>         _ =&gt; Err(moli_i18n::tr!(&quot;pilotes.host.lecture_seule&quot;)),</span>
+<span id="L562" class="line"><a href="#L562">562</a>     }</span>
+<span id="L563" class="line"><a href="#L563">563</a> }</span>
+<span id="L564" class="line"><a href="#L564">564</a> </span>
+<span id="L565" class="line"><a href="#L565">565</a> /// What the agent says, as points (the details stay in its last report,</span>
+<span id="L566" class="line"><a href="#L566">566</a> /// served by the API: points keep a history, a process list need not).</span>
+<span id="L567" class="line"><a href="#L567">567</a> fn apply_report(ctx: &amp;DriverCtx, id: &amp;DeviceId, body: &amp;Json) {</span>
+<span id="L568" class="line"><a href="#L568">568</a>     let num = |v: &amp;Json| v.as_f64().map(|n| Value::Float((n * 10.0).round() / 10.0));</span>
+<span id="L569" class="line"><a href="#L569">569</a>     let whole = |v: &amp;Json| v.as_f64().map(|n| Value::Float(n.round()));</span>
+<span id="L570" class="line"><a href="#L570">570</a>     ctx.set_state(id, &quot;agent&quot;, Value::Bool(true));</span>
+<span id="L571" class="line"><a href="#L571">571</a>     ctx.set_state(id, &quot;power&quot;, Value::Bool(true));</span>
+<span id="L572" class="line"><a href="#L572">572</a>     for (key, value) in [</span>
+<span id="L573" class="line"><a href="#L573">573</a>         (&quot;cpu&quot;, whole(&amp;body[&quot;cpu&quot;])),</span>
+<span id="L574" class="line"><a href="#L574">574</a>         (&quot;cpu_temperature&quot;, whole(&amp;body[&quot;cpu_temperature&quot;])),</span>
+<span id="L575" class="line"><a href="#L575">575</a>         (&quot;ram&quot;, whole(&amp;body[&quot;ram&quot;])),</span>
+<span id="L576" class="line"><a href="#L576">576</a>         (&quot;ram_used&quot;, num(&amp;body[&quot;ram_used&quot;])),</span>
+<span id="L577" class="line"><a href="#L577">577</a>         (&quot;ram_total&quot;, num(&amp;body[&quot;ram_total&quot;])),</span>
+<span id="L578" class="line"><a href="#L578">578</a>         (&quot;gpu_load&quot;, whole(&amp;body[&quot;gpu&quot;][&quot;load&quot;])),</span>
+<span id="L579" class="line"><a href="#L579">579</a>         (&quot;gpu_temperature&quot;, whole(&amp;body[&quot;gpu&quot;][&quot;temperature&quot;])),</span>
+<span id="L580" class="line"><a href="#L580">580</a>         (&quot;gpu_memory&quot;, num(&amp;body[&quot;gpu&quot;][&quot;memory_used&quot;])),</span>
+<span id="L581" class="line"><a href="#L581">581</a>         (&quot;gpu_memory_total&quot;, num(&amp;body[&quot;gpu&quot;][&quot;memory_total&quot;])),</span>
+<span id="L582" class="line"><a href="#L582">582</a>         (&quot;gpu_power&quot;, whole(&amp;body[&quot;gpu&quot;][&quot;power&quot;])),</span>
+<span id="L583" class="line"><a href="#L583">583</a>         (&quot;net_down&quot;, num(&amp;body[&quot;net_down&quot;])),</span>
+<span id="L584" class="line"><a href="#L584">584</a>         (&quot;net_up&quot;, num(&amp;body[&quot;net_up&quot;])),</span>
+<span id="L585" class="line"><a href="#L585">585</a>     ] {</span>
+<span id="L586" class="line"><a href="#L586">586</a>         if let Some(value) = value {</span>
+<span id="L587" class="line"><a href="#L587">587</a>             ctx.set_state(id, key, value);</span>
+<span id="L588" class="line"><a href="#L588">588</a>         }</span>
+<span id="L589" class="line"><a href="#L589">589</a>     }</span>
+<span id="L590" class="line"><a href="#L590">590</a>     if let Some(up) = body[&quot;uptime&quot;].as_f64() {</span>
+<span id="L591" class="line"><a href="#L591">591</a>         // To the minute: the history keeps changes only.</span>
+<span id="L592" class="line"><a href="#L592">592</a>         #[allow(clippy::cast_possible_truncation)]</span>
+<span id="L593" class="line"><a href="#L593">593</a>         let minutes = (up / 60.0).floor() as i64;</span>
+<span id="L594" class="line"><a href="#L594">594</a>         ctx.set_state(id, &quot;uptime&quot;, Value::Int(minutes * 60));</span>
+<span id="L595" class="line"><a href="#L595">595</a>     }</span>
+<span id="L596" class="line"><a href="#L596">596</a>     // The system disk (C: on Windows, else the first).</span>
+<span id="L597" class="line"><a href="#L597">597</a>     let disks = body[&quot;disks&quot;].as_array();</span>
+<span id="L598" class="line"><a href="#L598">598</a>     if let Some(d) = disks.and_then(|d| {</span>
+<span id="L599" class="line"><a href="#L599">599</a>         d.iter()</span>
+<span id="L600" class="line"><a href="#L600">600</a>             .find(|d| d[&quot;name&quot;].as_str() == Some(&quot;C:&quot;))</span>
+<span id="L601" class="line"><a href="#L601">601</a>             .or_else(|| d.first())</span>
+<span id="L602" class="line"><a href="#L602">602</a>     }) &amp;&amp; let (Some(used), Some(total)) = (d[&quot;used&quot;].as_f64(), d[&quot;total&quot;].as_f64())</span>
+<span id="L603" class="line"><a href="#L603">603</a>         &amp;&amp; total &gt; 0.0</span>
+<span id="L604" class="line"><a href="#L604">604</a>     {</span>
+<span id="L605" class="line"><a href="#L605">605</a>         ctx.set_state(id, &quot;disk&quot;, Value::Float((used / total * 100.0).round()));</span>
+<span id="L606" class="line"><a href="#L606">606</a>     }</span>
+<span id="L607" class="line"><a href="#L607">607</a>     // The apps the phone reaches the PC through.</span>
+<span id="L608" class="line"><a href="#L608">608</a>     for (key, app) in [(&quot;claude_app&quot;, &quot;claude&quot;), (&quot;codex_app&quot;, &quot;codex&quot;)] {</span>
+<span id="L609" class="line"><a href="#L609">609</a>         if let Some(open) = body[&quot;apps&quot;][app].as_bool() {</span>
+<span id="L610" class="line"><a href="#L610">610</a>             ctx.set_state(id, key, Value::Bool(open));</span>
+<span id="L611" class="line"><a href="#L611">611</a>         }</span>
+<span id="L612" class="line"><a href="#L612">612</a>     }</span>
+<span id="L613" class="line"><a href="#L613">613</a> }</span>
+<span id="L614" class="line"><a href="#L614">614</a> </span>
+<span id="L615" class="line"><a href="#L615">615</a> // ---- the run loop -------------------------------------------------------------------------------</span>
+<span id="L616" class="line"><a href="#L616">616</a> </span>
+<span id="L617" class="line"><a href="#L617">617</a> fn kb_to_gb(kb: u64) -&gt; f64 {</span>
+<span id="L618" class="line"><a href="#L618">618</a>     #[allow(clippy::cast_precision_loss)]</span>
+<span id="L619" class="line"><a href="#L619">619</a>     let gb = kb as f64 / 1_048_576.0;</span>
+<span id="L620" class="line"><a href="#L620">620</a>     (gb * 10.0).round() / 10.0</span>
+<span id="L621" class="line"><a href="#L621">621</a> }</span>
+<span id="L622" class="line"><a href="#L622">622</a> </span>
+<span id="L623" class="line"><a href="#L623">623</a> /// Reads the machine&#x27;s figures, keeping what a rate needs between reads.</span>
+<span id="L624" class="line"><a href="#L624">624</a> struct Sampler {</span>
+<span id="L625" class="line"><a href="#L625">625</a>     proc_: PathBuf,</span>
+<span id="L626" class="line"><a href="#L626">626</a>     sys: PathBuf,</span>
+<span id="L627" class="line"><a href="#L627">627</a>     interface: Option&lt;String&gt;,</span>
+<span id="L628" class="line"><a href="#L628">628</a>     last_cpu: Option&lt;(u64, u64)&gt;,</span>
+<span id="L629" class="line"><a href="#L629">629</a>     last_net: Option&lt;(Instant, u64, u64)&gt;,</span>
+<span id="L630" class="line"><a href="#L630">630</a> }</span>
+<span id="L631" class="line"><a href="#L631">631</a> </span>
+<span id="L632" class="line"><a href="#L632">632</a> impl Sampler {</span>
+<span id="L633" class="line"><a href="#L633">633</a>     fn read(&amp;self, file: &amp;str) -&gt; String {</span>
+<span id="L634" class="line"><a href="#L634">634</a>         std::fs::read_to_string(self.proc_.join(file)).unwrap_or_default()</span>
+<span id="L635" class="line"><a href="#L635">635</a>     }</span>
+<span id="L636" class="line"><a href="#L636">636</a> </span>
+<span id="L637" class="line"><a href="#L637">637</a>     #[allow(clippy::cast_precision_loss)]</span>
+<span id="L638" class="line"><a href="#L638">638</a>     fn sample(&amp;mut self, ctx: &amp;DriverCtx, id: &amp;DeviceId) {</span>
+<span id="L639" class="line"><a href="#L639">639</a>         if let Some(now) = cpu_times(&amp;self.read(&quot;stat&quot;)) {</span>
+<span id="L640" class="line"><a href="#L640">640</a>             if let Some(before) = self.last_cpu</span>
+<span id="L641" class="line"><a href="#L641">641</a>                 &amp;&amp; let Some(p) = percent(</span>
+<span id="L642" class="line"><a href="#L642">642</a>                     now.0.saturating_sub(before.0) as f64,</span>
+<span id="L643" class="line"><a href="#L643">643</a>                     now.1.saturating_sub(before.1) as f64,</span>
+<span id="L644" class="line"><a href="#L644">644</a>                 )</span>
+<span id="L645" class="line"><a href="#L645">645</a>             {</span>
+<span id="L646" class="line"><a href="#L646">646</a>                 ctx.set_state(id, &quot;cpu&quot;, Value::Float(p.round()));</span>
+<span id="L647" class="line"><a href="#L647">647</a>             }</span>
+<span id="L648" class="line"><a href="#L648">648</a>             self.last_cpu = Some(now);</span>
+<span id="L649" class="line"><a href="#L649">649</a>         }</span>
+<span id="L650" class="line"><a href="#L650">650</a>         if let Some(load) = self</span>
+<span id="L651" class="line"><a href="#L651">651</a>             .read(&quot;loadavg&quot;)</span>
+<span id="L652" class="line"><a href="#L652">652</a>             .split_whitespace()</span>
+<span id="L653" class="line"><a href="#L653">653</a>             .next()</span>
+<span id="L654" class="line"><a href="#L654">654</a>             .and_then(|v| v.parse::&lt;f64&gt;().ok())</span>
+<span id="L655" class="line"><a href="#L655">655</a>         {</span>
+<span id="L656" class="line"><a href="#L656">656</a>             ctx.set_state(id, &quot;load&quot;, Value::Float(load));</span>
+<span id="L657" class="line"><a href="#L657">657</a>         }</span>
+<span id="L658" class="line"><a href="#L658">658</a>         if let Some((total, available, swap_total, swap_free)) = memory(&amp;self.read(&quot;meminfo&quot;)) {</span>
+<span id="L659" class="line"><a href="#L659">659</a>             let used = total.saturating_sub(available);</span>
+<span id="L660" class="line"><a href="#L660">660</a>             if let Some(p) = percent(used as f64, total as f64) {</span>
+<span id="L661" class="line"><a href="#L661">661</a>                 ctx.set_state(id, &quot;ram&quot;, Value::Float(p.round()));</span>
+<span id="L662" class="line"><a href="#L662">662</a>             }</span>
+<span id="L663" class="line"><a href="#L663">663</a>             ctx.set_state(id, &quot;ram_used&quot;, Value::Float(kb_to_gb(used)));</span>
+<span id="L664" class="line"><a href="#L664">664</a>             ctx.set_state(id, &quot;ram_total&quot;, Value::Float(kb_to_gb(total)));</span>
+<span id="L665" class="line"><a href="#L665">665</a>             let swap = percent(</span>
+<span id="L666" class="line"><a href="#L666">666</a>                 swap_total.saturating_sub(swap_free) as f64,</span>
+<span id="L667" class="line"><a href="#L667">667</a>                 swap_total as f64,</span>
+<span id="L668" class="line"><a href="#L668">668</a>             )</span>
+<span id="L669" class="line"><a href="#L669">669</a>             .unwrap_or(0.0);</span>
+<span id="L670" class="line"><a href="#L670">670</a>             ctx.set_state(id, &quot;swap&quot;, Value::Float(swap.round()));</span>
+<span id="L671" class="line"><a href="#L671">671</a>         }</span>
+<span id="L672" class="line"><a href="#L672">672</a>         let (cpu_t, disk_t) = temperatures(&amp;self.sys);</span>
+<span id="L673" class="line"><a href="#L673">673</a>         if let Some(t) = cpu_t {</span>
+<span id="L674" class="line"><a href="#L674">674</a>             ctx.set_state(id, &quot;cpu_temperature&quot;, Value::Float(t.round()));</span>
+<span id="L675" class="line"><a href="#L675">675</a>         }</span>
+<span id="L676" class="line"><a href="#L676">676</a>         if let Some(t) = disk_t {</span>
+<span id="L677" class="line"><a href="#L677">677</a>             ctx.set_state(id, &quot;disk_temperature&quot;, Value::Float(t.round()));</span>
+<span id="L678" class="line"><a href="#L678">678</a>         }</span>
+<span id="L679" class="line"><a href="#L679">679</a>         if let Some((_, rx, tx)) = network(&amp;self.read(&quot;net/dev&quot;), self.interface.as_deref()) {</span>
+<span id="L680" class="line"><a href="#L680">680</a>             let now = Instant::now();</span>
+<span id="L681" class="line"><a href="#L681">681</a>             if let Some((at, rx0, tx0)) = self.last_net {</span>
+<span id="L682" class="line"><a href="#L682">682</a>                 let secs = now.duration_since(at).as_secs_f64();</span>
+<span id="L683" class="line"><a href="#L683">683</a>                 if secs &gt; 0.0 {</span>
+<span id="L684" class="line"><a href="#L684">684</a>                     let mbps = |a: u64, b: u64| {</span>
+<span id="L685" class="line"><a href="#L685">685</a>                         ((a.saturating_sub(b) as f64 * 8.0 / secs / 1e6) * 10.0).round() / 10.0</span>
+<span id="L686" class="line"><a href="#L686">686</a>                     };</span>
+<span id="L687" class="line"><a href="#L687">687</a>                     ctx.set_state(id, &quot;net_down&quot;, Value::Float(mbps(rx, rx0)));</span>
+<span id="L688" class="line"><a href="#L688">688</a>                     ctx.set_state(id, &quot;net_up&quot;, Value::Float(mbps(tx, tx0)));</span>
+<span id="L689" class="line"><a href="#L689">689</a>                 }</span>
+<span id="L690" class="line"><a href="#L690">690</a>             }</span>
+<span id="L691" class="line"><a href="#L691">691</a>             self.last_net = Some((now, rx, tx));</span>
+<span id="L692" class="line"><a href="#L692">692</a>         }</span>
+<span id="L693" class="line"><a href="#L693">693</a>         if let Some(up) = self</span>
+<span id="L694" class="line"><a href="#L694">694</a>             .read(&quot;uptime&quot;)</span>
+<span id="L695" class="line"><a href="#L695">695</a>             .split_whitespace()</span>
+<span id="L696" class="line"><a href="#L696">696</a>             .next()</span>
+<span id="L697" class="line"><a href="#L697">697</a>             .and_then(|v| v.parse::&lt;f64&gt;().ok())</span>
+<span id="L698" class="line"><a href="#L698">698</a>         {</span>
+<span id="L699" class="line"><a href="#L699">699</a>             // To the minute: the history keeps changes only.</span>
+<span id="L700" class="line"><a href="#L700">700</a>             #[allow(clippy::cast_possible_truncation)]</span>
+<span id="L701" class="line"><a href="#L701">701</a>             let minutes = (up / 60.0).floor() as i64;</span>
+<span id="L702" class="line"><a href="#L702">702</a>             ctx.set_state(id, &quot;uptime&quot;, Value::Int(minutes * 60));</span>
+<span id="L703" class="line"><a href="#L703">703</a>         }</span>
+<span id="L704" class="line"><a href="#L704">704</a>     }</span>
+<span id="L705" class="line"><a href="#L705">705</a> }</span>
+<span id="L706" class="line"><a href="#L706">706</a> </span>
+<span id="L707" class="line"><a href="#L707">707</a> /// The server&#x27;s device and the machines&#x27; devices, published.</span>
+<span id="L708" class="line"><a href="#L708">708</a> fn publish(config: &amp;Config, sampler: &amp;Sampler, ctx: &amp;DriverCtx) -&gt; DeviceId {</span>
+<span id="L709" class="line"><a href="#L709">709</a>     let hostname = sampler.read(&quot;sys/kernel/hostname&quot;).trim().to_owned();</span>
+<span id="L710" class="line"><a href="#L710">710</a>     let name = config.name.clone().unwrap_or_else(|| {</span>
+<span id="L711" class="line"><a href="#L711">711</a>         if hostname.is_empty() {</span>
+<span id="L712" class="line"><a href="#L712">712</a>             moli_i18n::tr!(&quot;pilotes.host.serveur&quot;)</span>
+<span id="L713" class="line"><a href="#L713">713</a>         } else {</span>
+<span id="L714" class="line"><a href="#L714">714</a>             hostname.clone()</span>
+<span id="L715" class="line"><a href="#L715">715</a>         }</span>
+<span id="L716" class="line"><a href="#L716">716</a>     });</span>
+<span id="L717" class="line"><a href="#L717">717</a>     let id = ctx.device_id(if hostname.is_empty() {</span>
+<span id="L718" class="line"><a href="#L718">718</a>         &quot;local&quot;</span>
+<span id="L719" class="line"><a href="#L719">719</a>     } else {</span>
+<span id="L720" class="line"><a href="#L720">720</a>         &amp;hostname</span>
+<span id="L721" class="line"><a href="#L721">721</a>     });</span>
+<span id="L722" class="line"><a href="#L722">722</a>     ctx.upsert_device(device(ctx, &amp;id, &amp;name));</span>
+<span id="L723" class="line"><a href="#L723">723</a>     ctx.set_availability(&amp;id, true);</span>
+<span id="L724" class="line"><a href="#L724">724</a>     let cores = sampler</span>
+<span id="L725" class="line"><a href="#L725">725</a>         .read(&quot;cpuinfo&quot;)</span>
+<span id="L726" class="line"><a href="#L726">726</a>         .lines()</span>
+<span id="L727" class="line"><a href="#L727">727</a>         .filter(|l| l.starts_with(&quot;processor&quot;))</span>
+<span id="L728" class="line"><a href="#L728">728</a>         .count();</span>
+<span id="L729" class="line"><a href="#L729">729</a>     if cores &gt; 0 {</span>
+<span id="L730" class="line"><a href="#L730">730</a>         ctx.set_state(&amp;id, &quot;cores&quot;, Value::Int(i64::try_from(cores).unwrap_or(0)));</span>
+<span id="L731" class="line"><a href="#L731">731</a>     }</span>
+<span id="L732" class="line"><a href="#L732">732</a>     for machine in &amp;config.machines {</span>
+<span id="L733" class="line"><a href="#L733">733</a>         let mid = ctx.device_id(&amp;machine.id);</span>
+<span id="L734" class="line"><a href="#L734">734</a>         ctx.upsert_device(machine_device(ctx, &amp;mid, machine));</span>
+<span id="L735" class="line"><a href="#L735">735</a>         // Always reachable from here: asleep is « power off », not « broken »</span>
+<span id="L736" class="line"><a href="#L736">736</a>         // (an offline device refuses the order that wakes it).</span>
+<span id="L737" class="line"><a href="#L737">737</a>         ctx.set_availability(&amp;mid, true);</span>
+<span id="L738" class="line"><a href="#L738">738</a>     }</span>
+<span id="L739" class="line"><a href="#L739">739</a>     id</span>
+<span id="L740" class="line"><a href="#L740">740</a> }</span>
+<span id="L741" class="line"><a href="#L741">741</a> </span>
+<span id="L742" class="line"><a href="#L742">742</a> async fn run(</span>
+<span id="L743" class="line"><a href="#L743">743</a>     config: &amp;Config,</span>
+<span id="L744" class="line"><a href="#L744">744</a>     agents: &amp;Agents,</span>
+<span id="L745" class="line"><a href="#L745">745</a>     reports: &amp;mut mpsc::Receiver&lt;Report&gt;,</span>
+<span id="L746" class="line"><a href="#L746">746</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L747" class="line"><a href="#L747">747</a> ) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L748" class="line"><a href="#L748">748</a>     let root = config.root.clone().unwrap_or_else(|| PathBuf::from(&quot;/&quot;));</span>
+<span id="L749" class="line"><a href="#L749">749</a>     let mut sampler = Sampler {</span>
+<span id="L750" class="line"><a href="#L750">750</a>         proc_: root.join(&quot;proc&quot;),</span>
+<span id="L751" class="line"><a href="#L751">751</a>         sys: root.join(&quot;sys&quot;),</span>
+<span id="L752" class="line"><a href="#L752">752</a>         interface: config.interface.clone(),</span>
+<span id="L753" class="line"><a href="#L753">753</a>         last_cpu: None,</span>
+<span id="L754" class="line"><a href="#L754">754</a>         last_net: None,</span>
+<span id="L755" class="line"><a href="#L755">755</a>     };</span>
+<span id="L756" class="line"><a href="#L756">756</a>     let id = publish(config, &amp;sampler, ctx);</span>
+<span id="L757" class="line"><a href="#L757">757</a>     let machines: Vec&lt;(DeviceId, &amp;Machine)&gt; = config</span>
+<span id="L758" class="line"><a href="#L758">758</a>         .machines</span>
+<span id="L759" class="line"><a href="#L759">759</a>         .iter()</span>
+<span id="L760" class="line"><a href="#L760">760</a>         .map(|m| (ctx.device_id(&amp;m.id), m))</span>
+<span id="L761" class="line"><a href="#L761">761</a>         .collect();</span>
+<span id="L762" class="line"><a href="#L762">762</a>     ctx.ready();</span>
+<span id="L763" class="line"><a href="#L763">763</a> </span>
+<span id="L764" class="line"><a href="#L764">764</a>     sampler.last_cpu = cpu_times(&amp;sampler.read(&quot;stat&quot;));</span>
+<span id="L765" class="line"><a href="#L765">765</a>     let mut tick = tokio::time::interval(POLL);</span>
+<span id="L766" class="line"><a href="#L766">766</a>     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L767" class="line"><a href="#L767">767</a>     loop {</span>
+<span id="L768" class="line"><a href="#L768">768</a>         tokio::select! {</span>
+<span id="L769" class="line"><a href="#L769">769</a>             command = ctx.next_command() =&gt; {</span>
+<span id="L770" class="line"><a href="#L770">770</a>                 let Some(command) = command else { return Ok(()) };</span>
+<span id="L771" class="line"><a href="#L771">771</a>                 let machine = machines.iter().find(|(mid, _)| *mid == command.device.id).map(|(_, m)| *m);</span>
+<span id="L772" class="line"><a href="#L772">772</a>                 let result = match machine {</span>
+<span id="L773" class="line"><a href="#L773">773</a>                     Some(machine) =&gt; command_machine(machine, agents, &amp;command.key, &amp;command.value).await,</span>
+<span id="L774" class="line"><a href="#L774">774</a>                     None =&gt; Err(moli_i18n::tr!(&quot;pilotes.host.lecture_seule&quot;)),</span>
+<span id="L775" class="line"><a href="#L775">775</a>                 };</span>
+<span id="L776" class="line"><a href="#L776">776</a>                 command.reply(result);</span>
+<span id="L777" class="line"><a href="#L777">777</a>             }</span>
+<span id="L778" class="line"><a href="#L778">778</a>             Some(report) = reports.recv() =&gt; {</span>
+<span id="L779" class="line"><a href="#L779">779</a>                 if let Some((mid, _)) = machines.iter().find(|(_, m)| m.id == report.machine) {</span>
+<span id="L780" class="line"><a href="#L780">780</a>                     apply_report(ctx, mid, &amp;report.body);</span>
+<span id="L781" class="line"><a href="#L781">781</a>                 }</span>
+<span id="L782" class="line"><a href="#L782">782</a>             }</span>
+<span id="L783" class="line"><a href="#L783">783</a>             _ = tick.tick() =&gt; {</span>
+<span id="L784" class="line"><a href="#L784">784</a>                 let arp = sampler.read(&quot;net/arp&quot;);</span>
+<span id="L785" class="line"><a href="#L785">785</a>                 for (mid, machine) in &amp;machines {</span>
+<span id="L786" class="line"><a href="#L786">786</a>                     // The agent speaking is proof enough; else its port.</span>
+<span id="L787" class="line"><a href="#L787">787</a>                     let connected = agents.connected(&amp;machine.id);</span>
+<span id="L788" class="line"><a href="#L788">788</a>                     if agents.has(&amp;machine.id) &amp;&amp; !connected {</span>
+<span id="L789" class="line"><a href="#L789">789</a>                         ctx.set_state(mid, &quot;agent&quot;, Value::Bool(false));</span>
+<span id="L790" class="line"><a href="#L790">790</a>                     }</span>
+<span id="L791" class="line"><a href="#L791">791</a>                     let on = connected || awake(machine, &amp;arp).await;</span>
+<span id="L792" class="line"><a href="#L792">792</a>                     ctx.set_state(mid, &quot;power&quot;, Value::Bool(on));</span>
+<span id="L793" class="line"><a href="#L793">793</a>                 }</span>
+<span id="L794" class="line"><a href="#L794">794</a>                 sampler.sample(ctx, &amp;id);</span>
+<span id="L795" class="line"><a href="#L795">795</a>             }</span>
+<span id="L796" class="line"><a href="#L796">796</a>         }</span>
+<span id="L797" class="line"><a href="#L797">797</a>     }</span>
+<span id="L798" class="line"><a href="#L798">798</a> }</span>
+<span id="L799" class="line"><a href="#L799">799</a> </span>
+<span id="L800" class="line"><a href="#L800">800</a> #[cfg(test)]</span>
+<span id="L801" class="line"><a href="#L801">801</a> mod tests {</span>
+<span id="L802" class="line"><a href="#L802">802</a>     use super::*;</span>
+<span id="L803" class="line"><a href="#L803">803</a> </span>
+<span id="L804" class="line"><a href="#L804">804</a>     #[test]</span>
+<span id="L805" class="line"><a href="#L805">805</a>     fn processor_time_busy_and_total() {</span>
+<span id="L806" class="line"><a href="#L806">806</a>         let stat = &quot;cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\n&quot;;</span>
+<span id="L807" class="line"><a href="#L807">807</a>         assert_eq!(cpu_times(stat), Some((150, 1000)));</span>
+<span id="L808" class="line"><a href="#L808">808</a>         assert_eq!(cpu_times(&quot;nonsense&quot;), None);</span>
+<span id="L809" class="line"><a href="#L809">809</a>     }</span>
+<span id="L810" class="line"><a href="#L810">810</a> </span>
+<span id="L811" class="line"><a href="#L811">811</a>     #[test]</span>
+<span id="L812" class="line"><a href="#L812">812</a>     fn memory_and_swap() {</span>
+<span id="L813" class="line"><a href="#L813">813</a>         let meminfo = &quot;MemTotal:       16149128 kB\nMemFree:  100 kB\nMemAvailable:    8074564 kB\nSwapTotal: 2000 kB\nSwapFree: 1500 kB\n&quot;;</span>
+<span id="L814" class="line"><a href="#L814">814</a>         assert_eq!(memory(meminfo), Some((16_149_128, 8_074_564, 2000, 1500)));</span>
+<span id="L815" class="line"><a href="#L815">815</a>         assert_eq!(kb_to_gb(16_149_128), 15.4);</span>
+<span id="L816" class="line"><a href="#L816">816</a>     }</span>
+<span id="L817" class="line"><a href="#L817">817</a> </span>
+<span id="L818" class="line"><a href="#L818">818</a>     #[test]</span>
+<span id="L819" class="line"><a href="#L819">819</a>     fn a_machine_found_by_its_mac() {</span>
+<span id="L820" class="line"><a href="#L820">820</a>         let arp = &quot;IP address       HW type     Flags       HW address            Mask     Device\n192.168.0.29     0x1         0x2         02:00:00:00:00:01     *        enp2s0\n192.168.0.34     0x1         0x2         02:00:00:00:00:02     *        enp2s0\n&quot;;</span>
+<span id="L821" class="line"><a href="#L821">821</a>         assert_eq!(</span>
+<span id="L822" class="line"><a href="#L822">822</a>             arp_address(arp, &quot;02-00-00-00-00-01&quot;).as_deref(),</span>
+<span id="L823" class="line"><a href="#L823">823</a>             Some(&quot;192.168.0.29&quot;)</span>
+<span id="L824" class="line"><a href="#L824">824</a>         );</span>
+<span id="L825" class="line"><a href="#L825">825</a>         assert_eq!(arp_address(arp, &quot;aa:bb:cc:dd:ee:ff&quot;), None);</span>
+<span id="L826" class="line"><a href="#L826">826</a>     }</span>
+<span id="L827" class="line"><a href="#L827">827</a> </span>
+<span id="L828" class="line"><a href="#L828">828</a>     #[test]</span>
+<span id="L829" class="line"><a href="#L829">829</a>     fn the_busiest_real_interface() {</span>
+<span id="L830" class="line"><a href="#L830">830</a>         let dev = &quot;Inter-|   Receive\n face |bytes\n    lo: 900 1 0 0 0 0 0 0 900 1 0 0 0 0 0 0\nenp2s0: 500 1 0 0 0 0 0 0 300 1 0 0 0 0 0 0\ndocker0: 9000 1 0 0 0 0 0 0 9000 1 0 0 0 0 0 0\n&quot;;</span>
+<span id="L831" class="line"><a href="#L831">831</a>         assert_eq!(network(dev, None), Some((&quot;enp2s0&quot;.into(), 500, 300)));</span>
+<span id="L832" class="line"><a href="#L832">832</a>         assert_eq!(network(dev, Some(&quot;lo&quot;)).map(|n| n.1), Some(900));</span>
+<span id="L833" class="line"><a href="#L833">833</a>     }</span>
+<span id="L834" class="line"><a href="#L834">834</a> </span>
+<span id="L835" class="line"><a href="#L835">835</a>     #[test]</span>
+<span id="L836" class="line"><a href="#L836">836</a>     fn temperatures_from_hwmon() {</span>
+<span id="L837" class="line"><a href="#L837">837</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-host-test-{}&quot;, std::process::id()));</span>
+<span id="L838" class="line"><a href="#L838">838</a>         let core = dir.join(&quot;class/hwmon/hwmon1&quot;);</span>
+<span id="L839" class="line"><a href="#L839">839</a>         let nvme = dir.join(&quot;class/hwmon/hwmon0&quot;);</span>
+<span id="L840" class="line"><a href="#L840">840</a>         std::fs::create_dir_all(&amp;core).unwrap();</span>
+<span id="L841" class="line"><a href="#L841">841</a>         std::fs::create_dir_all(&amp;nvme).unwrap();</span>
+<span id="L842" class="line"><a href="#L842">842</a>         std::fs::write(core.join(&quot;name&quot;), &quot;coretemp\n&quot;).unwrap();</span>
+<span id="L843" class="line"><a href="#L843">843</a>         std::fs::write(core.join(&quot;temp1_label&quot;), &quot;Core 0\n&quot;).unwrap();</span>
+<span id="L844" class="line"><a href="#L844">844</a>         std::fs::write(core.join(&quot;temp1_input&quot;), &quot;41000\n&quot;).unwrap();</span>
+<span id="L845" class="line"><a href="#L845">845</a>         std::fs::write(core.join(&quot;temp2_label&quot;), &quot;Package id 0\n&quot;).unwrap();</span>
+<span id="L846" class="line"><a href="#L846">846</a>         std::fs::write(core.join(&quot;temp2_input&quot;), &quot;47500\n&quot;).unwrap();</span>
+<span id="L847" class="line"><a href="#L847">847</a>         std::fs::write(nvme.join(&quot;name&quot;), &quot;nvme\n&quot;).unwrap();</span>
+<span id="L848" class="line"><a href="#L848">848</a>         std::fs::write(nvme.join(&quot;temp1_input&quot;), &quot;38850\n&quot;).unwrap();</span>
+<span id="L849" class="line"><a href="#L849">849</a>         assert_eq!(temperatures(&amp;dir), (Some(47.5), Some(38.9)));</span>
+<span id="L850" class="line"><a href="#L850">850</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L851" class="line"><a href="#L851">851</a>     }</span>
+<span id="L852" class="line"><a href="#L852">852</a> }</span></pre></body></html>

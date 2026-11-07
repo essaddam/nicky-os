@@ -1,0 +1,96 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-21-smlight.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-21-smlight.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-21-smlight.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>3f670bc2ac388c840804e3e34b507cb6912d5493a899b08a1aa6d0066cd1ee07</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # SMLIGHT : plan de supervision publique</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; Exécution : `superpowers:executing-plans`, contrats rouges puis correction ciblée.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> **But.** Livrer `integrations/smlight/` comme profil déclaratif, sans crate radio.</span>
+<span id="L6" class="line"><a href="#L6">6</a> Deux GET publics seulement, `/ha_info` chaque heure et `/ha_sensors` chaque minute.</span>
+<span id="L7" class="line"><a href="#L7">7</a> La cible est fournie par l&#x27;humain ; aucune qualification physique avant H1.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> **Spécification.** `docs/components/reseau.md`, `reseau-qualification.md`, ticket N4.</span>
+<span id="L10" class="line"><a href="#L10">10</a> Base publiée : `8a4880e`. Branche dédiée `integ-reseau-smlight`.</span>
+<span id="L11" class="line"><a href="#L11">11</a> </span>
+<span id="L12" class="line"><a href="#L12">12</a> ## Sources et points</span>
+<span id="L13" class="line"><a href="#L13">13</a> </span>
+<span id="L14" class="line"><a href="#L14">14</a> - API constructeur : https://smlight.tech/support/manuals/books/slzb-os/page/slzb-os-api-endpoints</span>
+<span id="L15" class="line"><a href="#L15">15</a>   (consultée le 21 octobre 2026) : GET publics et au plus une requête par seconde,</span>
+<span id="L16" class="line"><a href="#L16">16</a>   HTTP sans HTTPS. Aucun chemin de l&#x27;API d&#x27;administration n&#x27;est repris.</span>
+<span id="L17" class="line"><a href="#L17">17</a> - pysmlight `85142c6b80123819d31a388b210532fff09458eb`, `web.py` et `models.py` :</span>
+<span id="L18" class="line"><a href="#L18">18</a>   objets `Info` et `Sensors`, identité `Info.MAC`, champs facultatifs scalaires.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - HA core `cbbd58b4ca6b657168339661a638136ce4387a02`, composant `smlight/sensor.py` :</span>
+<span id="L20" class="line"><a href="#L20">20</a>   températures Celsius, uptime converti depuis des secondes. La mémoire y est étiquetée</span>
+<span id="L21" class="line"><a href="#L21">21</a>   kilooctets, sans preuve de la base firmware ; aucun facteur vers B ou % n&#x27;est inventé.</span>
+<span id="L22" class="line"><a href="#L22">22</a> </span>
+<span id="L23" class="line"><a href="#L23">23</a> Sept liaisons fixes, toutes RO et explicitement `diagnostic` : `firmware` (`Info.sw_version`),</span>
+<span id="L24" class="line"><a href="#L24">24</a> `esp32_temp` et `zb_temp` (°C), `uptime` (s), `ram_usage` (valeur brute, sans unité</span>
+<span id="L25" class="line"><a href="#L25">25</a> jusqu&#x27;à qualification), `ethernet` et `wifi_connected` (booléens de liaison du coordinateur).</span>
+<span id="L26" class="line"><a href="#L26">26</a> Pas de présence humaine, SSID, IP, MAC en point, tableau radio indexé, toggle ou commande.</span>
+<span id="L27" class="line"><a href="#L27">27</a> Le modèle déclaratif déclare ces sept points fixes même si un champ est absent : alors</span>
+<span id="L28" class="line"><a href="#L28">28</a> sa valeur est inconnue. Une disparition/reprise conserve exactement les mêmes PointId,</span>
+<span id="L29" class="line"><a href="#L29">29</a> sans fabriquer de mesure, sans dynamique par capacité ou par position de tableau.</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> ## Écarts du moteur et interfaces proposées</span>
+<span id="L32" class="line"><a href="#L32">32</a> </span>
+<span id="L33" class="line"><a href="#L33">33</a> Petites options explicites, rétrocompatibles ; profils existants inchangés par défaut :</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> 1. `[profile] min_request_interval_ms = 1000` (défaut0, entier borné0..5000).</span>
+<span id="L36" class="line"><a href="#L36">36</a>    `Session` espace le départ de toutes ses lectures, initiales et régulières/reprises,</span>
+<span id="L37" class="line"><a href="#L37">37</a>    avec une seule requête en vol. Les cadences restent calculées après achèvement.</span>
+<span id="L38" class="line"><a href="#L38">38</a>    Une attente d&#x27;espacement et une lecture sont annulables ; aucun rattrapage.</span>
+<span id="L39" class="line"><a href="#L39">39</a> 2. `[[point]] missing = &quot;null&quot;` (défaut `&quot;keep&quot;`). `CompiledPoint` conserve la politique ;</span>
+<span id="L40" class="line"><a href="#L40">40</a>    publication d&#x27;une réponse valide à champ absent =&gt; Null. À la première déclaration,</span>
+<span id="L41" class="line"><a href="#L41">41</a>    les points configurés ainsi sont d&#x27;abord inconnus, même si un groupe manque ou avait</span>
+<span id="L42" class="line"><a href="#L42">42</a>    une ancienne valeur non nulle en cache. Les sept définitions restent fixes à la reprise.</span>
+<span id="L43" class="line"><a href="#L43">43</a> 3. `[profile] fixed_target = true` (défautfalse). Requiert une identité déclarée ;</span>
+<span id="L44" class="line"><a href="#L44">44</a>    désactive tout suivi d&#x27;adresse/ARP/relocalisation et tout usage d&#x27;une adresse apprise.</span>
+<span id="L45" class="line"><a href="#L45">45</a>    Avec `mac` égal à `identity` (SMLIGHT : `info.Info.MAC`), la MAC est strictement validée</span>
+<span id="L46" class="line"><a href="#L46">46</a>    et normalisée avant DeviceId ; aucune identité de repli. Un id connu différent/cache</span>
+<span id="L47" class="line"><a href="#L47">47</a>    incompatible bloque la déclaration. Chaque relecture d&#x27;identité doit encore correspondre ;</span>
+<span id="L48" class="line"><a href="#L48">48</a>    erreur/missing/substitution invalide les mesures et le cycle, sans nouveau DeviceId.</span>
+<span id="L49" class="line"><a href="#L49">49</a>    Aucun nouveau mutateur du hub ni secret nécessaire.</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> Les erreurs401/403, redirections, HTML de login et réponses invalides n&#x27;entraînent</span>
+<span id="L52" class="line"><a href="#L52">52</a> aucun login, désactivation d&#x27;authentification ou fallback `/api`. Une instance refusée</span>
+<span id="L53" class="line"><a href="#L53">53</a> reste non qualifiée ; les éventuelles reprises ne sont que les deux lectures publiques</span>
+<span id="L54" class="line"><a href="#L54">54</a> bornées. Délai5s et corps1Mio du moteur conservés.</span>
+<span id="L55" class="line"><a href="#L55">55</a> </span>
+<span id="L56" class="line"><a href="#L56">56</a> ## Localisation opt-in</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a> `profile.name_key` et `point.label_key` désignent explicitement une clé fr/en résolue</span>
+<span id="L59" class="line"><a href="#L59">59</a> par `tr!`, notamment à la publication dans la langue active. Aucun marqueur implicite :</span>
+<span id="L60" class="line"><a href="#L60">60</a> les anciens noms/libellés, y compris ceux préfixés par `@`, restent littéraux.</span>
+<span id="L61" class="line"><a href="#L61">61</a> La validation refuse une référence vide ou trop longue. Les erreurs nouvelles sont fr/en.</span>
+<span id="L62" class="line"><a href="#L62">62</a> MAC stricte : compacte ou séparateurs réguliers, pas de zéro/broadcast/contrôle.</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> Pour la cible fixe, toutes les lectures initiales sont requises et une erreur ultérieure</span>
+<span id="L65" class="line"><a href="#L65">65</a> invalide le relevé. Un garde de destruction efface les mesures aussi lors d&#x27;une annulation</span>
+<span id="L66" class="line"><a href="#L66">66</a> par le superviseur. La barrière de lecture est partagée entre les sessions du pilote,</span>
+<span id="L67" class="line"><a href="#L67">67</a> y compris créneaux annulés ; première requête différée aussi lors d&#x27;une recréation.</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> ## Découpage et preuves</span>
+<span id="L70" class="line"><a href="#L70">70</a> </span>
+<span id="L71" class="line"><a href="#L71">71</a> - [ ] Contrats rouges moteur dans un module de tests distinct de `lib.rs` : espacement</span>
+<span id="L72" class="line"><a href="#L72">72</a>   initial/régulier, valeurs manquantes/anciennes valeurs en cache, identité/cible fixes,</span>
+<span id="L73" class="line"><a href="#L73">73</a>   annulation. Options invalides refusées, anciens défauts de configuration inchangés.</span>
+<span id="L74" class="line"><a href="#L74">74</a> - [ ] Ajustements `profile.rs` (format/validation/BUILTIN alphabétique) et `lib.rs`</span>
+<span id="L75" class="line"><a href="#L75">75</a>   (pacing, publication, identité/cible) ; nouvelles aides ciblées si cela évite de gonfler</span>
+<span id="L76" class="line"><a href="#L76">76</a>   encore le fichier principal. Aucune réorganisation générale du moteur.</span>
+<span id="L77" class="line"><a href="#L77">77</a> - [ ] Paquet complet et fixtures entièrement synthétiques : Info valide, Sensors complet,</span>
+<span id="L78" class="line"><a href="#L78">78</a>   partiel/multichip, identité absente/invalide, login HTML. Rejeu par catalogue et tests.</span>
+<span id="L79" class="line"><a href="#L79">79</a> - [ ] Tests vrais Hub/superviseur avec serveur loopback127.0.0.1 : compteur de requêtes,</span>
+<span id="L80" class="line"><a href="#L80">80</a>   chemins/méthodes strictement attendus, 401/403/HTML/redirection, MAC absente/invalidée/</span>
+<span id="L81" class="line"><a href="#L81">81</a>   substituée, identité issue du cache, disparition/retour/reprise avec anciennes valeurs,</span>
+<span id="L82" class="line"><a href="#L82">82</a>   sept points RO/Diagnostic, refus d&#x27;ordre sans requête, 1Mio/5s et arrêt rapide.</span>
+<span id="L83" class="line"><a href="#L83">83</a> - [ ] Documentation fr/en et localisation du profil via catalogues existants, README</span>
+<span id="L84" class="line"><a href="#L84">84</a>   repris/deviné/reste, onboarding, docs du moteur et du réseau. Aucun frontend changé.</span>
+<span id="L85" class="line"><a href="#L85">85</a> - [ ] Format, Clippy workspace strict, tests ciblés moli-profile/runtime/catalogue/binaire/</span>
+<span id="L86" class="line"><a href="#L86">86</a>   i18n, catalogue, i18n et fuites. Rust1.99.1, target du worktree, jobs2. Seuls quatre tests</span>
+<span id="L87" class="line"><a href="#L87">87</a>   profile à bind127.0.0.x différés sous Linux selon règle propriétaire ; aucune autre exclusion.</span>
+<span id="L88" class="line"><a href="#L88">88</a> - [ ] Empreintes avant/après, audit des blobs, commit français et soumission à Rust.</span>
+<span id="L89" class="line"><a href="#L89">89</a>   Aucun complet avant revue, push, fusion, appareil réel ou bascule depuis HA.</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a> ## Relecture à la soumission</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a> La dispense de revue préalable a été confirmée le21octobre2026 ; plan et code seront</span>
+<span id="L94" class="line"><a href="#L94">94</a> relus ensemble à la soumission. Vérifier les options additives/désactivées par défaut,</span>
+<span id="L95" class="line"><a href="#L95">95</a> l&#x27;identité fraîche avant publication, le pacing aux reprises, les littéraux historiques</span>
+<span id="L96" class="line"><a href="#L96">96</a> et les données manquantes/cache froid. H1 reste séparé.</span></pre></body></html>

@@ -1,0 +1,1621 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-history/src/store.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="store.rs">Code brut</a></p><h1>crates/moli-history/src/store.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>a1633d1434b52bb3af63e171bcc1f8035188a2862823ad95282a2301f28f71bb</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! SQLite storage. Synchronous: always called from blocking threads.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use std::collections::HashMap;</span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::path::{Path, PathBuf};</span>
+<span id="L5" class="line"><a href="#L5">5</a> use std::sync::atomic::{AtomicBool, Ordering::SeqCst};</span>
+<span id="L6" class="line"><a href="#L6">6</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L7" class="line"><a href="#L7">7</a> use std::time::{Duration, Instant};</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use moli_core::{PointId, Value};</span>
+<span id="L10" class="line"><a href="#L10">10</a> use rusqlite::hooks::{AuthAction, AuthContext, Authorization};</span>
+<span id="L11" class="line"><a href="#L11">11</a> use rusqlite::limits::Limit;</span>
+<span id="L12" class="line"><a href="#L12">12</a> use rusqlite::types::ValueRef;</span>
+<span id="L13" class="line"><a href="#L13">13</a> use rusqlite::{Connection, OpenFlags, OptionalExtension, params};</span>
+<span id="L14" class="line"><a href="#L14">14</a> use serde::Serialize;</span>
+<span id="L15" class="line"><a href="#L15">15</a> use serde_json::Value as Json;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> const SCHEMA: &amp;str = &quot;</span>
+<span id="L18" class="line"><a href="#L18">18</a> CREATE TABLE IF NOT EXISTS points (</span>
+<span id="L19" class="line"><a href="#L19">19</a>     id    INTEGER PRIMARY KEY,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     point TEXT NOT NULL UNIQUE</span>
+<span id="L21" class="line"><a href="#L21">21</a> );</span>
+<span id="L22" class="line"><a href="#L22">22</a> CREATE TABLE IF NOT EXISTS samples (</span>
+<span id="L23" class="line"><a href="#L23">23</a>     point_id INTEGER NOT NULL REFERENCES points(id),</span>
+<span id="L24" class="line"><a href="#L24">24</a>     ts       INTEGER NOT NULL,           -- ms since the Unix epoch</span>
+<span id="L25" class="line"><a href="#L25">25</a>     kind     TEXT    NOT NULL,           -- b(ool) i(nt) f(loat) e(num code) t(ext) z(null)</span>
+<span id="L26" class="line"><a href="#L26">26</a>     num      REAL,                       -- bool as 0/1, int, float, tagged enum byte</span>
+<span id="L27" class="line"><a href="#L27">27</a>     txt      TEXT,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     PRIMARY KEY (point_id, ts)</span>
+<span id="L29" class="line"><a href="#L29">29</a> ) WITHOUT ROWID;</span>
+<span id="L30" class="line"><a href="#L30">30</a> CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);</span>
+<span id="L31" class="line"><a href="#L31">31</a> -- How long each point has been kept so far, in days: a shorter duration</span>
+<span id="L32" class="line"><a href="#L32">32</a> -- waits for a person (see retention.rs).</span>
+<span id="L33" class="line"><a href="#L33">33</a> CREATE TABLE IF NOT EXISTS retention (</span>
+<span id="L34" class="line"><a href="#L34">34</a>     point_id INTEGER PRIMARY KEY REFERENCES points(id),</span>
+<span id="L35" class="line"><a href="#L35">35</a>     days     INTEGER NOT NULL</span>
+<span id="L36" class="line"><a href="#L36">36</a> );</span>
+<span id="L37" class="line"><a href="#L37">37</a> -- When the durations were set up (baseline) and each reduction a person</span>
+<span id="L38" class="line"><a href="#L38">38</a> -- validated.</span>
+<span id="L39" class="line"><a href="#L39">39</a> CREATE TABLE IF NOT EXISTS retention_log (</span>
+<span id="L40" class="line"><a href="#L40">40</a>     at     INTEGER NOT NULL,</span>
+<span id="L41" class="line"><a href="#L41">41</a>     kind   TEXT    NOT NULL,           -- baseline | validated | suspended | resumed</span>
+<span id="L42" class="line"><a href="#L42">42</a>     who    TEXT,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     points INTEGER NOT NULL,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     rows   INTEGER NOT NULL</span>
+<span id="L45" class="line"><a href="#L45">45</a> );</span>
+<span id="L46" class="line"><a href="#L46">46</a> -- A run is dirty before recording starts, clean only after a successful</span>
+<span id="L47" class="line"><a href="#L47">47</a> -- drain. Recovery must not depend on writing a marker AFTER a disk error.</span>
+<span id="L48" class="line"><a href="#L48">48</a> CREATE TABLE IF NOT EXISTS retention_guard (</span>
+<span id="L49" class="line"><a href="#L49">49</a>     id         INTEGER PRIMARY KEY CHECK(id = 1),</span>
+<span id="L50" class="line"><a href="#L50">50</a>     generation INTEGER NOT NULL,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     suspended  INTEGER NOT NULL,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     clean      INTEGER NOT NULL</span>
+<span id="L53" class="line"><a href="#L53">53</a> );</span>
+<span id="L54" class="line"><a href="#L54">54</a> INSERT INTO retention_guard(id, generation, suspended, clean)</span>
+<span id="L55" class="line"><a href="#L55">55</a>     SELECT 1, 0, COALESCE((SELECT kind = &#x27;suspended&#x27; FROM retention_log</span>
+<span id="L56" class="line"><a href="#L56">56</a>         WHERE kind IN (&#x27;suspended&#x27;, &#x27;resumed&#x27;) ORDER BY rowid DESC LIMIT 1), 0), 1</span>
+<span id="L57" class="line"><a href="#L57">57</a>     WHERE NOT EXISTS(SELECT 1 FROM retention_guard WHERE id = 1);</span>
+<span id="L58" class="line"><a href="#L58">58</a> -- A lower floor invalidates observations made before that consent.</span>
+<span id="L59" class="line"><a href="#L59">59</a> CREATE TABLE IF NOT EXISTS retention_consent (</span>
+<span id="L60" class="line"><a href="#L60">60</a>     point_id   INTEGER PRIMARY KEY REFERENCES points(id),</span>
+<span id="L61" class="line"><a href="#L61">61</a>     generation INTEGER NOT NULL</span>
+<span id="L62" class="line"><a href="#L62">62</a> );</span>
+<span id="L63" class="line"><a href="#L63">63</a> -- What agents query: one row per recorded change.</span>
+<span id="L64" class="line"><a href="#L64">64</a> CREATE VIEW IF NOT EXISTS history AS</span>
+<span id="L65" class="line"><a href="#L65">65</a>     SELECT p.point AS point, s.ts AS ts, s.kind AS kind, s.num AS num, s.txt AS txt</span>
+<span id="L66" class="line"><a href="#L66">66</a>     FROM samples s JOIN points p ON p.id = s.point_id;</span>
+<span id="L67" class="line"><a href="#L67">67</a> &quot;;</span>
+<span id="L68" class="line"><a href="#L68">68</a> </span>
+<span id="L69" class="line"><a href="#L69">69</a> /// Sets a point&#x27;s floor, or raises it: never lowers it.</span>
+<span id="L70" class="line"><a href="#L70">70</a> const RAISE_FLOOR: &amp;str = &quot;INSERT INTO retention(point_id, days) VALUES (?1, ?2)</span>
+<span id="L71" class="line"><a href="#L71">71</a>      ON CONFLICT(point_id) DO UPDATE SET days = excluded.days WHERE excluded.days &gt; retention.days&quot;;</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> /// Agents&#x27; SQL: time budget per query.</span>
+<span id="L74" class="line"><a href="#L74">74</a> const SQL_BUDGET: Duration = Duration::from_secs(2);</span>
+<span id="L75" class="line"><a href="#L75">75</a> /// Agents&#x27; SQL: largest string or blob any expression may build.</span>
+<span id="L76" class="line"><a href="#L76">76</a> const AGENT_MAX_VALUE: i32 = 64 * 1024;</span>
+<span id="L77" class="line"><a href="#L77">77</a> /// Agents&#x27; SQL: rough size cap of one answer.</span>
+<span id="L78" class="line"><a href="#L78">78</a> const AGENT_MAX_ANSWER: usize = 1024 * 1024;</span>
+<span id="L79" class="line"><a href="#L79">79</a> /// Same-millisecond samples of one point kept (then the rest is dropped).</span>
+<span id="L80" class="line"><a href="#L80">80</a> const MAX_SAME_MS: usize = 16;</span>
+<span id="L81" class="line"><a href="#L81">81</a> </span>
+<span id="L82" class="line"><a href="#L82">82</a> #[derive(Debug, thiserror::Error)]</span>
+<span id="L83" class="line"><a href="#L83">83</a> pub enum HistoryError {</span>
+<span id="L84" class="line"><a href="#L84">84</a>     #[error(&quot;database: {0}&quot;)]</span>
+<span id="L85" class="line"><a href="#L85">85</a>     Db(#[from] rusqlite::Error),</span>
+<span id="L86" class="line"><a href="#L86">86</a>     #[error(&quot;only a single read-only statement is accepted&quot;)]</span>
+<span id="L87" class="line"><a href="#L87">87</a>     NotReadOnly,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     #[error(&quot;query took longer than {}s&quot;, SQL_BUDGET.as_secs())]</span>
+<span id="L89" class="line"><a href="#L89">89</a>     TooSlow,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     #[error(&quot;{0}&quot;)]</span>
+<span id="L91" class="line"><a href="#L91">91</a>     Internal(String),</span>
+<span id="L92" class="line"><a href="#L92">92</a> }</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> /// One bucket of a downsampled numeric series.</span>
+<span id="L95" class="line"><a href="#L95">95</a> #[derive(Clone, Debug, PartialEq, Serialize)]</span>
+<span id="L96" class="line"><a href="#L96">96</a> pub struct Bucket {</span>
+<span id="L97" class="line"><a href="#L97">97</a>     /// First sample&#x27;s time in the bucket.</span>
+<span id="L98" class="line"><a href="#L98">98</a>     pub ts: u64,</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub avg: f64,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     pub min: f64,</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub max: f64,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     pub count: u64,</span>
+<span id="L103" class="line"><a href="#L103">103</a> }</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a> #[derive(Clone, Debug, Default, PartialEq, Serialize)]</span>
+<span id="L106" class="line"><a href="#L106">106</a> pub struct Series {</span>
+<span id="L107" class="line"><a href="#L107">107</a>     pub point: String,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub from: u64,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub to: u64,</span>
+<span id="L110" class="line"><a href="#L110">110</a>     /// Number of changes recorded in the window.</span>
+<span id="L111" class="line"><a href="#L111">111</a>     pub total: u64,</span>
+<span id="L112" class="line"><a href="#L112">112</a>     /// Last value before the window (a step chart starts from it).</span>
+<span id="L113" class="line"><a href="#L113">113</a>     pub before: Option&lt;(u64, Value)&gt;,</span>
+<span id="L114" class="line"><a href="#L114">114</a>     /// First and last changes inside the window (whatever the shape below).</span>
+<span id="L115" class="line"><a href="#L115">115</a>     pub first: Option&lt;(u64, Value)&gt;,</span>
+<span id="L116" class="line"><a href="#L116">116</a>     pub last: Option&lt;(u64, Value)&gt;,</span>
+<span id="L117" class="line"><a href="#L117">117</a>     /// Every change, when there are at most `max_points` of them.</span>
+<span id="L118" class="line"><a href="#L118">118</a>     pub raw: Vec&lt;(u64, Value)&gt;,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     /// Otherwise, numeric points are bucketed…</span>
+<span id="L120" class="line"><a href="#L120">120</a>     pub buckets: Vec&lt;Bucket&gt;,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     /// …and non-numeric ones keep their most recent changes.</span>
+<span id="L122" class="line"><a href="#L122">122</a>     pub truncated: bool,</span>
+<span id="L123" class="line"><a href="#L123">123</a> }</span>
+<span id="L124" class="line"><a href="#L124">124</a> </span>
+<span id="L125" class="line"><a href="#L125">125</a> #[derive(Clone, Debug, PartialEq, Serialize)]</span>
+<span id="L126" class="line"><a href="#L126">126</a> pub struct SqlResult {</span>
+<span id="L127" class="line"><a href="#L127">127</a>     pub columns: Vec&lt;String&gt;,</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub rows: Vec&lt;Vec&lt;Json&gt;&gt;,</span>
+<span id="L129" class="line"><a href="#L129">129</a>     pub truncated: bool,</span>
+<span id="L130" class="line"><a href="#L130">130</a> }</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a> /// A point&#x27;s floors when one of its rows is written (`Store::record`).</span>
+<span id="L133" class="line"><a href="#L133">133</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L134" class="line"><a href="#L134">134</a> pub struct Floors {</span>
+<span id="L135" class="line"><a href="#L135">135</a>     /// For a point recorded for the first time.</span>
+<span id="L136" class="line"><a href="#L136">136</a>     pub first: u32,</span>
+<span id="L137" class="line"><a href="#L137">137</a>     /// What the configuration surely asks for an existing one.</span>
+<span id="L138" class="line"><a href="#L138">138</a>     pub certain: u32,</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> /// One point&#x27;s purge: rows from `oldest` to just before `anchor`, at most</span>
+<span id="L142" class="line"><a href="#L142">142</a> /// `max` of them, while the point&#x27;s floor is at most `floor` (the duration</span>
+<span id="L143" class="line"><a href="#L143">143</a> /// the cut was decided with: raised since, the cut no longer holds).</span>
+<span id="L144" class="line"><a href="#L144">144</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L145" class="line"><a href="#L145">145</a> pub struct Cut {</span>
+<span id="L146" class="line"><a href="#L146">146</a>     pub id: i64,</span>
+<span id="L147" class="line"><a href="#L147">147</a>     pub oldest: u64,</span>
+<span id="L148" class="line"><a href="#L148">148</a>     pub anchor: u64,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     pub max: u64,</span>
+<span id="L150" class="line"><a href="#L150">150</a>     pub floor: u32,</span>
+<span id="L151" class="line"><a href="#L151">151</a>     pub generation: i64,</span>
+<span id="L152" class="line"><a href="#L152">152</a> }</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]</span>
+<span id="L155" class="line"><a href="#L155">155</a> pub(crate) struct Guard {</span>
+<span id="L156" class="line"><a href="#L156">156</a>     pub generation: i64,</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub suspended: bool,</span>
+<span id="L158" class="line"><a href="#L158">158</a> }</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a> pub(crate) type Consents = HashMap&lt;String, i64&gt;;</span>
+<span id="L161" class="line"><a href="#L161">161</a> pub(crate) type Observations = Arc&lt;Mutex&lt;HashMap&lt;String, Observed&gt;&gt;&gt;;</span>
+<span id="L162" class="line"><a href="#L162">162</a> </span>
+<span id="L163" class="line"><a href="#L163">163</a> /// The maximum observed within one generation of a point&#x27;s consent.</span>
+<span id="L164" class="line"><a href="#L164">164</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L165" class="line"><a href="#L165">165</a> pub(crate) struct Observed {</span>
+<span id="L166" class="line"><a href="#L166">166</a>     pub days: u32,</span>
+<span id="L167" class="line"><a href="#L167">167</a>     pub generation: i64,</span>
+<span id="L168" class="line"><a href="#L168">168</a> }</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> /// What a purge would delete for a point.</span>
+<span id="L171" class="line"><a href="#L171">171</a> #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]</span>
+<span id="L172" class="line"><a href="#L172">172</a> pub struct Doomed {</span>
+<span id="L173" class="line"><a href="#L173">173</a>     /// The sample kept: the last one before the cutoff.</span>
+<span id="L174" class="line"><a href="#L174">174</a>     pub anchor: u64,</span>
+<span id="L175" class="line"><a href="#L175">175</a>     pub rows: u64,</span>
+<span id="L176" class="line"><a href="#L176">176</a>     pub oldest: Option&lt;u64&gt;,</span>
+<span id="L177" class="line"><a href="#L177">177</a> }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> /// A reduction a person validated.</span>
+<span id="L180" class="line"><a href="#L180">180</a> #[derive(Clone, Debug, PartialEq, Eq, Serialize)]</span>
+<span id="L181" class="line"><a href="#L181">181</a> pub struct Validation {</span>
+<span id="L182" class="line"><a href="#L182">182</a>     pub at: u64,</span>
+<span id="L183" class="line"><a href="#L183">183</a>     pub by: Option&lt;String&gt;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>     pub points: u64,</span>
+<span id="L185" class="line"><a href="#L185">185</a>     pub rows: u64,</span>
+<span id="L186" class="line"><a href="#L186">186</a> }</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> pub struct Store {</span>
+<span id="L189" class="line"><a href="#L189">189</a>     path: PathBuf,</span>
+<span id="L190" class="line"><a href="#L190">190</a>     writer: Mutex&lt;Connection&gt;,</span>
+<span id="L191" class="line"><a href="#L191">191</a>     reader: Mutex&lt;Connection&gt;,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     agents: Mutex&lt;Connection&gt;,</span>
+<span id="L193" class="line"><a href="#L193">193</a>     ids: Mutex&lt;HashMap&lt;String, i64&gt;&gt;,</span>
+<span id="L194" class="line"><a href="#L194">194</a>     /// If even the suspension transaction fails, no deletion or validation</span>
+<span id="L195" class="line"><a href="#L195">195</a>     /// can proceed in this process. The dirty run protects the next one.</span>
+<span id="L196" class="line"><a href="#L196">196</a>     suspension_failed: AtomicBool,</span>
+<span id="L197" class="line"><a href="#L197">197</a>     /// Admission of observed durations and each DELETE share this gate.</span>
+<span id="L198" class="line"><a href="#L198">198</a>     observations: Observations,</span>
+<span id="L199" class="line"><a href="#L199">199</a> }</span>
+<span id="L200" class="line"><a href="#L200">200</a> </span>
+<span id="L201" class="line"><a href="#L201">201</a> impl std::fmt::Debug for Store {</span>
+<span id="L202" class="line"><a href="#L202">202</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L203" class="line"><a href="#L203">203</a>         f.debug_struct(&quot;Store&quot;)</span>
+<span id="L204" class="line"><a href="#L204">204</a>             .field(&quot;path&quot;, &amp;self.path)</span>
+<span id="L205" class="line"><a href="#L205">205</a>             .finish_non_exhaustive()</span>
+<span id="L206" class="line"><a href="#L206">206</a>     }</span>
+<span id="L207" class="line"><a href="#L207">207</a> }</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a> pub(crate) fn lock&lt;T&gt;(m: &amp;Mutex&lt;T&gt;) -&gt; std::sync::MutexGuard&lt;&#x27;_, T&gt; {</span>
+<span id="L210" class="line"><a href="#L210">210</a>     m.lock().unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L211" class="line"><a href="#L211">211</a> }</span>
+<span id="L212" class="line"><a href="#L212">212</a> </span>
+<span id="L213" class="line"><a href="#L213">213</a> /// (kind, num, txt) for storage.</span>
+<span id="L214" class="line"><a href="#L214">214</a> fn encode(value: &amp;Value) -&gt; (&amp;&#x27;static str, Option&lt;f64&gt;, Option&lt;&amp;str&gt;) {</span>
+<span id="L215" class="line"><a href="#L215">215</a>     #[allow(clippy::cast_precision_loss)]</span>
+<span id="L216" class="line"><a href="#L216">216</a>     match value {</span>
+<span id="L217" class="line"><a href="#L217">217</a>         Value::Null =&gt; (&quot;z&quot;, None, None),</span>
+<span id="L218" class="line"><a href="#L218">218</a>         Value::Bool(b) =&gt; (&quot;b&quot;, Some(f64::from(u8::from(*b))), None),</span>
+<span id="L219" class="line"><a href="#L219">219</a>         Value::Int(i) =&gt; (&quot;i&quot;, Some(*i as f64), None),</span>
+<span id="L220" class="line"><a href="#L220">220</a>         Value::Float(f) =&gt; (&quot;f&quot;, Some(*f), None),</span>
+<span id="L221" class="line"><a href="#L221">221</a>         // The byte uses the scalar storage column but keeps a categorical tag.</span>
+<span id="L222" class="line"><a href="#L222">222</a>         Value::EnumCode(code) =&gt; (&quot;e&quot;, Some(f64::from(*code)), None),</span>
+<span id="L223" class="line"><a href="#L223">223</a>         Value::Text(t) =&gt; (&quot;t&quot;, None, Some(t)),</span>
+<span id="L224" class="line"><a href="#L224">224</a>     }</span>
+<span id="L225" class="line"><a href="#L225">225</a> }</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> fn decode(kind: &amp;str, num: Option&lt;f64&gt;, txt: Option&lt;String&gt;) -&gt; Value {</span>
+<span id="L228" class="line"><a href="#L228">228</a>     #[allow(clippy::cast_possible_truncation)]</span>
+<span id="L229" class="line"><a href="#L229">229</a>     match (kind, num, txt) {</span>
+<span id="L230" class="line"><a href="#L230">230</a>         (&quot;b&quot;, Some(n), _) =&gt; Value::Bool(n != 0.0),</span>
+<span id="L231" class="line"><a href="#L231">231</a>         (&quot;i&quot;, Some(n), _) =&gt; Value::Int(n as i64),</span>
+<span id="L232" class="line"><a href="#L232">232</a>         (&quot;f&quot;, Some(n), _) =&gt; Value::Float(n),</span>
+<span id="L233" class="line"><a href="#L233">233</a>         (&quot;e&quot;, Some(n), _) if (0.0..=255.0).contains(&amp;n) &amp;&amp; n.fract() == 0.0 =&gt; {</span>
+<span id="L234" class="line"><a href="#L234">234</a>             Value::EnumCode(u8::try_from(n as i64).expect(&quot;bounded enum code&quot;))</span>
+<span id="L235" class="line"><a href="#L235">235</a>         }</span>
+<span id="L236" class="line"><a href="#L236">236</a>         (&quot;t&quot;, _, Some(t)) =&gt; Value::Text(t.into()),</span>
+<span id="L237" class="line"><a href="#L237">237</a>         _ =&gt; Value::Null,</span>
+<span id="L238" class="line"><a href="#L238">238</a>     }</span>
+<span id="L239" class="line"><a href="#L239">239</a> }</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a> #[allow(clippy::cast_sign_loss)]</span>
+<span id="L242" class="line"><a href="#L242">242</a> fn ms(ts: i64) -&gt; u64 {</span>
+<span id="L243" class="line"><a href="#L243">243</a>     ts.max(0) as u64</span>
+<span id="L244" class="line"><a href="#L244">244</a> }</span>
+<span id="L245" class="line"><a href="#L245">245</a> </span>
+<span id="L246" class="line"><a href="#L246">246</a> fn ts(ms: u64) -&gt; i64 {</span>
+<span id="L247" class="line"><a href="#L247">247</a>     i64::try_from(ms).unwrap_or(i64::MAX)</span>
+<span id="L248" class="line"><a href="#L248">248</a> }</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a> fn read_guard(conn: &amp;Connection) -&gt; Result&lt;Guard, rusqlite::Error&gt; {</span>
+<span id="L251" class="line"><a href="#L251">251</a>     conn.query_row(</span>
+<span id="L252" class="line"><a href="#L252">252</a>         &quot;SELECT generation, suspended FROM retention_guard WHERE id = 1&quot;,</span>
+<span id="L253" class="line"><a href="#L253">253</a>         [],</span>
+<span id="L254" class="line"><a href="#L254">254</a>         |r| {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             Ok(Guard {</span>
+<span id="L256" class="line"><a href="#L256">256</a>                 generation: r.get(0)?,</span>
+<span id="L257" class="line"><a href="#L257">257</a>                 suspended: r.get(1)?,</span>
+<span id="L258" class="line"><a href="#L258">258</a>             })</span>
+<span id="L259" class="line"><a href="#L259">259</a>         },</span>
+<span id="L260" class="line"><a href="#L260">260</a>     )</span>
+<span id="L261" class="line"><a href="#L261">261</a> }</span>
+<span id="L262" class="line"><a href="#L262">262</a> </span>
+<span id="L263" class="line"><a href="#L263">263</a> fn mark_suspended(conn: &amp;mut Connection, at: u64, points: usize) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L264" class="line"><a href="#L264">264</a>     let tx = conn.transaction()?;</span>
+<span id="L265" class="line"><a href="#L265">265</a>     tx.execute(</span>
+<span id="L266" class="line"><a href="#L266">266</a>         &quot;UPDATE retention_guard SET suspended = 1, generation = generation + 1 WHERE id = 1&quot;,</span>
+<span id="L267" class="line"><a href="#L267">267</a>         [],</span>
+<span id="L268" class="line"><a href="#L268">268</a>     )?;</span>
+<span id="L269" class="line"><a href="#L269">269</a>     tx.execute(</span>
+<span id="L270" class="line"><a href="#L270">270</a>         &quot;INSERT INTO retention_log(at, kind, points, rows) VALUES (?1, &#x27;suspended&#x27;, ?2, 0)&quot;,</span>
+<span id="L271" class="line"><a href="#L271">271</a>         params![ts(at), i64::try_from(points).unwrap_or(i64::MAX)],</span>
+<span id="L272" class="line"><a href="#L272">272</a>     )?;</span>
+<span id="L273" class="line"><a href="#L273">273</a>     tx.commit()?;</span>
+<span id="L274" class="line"><a href="#L274">274</a>     Ok(())</span>
+<span id="L275" class="line"><a href="#L275">275</a> }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> impl Store {</span>
+<span id="L278" class="line"><a href="#L278">278</a>     pub fn open(path: &amp;Path) -&gt; Result&lt;Self, HistoryError&gt; {</span>
+<span id="L279" class="line"><a href="#L279">279</a>         if let Some(dir) = path.parent() {</span>
+<span id="L280" class="line"><a href="#L280">280</a>             std::fs::create_dir_all(dir).map_err(|e| HistoryError::Internal(e.to_string()))?;</span>
+<span id="L281" class="line"><a href="#L281">281</a>         }</span>
+<span id="L282" class="line"><a href="#L282">282</a>         let mut writer = Connection::open(path)?;</span>
+<span id="L283" class="line"><a href="#L283">283</a>         writer.pragma_update(None, &quot;journal_mode&quot;, &quot;WAL&quot;)?;</span>
+<span id="L284" class="line"><a href="#L284">284</a>         writer.pragma_update(None, &quot;synchronous&quot;, &quot;NORMAL&quot;)?;</span>
+<span id="L285" class="line"><a href="#L285">285</a>         writer.busy_timeout(Duration::from_secs(5))?;</span>
+<span id="L286" class="line"><a href="#L286">286</a>         writer.execute_batch(SCHEMA)?;</span>
+<span id="L287" class="line"><a href="#L287">287</a>         crate::privacy::repair(&amp;mut writer)?;</span>
+<span id="L288" class="line"><a href="#L288">288</a> </span>
+<span id="L289" class="line"><a href="#L289">289</a>         let read_only = || -&gt; Result&lt;Connection, HistoryError&gt; {</span>
+<span id="L290" class="line"><a href="#L290">290</a>             let conn = Connection::open_with_flags(</span>
+<span id="L291" class="line"><a href="#L291">291</a>                 path,</span>
+<span id="L292" class="line"><a href="#L292">292</a>                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,</span>
+<span id="L293" class="line"><a href="#L293">293</a>             )?;</span>
+<span id="L294" class="line"><a href="#L294">294</a>             conn.busy_timeout(Duration::from_secs(5))?;</span>
+<span id="L295" class="line"><a href="#L295">295</a>             Ok(conn)</span>
+<span id="L296" class="line"><a href="#L296">296</a>         };</span>
+<span id="L297" class="line"><a href="#L297">297</a>         let reader = read_only()?;</span>
+<span id="L298" class="line"><a href="#L298">298</a>         let agents = read_only()?;</span>
+<span id="L299" class="line"><a href="#L299">299</a>         agents.pragma_update(None, &quot;query_only&quot;, true)?;</span>
+<span id="L300" class="line"><a href="#L300">300</a>         // Agents read data; they never attach files, change settings, or</span>
+<span id="L301" class="line"><a href="#L301">301</a>         // hold transactions open (a pinned read snapshot would stall the WAL).</span>
+<span id="L302" class="line"><a href="#L302">302</a>         agents.authorizer(Some(|ctx: AuthContext&lt;&#x27;_&gt;| match ctx.action {</span>
+<span id="L303" class="line"><a href="#L303">303</a>             AuthAction::Attach { .. }</span>
+<span id="L304" class="line"><a href="#L304">304</a>             | AuthAction::Detach { .. }</span>
+<span id="L305" class="line"><a href="#L305">305</a>             | AuthAction::Pragma { .. }</span>
+<span id="L306" class="line"><a href="#L306">306</a>             | AuthAction::Transaction { .. }</span>
+<span id="L307" class="line"><a href="#L307">307</a>             | AuthAction::Savepoint { .. } =&gt; Authorization::Deny,</span>
+<span id="L308" class="line"><a href="#L308">308</a>             _ =&gt; Authorization::Allow,</span>
+<span id="L309" class="line"><a href="#L309">309</a>         }))?;</span>
+<span id="L310" class="line"><a href="#L310">310</a>         // No giant strings or blobs (printf(&#x27;%.*c&#x27;, 1e9, &#x27;x&#x27;), zeroblob…).</span>
+<span id="L311" class="line"><a href="#L311">311</a>         agents.set_limit(Limit::SQLITE_LIMIT_LENGTH, AGENT_MAX_VALUE)?;</span>
+<span id="L312" class="line"><a href="#L312">312</a>         Ok(Self {</span>
+<span id="L313" class="line"><a href="#L313">313</a>             path: path.to_path_buf(),</span>
+<span id="L314" class="line"><a href="#L314">314</a>             writer: Mutex::new(writer),</span>
+<span id="L315" class="line"><a href="#L315">315</a>             reader: Mutex::new(reader),</span>
+<span id="L316" class="line"><a href="#L316">316</a>             agents: Mutex::new(agents),</span>
+<span id="L317" class="line"><a href="#L317">317</a>             ids: Mutex::new(HashMap::new()),</span>
+<span id="L318" class="line"><a href="#L318">318</a>             suspension_failed: AtomicBool::new(false),</span>
+<span id="L319" class="line"><a href="#L319">319</a>             observations: Arc::default(),</span>
+<span id="L320" class="line"><a href="#L320">320</a>         })</span>
+<span id="L321" class="line"><a href="#L321">321</a>     }</span>
+<span id="L322" class="line"><a href="#L322">322</a> </span>
+<span id="L323" class="line"><a href="#L323">323</a>     /// Records changes. `restate`: these rows re-state values already known</span>
+<span id="L324" class="line"><a href="#L324">324</a>     /// (current state after a restart or a lag) — an identical sample at the</span>
+<span id="L325" class="line"><a href="#L325">325</a>     /// same instant is then skipped instead of counted twice.</span>
+<span id="L326" class="line"><a href="#L326">326</a>     pub fn insert(</span>
+<span id="L327" class="line"><a href="#L327">327</a>         &amp;self,</span>
+<span id="L328" class="line"><a href="#L328">328</a>         rows: &amp;[(PointId, Value, u64)],</span>
+<span id="L329" class="line"><a href="#L329">329</a>         restate: bool,</span>
+<span id="L330" class="line"><a href="#L330">330</a>     ) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L331" class="line"><a href="#L331">331</a>         self.record(rows, restate, None)</span>
+<span id="L332" class="line"><a href="#L332">332</a>     }</span>
+<span id="L333" class="line"><a href="#L333">333</a> </span>
+<span id="L334" class="line"><a href="#L334">334</a>     /// `insert`, keeping each point&#x27;s retention floor up to date in the</span>
+<span id="L335" class="line"><a href="#L335">335</a>     /// same transaction (`floors`): a point recorded for the first time gets</span>
+<span id="L336" class="line"><a href="#L336">336</a>     /// its `first` floor, an existing one is raised to what the</span>
+<span id="L337" class="line"><a href="#L337">337</a>     /// configuration surely asks (`certain`), never lowered. A point never</span>
+<span id="L338" class="line"><a href="#L338">338</a>     /// exists without a floor, and an increase is kept as soon as a row of</span>
+<span id="L339" class="line"><a href="#L339">339</a>     /// the point is written, whatever happens before the next pass.</span>
+<span id="L340" class="line"><a href="#L340">340</a>     pub fn record(</span>
+<span id="L341" class="line"><a href="#L341">341</a>         &amp;self,</span>
+<span id="L342" class="line"><a href="#L342">342</a>         rows: &amp;[(PointId, Value, u64)],</span>
+<span id="L343" class="line"><a href="#L343">343</a>         restate: bool,</span>
+<span id="L344" class="line"><a href="#L344">344</a>         floors: Option&lt;&amp;dyn Fn(&amp;str) -&gt; Floors&gt;,</span>
+<span id="L345" class="line"><a href="#L345">345</a>     ) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L346" class="line"><a href="#L346">346</a>         self.protect_write(|conn| self.record_in(conn, rows, restate, floors))</span>
+<span id="L347" class="line"><a href="#L347">347</a>     }</span>
+<span id="L348" class="line"><a href="#L348">348</a> </span>
+<span id="L349" class="line"><a href="#L349">349</a>     fn record_in(</span>
+<span id="L350" class="line"><a href="#L350">350</a>         &amp;self,</span>
+<span id="L351" class="line"><a href="#L351">351</a>         conn: &amp;mut Connection,</span>
+<span id="L352" class="line"><a href="#L352">352</a>         rows: &amp;[(PointId, Value, u64)],</span>
+<span id="L353" class="line"><a href="#L353">353</a>         restate: bool,</span>
+<span id="L354" class="line"><a href="#L354">354</a>         floors: Option&lt;&amp;dyn Fn(&amp;str) -&gt; Floors&gt;,</span>
+<span id="L355" class="line"><a href="#L355">355</a>     ) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L356" class="line"><a href="#L356">356</a>         let tx = conn.transaction()?;</span>
+<span id="L357" class="line"><a href="#L357">357</a>         // Ids created here are known to the cache only once committed: a</span>
+<span id="L358" class="line"><a href="#L358">358</a>         // rolled-back id may be handed to another point.</span>
+<span id="L359" class="line"><a href="#L359">359</a>         let mut fresh: HashMap&lt;String, i64&gt; = HashMap::new();</span>
+<span id="L360" class="line"><a href="#L360">360</a>         {</span>
+<span id="L361" class="line"><a href="#L361">361</a>             let ids = lock(&amp;self.ids);</span>
+<span id="L362" class="line"><a href="#L362">362</a>             let mut create = tx.prepare(</span>
+<span id="L363" class="line"><a href="#L363">363</a>                 &quot;INSERT INTO points(point) VALUES (?1) ON CONFLICT(point) DO NOTHING RETURNING id&quot;,</span>
+<span id="L364" class="line"><a href="#L364">364</a>             )?;</span>
+<span id="L365" class="line"><a href="#L365">365</a>             let mut known = tx.prepare(&quot;SELECT id FROM points WHERE point = ?1&quot;)?;</span>
+<span id="L366" class="line"><a href="#L366">366</a>             let mut raise = tx.prepare(RAISE_FLOOR)?;</span>
+<span id="L367" class="line"><a href="#L367">367</a>             // Two changes in the same millisecond (two button presses…) are</span>
+<span id="L368" class="line"><a href="#L368">368</a>             // two samples: a collision moves the later one by 1 ms.</span>
+<span id="L369" class="line"><a href="#L369">369</a>             let mut sample = tx.prepare(</span>
+<span id="L370" class="line"><a href="#L370">370</a>                 &quot;INSERT INTO samples(point_id, ts, kind, num, txt) VALUES (?1, ?2, ?3, ?4, ?5)</span>
+<span id="L371" class="line"><a href="#L371">371</a>                  ON CONFLICT(point_id, ts) DO NOTHING&quot;,</span>
+<span id="L372" class="line"><a href="#L372">372</a>             )?;</span>
+<span id="L373" class="line"><a href="#L373">373</a>             let mut created = std::collections::HashSet::new();</span>
+<span id="L374" class="line"><a href="#L374">374</a>             let mut floored = std::collections::HashSet::new();</span>
+<span id="L375" class="line"><a href="#L375">375</a>             for (point, value, at) in rows {</span>
+<span id="L376" class="line"><a href="#L376">376</a>                 if moli_core::privacy::code_point(point.as_str())</span>
+<span id="L377" class="line"><a href="#L377">377</a>                     || moli_core::privacy::private_value(value)</span>
+<span id="L378" class="line"><a href="#L378">378</a>                 {</span>
+<span id="L379" class="line"><a href="#L379">379</a>                     continue;</span>
+<span id="L380" class="line"><a href="#L380">380</a>                 }</span>
+<span id="L381" class="line"><a href="#L381">381</a>                 if matches!(value, Value::Text(text) if text.len() &gt; moli_core::privacy::MAX_JSON_TEXT_BYTES)</span>
+<span id="L382" class="line"><a href="#L382">382</a>                 {</span>
+<span id="L383" class="line"><a href="#L383">383</a>                     return Err(HistoryError::Internal(&quot;history_text_too_large&quot;.into()));</span>
+<span id="L384" class="line"><a href="#L384">384</a>                 }</span>
+<span id="L385" class="line"><a href="#L385">385</a>                 let cached = ids</span>
+<span id="L386" class="line"><a href="#L386">386</a>                     .get(point.as_str())</span>
+<span id="L387" class="line"><a href="#L387">387</a>                     .or_else(|| fresh.get(point.as_str()));</span>
+<span id="L388" class="line"><a href="#L388">388</a>                 let id = if let Some(id) = cached {</span>
+<span id="L389" class="line"><a href="#L389">389</a>                     *id</span>
+<span id="L390" class="line"><a href="#L390">390</a>                 } else {</span>
+<span id="L391" class="line"><a href="#L391">391</a>                     let new: Option&lt;i64&gt; = create</span>
+<span id="L392" class="line"><a href="#L392">392</a>                         .query_row([point.as_str()], |r| r.get(0))</span>
+<span id="L393" class="line"><a href="#L393">393</a>                         .optional()?;</span>
+<span id="L394" class="line"><a href="#L394">394</a>                     let id = match new {</span>
+<span id="L395" class="line"><a href="#L395">395</a>                         Some(id) =&gt; {</span>
+<span id="L396" class="line"><a href="#L396">396</a>                             created.insert(id);</span>
+<span id="L397" class="line"><a href="#L397">397</a>                             id</span>
+<span id="L398" class="line"><a href="#L398">398</a>                         }</span>
+<span id="L399" class="line"><a href="#L399">399</a>                         None =&gt; known.query_row([point.as_str()], |r| r.get(0))?,</span>
+<span id="L400" class="line"><a href="#L400">400</a>                     };</span>
+<span id="L401" class="line"><a href="#L401">401</a>                     fresh.insert(point.as_str().to_owned(), id);</span>
+<span id="L402" class="line"><a href="#L402">402</a>                     id</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 };</span>
+<span id="L404" class="line"><a href="#L404">404</a>                 if let Some(floors) = floors</span>
+<span id="L405" class="line"><a href="#L405">405</a>                     &amp;&amp; floored.insert(id)</span>
+<span id="L406" class="line"><a href="#L406">406</a>                 {</span>
+<span id="L407" class="line"><a href="#L407">407</a>                     let f = floors(point.as_str());</span>
+<span id="L408" class="line"><a href="#L408">408</a>                     let days = if created.contains(&amp;id) {</span>
+<span id="L409" class="line"><a href="#L409">409</a>                         f.first</span>
+<span id="L410" class="line"><a href="#L410">410</a>                     } else {</span>
+<span id="L411" class="line"><a href="#L411">411</a>                         f.certain</span>
+<span id="L412" class="line"><a href="#L412">412</a>                     };</span>
+<span id="L413" class="line"><a href="#L413">413</a>                     raise.execute(params![id, days])?;</span>
+<span id="L414" class="line"><a href="#L414">414</a>                 }</span>
+<span id="L415" class="line"><a href="#L415">415</a>                 let (kind, num, txt) = encode(value);</span>
+<span id="L416" class="line"><a href="#L416">416</a>                 for at in (ts(*at)..).take(MAX_SAME_MS) {</span>
+<span id="L417" class="line"><a href="#L417">417</a>                     if sample.execute(params![id, at, kind, num, txt])? == 1 || restate {</span>
+<span id="L418" class="line"><a href="#L418">418</a>                         break;</span>
+<span id="L419" class="line"><a href="#L419">419</a>                     }</span>
+<span id="L420" class="line"><a href="#L420">420</a>                 }</span>
+<span id="L421" class="line"><a href="#L421">421</a>             }</span>
+<span id="L422" class="line"><a href="#L422">422</a>         }</span>
+<span id="L423" class="line"><a href="#L423">423</a>         tx.commit()?;</span>
+<span id="L424" class="line"><a href="#L424">424</a>         lock(&amp;self.ids).extend(fresh);</span>
+<span id="L425" class="line"><a href="#L425">425</a>         Ok(())</span>
+<span id="L426" class="line"><a href="#L426">426</a>     }</span>
+<span id="L427" class="line"><a href="#L427">427</a> </span>
+<span id="L428" class="line"><a href="#L428">428</a>     /// Every recorded point: (id, point).</span>
+<span id="L429" class="line"><a href="#L429">429</a>     pub fn points(&amp;self) -&gt; Result&lt;Vec&lt;(i64, String)&gt;, HistoryError&gt; {</span>
+<span id="L430" class="line"><a href="#L430">430</a>         let conn = lock(&amp;self.reader);</span>
+<span id="L431" class="line"><a href="#L431">431</a>         let mut stmt = conn.prepare(&quot;SELECT id, point FROM points&quot;)?;</span>
+<span id="L432" class="line"><a href="#L432">432</a>         let rows = stmt</span>
+<span id="L433" class="line"><a href="#L433">433</a>             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?</span>
+<span id="L434" class="line"><a href="#L434">434</a>             .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L435" class="line"><a href="#L435">435</a>         Ok(rows)</span>
+<span id="L436" class="line"><a href="#L436">436</a>     }</span>
+<span id="L437" class="line"><a href="#L437">437</a> </span>
+<span id="L438" class="line"><a href="#L438">438</a>     /// The point&#x27;s last sample before `cutoff`: the one a purge at that</span>
+<span id="L439" class="line"><a href="#L439">439</a>     /// cutoff keeps (a chart starting there still knows its first value, a</span>
+<span id="L440" class="line"><a href="#L440">440</a>     /// value stable for months is still known), everything older goes.</span>
+<span id="L441" class="line"><a href="#L441">441</a>     pub fn anchor(&amp;self, id: i64, cutoff: u64) -&gt; Result&lt;Option&lt;u64&gt;, HistoryError&gt; {</span>
+<span id="L442" class="line"><a href="#L442">442</a>         let at: Option&lt;i64&gt; = lock(&amp;self.reader).query_row(</span>
+<span id="L443" class="line"><a href="#L443">443</a>             &quot;SELECT MAX(ts) FROM samples WHERE point_id = ?1 AND ts &lt; ?2&quot;,</span>
+<span id="L444" class="line"><a href="#L444">444</a>             params![id, ts(cutoff)],</span>
+<span id="L445" class="line"><a href="#L445">445</a>             |r| r.get(0),</span>
+<span id="L446" class="line"><a href="#L446">446</a>         )?;</span>
+<span id="L447" class="line"><a href="#L447">447</a>         Ok(at.map(ms))</span>
+<span id="L448" class="line"><a href="#L448">448</a>     }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a>     /// What a purge at `cutoff` deletes for this point: the anchor, the rows</span>
+<span id="L451" class="line"><a href="#L451">451</a>     /// before it and the oldest one&#x27;s time.</span>
+<span id="L452" class="line"><a href="#L452">452</a>     pub fn doomed(&amp;self, id: i64, cutoff: u64) -&gt; Result&lt;Option&lt;Doomed&gt;, HistoryError&gt; {</span>
+<span id="L453" class="line"><a href="#L453">453</a>         let Some(anchor) = self.anchor(id, cutoff)? else {</span>
+<span id="L454" class="line"><a href="#L454">454</a>             return Ok(None);</span>
+<span id="L455" class="line"><a href="#L455">455</a>         };</span>
+<span id="L456" class="line"><a href="#L456">456</a>         let (rows, oldest): (i64, Option&lt;i64&gt;) = lock(&amp;self.reader).query_row(</span>
+<span id="L457" class="line"><a href="#L457">457</a>             &quot;SELECT COUNT(*), MIN(ts) FROM samples WHERE point_id = ?1 AND ts &lt; ?2&quot;,</span>
+<span id="L458" class="line"><a href="#L458">458</a>             params![id, ts(anchor)],</span>
+<span id="L459" class="line"><a href="#L459">459</a>             |r| Ok((r.get(0)?, r.get(1)?)),</span>
+<span id="L460" class="line"><a href="#L460">460</a>         )?;</span>
+<span id="L461" class="line"><a href="#L461">461</a>         Ok(Some(Doomed {</span>
+<span id="L462" class="line"><a href="#L462">462</a>             anchor,</span>
+<span id="L463" class="line"><a href="#L463">463</a>             rows: u64::try_from(rows).unwrap_or(0),</span>
+<span id="L464" class="line"><a href="#L464">464</a>             oldest: oldest.map(ms),</span>
+<span id="L465" class="line"><a href="#L465">465</a>         }))</span>
+<span id="L466" class="line"><a href="#L466">466</a>     }</span>
+<span id="L467" class="line"><a href="#L467">467</a> </span>
+<span id="L468" class="line"><a href="#L468">468</a>     /// For each cut, deletes the point&#x27;s samples from `oldest` to just</span>
+<span id="L469" class="line"><a href="#L469">469</a>     /// before its anchor, the oldest first and never more than its `max`:</span>
+<span id="L470" class="line"><a href="#L470">470</a>     /// bounds fixed when the purge was decided, so a write arriving</span>
+<span id="L471" class="line"><a href="#L471">471</a>     /// meanwhile never widens it. Each lot checks, in its own statement, that</span>
+<span id="L472" class="line"><a href="#L472">472</a>     /// the point&#x27;s floor was not raised above the cut&#x27;s: if it was, nothing</span>
+<span id="L473" class="line"><a href="#L473">473</a>     /// more goes. At</span>
+<span id="L474" class="line"><a href="#L474">474</a>     /// most `lot` rows per statement, the writer released in between</span>
+<span id="L475" class="line"><a href="#L475">475</a>     /// (`between` runs then): the recorder&#x27;s batches pass between two lots.</span>
+<span id="L476" class="line"><a href="#L476">476</a>     /// Returns how many.</span>
+<span id="L477" class="line"><a href="#L477">477</a>     pub fn prune(</span>
+<span id="L478" class="line"><a href="#L478">478</a>         &amp;self,</span>
+<span id="L479" class="line"><a href="#L479">479</a>         cuts: &amp;[Cut],</span>
+<span id="L480" class="line"><a href="#L480">480</a>         lot: usize,</span>
+<span id="L481" class="line"><a href="#L481">481</a>         mut between: impl FnMut(),</span>
+<span id="L482" class="line"><a href="#L482">482</a>     ) -&gt; Result&lt;usize, HistoryError&gt; {</span>
+<span id="L483" class="line"><a href="#L483">483</a>         let lot = u64::try_from(lot.max(1)).unwrap_or(u64::MAX);</span>
+<span id="L484" class="line"><a href="#L484">484</a>         let mut removed = 0;</span>
+<span id="L485" class="line"><a href="#L485">485</a>         for cut in cuts {</span>
+<span id="L486" class="line"><a href="#L486">486</a>             let point: Option&lt;String&gt; = lock(&amp;self.reader)</span>
+<span id="L487" class="line"><a href="#L487">487</a>                 .query_row(&quot;SELECT point FROM points WHERE id = ?1&quot;, [cut.id], |r| {</span>
+<span id="L488" class="line"><a href="#L488">488</a>                     r.get(0)</span>
+<span id="L489" class="line"><a href="#L489">489</a>                 })</span>
+<span id="L490" class="line"><a href="#L490">490</a>                 .optional()?;</span>
+<span id="L491" class="line"><a href="#L491">491</a>             let Some(point) = point else { continue };</span>
+<span id="L492" class="line"><a href="#L492">492</a>             let mut left = cut.max;</span>
+<span id="L493" class="line"><a href="#L493">493</a>             while left &gt; 0 {</span>
+<span id="L494" class="line"><a href="#L494">494</a>                 let limit = lot.min(left);</span>
+<span id="L495" class="line"><a href="#L495">495</a>                 // Through the primary key (point_id, ts) only; portable SQL</span>
+<span id="L496" class="line"><a href="#L496">496</a>                 // (no DELETE … LIMIT).</span>
+<span id="L497" class="line"><a href="#L497">497</a>                 let conn = lock(&amp;self.writer);</span>
+<span id="L498" class="line"><a href="#L498">498</a>                 // Retained through the DELETE: a publication is admitted</span>
+<span id="L499" class="line"><a href="#L499">499</a>                 // entirely before this lot or after it, never in its gap.</span>
+<span id="L500" class="line"><a href="#L500">500</a>                 let observed = lock(&amp;self.observations);</span>
+<span id="L501" class="line"><a href="#L501">501</a>                 if self.suspension_failed.load(SeqCst) {</span>
+<span id="L502" class="line"><a href="#L502">502</a>                     break;</span>
+<span id="L503" class="line"><a href="#L503">503</a>                 }</span>
+<span id="L504" class="line"><a href="#L504">504</a>                 if let Some(pending) = observed.get(&amp;point) {</span>
+<span id="L505" class="line"><a href="#L505">505</a>                     let consent: i64 = conn.query_row(</span>
+<span id="L506" class="line"><a href="#L506">506</a>                         &quot;SELECT COALESCE((SELECT generation FROM retention_consent WHERE point_id = ?1), 0)&quot;,</span>
+<span id="L507" class="line"><a href="#L507">507</a>                         [cut.id], |r| r.get(0),</span>
+<span id="L508" class="line"><a href="#L508">508</a>                     )?;</span>
+<span id="L509" class="line"><a href="#L509">509</a>                     if pending.generation == consent &amp;&amp; pending.days &gt; cut.floor {</span>
+<span id="L510" class="line"><a href="#L510">510</a>                         break;</span>
+<span id="L511" class="line"><a href="#L511">511</a>                     }</span>
+<span id="L512" class="line"><a href="#L512">512</a>                 }</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 let n = conn.execute(</span>
+<span id="L514" class="line"><a href="#L514">514</a>                     &quot;DELETE FROM samples WHERE point_id = ?1 AND ts IN (</span>
+<span id="L515" class="line"><a href="#L515">515</a>                         SELECT ts FROM samples WHERE point_id = ?1 AND ts &gt;= ?2 AND ts &lt; ?3</span>
+<span id="L516" class="line"><a href="#L516">516</a>                         AND COALESCE((SELECT days FROM retention WHERE point_id = ?1), 0) &lt;= ?5</span>
+<span id="L517" class="line"><a href="#L517">517</a>                         AND (SELECT suspended FROM retention_guard WHERE id = 1) = 0</span>
+<span id="L518" class="line"><a href="#L518">518</a>                         AND (SELECT generation FROM retention_guard WHERE id = 1) = ?6</span>
+<span id="L519" class="line"><a href="#L519">519</a>                         ORDER BY ts LIMIT ?4)&quot;,</span>
+<span id="L520" class="line"><a href="#L520">520</a>                     params![</span>
+<span id="L521" class="line"><a href="#L521">521</a>                         cut.id,</span>
+<span id="L522" class="line"><a href="#L522">522</a>                         ts(cut.oldest),</span>
+<span id="L523" class="line"><a href="#L523">523</a>                         ts(cut.anchor),</span>
+<span id="L524" class="line"><a href="#L524">524</a>                         i64::try_from(limit).unwrap_or(i64::MAX),</span>
+<span id="L525" class="line"><a href="#L525">525</a>                         cut.floor,</span>
+<span id="L526" class="line"><a href="#L526">526</a>                         cut.generation</span>
+<span id="L527" class="line"><a href="#L527">527</a>                     ],</span>
+<span id="L528" class="line"><a href="#L528">528</a>                 )?;</span>
+<span id="L529" class="line"><a href="#L529">529</a>                 drop(observed);</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 drop(conn);</span>
+<span id="L531" class="line"><a href="#L531">531</a>                 removed += n;</span>
+<span id="L532" class="line"><a href="#L532">532</a>                 left = left.saturating_sub(n as u64);</span>
+<span id="L533" class="line"><a href="#L533">533</a>                 if (n as u64) &lt; limit {</span>
+<span id="L534" class="line"><a href="#L534">534</a>                     break;</span>
+<span id="L535" class="line"><a href="#L535">535</a>                 }</span>
+<span id="L536" class="line"><a href="#L536">536</a>                 if left &gt; 0 {</span>
+<span id="L537" class="line"><a href="#L537">537</a>                     between();</span>
+<span id="L538" class="line"><a href="#L538">538</a>                 }</span>
+<span id="L539" class="line"><a href="#L539">539</a>             }</span>
+<span id="L540" class="line"><a href="#L540">540</a>         }</span>
+<span id="L541" class="line"><a href="#L541">541</a>         Ok(removed)</span>
+<span id="L542" class="line"><a href="#L542">542</a>     }</span>
+<span id="L543" class="line"><a href="#L543">543</a> </span>
+<span id="L544" class="line"><a href="#L544">544</a>     /// How long each point has been kept so far (point id → days); `None`</span>
+<span id="L545" class="line"><a href="#L545">545</a>     /// before the durations were ever set up.</span>
+<span id="L546" class="line"><a href="#L546">546</a>     pub fn floors(&amp;self) -&gt; Result&lt;Option&lt;HashMap&lt;i64, u32&gt;&gt;, HistoryError&gt; {</span>
+<span id="L547" class="line"><a href="#L547">547</a>         let conn = lock(&amp;self.reader);</span>
+<span id="L548" class="line"><a href="#L548">548</a>         let set_up: bool = conn.query_row(</span>
+<span id="L549" class="line"><a href="#L549">549</a>             &quot;SELECT EXISTS(SELECT 1 FROM retention_log WHERE kind = &#x27;baseline&#x27;)&quot;,</span>
+<span id="L550" class="line"><a href="#L550">550</a>             [],</span>
+<span id="L551" class="line"><a href="#L551">551</a>             |r| r.get(0),</span>
+<span id="L552" class="line"><a href="#L552">552</a>         )?;</span>
+<span id="L553" class="line"><a href="#L553">553</a>         if !set_up {</span>
+<span id="L554" class="line"><a href="#L554">554</a>             return Ok(None);</span>
+<span id="L555" class="line"><a href="#L555">555</a>         }</span>
+<span id="L556" class="line"><a href="#L556">556</a>         let mut stmt = conn.prepare(&quot;SELECT point_id, days FROM retention&quot;)?;</span>
+<span id="L557" class="line"><a href="#L557">557</a>         let floors = stmt</span>
+<span id="L558" class="line"><a href="#L558">558</a>             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?</span>
+<span id="L559" class="line"><a href="#L559">559</a>             .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L560" class="line"><a href="#L560">560</a>         Ok(Some(floors))</span>
+<span id="L561" class="line"><a href="#L561">561</a>     }</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a>     /// The first time: every point recorded so far was kept `days` days</span>
+<span id="L564" class="line"><a href="#L564">564</a>     /// (Moli before any policy).</span>
+<span id="L565" class="line"><a href="#L565">565</a>     pub fn set_up_floors(&amp;self, days: u32, at: u64) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L566" class="line"><a href="#L566">566</a>         let mut conn = lock(&amp;self.writer);</span>
+<span id="L567" class="line"><a href="#L567">567</a>         let tx = conn.transaction()?;</span>
+<span id="L568" class="line"><a href="#L568">568</a>         let points = tx.execute(</span>
+<span id="L569" class="line"><a href="#L569">569</a>             &quot;INSERT OR IGNORE INTO retention(point_id, days) SELECT id, ?1 FROM points&quot;,</span>
+<span id="L570" class="line"><a href="#L570">570</a>             [days],</span>
+<span id="L571" class="line"><a href="#L571">571</a>         )?;</span>
+<span id="L572" class="line"><a href="#L572">572</a>         tx.execute(</span>
+<span id="L573" class="line"><a href="#L573">573</a>             &quot;INSERT INTO retention_log(at, kind, points, rows) VALUES (?1, &#x27;baseline&#x27;, ?2, 0)&quot;,</span>
+<span id="L574" class="line"><a href="#L574">574</a>             params![ts(at), i64::try_from(points).unwrap_or(i64::MAX)],</span>
+<span id="L575" class="line"><a href="#L575">575</a>         )?;</span>
+<span id="L576" class="line"><a href="#L576">576</a>         tx.commit()?;</span>
+<span id="L577" class="line"><a href="#L577">577</a>         Ok(())</span>
+<span id="L578" class="line"><a href="#L578">578</a>     }</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a>     /// Raises points&#x27; floors (a floor missing is set): never lowers one.</span>
+<span id="L581" class="line"><a href="#L581">581</a>     pub fn raise_floors(&amp;self, floors: &amp;[(i64, u32)]) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L582" class="line"><a href="#L582">582</a>         self.protect_write(|conn| {</span>
+<span id="L583" class="line"><a href="#L583">583</a>             let tx = conn.transaction()?;</span>
+<span id="L584" class="line"><a href="#L584">584</a>             {</span>
+<span id="L585" class="line"><a href="#L585">585</a>                 let mut raise = tx.prepare(RAISE_FLOOR)?;</span>
+<span id="L586" class="line"><a href="#L586">586</a>                 for (id, days) in floors {</span>
+<span id="L587" class="line"><a href="#L587">587</a>                     raise.execute(params![id, days])?;</span>
+<span id="L588" class="line"><a href="#L588">588</a>                 }</span>
+<span id="L589" class="line"><a href="#L589">589</a>             }</span>
+<span id="L590" class="line"><a href="#L590">590</a>             tx.commit()?;</span>
+<span id="L591" class="line"><a href="#L591">591</a>             Ok(())</span>
+<span id="L592" class="line"><a href="#L592">592</a>         })</span>
+<span id="L593" class="line"><a href="#L593">593</a>     }</span>
+<span id="L594" class="line"><a href="#L594">594</a> </span>
+<span id="L595" class="line"><a href="#L595">595</a>     /// Observed maxima survive a changing family until a newer consent.</span>
+<span id="L596" class="line"><a href="#L596">596</a>     /// Check that consent inside the writer, including for extracted lots.</span>
+<span id="L597" class="line"><a href="#L597">597</a>     /// Current certain durations always apply, even after a consent.</span>
+<span id="L598" class="line"><a href="#L598">598</a>     pub(crate) fn raise_named_floors(</span>
+<span id="L599" class="line"><a href="#L599">599</a>         &amp;self,</span>
+<span id="L600" class="line"><a href="#L600">600</a>         points: &amp;[(String, Observed)],</span>
+<span id="L601" class="line"><a href="#L601">601</a>         days: &amp;dyn Fn(&amp;str) -&gt; u32,</span>
+<span id="L602" class="line"><a href="#L602">602</a>     ) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L603" class="line"><a href="#L603">603</a>         self.protect_write(|conn| {</span>
+<span id="L604" class="line"><a href="#L604">604</a>             let tx = conn.transaction()?;</span>
+<span id="L605" class="line"><a href="#L605">605</a>             {</span>
+<span id="L606" class="line"><a href="#L606">606</a>                 let mut raise = tx.prepare(</span>
+<span id="L607" class="line"><a href="#L607">607</a>                     &quot;UPDATE retention SET days = ?2</span>
+<span id="L608" class="line"><a href="#L608">608</a>                  WHERE point_id = (SELECT id FROM points WHERE point = ?1) AND days &lt; ?2&quot;,</span>
+<span id="L609" class="line"><a href="#L609">609</a>                 )?;</span>
+<span id="L610" class="line"><a href="#L610">610</a>                 let mut consent = tx.prepare(</span>
+<span id="L611" class="line"><a href="#L611">611</a>                     &quot;SELECT COALESCE((SELECT generation FROM retention_consent</span>
+<span id="L612" class="line"><a href="#L612">612</a>                  WHERE point_id = (SELECT id FROM points WHERE point = ?1)), 0)&quot;,</span>
+<span id="L613" class="line"><a href="#L613">613</a>                 )?;</span>
+<span id="L614" class="line"><a href="#L614">614</a>                 for (point, observed) in points {</span>
+<span id="L615" class="line"><a href="#L615">615</a>                     let generation: i64 = consent.query_row([point], |r| r.get(0))?;</span>
+<span id="L616" class="line"><a href="#L616">616</a>                     let current = days(point);</span>
+<span id="L617" class="line"><a href="#L617">617</a>                     let keep = if generation == observed.generation {</span>
+<span id="L618" class="line"><a href="#L618">618</a>                         current.max(observed.days)</span>
+<span id="L619" class="line"><a href="#L619">619</a>                     } else {</span>
+<span id="L620" class="line"><a href="#L620">620</a>                         current</span>
+<span id="L621" class="line"><a href="#L621">621</a>                     };</span>
+<span id="L622" class="line"><a href="#L622">622</a>                     raise.execute(params![point, keep])?;</span>
+<span id="L623" class="line"><a href="#L623">623</a>                 }</span>
+<span id="L624" class="line"><a href="#L624">624</a>             }</span>
+<span id="L625" class="line"><a href="#L625">625</a>             tx.commit()?;</span>
+<span id="L626" class="line"><a href="#L626">626</a>             Ok(())</span>
+<span id="L627" class="line"><a href="#L627">627</a>         })</span>
+<span id="L628" class="line"><a href="#L628">628</a>     }</span>
+<span id="L629" class="line"><a href="#L629">629</a> </span>
+<span id="L630" class="line"><a href="#L630">630</a>     pub(crate) fn observations(&amp;self) -&gt; Observations {</span>
+<span id="L631" class="line"><a href="#L631">631</a>         Arc::clone(&amp;self.observations)</span>
+<span id="L632" class="line"><a href="#L632">632</a>     }</span>
+<span id="L633" class="line"><a href="#L633">633</a> </span>
+<span id="L634" class="line"><a href="#L634">634</a>     /// Rollback and the purge block share the writer. Callers cannot</span>
+<span id="L635" class="line"><a href="#L635">635</a>     /// accidentally leave a window by suspending in a later async job.</span>
+<span id="L636" class="line"><a href="#L636">636</a>     fn protect_write&lt;T&gt;(</span>
+<span id="L637" class="line"><a href="#L637">637</a>         &amp;self,</span>
+<span id="L638" class="line"><a href="#L638">638</a>         write: impl FnOnce(&amp;mut Connection) -&gt; Result&lt;T, HistoryError&gt;,</span>
+<span id="L639" class="line"><a href="#L639">639</a>     ) -&gt; Result&lt;T, HistoryError&gt; {</span>
+<span id="L640" class="line"><a href="#L640">640</a>         let mut conn = lock(&amp;self.writer);</span>
+<span id="L641" class="line"><a href="#L641">641</a>         let result = write(&amp;mut conn);</span>
+<span id="L642" class="line"><a href="#L642">642</a>         if result.is_err() {</span>
+<span id="L643" class="line"><a href="#L643">643</a>             self.suspension_failed.store(true, SeqCst);</span>
+<span id="L644" class="line"><a href="#L644">644</a>             match mark_suspended(&amp;mut conn, moli_core::now_ms(), 0) {</span>
+<span id="L645" class="line"><a href="#L645">645</a>                 Ok(()) =&gt; self.suspension_failed.store(false, SeqCst),</span>
+<span id="L646" class="line"><a href="#L646">646</a>                 Err(e) =&gt; tracing::error!(error = %e, &quot;history suspension not written&quot;),</span>
+<span id="L647" class="line"><a href="#L647">647</a>             }</span>
+<span id="L648" class="line"><a href="#L648">648</a>         }</span>
+<span id="L649" class="line"><a href="#L649">649</a>         result</span>
+<span id="L650" class="line"><a href="#L650">650</a>     }</span>
+<span id="L651" class="line"><a href="#L651">651</a> </span>
+<span id="L652" class="line"><a href="#L652">652</a>     /// Open the recorder&#x27;s run before any task can observe a higher duration.</span>
+<span id="L653" class="line"><a href="#L653">653</a>     /// An unfinished predecessor requires a person&#x27;s consent to resume.</span>
+<span id="L654" class="line"><a href="#L654">654</a>     pub(crate) fn open_run(&amp;self) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L655" class="line"><a href="#L655">655</a>         let mut conn = lock(&amp;self.writer);</span>
+<span id="L656" class="line"><a href="#L656">656</a>         let tx = conn.transaction()?;</span>
+<span id="L657" class="line"><a href="#L657">657</a>         let clean: bool =</span>
+<span id="L658" class="line"><a href="#L658">658</a>             tx.query_row(&quot;SELECT clean FROM retention_guard WHERE id = 1&quot;, [], |r| {</span>
+<span id="L659" class="line"><a href="#L659">659</a>                 r.get(0)</span>
+<span id="L660" class="line"><a href="#L660">660</a>             })?;</span>
+<span id="L661" class="line"><a href="#L661">661</a>         if !clean {</span>
+<span id="L662" class="line"><a href="#L662">662</a>             tx.execute(&quot;UPDATE retention_guard SET suspended = 1, generation = generation + 1 WHERE id = 1&quot;, [])?;</span>
+<span id="L663" class="line"><a href="#L663">663</a>             tx.execute(</span>
+<span id="L664" class="line"><a href="#L664">664</a>                 &quot;INSERT INTO retention_log(at, kind, points, rows) VALUES (?1, &#x27;suspended&#x27;, 0, 0)&quot;,</span>
+<span id="L665" class="line"><a href="#L665">665</a>                 [ts(moli_core::now_ms())],</span>
+<span id="L666" class="line"><a href="#L666">666</a>             )?;</span>
+<span id="L667" class="line"><a href="#L667">667</a>         }</span>
+<span id="L668" class="line"><a href="#L668">668</a>         tx.execute(&quot;UPDATE retention_guard SET clean = 0 WHERE id = 1&quot;, [])?;</span>
+<span id="L669" class="line"><a href="#L669">669</a>         tx.commit()?;</span>
+<span id="L670" class="line"><a href="#L670">670</a>         Ok(())</span>
+<span id="L671" class="line"><a href="#L671">671</a>     }</span>
+<span id="L672" class="line"><a href="#L672">672</a> </span>
+<span id="L673" class="line"><a href="#L673">673</a>     /// Called only after the recorder, writer, raises and purge have ended.</span>
+<span id="L674" class="line"><a href="#L674">674</a>     pub(crate) fn close_run(&amp;self) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L675" class="line"><a href="#L675">675</a>         let conn = lock(&amp;self.writer);</span>
+<span id="L676" class="line"><a href="#L676">676</a>         self.check_suspension_write()?;</span>
+<span id="L677" class="line"><a href="#L677">677</a>         conn.execute(&quot;UPDATE retention_guard SET clean = 1 WHERE id = 1&quot;, [])?;</span>
+<span id="L678" class="line"><a href="#L678">678</a>         Ok(())</span>
+<span id="L679" class="line"><a href="#L679">679</a>     }</span>
+<span id="L680" class="line"><a href="#L680">680</a> </span>
+<span id="L681" class="line"><a href="#L681">681</a>     fn check_suspension_write(&amp;self) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L682" class="line"><a href="#L682">682</a>         if self.suspension_failed.load(SeqCst) {</span>
+<span id="L683" class="line"><a href="#L683">683</a>             return Err(HistoryError::Internal(moli_i18n::tr!(</span>
+<span id="L684" class="line"><a href="#L684">684</a>                 &quot;serveur.historique.reprise_redemarrage&quot;</span>
+<span id="L685" class="line"><a href="#L685">685</a>             )));</span>
+<span id="L686" class="line"><a href="#L686">686</a>         }</span>
+<span id="L687" class="line"><a href="#L687">687</a>         Ok(())</span>
+<span id="L688" class="line"><a href="#L688">688</a>     }</span>
+<span id="L689" class="line"><a href="#L689">689</a> </span>
+<span id="L690" class="line"><a href="#L690">690</a>     pub(crate) fn guard(&amp;self) -&gt; Result&lt;Guard, HistoryError&gt; {</span>
+<span id="L691" class="line"><a href="#L691">691</a>         let mut guard = read_guard(&amp;lock(&amp;self.reader))?;</span>
+<span id="L692" class="line"><a href="#L692">692</a>         guard.suspended |= self.suspension_failed.load(SeqCst);</span>
+<span id="L693" class="line"><a href="#L693">693</a>         Ok(guard)</span>
+<span id="L694" class="line"><a href="#L694">694</a>     }</span>
+<span id="L695" class="line"><a href="#L695">695</a> </span>
+<span id="L696" class="line"><a href="#L696">696</a>     pub(crate) fn consents(&amp;self) -&gt; Result&lt;Consents, HistoryError&gt; {</span>
+<span id="L697" class="line"><a href="#L697">697</a>         let conn = lock(&amp;self.reader);</span>
+<span id="L698" class="line"><a href="#L698">698</a>         let mut stmt = conn.prepare(&quot;SELECT p.point, c.generation FROM retention_consent c JOIN points p ON p.id = c.point_id&quot;)?;</span>
+<span id="L699" class="line"><a href="#L699">699</a>         Ok(stmt</span>
+<span id="L700" class="line"><a href="#L700">700</a>             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?</span>
+<span id="L701" class="line"><a href="#L701">701</a>             .collect::&lt;Result&lt;_, _&gt;&gt;()?)</span>
+<span id="L702" class="line"><a href="#L702">702</a>     }</span>
+<span id="L703" class="line"><a href="#L703">703</a> </span>
+<span id="L704" class="line"><a href="#L704">704</a>     /// Both the durable transition and its fallback share the DELETE writer.</span>
+<span id="L705" class="line"><a href="#L705">705</a>     pub fn suspend(&amp;self, at: u64, points: usize) -&gt; Result&lt;(), HistoryError&gt; {</span>
+<span id="L706" class="line"><a href="#L706">706</a>         let mut conn = lock(&amp;self.writer);</span>
+<span id="L707" class="line"><a href="#L707">707</a>         self.suspension_failed.store(true, SeqCst);</span>
+<span id="L708" class="line"><a href="#L708">708</a>         mark_suspended(&amp;mut conn, at, points)?;</span>
+<span id="L709" class="line"><a href="#L709">709</a>         self.suspension_failed.store(false, SeqCst);</span>
+<span id="L710" class="line"><a href="#L710">710</a>         Ok(())</span>
+<span id="L711" class="line"><a href="#L711">711</a>     }</span>
+<span id="L712" class="line"><a href="#L712">712</a> </span>
+<span id="L713" class="line"><a href="#L713">713</a>     /// The database is authoritative; a failed suspension write also blocks.</span>
+<span id="L714" class="line"><a href="#L714">714</a>     pub fn suspended(&amp;self) -&gt; Result&lt;bool, HistoryError&gt; {</span>
+<span id="L715" class="line"><a href="#L715">715</a>         Ok(self.guard()?.suspended)</span>
+<span id="L716" class="line"><a href="#L716">716</a>     }</span>
+<span id="L717" class="line"><a href="#L717">717</a> </span>
+<span id="L718" class="line"><a href="#L718">718</a>     /// Apply the whole plan atomically: floors (including certain raises),</span>
+<span id="L719" class="line"><a href="#L719">719</a>     /// point consent generations and the guard generation being resumed.</span>
+<span id="L720" class="line"><a href="#L720">720</a>     /// None means a stale plan; otherwise return committed consent updates.</span>
+<span id="L721" class="line"><a href="#L721">721</a>     pub(crate) fn validate_floors(</span>
+<span id="L722" class="line"><a href="#L722">722</a>         &amp;self,</span>
+<span id="L723" class="line"><a href="#L723">723</a>         floors: &amp;[(i64, u32, u32)],</span>
+<span id="L724" class="line"><a href="#L724">724</a>         at: u64,</span>
+<span id="L725" class="line"><a href="#L725">725</a>         who: Option&lt;&amp;str&gt;,</span>
+<span id="L726" class="line"><a href="#L726">726</a>         rows: u64,</span>
+<span id="L727" class="line"><a href="#L727">727</a>         guard: Guard,</span>
+<span id="L728" class="line"><a href="#L728">728</a>     ) -&gt; Result&lt;Option&lt;Consents&gt;, HistoryError&gt; {</span>
+<span id="L729" class="line"><a href="#L729">729</a>         let mut conn = lock(&amp;self.writer);</span>
+<span id="L730" class="line"><a href="#L730">730</a>         self.check_suspension_write()?;</span>
+<span id="L731" class="line"><a href="#L731">731</a>         let tx = conn.transaction()?;</span>
+<span id="L732" class="line"><a href="#L732">732</a>         if read_guard(&amp;tx)? != guard {</span>
+<span id="L733" class="line"><a href="#L733">733</a>             return Ok(None);</span>
+<span id="L734" class="line"><a href="#L734">734</a>         }</span>
+<span id="L735" class="line"><a href="#L735">735</a>         let mut consents = Consents::new();</span>
+<span id="L736" class="line"><a href="#L736">736</a>         {</span>
+<span id="L737" class="line"><a href="#L737">737</a>             let mut lower =</span>
+<span id="L738" class="line"><a href="#L738">738</a>                 tx.prepare(&quot;UPDATE retention SET days = ?3 WHERE point_id = ?1 AND days = ?2&quot;)?;</span>
+<span id="L739" class="line"><a href="#L739">739</a>             for (id, from, to) in floors {</span>
+<span id="L740" class="line"><a href="#L740">740</a>                 if lower.execute(params![id, from, to])? != 1 {</span>
+<span id="L741" class="line"><a href="#L741">741</a>                     return Ok(None);</span>
+<span id="L742" class="line"><a href="#L742">742</a>                 }</span>
+<span id="L743" class="line"><a href="#L743">743</a>                 if guard.suspended || to &lt; from {</span>
+<span id="L744" class="line"><a href="#L744">744</a>                     tx.execute(&quot;INSERT INTO retention_consent(point_id, generation) VALUES (?1, 1)</span>
+<span id="L745" class="line"><a href="#L745">745</a>                         ON CONFLICT(point_id) DO UPDATE SET generation = retention_consent.generation + 1&quot;, [id])?;</span>
+<span id="L746" class="line"><a href="#L746">746</a>                     let (point, generation) = tx.query_row(</span>
+<span id="L747" class="line"><a href="#L747">747</a>                         &quot;SELECT p.point, c.generation FROM points p</span>
+<span id="L748" class="line"><a href="#L748">748</a>                         JOIN retention_consent c ON c.point_id = p.id WHERE p.id = ?1&quot;,</span>
+<span id="L749" class="line"><a href="#L749">749</a>                         [id],</span>
+<span id="L750" class="line"><a href="#L750">750</a>                         |r| Ok((r.get(0)?, r.get(1)?)),</span>
+<span id="L751" class="line"><a href="#L751">751</a>                     )?;</span>
+<span id="L752" class="line"><a href="#L752">752</a>                     consents.insert(point, generation);</span>
+<span id="L753" class="line"><a href="#L753">753</a>                 }</span>
+<span id="L754" class="line"><a href="#L754">754</a>             }</span>
+<span id="L755" class="line"><a href="#L755">755</a>         }</span>
+<span id="L756" class="line"><a href="#L756">756</a>         tx.execute(</span>
+<span id="L757" class="line"><a href="#L757">757</a>             &quot;INSERT INTO retention_log(at, kind, who, points, rows) VALUES (?1, &#x27;validated&#x27;, ?2, ?3, ?4)&quot;,</span>
+<span id="L758" class="line"><a href="#L758">758</a>             params![</span>
+<span id="L759" class="line"><a href="#L759">759</a>                 ts(at),</span>
+<span id="L760" class="line"><a href="#L760">760</a>                 who,</span>
+<span id="L761" class="line"><a href="#L761">761</a>                 i64::try_from(floors.len()).unwrap_or(i64::MAX),</span>
+<span id="L762" class="line"><a href="#L762">762</a>                 i64::try_from(rows).unwrap_or(i64::MAX)</span>
+<span id="L763" class="line"><a href="#L763">763</a>             ],</span>
+<span id="L764" class="line"><a href="#L764">764</a>         )?;</span>
+<span id="L765" class="line"><a href="#L765">765</a>         if guard.suspended {</span>
+<span id="L766" class="line"><a href="#L766">766</a>             tx.execute(&quot;UPDATE retention_guard SET suspended = 0 WHERE id = 1&quot;, [])?;</span>
+<span id="L767" class="line"><a href="#L767">767</a>             tx.execute(</span>
+<span id="L768" class="line"><a href="#L768">768</a>                 &quot;INSERT INTO retention_log(at, kind, who, points, rows) VALUES (?1, &#x27;resumed&#x27;, ?2, 0, 0)&quot;,</span>
+<span id="L769" class="line"><a href="#L769">769</a>                 params![ts(at), who],</span>
+<span id="L770" class="line"><a href="#L770">770</a>             )?;</span>
+<span id="L771" class="line"><a href="#L771">771</a>         }</span>
+<span id="L772" class="line"><a href="#L772">772</a>         tx.commit()?;</span>
+<span id="L773" class="line"><a href="#L773">773</a>         Ok(Some(consents))</span>
+<span id="L774" class="line"><a href="#L774">774</a>     }</span>
+<span id="L775" class="line"><a href="#L775">775</a> </span>
+<span id="L776" class="line"><a href="#L776">776</a>     /// The last reduction a person validated: (when, who, points, rows).</span>
+<span id="L777" class="line"><a href="#L777">777</a>     pub fn last_validation(&amp;self) -&gt; Result&lt;Option&lt;Validation&gt;, HistoryError&gt; {</span>
+<span id="L778" class="line"><a href="#L778">778</a>         Ok(lock(&amp;self.reader)</span>
+<span id="L779" class="line"><a href="#L779">779</a>             .query_row(</span>
+<span id="L780" class="line"><a href="#L780">780</a>                 &quot;SELECT at, who, points, rows FROM retention_log WHERE kind = &#x27;validated&#x27;</span>
+<span id="L781" class="line"><a href="#L781">781</a>                  ORDER BY at DESC LIMIT 1&quot;,</span>
+<span id="L782" class="line"><a href="#L782">782</a>                 [],</span>
+<span id="L783" class="line"><a href="#L783">783</a>                 |r| {</span>
+<span id="L784" class="line"><a href="#L784">784</a>                     Ok(Validation {</span>
+<span id="L785" class="line"><a href="#L785">785</a>                         at: ms(r.get(0)?),</span>
+<span id="L786" class="line"><a href="#L786">786</a>                         by: r.get(1)?,</span>
+<span id="L787" class="line"><a href="#L787">787</a>                         points: u64::try_from(r.get::&lt;_, i64&gt;(2)?).unwrap_or(0),</span>
+<span id="L788" class="line"><a href="#L788">788</a>                         rows: u64::try_from(r.get::&lt;_, i64&gt;(3)?).unwrap_or(0),</span>
+<span id="L789" class="line"><a href="#L789">789</a>                     })</span>
+<span id="L790" class="line"><a href="#L790">790</a>                 },</span>
+<span id="L791" class="line"><a href="#L791">791</a>             )</span>
+<span id="L792" class="line"><a href="#L792">792</a>             .optional()?)</span>
+<span id="L793" class="line"><a href="#L793">793</a>     }</span>
+<span id="L794" class="line"><a href="#L794">794</a> </span>
+<span id="L795" class="line"><a href="#L795">795</a>     pub fn series(</span>
+<span id="L796" class="line"><a href="#L796">796</a>         &amp;self,</span>
+<span id="L797" class="line"><a href="#L797">797</a>         point: &amp;str,</span>
+<span id="L798" class="line"><a href="#L798">798</a>         from: u64,</span>
+<span id="L799" class="line"><a href="#L799">799</a>         to: u64,</span>
+<span id="L800" class="line"><a href="#L800">800</a>         max_points: usize,</span>
+<span id="L801" class="line"><a href="#L801">801</a>     ) -&gt; Result&lt;Series, HistoryError&gt; {</span>
+<span id="L802" class="line"><a href="#L802">802</a>         let conn = lock(&amp;self.reader);</span>
+<span id="L803" class="line"><a href="#L803">803</a>         let mut series = Series {</span>
+<span id="L804" class="line"><a href="#L804">804</a>             point: point.to_owned(),</span>
+<span id="L805" class="line"><a href="#L805">805</a>             from,</span>
+<span id="L806" class="line"><a href="#L806">806</a>             to,</span>
+<span id="L807" class="line"><a href="#L807">807</a>             ..Series::default()</span>
+<span id="L808" class="line"><a href="#L808">808</a>         };</span>
+<span id="L809" class="line"><a href="#L809">809</a>         let Some(id) = conn</span>
+<span id="L810" class="line"><a href="#L810">810</a>             .query_row(&quot;SELECT id FROM points WHERE point = ?1&quot;, [point], |r| {</span>
+<span id="L811" class="line"><a href="#L811">811</a>                 r.get::&lt;_, i64&gt;(0)</span>
+<span id="L812" class="line"><a href="#L812">812</a>             })</span>
+<span id="L813" class="line"><a href="#L813">813</a>             .optional()?</span>
+<span id="L814" class="line"><a href="#L814">814</a>         else {</span>
+<span id="L815" class="line"><a href="#L815">815</a>             return Ok(series);</span>
+<span id="L816" class="line"><a href="#L816">816</a>         };</span>
+<span id="L817" class="line"><a href="#L817">817</a>         let (from_ts, to_ts) = (ts(from), ts(to));</span>
+<span id="L818" class="line"><a href="#L818">818</a>         let row = |r: &amp;rusqlite::Row&lt;&#x27;_&gt;| -&gt; rusqlite::Result&lt;(u64, Value)&gt; {</span>
+<span id="L819" class="line"><a href="#L819">819</a>             Ok((</span>
+<span id="L820" class="line"><a href="#L820">820</a>                 ms(r.get(0)?),</span>
+<span id="L821" class="line"><a href="#L821">821</a>                 decode(&amp;r.get::&lt;_, String&gt;(1)?, r.get(2)?, r.get(3)?),</span>
+<span id="L822" class="line"><a href="#L822">822</a>             ))</span>
+<span id="L823" class="line"><a href="#L823">823</a>         };</span>
+<span id="L824" class="line"><a href="#L824">824</a>         series.before = conn</span>
+<span id="L825" class="line"><a href="#L825">825</a>             .query_row(</span>
+<span id="L826" class="line"><a href="#L826">826</a>                 &quot;SELECT ts, kind, num, txt FROM samples WHERE point_id = ?1 AND ts &lt; ?2 ORDER BY ts DESC LIMIT 1&quot;,</span>
+<span id="L827" class="line"><a href="#L827">827</a>                 params![id, from_ts],</span>
+<span id="L828" class="line"><a href="#L828">828</a>                 row,</span>
+<span id="L829" class="line"><a href="#L829">829</a>             )</span>
+<span id="L830" class="line"><a href="#L830">830</a>             .optional()?;</span>
+<span id="L831" class="line"><a href="#L831">831</a>         let (total, numeric): (i64, i64) = conn.query_row(</span>
+<span id="L832" class="line"><a href="#L832">832</a>             &quot;SELECT COUNT(*), COUNT(CASE WHEN kind IN (&#x27;b&#x27;, &#x27;i&#x27;, &#x27;f&#x27;) THEN num END) FROM samples WHERE point_id = ?1 AND ts BETWEEN ?2 AND ?3&quot;,</span>
+<span id="L833" class="line"><a href="#L833">833</a>             params![id, from_ts, to_ts],</span>
+<span id="L834" class="line"><a href="#L834">834</a>             |r| Ok((r.get(0)?, r.get(1)?)),</span>
+<span id="L835" class="line"><a href="#L835">835</a>         )?;</span>
+<span id="L836" class="line"><a href="#L836">836</a>         series.total = u64::try_from(total).unwrap_or(0);</span>
+<span id="L837" class="line"><a href="#L837">837</a>         let max = i64::try_from(max_points.max(1)).unwrap_or(i64::MAX);</span>
+<span id="L838" class="line"><a href="#L838">838</a>         let edge = |order: &amp;str| {</span>
+<span id="L839" class="line"><a href="#L839">839</a>             conn.query_row(</span>
+<span id="L840" class="line"><a href="#L840">840</a>                 &amp;format!(</span>
+<span id="L841" class="line"><a href="#L841">841</a>                     &quot;SELECT ts, kind, num, txt FROM samples WHERE point_id = ?1 AND ts BETWEEN ?2 AND ?3 ORDER BY ts {order} LIMIT 1&quot;</span>
+<span id="L842" class="line"><a href="#L842">842</a>                 ),</span>
+<span id="L843" class="line"><a href="#L843">843</a>                 params![id, from_ts, to_ts],</span>
+<span id="L844" class="line"><a href="#L844">844</a>                 row,</span>
+<span id="L845" class="line"><a href="#L845">845</a>             )</span>
+<span id="L846" class="line"><a href="#L846">846</a>             .optional()</span>
+<span id="L847" class="line"><a href="#L847">847</a>         };</span>
+<span id="L848" class="line"><a href="#L848">848</a>         series.first = edge(&quot;ASC&quot;)?;</span>
+<span id="L849" class="line"><a href="#L849">849</a>         series.last = edge(&quot;DESC&quot;)?;</span>
+<span id="L850" class="line"><a href="#L850">850</a> </span>
+<span id="L851" class="line"><a href="#L851">851</a>         if total &lt;= max {</span>
+<span id="L852" class="line"><a href="#L852">852</a>             let mut stmt = conn.prepare(</span>
+<span id="L853" class="line"><a href="#L853">853</a>                 &quot;SELECT ts, kind, num, txt FROM samples WHERE point_id = ?1 AND ts BETWEEN ?2 AND ?3 ORDER BY ts&quot;,</span>
+<span id="L854" class="line"><a href="#L854">854</a>             )?;</span>
+<span id="L855" class="line"><a href="#L855">855</a>             series.raw = stmt</span>
+<span id="L856" class="line"><a href="#L856">856</a>                 .query_map(params![id, from_ts, to_ts], row)?</span>
+<span id="L857" class="line"><a href="#L857">857</a>                 .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L858" class="line"><a href="#L858">858</a>         } else if numeric &gt; 0 {</span>
+<span id="L859" class="line"><a href="#L859">859</a>             // Numeric points are bucketed even if some readings were null</span>
+<span id="L860" class="line"><a href="#L860">860</a>             // (device offline a moment): nulls simply do not count.</span>
+<span id="L861" class="line"><a href="#L861">861</a>             let width = ((to_ts - from_ts) / max).max(1);</span>
+<span id="L862" class="line"><a href="#L862">862</a>             let mut stmt = conn.prepare(</span>
+<span id="L863" class="line"><a href="#L863">863</a>                 &quot;SELECT MIN(ts), AVG(num), MIN(num), MAX(num), COUNT(*) FROM samples</span>
+<span id="L864" class="line"><a href="#L864">864</a>                  WHERE point_id = ?1 AND ts BETWEEN ?2 AND ?3 AND num IS NOT NULL AND kind IN (&#x27;b&#x27;, &#x27;i&#x27;, &#x27;f&#x27;)</span>
+<span id="L865" class="line"><a href="#L865">865</a>                  GROUP BY (ts - ?2) / ?4 ORDER BY 1&quot;,</span>
+<span id="L866" class="line"><a href="#L866">866</a>             )?;</span>
+<span id="L867" class="line"><a href="#L867">867</a>             series.buckets = stmt</span>
+<span id="L868" class="line"><a href="#L868">868</a>                 .query_map(params![id, from_ts, to_ts, width], |r| {</span>
+<span id="L869" class="line"><a href="#L869">869</a>                     Ok(Bucket {</span>
+<span id="L870" class="line"><a href="#L870">870</a>                         ts: ms(r.get(0)?),</span>
+<span id="L871" class="line"><a href="#L871">871</a>                         avg: r.get(1)?,</span>
+<span id="L872" class="line"><a href="#L872">872</a>                         min: r.get(2)?,</span>
+<span id="L873" class="line"><a href="#L873">873</a>                         max: r.get(3)?,</span>
+<span id="L874" class="line"><a href="#L874">874</a>                         count: u64::try_from(r.get::&lt;_, i64&gt;(4)?).unwrap_or(0),</span>
+<span id="L875" class="line"><a href="#L875">875</a>                     })</span>
+<span id="L876" class="line"><a href="#L876">876</a>                 })?</span>
+<span id="L877" class="line"><a href="#L877">877</a>                 .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L878" class="line"><a href="#L878">878</a>         } else {</span>
+<span id="L879" class="line"><a href="#L879">879</a>             let mut stmt = conn.prepare(</span>
+<span id="L880" class="line"><a href="#L880">880</a>                 &quot;SELECT ts, kind, num, txt FROM samples WHERE point_id = ?1 AND ts BETWEEN ?2 AND ?3</span>
+<span id="L881" class="line"><a href="#L881">881</a>                  ORDER BY ts DESC LIMIT ?4&quot;,</span>
+<span id="L882" class="line"><a href="#L882">882</a>             )?;</span>
+<span id="L883" class="line"><a href="#L883">883</a>             let mut raw: Vec&lt;_&gt; = stmt</span>
+<span id="L884" class="line"><a href="#L884">884</a>                 .query_map(params![id, from_ts, to_ts, max], row)?</span>
+<span id="L885" class="line"><a href="#L885">885</a>                 .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L886" class="line"><a href="#L886">886</a>             raw.reverse();</span>
+<span id="L887" class="line"><a href="#L887">887</a>             series.raw = raw;</span>
+<span id="L888" class="line"><a href="#L888">888</a>             series.truncated = true;</span>
+<span id="L889" class="line"><a href="#L889">889</a>         }</span>
+<span id="L890" class="line"><a href="#L890">890</a>         Ok(series)</span>
+<span id="L891" class="line"><a href="#L891">891</a>     }</span>
+<span id="L892" class="line"><a href="#L892">892</a> </span>
+<span id="L893" class="line"><a href="#L893">893</a>     /// Rows recorded since `since_ms`, and the `top` points that wrote the</span>
+<span id="L894" class="line"><a href="#L894">894</a>     /// most of them. One range of the primary key per point: no full scan</span>
+<span id="L895" class="line"><a href="#L895">895</a>     /// (a `GROUP BY point_id` over `ts &gt;= ?` walks the whole table).</span>
+<span id="L896" class="line"><a href="#L896">896</a>     pub fn volume(</span>
+<span id="L897" class="line"><a href="#L897">897</a>         &amp;self,</span>
+<span id="L898" class="line"><a href="#L898">898</a>         since_ms: u64,</span>
+<span id="L899" class="line"><a href="#L899">899</a>         top: usize,</span>
+<span id="L900" class="line"><a href="#L900">900</a>     ) -&gt; Result&lt;(u64, Vec&lt;(String, u64)&gt;), HistoryError&gt; {</span>
+<span id="L901" class="line"><a href="#L901">901</a>         let conn = lock(&amp;self.reader);</span>
+<span id="L902" class="line"><a href="#L902">902</a>         let mut stmt = conn.prepare(</span>
+<span id="L903" class="line"><a href="#L903">903</a>             &quot;SELECT p.point,</span>
+<span id="L904" class="line"><a href="#L904">904</a>                     (SELECT COUNT(*) FROM samples s WHERE s.point_id = p.id AND s.ts &gt;= ?1)</span>
+<span id="L905" class="line"><a href="#L905">905</a>              FROM points p&quot;,</span>
+<span id="L906" class="line"><a href="#L906">906</a>         )?;</span>
+<span id="L907" class="line"><a href="#L907">907</a>         let mut counts: Vec&lt;(String, u64)&gt; = stmt</span>
+<span id="L908" class="line"><a href="#L908">908</a>             .query_map([ts(since_ms)], |r| {</span>
+<span id="L909" class="line"><a href="#L909">909</a>                 Ok((r.get(0)?, u64::try_from(r.get::&lt;_, i64&gt;(1)?).unwrap_or(0)))</span>
+<span id="L910" class="line"><a href="#L910">910</a>             })?</span>
+<span id="L911" class="line"><a href="#L911">911</a>             .collect::&lt;Result&lt;_, _&gt;&gt;()?;</span>
+<span id="L912" class="line"><a href="#L912">912</a>         let total = counts.iter().map(|(_, n)| n).sum();</span>
+<span id="L913" class="line"><a href="#L913">913</a>         counts.retain(|(_, n)| *n &gt; 0);</span>
+<span id="L914" class="line"><a href="#L914">914</a>         counts.sort_by(|a, b| b.1.cmp(&amp;a.1).then_with(|| a.0.cmp(&amp;b.0)));</span>
+<span id="L915" class="line"><a href="#L915">915</a>         counts.truncate(top);</span>
+<span id="L916" class="line"><a href="#L916">916</a>         Ok((total, counts))</span>
+<span id="L917" class="line"><a href="#L917">917</a>     }</span>
+<span id="L918" class="line"><a href="#L918">918</a> </span>
+<span id="L919" class="line"><a href="#L919">919</a>     /// Runs an agent&#x27;s query: one read-only statement, bounded in time and rows.</span>
+<span id="L920" class="line"><a href="#L920">920</a>     pub fn query_sql(&amp;self, sql: &amp;str, max_rows: usize) -&gt; Result&lt;SqlResult, HistoryError&gt; {</span>
+<span id="L921" class="line"><a href="#L921">921</a>         let conn = lock(&amp;self.agents);</span>
+<span id="L922" class="line"><a href="#L922">922</a>         let started = Instant::now();</span>
+<span id="L923" class="line"><a href="#L923">923</a>         conn.progress_handler(10_000, Some(move || started.elapsed() &gt; SQL_BUDGET))?;</span>
+<span id="L924" class="line"><a href="#L924">924</a>         let result = run_sql(&amp;conn, sql, max_rows);</span>
+<span id="L925" class="line"><a href="#L925">925</a>         conn.progress_handler(0, None::&lt;fn() -&gt; bool&gt;)?;</span>
+<span id="L926" class="line"><a href="#L926">926</a>         // Belt and braces: never leave a transaction (and its snapshot) open.</span>
+<span id="L927" class="line"><a href="#L927">927</a>         if !conn.is_autocommit() {</span>
+<span id="L928" class="line"><a href="#L928">928</a>             let _ = conn.execute_batch(&quot;ROLLBACK&quot;);</span>
+<span id="L929" class="line"><a href="#L929">929</a>         }</span>
+<span id="L930" class="line"><a href="#L930">930</a>         result.map_err(|e| match e {</span>
+<span id="L931" class="line"><a href="#L931">931</a>             HistoryError::Db(rusqlite::Error::SqliteFailure(f, _))</span>
+<span id="L932" class="line"><a href="#L932">932</a>                 if f.code == rusqlite::ErrorCode::OperationInterrupted =&gt;</span>
+<span id="L933" class="line"><a href="#L933">933</a>             {</span>
+<span id="L934" class="line"><a href="#L934">934</a>                 HistoryError::TooSlow</span>
+<span id="L935" class="line"><a href="#L935">935</a>             }</span>
+<span id="L936" class="line"><a href="#L936">936</a>             other =&gt; other,</span>
+<span id="L937" class="line"><a href="#L937">937</a>         })</span>
+<span id="L938" class="line"><a href="#L938">938</a>     }</span>
+<span id="L939" class="line"><a href="#L939">939</a> }</span>
+<span id="L940" class="line"><a href="#L940">940</a> </span>
+<span id="L941" class="line"><a href="#L941">941</a> fn run_sql(conn: &amp;Connection, sql: &amp;str, max_rows: usize) -&gt; Result&lt;SqlResult, HistoryError&gt; {</span>
+<span id="L942" class="line"><a href="#L942">942</a>     let mut stmt = conn.prepare(sql.trim().trim_end_matches(&#x27;;&#x27;))?;</span>
+<span id="L943" class="line"><a href="#L943">943</a>     if !stmt.readonly() {</span>
+<span id="L944" class="line"><a href="#L944">944</a>         return Err(HistoryError::NotReadOnly);</span>
+<span id="L945" class="line"><a href="#L945">945</a>     }</span>
+<span id="L946" class="line"><a href="#L946">946</a>     let columns: Vec&lt;String&gt; = stmt</span>
+<span id="L947" class="line"><a href="#L947">947</a>         .column_names()</span>
+<span id="L948" class="line"><a href="#L948">948</a>         .iter()</span>
+<span id="L949" class="line"><a href="#L949">949</a>         .map(|c| (*c).to_owned())</span>
+<span id="L950" class="line"><a href="#L950">950</a>         .collect();</span>
+<span id="L951" class="line"><a href="#L951">951</a>     let width = columns.len();</span>
+<span id="L952" class="line"><a href="#L952">952</a>     let mut rows = Vec::new();</span>
+<span id="L953" class="line"><a href="#L953">953</a>     let mut truncated = false;</span>
+<span id="L954" class="line"><a href="#L954">954</a>     let mut bytes = 0usize;</span>
+<span id="L955" class="line"><a href="#L955">955</a>     let mut cursor = stmt.query([])?;</span>
+<span id="L956" class="line"><a href="#L956">956</a>     while let Some(row) = cursor.next()? {</span>
+<span id="L957" class="line"><a href="#L957">957</a>         if rows.len() == max_rows || bytes &gt; AGENT_MAX_ANSWER {</span>
+<span id="L958" class="line"><a href="#L958">958</a>             truncated = true;</span>
+<span id="L959" class="line"><a href="#L959">959</a>             break;</span>
+<span id="L960" class="line"><a href="#L960">960</a>         }</span>
+<span id="L961" class="line"><a href="#L961">961</a>         let mut out = Vec::with_capacity(width);</span>
+<span id="L962" class="line"><a href="#L962">962</a>         for i in 0..width {</span>
+<span id="L963" class="line"><a href="#L963">963</a>             out.push(match row.get_ref(i)? {</span>
+<span id="L964" class="line"><a href="#L964">964</a>                 ValueRef::Null =&gt; Json::Null,</span>
+<span id="L965" class="line"><a href="#L965">965</a>                 ValueRef::Integer(n) =&gt; n.into(),</span>
+<span id="L966" class="line"><a href="#L966">966</a>                 ValueRef::Real(f) =&gt; {</span>
+<span id="L967" class="line"><a href="#L967">967</a>                     serde_json::Number::from_f64(f).map_or(Json::Null, Json::Number)</span>
+<span id="L968" class="line"><a href="#L968">968</a>                 }</span>
+<span id="L969" class="line"><a href="#L969">969</a>                 ValueRef::Text(t) =&gt; {</span>
+<span id="L970" class="line"><a href="#L970">970</a>                     bytes += t.len();</span>
+<span id="L971" class="line"><a href="#L971">971</a>                     String::from_utf8_lossy(t).into_owned().into()</span>
+<span id="L972" class="line"><a href="#L972">972</a>                 }</span>
+<span id="L973" class="line"><a href="#L973">973</a>                 ValueRef::Blob(b) =&gt; format!(&quot;&lt;{} bytes&gt;&quot;, b.len()).into(),</span>
+<span id="L974" class="line"><a href="#L974">974</a>             });</span>
+<span id="L975" class="line"><a href="#L975">975</a>             bytes += 8;</span>
+<span id="L976" class="line"><a href="#L976">976</a>         }</span>
+<span id="L977" class="line"><a href="#L977">977</a>         rows.push(out);</span>
+<span id="L978" class="line"><a href="#L978">978</a>     }</span>
+<span id="L979" class="line"><a href="#L979">979</a>     Ok(SqlResult {</span>
+<span id="L980" class="line"><a href="#L980">980</a>         columns,</span>
+<span id="L981" class="line"><a href="#L981">981</a>         rows,</span>
+<span id="L982" class="line"><a href="#L982">982</a>         truncated,</span>
+<span id="L983" class="line"><a href="#L983">983</a>     })</span>
+<span id="L984" class="line"><a href="#L984">984</a> }</span>
+<span id="L985" class="line"><a href="#L985">985</a> </span>
+<span id="L986" class="line"><a href="#L986">986</a> #[cfg(test)]</span>
+<span id="L987" class="line"><a href="#L987">987</a> mod tests {</span>
+<span id="L988" class="line"><a href="#L988">988</a>     use super::*;</span>
+<span id="L989" class="line"><a href="#L989">989</a> </span>
+<span id="L990" class="line"><a href="#L990">990</a>     fn store(name: &amp;str) -&gt; (Store, PathBuf) {</span>
+<span id="L991" class="line"><a href="#L991">991</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-history-{name}-{}&quot;, std::process::id()));</span>
+<span id="L992" class="line"><a href="#L992">992</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L993" class="line"><a href="#L993">993</a>         let path = dir.join(&quot;history.db&quot;);</span>
+<span id="L994" class="line"><a href="#L994">994</a>         (Store::open(&amp;path).unwrap(), dir)</span>
+<span id="L995" class="line"><a href="#L995">995</a>     }</span>
+<span id="L996" class="line"><a href="#L996">996</a> </span>
+<span id="L997" class="line"><a href="#L997">997</a>     fn p(s: &amp;str) -&gt; PointId {</span>
+<span id="L998" class="line"><a href="#L998">998</a>         PointId::from(s)</span>
+<span id="L999" class="line"><a href="#L999">999</a>     }</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a> </span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>     /// Every point pruned at the same cutoff, in lots of 2.</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a>     fn prune_all(store: &amp;Store, cutoff: u64) -&gt; usize {</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>         let cuts: Vec&lt;_&gt; = store</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>             .points()</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>             .unwrap()</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>             .into_iter()</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a>             .filter_map(|(id, _)| {</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a>                 let anchor = store.anchor(id, cutoff).unwrap()?;</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>                 Some(Cut {</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a>                     id,</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>                     oldest: 0,</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a>                     anchor,</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>                     max: u64::MAX,</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>                     floor: u32::MAX,</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>                     generation: store.guard().unwrap().generation,</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>                 })</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>             })</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>             .collect();</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>         store.prune(&amp;cuts, 2, || {}).unwrap()</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>     }</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> </span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>     #[test]</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>     fn values_round_trip_exactly() {</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>         let (store, dir) = store(&quot;types&quot;);</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>         let rows = vec![</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>             (p(&quot;d/on&quot;), Value::Bool(true), 1_000),</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>             (p(&quot;d/on&quot;), Value::Bool(false), 2_000),</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>             (p(&quot;d/n&quot;), Value::Int(42), 1_000),</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>             (p(&quot;d/f&quot;), Value::Float(21.5), 1_000),</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>             (p(&quot;d/t&quot;), Value::from(&quot;short_release&quot;), 1_000),</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>             (p(&quot;d/z&quot;), Value::Null, 1_000),</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>             (p(&quot;d/mode&quot;), Value::EnumCode(0), 1_000),</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>             (p(&quot;d/mode&quot;), Value::EnumCode(255), 2_000),</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>         ];</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>         let s = store.series(&quot;d/on&quot;, 0, 10_000, 100).unwrap();</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>         assert_eq!(</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>             s.raw,</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>             vec![(1_000, Value::Bool(true)), (2_000, Value::Bool(false))]</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>         );</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>         assert_eq!(</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>             store.series(&quot;d/n&quot;, 0, 10_000, 100).unwrap().raw[0].1,</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>             Value::Int(42)</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>         );</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>         assert_eq!(</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>             store.series(&quot;d/t&quot;, 0, 10_000, 100).unwrap().raw[0].1,</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>             Value::from(&quot;short_release&quot;)</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>         );</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>         assert_eq!(</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>             store.series(&quot;d/z&quot;, 0, 10_000, 100).unwrap().raw[0].1,</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>             Value::Null</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>         );</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         assert_eq!(store.series(&quot;unknown&quot;, 0, 10_000, 100).unwrap().total, 0);</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>         drop(store);</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>         let reopened = Store::open(&amp;dir.join(&quot;history.db&quot;)).unwrap();</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>         let codes = reopened.series(&quot;d/mode&quot;, 0, 10_000, 100).unwrap().raw;</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a>         assert_eq!(</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a>             codes,</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a>             vec![(1_000, Value::EnumCode(0)), (2_000, Value::EnumCode(255))]</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a>         );</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>         assert!(codes.iter().all(|(_, value)| value.as_f64().is_none()));</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>         drop(reopened);</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>     }</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a> </span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>     #[test]</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>     fn long_numeric_series_are_bucketed_with_a_starting_value() {</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>         let (store, dir) = store(&quot;buckets&quot;);</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>         let rows: Vec&lt;_&gt; = (0..1_000u32)</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>             .map(|i| {</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>                 (</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>                     p(&quot;d/power&quot;),</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>                     Value::Float(f64::from(i)),</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a>                     10_000 + u64::from(i) * 10,</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>                 )</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>             })</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>             .collect();</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a>         store</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a>             .insert(&amp;[(p(&quot;d/power&quot;), Value::Float(-1.0), 5_000)], false)</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a>             .unwrap();</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a>         let s = store.series(&quot;d/power&quot;, 10_000, 20_000, 100).unwrap();</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a>         assert_eq!(s.total, 1_000);</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a>         assert!(s.raw.is_empty());</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a>         assert!(</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a>             s.buckets.len() &lt;= 101 &amp;&amp; s.buckets.len() &gt;= 99,</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a>             &quot;{}&quot;,</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a>             s.buckets.len()</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a>         );</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a>         assert_eq!(s.buckets[0].min, 0.0);</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>         assert_eq!(s.before, Some((5_000, Value::Float(-1.0))));</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>         drop(store);</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a>     }</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a> </span>
+<span id="L1096" class="line"><a href="#L1096">1096</a>     #[test]</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a>     fn enum_codes_are_never_averaged_in_buckets() {</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a>         let (store, dir) = store(&quot;enum-buckets&quot;);</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a>         let mut rows: Vec&lt;_&gt; = (0u8..20)</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a>             .map(|code| (p(&quot;d/mode&quot;), Value::EnumCode(code), u64::from(code) + 100))</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a>             .collect();</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a>         rows.extend([</span>
+<span id="L1103" class="line"><a href="#L1103">1103</a>             (p(&quot;d/mixed&quot;), Value::Float(2.0), 1),</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a>             (p(&quot;d/mixed&quot;), Value::EnumCode(255), 2),</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a>             (p(&quot;d/mixed&quot;), Value::Float(4.0), 3),</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a>         ]);</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a>         let categorical = store.series(&quot;d/mode&quot;, 0, 1000, 5).unwrap();</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a>         assert!(categorical.buckets.is_empty());</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a>         assert!(categorical.truncated);</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a>         assert_eq!(categorical.raw.len(), 5);</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a>         assert!(</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a>             categorical</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a>                 .raw</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a>                 .iter()</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a>                 .all(|(_, value)| matches!(value, Value::EnumCode(_)))</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a>         );</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a>         let mixed = store.series(&quot;d/mixed&quot;, 0, 1000, 1).unwrap();</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a>         assert_eq!(mixed.buckets.len(), 1);</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a>         assert_eq!(mixed.buckets[0].avg, 3.0);</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a>         assert_eq!(mixed.buckets[0].count, 2);</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a>         drop(store);</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a>     }</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a> </span>
+<span id="L1126" class="line"><a href="#L1126">1126</a>     #[test]</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a>     fn same_millisecond_changes_are_all_kept_and_restatements_are_not() {</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>         let (store, dir) = store(&quot;same-ms&quot;);</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a>         let press = || (p(&quot;remote/button1&quot;), Value::from(&quot;short_release&quot;), 5_000);</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a>         store.insert(&amp;[press(), press()], false).unwrap();</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a>         assert_eq!(</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a>             store.series(&quot;remote/button1&quot;, 0, 10_000, 10).unwrap().total,</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a>             2</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a>         );</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>         // Re-recording the current state (after a restart or a lag) adds nothing.</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a>         store.insert(&amp;[press()], true).unwrap();</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>         assert_eq!(</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>             store.series(&quot;remote/button1&quot;, 0, 10_000, 10).unwrap().total,</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a>             2</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a>         );</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a>         drop(store);</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a>     }</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a> </span>
+<span id="L1145" class="line"><a href="#L1145">1145</a>     #[test]</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a>     fn nulls_do_not_prevent_bucketing() {</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>         let (store, dir) = store(&quot;nulls&quot;);</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a>         let mut rows: Vec&lt;_&gt; = (0..500u32)</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>             .map(|i| (p(&quot;d/t&quot;), Value::Float(f64::from(i)), 1_000 + u64::from(i)))</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a>             .collect();</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a>         rows.push((p(&quot;d/t&quot;), Value::Null, 1_250));</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a>         let s = store.series(&quot;d/t&quot;, 0, 10_000, 50).unwrap();</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a>         assert!(!s.buckets.is_empty());</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a>         assert_eq!(s.first.map(|f| f.1), Some(Value::Float(0.0)));</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a>         assert_eq!(s.last.map(|l| l.1), Some(Value::Float(499.0)));</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a>         drop(store);</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a>     }</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a> </span>
+<span id="L1161" class="line"><a href="#L1161">1161</a>     #[test]</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a>     fn prune_removes_old_samples() {</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a>         let (store, dir) = store(&quot;prune&quot;);</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a>         let rows = [</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a>             (p(&quot;d/x&quot;), Value::Int(1), 1_000),</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a>             (p(&quot;d/x&quot;), Value::Int(2), 2_000),</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a>             (p(&quot;d/x&quot;), Value::Int(3), 9_000),</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>             (p(&quot;d/stable&quot;), Value::Int(7), 1_000),</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a>         ];</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a>         assert_eq!(prune_all(&amp;store, 5_000), 1);</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>         // 2 s stays: the value the window starts from.</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a>         assert_eq!(store.series(&quot;d/x&quot;, 0, 10_000, 10).unwrap().total, 2);</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a>         // A value that never changed is still known, however old.</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a>         let stable = store.series(&quot;d/stable&quot;, 6_000, 10_000, 10).unwrap();</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a>         assert_eq!(stable.before, Some((1_000, Value::Int(7))));</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a>         drop(store);</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a>     }</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a> </span>
+<span id="L1181" class="line"><a href="#L1181">1181</a>     #[test]</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a>     fn prune_keeps_the_value_just_before_the_cutoff() {</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a>         let (store, dir) = store(&quot;prune-anchor&quot;);</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a>         let rows = [</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a>             (p(&quot;d/x&quot;), Value::Int(1), 1_000),</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a>             (p(&quot;d/x&quot;), Value::Int(6), 6_000),</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a>         ];</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a>         assert_eq!(prune_all(&amp;store, 5_000), 0);</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a>         // A chart starting at the cutoff still knows where the curve was.</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a>         let s = store.series(&quot;d/x&quot;, 5_000, 10_000, 10).unwrap();</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a>         assert_eq!(s.before, Some((1_000, Value::Int(1))));</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a>         drop(store);</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a>     }</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a> </span>
+<span id="L1197" class="line"><a href="#L1197">1197</a>     #[test]</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a>     fn pruning_goes_by_lots_and_writes_pass_in_between() {</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a>         let (store, dir) = store(&quot;prune-lots&quot;);</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a>         let old: Vec&lt;_&gt; = (0..100u64)</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a>             .map(|i| (p(&quot;d/x&quot;), Value::Int(1), 1_000 + i))</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a>             .collect();</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a>         store.insert(&amp;old, false).unwrap();</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a>         let (id, _) = store.points().unwrap()[0].clone();</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a>         // What the purge will delete: every old row but the anchor.</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a>         let doomed = store.doomed(id, 50_000).unwrap().unwrap();</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a>         assert_eq!(</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a>             (doomed.anchor, doomed.rows, doomed.oldest),</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a>             (1_099, 99, Some(1_000))</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a>         );</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a>         let cut = Cut {</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a>             id,</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a>             oldest: doomed.oldest.unwrap(),</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a>             anchor: doomed.anchor,</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a>             max: doomed.rows,</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a>             floor: u32::MAX,</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a>         };</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a>         let mut lots = 0;</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a>         let removed = store</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a>             .prune(&amp;[cut], 10, || {</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a>                 // The writer is free: a recorder&#x27;s batch goes in now.</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a>                 lots += 1;</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a>                 assert!(store.writer.try_lock().is_ok(), &quot;writer held between lots&quot;);</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a>                 store</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a>                     .insert(</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a>                         &amp;[(p(&quot;d/live&quot;), Value::Int(lots), 60_000 + lots.unsigned_abs())],</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a>                         false,</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a>                     )</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a>                     .unwrap();</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a>             })</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a>             .unwrap();</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a>         assert_eq!(removed, 99);</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a>         assert_eq!(lots, 9, &quot;99 rows in lots of 10: 9 full lots, then the rest&quot;);</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a>         assert_eq!(store.series(&quot;d/live&quot;, 0, 100_000, 100).unwrap().total, 9);</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a>         assert_eq!(</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a>             store.series(&quot;d/x&quot;, 0, 100_000, 100).unwrap().raw,</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a>             vec![(1_099, Value::Int(1))]</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a>         );</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a>         drop(store);</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a>     }</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a> </span>
+<span id="L1244" class="line"><a href="#L1244">1244</a>     #[test]</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a>     fn a_write_between_lots_never_widens_the_purge() {</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a>         let (store, dir) = store(&quot;prune-fixed&quot;);</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a>         let rows: Vec&lt;_&gt; = (10..=30u64).map(|i| (p(&quot;d/x&quot;), Value::Int(1), i)).collect();</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a>         let (id, _) = store.points().unwrap()[0].clone();</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a>         let doomed = store.doomed(id, 100).unwrap().unwrap();</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a>         assert_eq!(</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a>             (doomed.oldest, doomed.anchor, doomed.rows),</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a>             (Some(10), 30, 20)</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a>         );</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a>         let cut = Cut {</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a>             id,</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a>             oldest: 10,</span>
+<span id="L1258" class="line"><a href="#L1258">1258</a>             anchor: doomed.anchor,</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a>             max: doomed.rows,</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a>             floor: u32::MAX,</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a>         };</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a>         // Old readings restated between two lots: newer than the anchor, and</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a>         // older than the oldest row announced.</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a>         let mut late = vec![(p(&quot;d/x&quot;), Value::Int(2), 50), (p(&quot;d/x&quot;), Value::Int(3), 0)];</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a>         let removed = store</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a>             .prune(&amp;[cut], 5, || {</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a>                 if let Some(row) = late.pop() {</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a>                     store.insert(&amp;[row], false).unwrap();</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a>                 }</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a>             })</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a>             .unwrap();</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a>         assert_eq!(removed, 20, &quot;exactly what was announced&quot;);</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a>         let left: Vec&lt;u64&gt; = store</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a>             .series(&quot;d/x&quot;, 0, 1_000, 100)</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a>             .unwrap()</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a>             .raw</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a>             .iter()</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a>             .map(|(t, _)| *t)</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a>             .collect();</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a>         assert_eq!(</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a>             left,</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a>             vec![0, 30, 50],</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a>             &quot;nothing outside the period announced&quot;</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a>         );</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a>         drop(store);</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a>     }</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a> </span>
+<span id="L1290" class="line"><a href="#L1290">1290</a>     #[test]</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a>     fn a_point_gets_its_floor_with_its_first_row() {</span>
+<span id="L1292" class="line"><a href="#L1292">1292</a>         let (store, dir) = store(&quot;first-floor&quot;);</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1294" class="line"><a href="#L1294">1294</a>         let floor = |point: &amp;str| {</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a>             let first = if point == &quot;d/a&quot; { 7 } else { 90 };</span>
+<span id="L1296" class="line"><a href="#L1296">1296</a>             Floors { first, certain: 1 }</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a>         };</span>
+<span id="L1298" class="line"><a href="#L1298">1298</a>         store</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a>             .record(&amp;[(p(&quot;d/a&quot;), Value::Int(1), 1)], false, Some(&amp;floor))</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a>             .unwrap();</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a>         store</span>
+<span id="L1302" class="line"><a href="#L1302">1302</a>             .record(</span>
+<span id="L1303" class="line"><a href="#L1303">1303</a>                 &amp;[(p(&quot;d/b&quot;), Value::Int(1), 1), (p(&quot;d/a&quot;), Value::Int(2), 2)],</span>
+<span id="L1304" class="line"><a href="#L1304">1304</a>                 false,</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a>                 Some(&amp;floor),</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a>             )</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a>             .unwrap();</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a>         let floors = store.floors().unwrap().unwrap();</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a>         let mut got: Vec&lt;u32&gt; = floors.values().copied().collect();</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a>         got.sort_unstable();</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a>         assert_eq!(got, vec![7, 90], &quot;set once, at the first row&quot;);</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a>         drop(store);</span>
+<span id="L1313" class="line"><a href="#L1313">1313</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a>     }</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a> </span>
+<span id="L1316" class="line"><a href="#L1316">1316</a>     #[test]</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a>     fn a_raised_floor_stops_a_purge_even_between_lots() {</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a>         let (store, dir) = store(&quot;prune-raised&quot;);</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a>         let rows: Vec&lt;_&gt; = (0..=20u64).map(|i| (p(&quot;d/x&quot;), Value::Int(1), i)).collect();</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a>         let floors = |_: &amp;str| Floors {</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a>             first: 30,</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a>             certain: 30,</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a>         };</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a>         store.record(&amp;rows, false, Some(&amp;floors)).unwrap();</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a>         let (id, _) = store.points().unwrap()[0].clone();</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a>         let cut = Cut {</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a>             id,</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a>             oldest: 0,</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a>             anchor: 20,</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a>             max: u64::MAX,</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a>             floor: 30,</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1334" class="line"><a href="#L1334">1334</a>         };</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a>         // Raised before the purge: nothing goes.</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a>         store.raise_floors(&amp;[(id, 90)]).unwrap();</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a>         assert_eq!(store.prune(&amp;[cut], 5, || {}).unwrap(), 0);</span>
+<span id="L1338" class="line"><a href="#L1338">1338</a>         // Raised between two lots: the first lot only.</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a>         let cut = Cut { floor: 90, ..cut };</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a>         let removed = store</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a>             .prune(&amp;[cut], 5, || {</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a>                 store.raise_floors(&amp;[(id, 120)]).unwrap();</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a>             })</span>
+<span id="L1344" class="line"><a href="#L1344">1344</a>             .unwrap();</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a>         assert_eq!(removed, 5);</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a>         drop(store);</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a>     }</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a> </span>
+<span id="L1350" class="line"><a href="#L1350">1350</a>     #[test]</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a>     fn a_suspension_stops_a_purge_between_lots() {</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a>         let (store, dir) = store(&quot;prune-suspended&quot;);</span>
+<span id="L1353" class="line"><a href="#L1353">1353</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a>         let rows: Vec&lt;_&gt; = (0..=20).map(|i| (p(&quot;d/x&quot;), Value::Int(1), i)).collect();</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a>         let cut = Cut {</span>
+<span id="L1357" class="line"><a href="#L1357">1357</a>             id: store.points().unwrap()[0].0,</span>
+<span id="L1358" class="line"><a href="#L1358">1358</a>             oldest: 0,</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a>             anchor: 20,</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a>             max: u64::MAX,</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a>             floor: 30,</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a>         };</span>
+<span id="L1364" class="line"><a href="#L1364">1364</a>         let removed = store</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a>             .prune(&amp;[cut], 5, || store.suspend(1, 1).unwrap())</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a>             .unwrap();</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a>         assert_eq!(removed, 5, &quot;only the lot before the suspension&quot;);</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a>         assert_eq!(store.series(&quot;d/x&quot;, 0, 100, 100).unwrap().total, 16);</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a>         drop(store);</span>
+<span id="L1370" class="line"><a href="#L1370">1370</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a>     }</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a> </span>
+<span id="L1373" class="line"><a href="#L1373">1373</a>     #[test]</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a>     fn a_failed_floor_write_blocks_cuts_before_returning_to_its_caller() {</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a>         let (store, dir) = store(&quot;floor-write-fails&quot;);</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a>         store</span>
+<span id="L1377" class="line"><a href="#L1377">1377</a>             .insert(</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a>                 &amp;[(p(&quot;d/x&quot;), Value::Int(1), 1), (p(&quot;d/x&quot;), Value::Int(2), 2)],</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a>                 false,</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a>             )</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a>             .unwrap();</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a>         let cut = Cut {</span>
+<span id="L1384" class="line"><a href="#L1384">1384</a>             id: store.points().unwrap()[0].0,</span>
+<span id="L1385" class="line"><a href="#L1385">1385</a>             oldest: 0,</span>
+<span id="L1386" class="line"><a href="#L1386">1386</a>             anchor: 2,</span>
+<span id="L1387" class="line"><a href="#L1387">1387</a>             max: 1,</span>
+<span id="L1388" class="line"><a href="#L1388">1388</a>             floor: 30,</span>
+<span id="L1389" class="line"><a href="#L1389">1389</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1390" class="line"><a href="#L1390">1390</a>         };</span>
+<span id="L1391" class="line"><a href="#L1391">1391</a>         Connection::open(dir.join(&quot;history.db&quot;))</span>
+<span id="L1392" class="line"><a href="#L1392">1392</a>             .unwrap()</span>
+<span id="L1393" class="line"><a href="#L1393">1393</a>             .execute_batch(</span>
+<span id="L1394" class="line"><a href="#L1394">1394</a>                 &quot;CREATE TRIGGER boom BEFORE UPDATE ON retention WHEN NEW.days = 90</span>
+<span id="L1395" class="line"><a href="#L1395">1395</a>              BEGIN SELECT RAISE(ABORT, &#x27;raise failed&#x27;); END;&quot;,</span>
+<span id="L1396" class="line"><a href="#L1396">1396</a>             )</span>
+<span id="L1397" class="line"><a href="#L1397">1397</a>             .unwrap();</span>
+<span id="L1398" class="line"><a href="#L1398">1398</a>         let written = store.record(</span>
+<span id="L1399" class="line"><a href="#L1399">1399</a>             &amp;[(p(&quot;d/x&quot;), Value::Int(3), 3)],</span>
+<span id="L1400" class="line"><a href="#L1400">1400</a>             false,</span>
+<span id="L1401" class="line"><a href="#L1401">1401</a>             Some(&amp;|_| Floors {</span>
+<span id="L1402" class="line"><a href="#L1402">1402</a>                 first: 90,</span>
+<span id="L1403" class="line"><a href="#L1403">1403</a>                 certain: 90,</span>
+<span id="L1404" class="line"><a href="#L1404">1404</a>             }),</span>
+<span id="L1405" class="line"><a href="#L1405">1405</a>         );</span>
+<span id="L1406" class="line"><a href="#L1406">1406</a>         assert!(written.is_err());</span>
+<span id="L1407" class="line"><a href="#L1407">1407</a>         // No async caller has had an opportunity to enqueue a suspension.</span>
+<span id="L1408" class="line"><a href="#L1408">1408</a>         assert_eq!(store.prune(&amp;[cut], 1, || {}).unwrap(), 0);</span>
+<span id="L1409" class="line"><a href="#L1409">1409</a>         assert!(store.suspended().unwrap());</span>
+<span id="L1410" class="line"><a href="#L1410">1410</a>         assert_eq!(store.series(&quot;d/x&quot;, 0, 10, 10).unwrap().total, 2);</span>
+<span id="L1411" class="line"><a href="#L1411">1411</a>         drop(store);</span>
+<span id="L1412" class="line"><a href="#L1412">1412</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1413" class="line"><a href="#L1413">1413</a>     }</span>
+<span id="L1414" class="line"><a href="#L1414">1414</a> </span>
+<span id="L1415" class="line"><a href="#L1415">1415</a>     #[test]</span>
+<span id="L1416" class="line"><a href="#L1416">1416</a>     fn a_resume_cannot_revive_an_old_cut_or_validate_an_old_guard() {</span>
+<span id="L1417" class="line"><a href="#L1417">1417</a>         let (store, dir) = store(&quot;old-guard&quot;);</span>
+<span id="L1418" class="line"><a href="#L1418">1418</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1419" class="line"><a href="#L1419">1419</a>         let rows: Vec&lt;_&gt; = (0..=20).map(|i| (p(&quot;d/x&quot;), Value::Int(1), i)).collect();</span>
+<span id="L1420" class="line"><a href="#L1420">1420</a>         store</span>
+<span id="L1421" class="line"><a href="#L1421">1421</a>             .record(</span>
+<span id="L1422" class="line"><a href="#L1422">1422</a>                 &amp;rows,</span>
+<span id="L1423" class="line"><a href="#L1423">1423</a>                 false,</span>
+<span id="L1424" class="line"><a href="#L1424">1424</a>                 Some(&amp;|_| Floors {</span>
+<span id="L1425" class="line"><a href="#L1425">1425</a>                     first: 30,</span>
+<span id="L1426" class="line"><a href="#L1426">1426</a>                     certain: 30,</span>
+<span id="L1427" class="line"><a href="#L1427">1427</a>                 }),</span>
+<span id="L1428" class="line"><a href="#L1428">1428</a>             )</span>
+<span id="L1429" class="line"><a href="#L1429">1429</a>             .unwrap();</span>
+<span id="L1430" class="line"><a href="#L1430">1430</a>         let id = store.points().unwrap()[0].0;</span>
+<span id="L1431" class="line"><a href="#L1431">1431</a>         let cut = Cut {</span>
+<span id="L1432" class="line"><a href="#L1432">1432</a>             id,</span>
+<span id="L1433" class="line"><a href="#L1433">1433</a>             oldest: 0,</span>
+<span id="L1434" class="line"><a href="#L1434">1434</a>             anchor: 20,</span>
+<span id="L1435" class="line"><a href="#L1435">1435</a>             max: u64::MAX,</span>
+<span id="L1436" class="line"><a href="#L1436">1436</a>             floor: 30,</span>
+<span id="L1437" class="line"><a href="#L1437">1437</a>             generation: store.guard().unwrap().generation,</span>
+<span id="L1438" class="line"><a href="#L1438">1438</a>         };</span>
+<span id="L1439" class="line"><a href="#L1439">1439</a>         let removed = store</span>
+<span id="L1440" class="line"><a href="#L1440">1440</a>             .prune(&amp;[cut], 5, || {</span>
+<span id="L1441" class="line"><a href="#L1441">1441</a>                 store.suspend(1, 1).unwrap();</span>
+<span id="L1442" class="line"><a href="#L1442">1442</a>                 let old = store.guard().unwrap();</span>
+<span id="L1443" class="line"><a href="#L1443">1443</a>                 store.suspend(2, 1).unwrap();</span>
+<span id="L1444" class="line"><a href="#L1444">1444</a>                 assert!(</span>
+<span id="L1445" class="line"><a href="#L1445">1445</a>                     store</span>
+<span id="L1446" class="line"><a href="#L1446">1446</a>                         .validate_floors(&amp;[(id, 30, 3)], 3, None, 0, old)</span>
+<span id="L1447" class="line"><a href="#L1447">1447</a>                         .unwrap()</span>
+<span id="L1448" class="line"><a href="#L1448">1448</a>                         .is_none()</span>
+<span id="L1449" class="line"><a href="#L1449">1449</a>                 );</span>
+<span id="L1450" class="line"><a href="#L1450">1450</a>                 assert_eq!(store.floors().unwrap().unwrap()[&amp;id], 30);</span>
+<span id="L1451" class="line"><a href="#L1451">1451</a>                 assert!(store.suspended().unwrap());</span>
+<span id="L1452" class="line"><a href="#L1452">1452</a>                 let current = store.guard().unwrap();</span>
+<span id="L1453" class="line"><a href="#L1453">1453</a>                 assert!(</span>
+<span id="L1454" class="line"><a href="#L1454">1454</a>                     store</span>
+<span id="L1455" class="line"><a href="#L1455">1455</a>                         .validate_floors(&amp;[], 4, None, 0, current)</span>
+<span id="L1456" class="line"><a href="#L1456">1456</a>                         .unwrap()</span>
+<span id="L1457" class="line"><a href="#L1457">1457</a>                         .is_some()</span>
+<span id="L1458" class="line"><a href="#L1458">1458</a>                 );</span>
+<span id="L1459" class="line"><a href="#L1459">1459</a>             })</span>
+<span id="L1460" class="line"><a href="#L1460">1460</a>             .unwrap();</span>
+<span id="L1461" class="line"><a href="#L1461">1461</a>         assert_eq!(</span>
+<span id="L1462" class="line"><a href="#L1462">1462</a>             removed, 5,</span>
+<span id="L1463" class="line"><a href="#L1463">1463</a>             &quot;the pre-suspension cut remains stale after resuming&quot;</span>
+<span id="L1464" class="line"><a href="#L1464">1464</a>         );</span>
+<span id="L1465" class="line"><a href="#L1465">1465</a>         assert!(!store.suspended().unwrap());</span>
+<span id="L1466" class="line"><a href="#L1466">1466</a>         drop(store);</span>
+<span id="L1467" class="line"><a href="#L1467">1467</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1468" class="line"><a href="#L1468">1468</a>     }</span>
+<span id="L1469" class="line"><a href="#L1469">1469</a> </span>
+<span id="L1470" class="line"><a href="#L1470">1470</a>     #[test]</span>
+<span id="L1471" class="line"><a href="#L1471">1471</a>     fn an_existing_suspension_survives_the_guard_schema_upgrade() {</span>
+<span id="L1472" class="line"><a href="#L1472">1472</a>         let (store, dir) = store(&quot;guard-migration&quot;);</span>
+<span id="L1473" class="line"><a href="#L1473">1473</a>         lock(&amp;store.writer)</span>
+<span id="L1474" class="line"><a href="#L1474">1474</a>             .execute_batch(</span>
+<span id="L1475" class="line"><a href="#L1475">1475</a>                 &quot;INSERT INTO retention_log(at, kind, points, rows) VALUES (1, &#x27;suspended&#x27;, 1, 0);</span>
+<span id="L1476" class="line"><a href="#L1476">1476</a>              DROP TABLE retention_guard;&quot;,</span>
+<span id="L1477" class="line"><a href="#L1477">1477</a>             )</span>
+<span id="L1478" class="line"><a href="#L1478">1478</a>             .unwrap();</span>
+<span id="L1479" class="line"><a href="#L1479">1479</a>         drop(store);</span>
+<span id="L1480" class="line"><a href="#L1480">1480</a>         let store = Store::open(&amp;dir.join(&quot;history.db&quot;)).unwrap();</span>
+<span id="L1481" class="line"><a href="#L1481">1481</a>         assert!(store.suspended().unwrap());</span>
+<span id="L1482" class="line"><a href="#L1482">1482</a>         store.open_run().unwrap();</span>
+<span id="L1483" class="line"><a href="#L1483">1483</a>         assert!(store.suspended().unwrap());</span>
+<span id="L1484" class="line"><a href="#L1484">1484</a>         drop(store);</span>
+<span id="L1485" class="line"><a href="#L1485">1485</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1486" class="line"><a href="#L1486">1486</a>     }</span>
+<span id="L1487" class="line"><a href="#L1487">1487</a> </span>
+<span id="L1488" class="line"><a href="#L1488">1488</a>     #[test]</span>
+<span id="L1489" class="line"><a href="#L1489">1489</a>     fn a_rolled_back_point_never_lends_its_id() {</span>
+<span id="L1490" class="line"><a href="#L1490">1490</a>         let (store, dir) = store(&quot;rollback&quot;);</span>
+<span id="L1491" class="line"><a href="#L1491">1491</a>         store.set_up_floors(30, 1).unwrap();</span>
+<span id="L1492" class="line"><a href="#L1492">1492</a>         let first = |point: &amp;str| Floors {</span>
+<span id="L1493" class="line"><a href="#L1493">1493</a>             first: match point {</span>
+<span id="L1494" class="line"><a href="#L1494">1494</a>                 &quot;d/a&quot; =&gt; 30,</span>
+<span id="L1495" class="line"><a href="#L1495">1495</a>                 &quot;d/b&quot; =&gt; 13,</span>
+<span id="L1496" class="line"><a href="#L1496">1496</a>                 _ =&gt; 1,</span>
+<span id="L1497" class="line"><a href="#L1497">1497</a>             },</span>
+<span id="L1498" class="line"><a href="#L1498">1498</a>             certain: 1,</span>
+<span id="L1499" class="line"><a href="#L1499">1499</a>         };</span>
+<span id="L1500" class="line"><a href="#L1500">1500</a>         // The second point&#x27;s floor fails: the whole batch is rolled back.</span>
+<span id="L1501" class="line"><a href="#L1501">1501</a>         let other = Connection::open(dir.join(&quot;history.db&quot;)).unwrap();</span>
+<span id="L1502" class="line"><a href="#L1502">1502</a>         other</span>
+<span id="L1503" class="line"><a href="#L1503">1503</a>             .execute_batch(</span>
+<span id="L1504" class="line"><a href="#L1504">1504</a>                 &quot;CREATE TRIGGER boom BEFORE INSERT ON retention WHEN NEW.days = 13</span>
+<span id="L1505" class="line"><a href="#L1505">1505</a>                  BEGIN SELECT RAISE(ABORT, &#x27;boom&#x27;); END;&quot;,</span>
+<span id="L1506" class="line"><a href="#L1506">1506</a>             )</span>
+<span id="L1507" class="line"><a href="#L1507">1507</a>             .unwrap();</span>
+<span id="L1508" class="line"><a href="#L1508">1508</a>         let failed = store.record(</span>
+<span id="L1509" class="line"><a href="#L1509">1509</a>             &amp;[</span>
+<span id="L1510" class="line"><a href="#L1510">1510</a>                 (p(&quot;d/a&quot;), Value::Int(1), 111),</span>
+<span id="L1511" class="line"><a href="#L1511">1511</a>                 (p(&quot;d/b&quot;), Value::Int(1), 222),</span>
+<span id="L1512" class="line"><a href="#L1512">1512</a>             ],</span>
+<span id="L1513" class="line"><a href="#L1513">1513</a>             false,</span>
+<span id="L1514" class="line"><a href="#L1514">1514</a>             Some(&amp;first),</span>
+<span id="L1515" class="line"><a href="#L1515">1515</a>         );</span>
+<span id="L1516" class="line"><a href="#L1516">1516</a>         assert!(failed.is_err());</span>
+<span id="L1517" class="line"><a href="#L1517">1517</a>         other.execute_batch(&quot;DROP TRIGGER boom&quot;).unwrap();</span>
+<span id="L1518" class="line"><a href="#L1518">1518</a>         // A new point may take the id the rolled-back one had…</span>
+<span id="L1519" class="line"><a href="#L1519">1519</a>         store</span>
+<span id="L1520" class="line"><a href="#L1520">1520</a>             .record(&amp;[(p(&quot;d/c&quot;), Value::Int(1), 333)], false, Some(&amp;first))</span>
+<span id="L1521" class="line"><a href="#L1521">1521</a>             .unwrap();</span>
+<span id="L1522" class="line"><a href="#L1522">1522</a>         // …and the first point&#x27;s next reading is still its own.</span>
+<span id="L1523" class="line"><a href="#L1523">1523</a>         store</span>
+<span id="L1524" class="line"><a href="#L1524">1524</a>             .record(&amp;[(p(&quot;d/a&quot;), Value::Int(2), 444)], false, Some(&amp;first))</span>
+<span id="L1525" class="line"><a href="#L1525">1525</a>             .unwrap();</span>
+<span id="L1526" class="line"><a href="#L1526">1526</a>         let ts = |point: &amp;str| -&gt; Vec&lt;u64&gt; {</span>
+<span id="L1527" class="line"><a href="#L1527">1527</a>             let s = store.series(point, 0, 1_000, 10).unwrap();</span>
+<span id="L1528" class="line"><a href="#L1528">1528</a>             s.raw.iter().map(|(t, _)| *t).collect()</span>
+<span id="L1529" class="line"><a href="#L1529">1529</a>         };</span>
+<span id="L1530" class="line"><a href="#L1530">1530</a>         assert_eq!(ts(&quot;d/a&quot;), vec![444]);</span>
+<span id="L1531" class="line"><a href="#L1531">1531</a>         assert_eq!(ts(&quot;d/c&quot;), vec![333]);</span>
+<span id="L1532" class="line"><a href="#L1532">1532</a>         assert_eq!(ts(&quot;d/b&quot;), Vec::&lt;u64&gt;::new());</span>
+<span id="L1533" class="line"><a href="#L1533">1533</a>         let floors = store.floors().unwrap().unwrap();</span>
+<span id="L1534" class="line"><a href="#L1534">1534</a>         let id = |point: &amp;str| {</span>
+<span id="L1535" class="line"><a href="#L1535">1535</a>             store</span>
+<span id="L1536" class="line"><a href="#L1536">1536</a>                 .points()</span>
+<span id="L1537" class="line"><a href="#L1537">1537</a>                 .unwrap()</span>
+<span id="L1538" class="line"><a href="#L1538">1538</a>                 .into_iter()</span>
+<span id="L1539" class="line"><a href="#L1539">1539</a>                 .find(|(_, p)| p == point)</span>
+<span id="L1540" class="line"><a href="#L1540">1540</a>                 .unwrap()</span>
+<span id="L1541" class="line"><a href="#L1541">1541</a>                 .0</span>
+<span id="L1542" class="line"><a href="#L1542">1542</a>         };</span>
+<span id="L1543" class="line"><a href="#L1543">1543</a>         assert_eq!((floors[&amp;id(&quot;d/a&quot;)], floors[&amp;id(&quot;d/c&quot;)]), (30, 1));</span>
+<span id="L1544" class="line"><a href="#L1544">1544</a>         drop(store);</span>
+<span id="L1545" class="line"><a href="#L1545">1545</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1546" class="line"><a href="#L1546">1546</a>     }</span>
+<span id="L1547" class="line"><a href="#L1547">1547</a> </span>
+<span id="L1548" class="line"><a href="#L1548">1548</a>     #[test]</span>
+<span id="L1549" class="line"><a href="#L1549">1549</a>     fn volume_counts_recent_rows_and_the_chattiest_points() {</span>
+<span id="L1550" class="line"><a href="#L1550">1550</a>         let (store, dir) = store(&quot;volume&quot;);</span>
+<span id="L1551" class="line"><a href="#L1551">1551</a>         let mut rows: Vec&lt;_&gt; = (0..5u64)</span>
+<span id="L1552" class="line"><a href="#L1552">1552</a>             .map(|i| (p(&quot;d/busy&quot;), Value::Int(1), 10_000 + i))</span>
+<span id="L1553" class="line"><a href="#L1553">1553</a>             .collect();</span>
+<span id="L1554" class="line"><a href="#L1554">1554</a>         rows.push((p(&quot;d/calm&quot;), Value::Int(1), 10_000));</span>
+<span id="L1555" class="line"><a href="#L1555">1555</a>         rows.push((p(&quot;d/old&quot;), Value::Int(1), 1_000));</span>
+<span id="L1556" class="line"><a href="#L1556">1556</a>         store.insert(&amp;rows, false).unwrap();</span>
+<span id="L1557" class="line"><a href="#L1557">1557</a>         let (total, top) = store.volume(5_000, 1).unwrap();</span>
+<span id="L1558" class="line"><a href="#L1558">1558</a>         assert_eq!(total, 6);</span>
+<span id="L1559" class="line"><a href="#L1559">1559</a>         assert_eq!(top, vec![(&quot;d/busy&quot;.to_owned(), 5)]);</span>
+<span id="L1560" class="line"><a href="#L1560">1560</a>         drop(store);</span>
+<span id="L1561" class="line"><a href="#L1561">1561</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1562" class="line"><a href="#L1562">1562</a>     }</span>
+<span id="L1563" class="line"><a href="#L1563">1563</a> </span>
+<span id="L1564" class="line"><a href="#L1564">1564</a>     #[test]</span>
+<span id="L1565" class="line"><a href="#L1565">1565</a>     fn agents_read_but_never_write() {</span>
+<span id="L1566" class="line"><a href="#L1566">1566</a>         let (store, dir) = store(&quot;sql&quot;);</span>
+<span id="L1567" class="line"><a href="#L1567">1567</a>         store</span>
+<span id="L1568" class="line"><a href="#L1568">1568</a>             .insert(</span>
+<span id="L1569" class="line"><a href="#L1569">1569</a>                 &amp;[</span>
+<span id="L1570" class="line"><a href="#L1570">1570</a>                     (p(&quot;door/contact&quot;), Value::Bool(false), 1_000),</span>
+<span id="L1571" class="line"><a href="#L1571">1571</a>                     (p(&quot;door/contact&quot;), Value::Bool(true), 2_000),</span>
+<span id="L1572" class="line"><a href="#L1572">1572</a>                 ],</span>
+<span id="L1573" class="line"><a href="#L1573">1573</a>                 false,</span>
+<span id="L1574" class="line"><a href="#L1574">1574</a>             )</span>
+<span id="L1575" class="line"><a href="#L1575">1575</a>             .unwrap();</span>
+<span id="L1576" class="line"><a href="#L1576">1576</a>         let r = store</span>
+<span id="L1577" class="line"><a href="#L1577">1577</a>             .query_sql(</span>
+<span id="L1578" class="line"><a href="#L1578">1578</a>                 &quot;SELECT point, COUNT(*) AS changes FROM history GROUP BY point;&quot;,</span>
+<span id="L1579" class="line"><a href="#L1579">1579</a>                 10,</span>
+<span id="L1580" class="line"><a href="#L1580">1580</a>             )</span>
+<span id="L1581" class="line"><a href="#L1581">1581</a>             .unwrap();</span>
+<span id="L1582" class="line"><a href="#L1582">1582</a>         assert_eq!(r.columns, [&quot;point&quot;, &quot;changes&quot;]);</span>
+<span id="L1583" class="line"><a href="#L1583">1583</a>         assert_eq!(</span>
+<span id="L1584" class="line"><a href="#L1584">1584</a>             r.rows,</span>
+<span id="L1585" class="line"><a href="#L1585">1585</a>             vec![vec![Json::from(&quot;door/contact&quot;), Json::from(2)]]</span>
+<span id="L1586" class="line"><a href="#L1586">1586</a>         );</span>
+<span id="L1587" class="line"><a href="#L1587">1587</a> </span>
+<span id="L1588" class="line"><a href="#L1588">1588</a>         for forbidden in [</span>
+<span id="L1589" class="line"><a href="#L1589">1589</a>             &quot;DELETE FROM samples&quot;,</span>
+<span id="L1590" class="line"><a href="#L1590">1590</a>             &quot;DROP VIEW history&quot;,</span>
+<span id="L1591" class="line"><a href="#L1591">1591</a>             &quot;INSERT INTO points(point) VALUES (&#x27;x&#x27;)&quot;,</span>
+<span id="L1592" class="line"><a href="#L1592">1592</a>             &quot;ATTACH DATABASE &#x27;/etc/passwd&#x27; AS x&quot;,</span>
+<span id="L1593" class="line"><a href="#L1593">1593</a>             &quot;PRAGMA query_only = 0&quot;,</span>
+<span id="L1594" class="line"><a href="#L1594">1594</a>             &quot;SELECT 1; DELETE FROM samples&quot;,</span>
+<span id="L1595" class="line"><a href="#L1595">1595</a>             &quot;BEGIN&quot;,</span>
+<span id="L1596" class="line"><a href="#L1596">1596</a>             &quot;SAVEPOINT pin&quot;,</span>
+<span id="L1597" class="line"><a href="#L1597">1597</a>             &quot;SELECT printf(&#x27;%.*c&#x27;, 100000000, &#x27;x&#x27;)&quot;,</span>
+<span id="L1598" class="line"><a href="#L1598">1598</a>             &quot;SELECT zeroblob(100000000)&quot;,</span>
+<span id="L1599" class="line"><a href="#L1599">1599</a>         ] {</span>
+<span id="L1600" class="line"><a href="#L1600">1600</a>             assert!(</span>
+<span id="L1601" class="line"><a href="#L1601">1601</a>                 store.query_sql(forbidden, 10).is_err(),</span>
+<span id="L1602" class="line"><a href="#L1602">1602</a>                 &quot;{forbidden} must be refused&quot;</span>
+<span id="L1603" class="line"><a href="#L1603">1603</a>             );</span>
+<span id="L1604" class="line"><a href="#L1604">1604</a>         }</span>
+<span id="L1605" class="line"><a href="#L1605">1605</a>         assert_eq!(</span>
+<span id="L1606" class="line"><a href="#L1606">1606</a>             store.series(&quot;door/contact&quot;, 0, 10_000, 10).unwrap().total,</span>
+<span id="L1607" class="line"><a href="#L1607">1607</a>             2,</span>
+<span id="L1608" class="line"><a href="#L1608">1608</a>             &quot;nothing changed&quot;</span>
+<span id="L1609" class="line"><a href="#L1609">1609</a>         );</span>
+<span id="L1610" class="line"><a href="#L1610">1610</a> </span>
+<span id="L1611" class="line"><a href="#L1611">1611</a>         let capped = store.query_sql(&quot;SELECT ts FROM history&quot;, 1).unwrap();</span>
+<span id="L1612" class="line"><a href="#L1612">1612</a>         assert!(capped.truncated);</span>
+<span id="L1613" class="line"><a href="#L1613">1613</a>         let slow = store.query_sql(</span>
+<span id="L1614" class="line"><a href="#L1614">1614</a>             &quot;WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT COUNT(*) FROM c&quot;,</span>
+<span id="L1615" class="line"><a href="#L1615">1615</a>             10,</span>
+<span id="L1616" class="line"><a href="#L1616">1616</a>         );</span>
+<span id="L1617" class="line"><a href="#L1617">1617</a>         assert!(matches!(slow, Err(HistoryError::TooSlow)), &quot;{slow:?}&quot;);</span>
+<span id="L1618" class="line"><a href="#L1618">1618</a>         drop(store);</span>
+<span id="L1619" class="line"><a href="#L1619">1619</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L1620" class="line"><a href="#L1620">1620</a>     }</span>
+<span id="L1621" class="line"><a href="#L1621">1621</a> }</span></pre></body></html>

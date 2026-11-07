@@ -1,0 +1,993 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/session.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="session.rs">Code brut</a></p><h1>crates/moli-api/src/session.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>7b0c5d693a1b3c5a714d2b467cb11ab1eac492271c94725942995f7b71c6a0f8</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Human sessions: proof that a request comes from a person at the dashboard.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! The guard trusts `Origin::Ui` to release held orders. Declaring it is not</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! enough (any LAN client can send a header): it takes a session cookie,</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! obtained by typing a PIN that lives in a secrets manager, or that an</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! owner of the house chose from the dashboard (kept in Moli&#x27;s encrypted</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! store, it wins: [`Sessions::set_pin`]), never on any surface.</span>
+<span id="L8" class="line"><a href="#L8">8</a> //!</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! - cookies are `HttpOnly` + `SameSite=Strict`, bound to the client that</span>
+<span id="L10" class="line"><a href="#L10">10</a> //!   opened them ([`crate::caller::Caller::key`]: its address on the home</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!   network, its e-mail through Cloudflare Access), and expire on the server</span>
+<span id="L12" class="line"><a href="#L12">12</a> //!   after 30 days;</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! - only their SHA-256 is kept, in the encrypted secret store, with a</span>
+<span id="L14" class="line"><a href="#L14">14</a> //!   fingerprint of the PIN: changing the PIN ends every session;</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! - failures are counted per client, with a lockout that doubles</span>
+<span id="L16" class="line"><a href="#L16">16</a> //!   (15 min, 30 min… up to a day): an agent on one machine can neither</span>
+<span id="L17" class="line"><a href="#L17">17</a> //!   brute-force the PIN nor lock out the human at another;</span>
+<span id="L18" class="line"><a href="#L18">18</a> //! - and for each side of the house as a whole ([`Side`]): past 20 wrong</span>
+<span id="L19" class="line"><a href="#L19">19</a> //!   codes in an hour from the home network (or Cloudflare Access), codes</span>
+<span id="L20" class="line"><a href="#L20">20</a> //!   are off there for an hour and the house is told. Whoever guesses from</span>
+<span id="L21" class="line"><a href="#L21">21</a> //!   many addresses of the home network at once does lock the household out</span>
+<span id="L22" class="line"><a href="#L22">22</a> //!   for that hour. The Internet (passwords, invitations) has a budget of</span>
+<span id="L23" class="line"><a href="#L23">23</a> //!   its own: it never suspends the household&#x27;s code.</span>
+<span id="L24" class="line"><a href="#L24">24</a> //!</span>
+<span id="L25" class="line"><a href="#L25">25</a> //! A new house has no code yet. As long as none is chosen (and the store can</span>
+<span id="L26" class="line"><a href="#L26">26</a> //! keep one), Moli writes a one-time **installation code** in its logs:</span>
+<span id="L27" class="line"><a href="#L27">27</a> //! whoever can read the machine&#x27;s logs owns the house, types it in the</span>
+<span id="L28" class="line"><a href="#L28">28</a> //! dashboard and chooses the house&#x27;s code ([`Sessions::claim`]). It lives in</span>
+<span id="L29" class="line"><a href="#L29">29</a> //! memory only, changes at every start, and is worth nothing once used.</span>
+<span id="L30" class="line"><a href="#L30">30</a> </span>
+<span id="L31" class="line"><a href="#L31">31</a> use std::collections::HashMap;</span>
+<span id="L32" class="line"><a href="#L32">32</a> use std::fmt;</span>
+<span id="L33" class="line"><a href="#L33">33</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L34" class="line"><a href="#L34">34</a> use std::time::{Duration, Instant};</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> use axum::http::HeaderMap;</span>
+<span id="L37" class="line"><a href="#L37">37</a> use axum::http::header::COOKIE;</span>
+<span id="L38" class="line"><a href="#L38">38</a> use moli_core::now_ms;</span>
+<span id="L39" class="line"><a href="#L39">39</a> use moli_runtime::Hub;</span>
+<span id="L40" class="line"><a href="#L40">40</a> use ring::digest::{SHA256, digest};</span>
+<span id="L41" class="line"><a href="#L41">41</a> use ring::rand::{SecureRandom, SystemRandom};</span>
+<span id="L42" class="line"><a href="#L42">42</a> use serde::{Deserialize, Serialize};</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> use crate::caller::{Caller, Via};</span>
+<span id="L45" class="line"><a href="#L45">45</a> </span>
+<span id="L46" class="line"><a href="#L46">46</a> const COOKIE_NAME: &amp;str = &quot;moli_session&quot;;</span>
+<span id="L47" class="line"><a href="#L47">47</a> const MAX_SESSIONS: usize = 20;</span>
+<span id="L48" class="line"><a href="#L48">48</a> const MAX_FAILURES: u32 = 5;</span>
+<span id="L49" class="line"><a href="#L49">49</a> const LOCKOUT: Duration = Duration::from_secs(15 * 60);</span>
+<span id="L50" class="line"><a href="#L50">50</a> const MAX_LOCKOUT: Duration = Duration::from_secs(24 * 3600);</span>
+<span id="L51" class="line"><a href="#L51">51</a> /// Wrong codes per hour from one side of the house ([`Side`]), everyone</span>
+<span id="L52" class="line"><a href="#L52">52</a> /// there together: past it, that side&#x27;s codes are not even checked for an</span>
+<span id="L53" class="line"><a href="#L53">53</a> /// hour, and the house is told (whoever is guessing from many places at</span>
+<span id="L54" class="line"><a href="#L54">54</a> /// once).</span>
+<span id="L55" class="line"><a href="#L55">55</a> const MAX_GLOBAL_FAILURES: u32 = 20;</span>
+<span id="L56" class="line"><a href="#L56">56</a> const GLOBAL_WINDOW: Duration = Duration::from_secs(3600);</span>
+<span id="L57" class="line"><a href="#L57">57</a> /// Failure counters kept at most: those without a lock running are</span>
+<span id="L58" class="line"><a href="#L58">58</a> /// forgotten first, then the locks that end first.</span>
+<span id="L59" class="line"><a href="#L59">59</a> const MAX_LIMITERS: usize = 512;</span>
+<span id="L60" class="line"><a href="#L60">60</a> const STORE_KEY: &amp;str = &quot;ui_sessions&quot;;</span>
+<span id="L61" class="line"><a href="#L61">61</a> /// The code an owner chose from the dashboard (encrypted store).</span>
+<span id="L62" class="line"><a href="#L62">62</a> const PIN_KEY: &amp;str = &quot;ui_pin&quot;;</span>
+<span id="L63" class="line"><a href="#L63">63</a> pub(crate) const COOKIE_MAX_AGE_S: u64 = 30 * 24 * 3600;</span>
+<span id="L64" class="line"><a href="#L64">64</a> /// A PIN shorter than this is refused: human sessions stay disabled. Four</span>
+<span id="L65" class="line"><a href="#L65">65</a> /// digits (the owner&#x27;s choice): only the household reaches the PIN sheet</span>
+<span id="L66" class="line"><a href="#L66">66</a> /// (home network, Cloudflare Access, or a person signed in), and the</span>
+<span id="L67" class="line"><a href="#L67">67</a> /// lockouts below allow at most 20 guesses an hour from the home network,</span>
+<span id="L68" class="line"><a href="#L68">68</a> /// and as many from the Internet, where each signed-in person is locked</span>
+<span id="L69" class="line"><a href="#L69">69</a> /// out on their own after 5: days at the very least for 10 000</span>
+<span id="L70" class="line"><a href="#L70">70</a> /// combinations.</span>
+<span id="L71" class="line"><a href="#L71">71</a> pub const MIN_PIN_LEN: usize = 4;</span>
+<span id="L72" class="line"><a href="#L72">72</a> /// The installation code&#x27;s letters: none to misread from a log (no 0/O,</span>
+<span id="L73" class="line"><a href="#L73">73</a> /// 1/I/L). Eight of them: about 40 bits, behind the same lockouts.</span>
+<span id="L74" class="line"><a href="#L74">74</a> const SETUP_ALPHABET: &amp;[u8] = b&quot;ABCDEFGHJKMNPQRSTUVWXYZ23456789&quot;;</span>
+<span id="L75" class="line"><a href="#L75">75</a> const SETUP_LEN: usize = 8;</span>
+<span id="L76" class="line"><a href="#L76">76</a> /// How long an installation code is good for: a fresh one comes with the</span>
+<span id="L77" class="line"><a href="#L77">77</a> /// next start.</span>
+<span id="L78" class="line"><a href="#L78">78</a> const SETUP_TTL: Duration = Duration::from_secs(3600);</span>
+<span id="L79" class="line"><a href="#L79">79</a> /// Without an owner proved by Cloudflare Access, the code is the only</span>
+<span id="L80" class="line"><a href="#L80">80</a> /// lock on the house: six digits at least.</span>
+<span id="L81" class="line"><a href="#L81">81</a> const MIN_PIN_LEN_ALONE: usize = 6;</span>
+<span id="L82" class="line"><a href="#L82">82</a> </span>
+<span id="L83" class="line"><a href="#L83">83</a> /// The dashboard PIN. Never printed.</span>
+<span id="L84" class="line"><a href="#L84">84</a> #[derive(Clone)]</span>
+<span id="L85" class="line"><a href="#L85">85</a> pub struct UiPin(String);</span>
+<span id="L86" class="line"><a href="#L86">86</a> </span>
+<span id="L87" class="line"><a href="#L87">87</a> impl UiPin {</span>
+<span id="L88" class="line"><a href="#L88">88</a>     #[must_use]</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub fn new(pin: &amp;str) -&gt; Self {</span>
+<span id="L90" class="line"><a href="#L90">90</a>         Self(pin.trim().to_owned())</span>
+<span id="L91" class="line"><a href="#L91">91</a>     }</span>
+<span id="L92" class="line"><a href="#L92">92</a> </span>
+<span id="L93" class="line"><a href="#L93">93</a>     /// Whether it is long enough to resist guessing behind the lockout.</span>
+<span id="L94" class="line"><a href="#L94">94</a>     #[must_use]</span>
+<span id="L95" class="line"><a href="#L95">95</a>     pub fn is_strong(&amp;self) -&gt; bool {</span>
+<span id="L96" class="line"><a href="#L96">96</a>         self.0.chars().count() &gt;= MIN_PIN_LEN</span>
+<span id="L97" class="line"><a href="#L97">97</a>     }</span>
+<span id="L98" class="line"><a href="#L98">98</a> }</span>
+<span id="L99" class="line"><a href="#L99">99</a> </span>
+<span id="L100" class="line"><a href="#L100">100</a> impl fmt::Debug for UiPin {</span>
+<span id="L101" class="line"><a href="#L101">101</a>     fn fmt(&amp;self, f: &amp;mut fmt::Formatter&lt;&#x27;_&gt;) -&gt; fmt::Result {</span>
+<span id="L102" class="line"><a href="#L102">102</a>         f.write_str(&quot;UiPin(&lt;redacted&gt;)&quot;)</span>
+<span id="L103" class="line"><a href="#L103">103</a>     }</span>
+<span id="L104" class="line"><a href="#L104">104</a> }</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> #[derive(Debug, PartialEq, Eq)]</span>
+<span id="L107" class="line"><a href="#L107">107</a> pub(crate) enum LoginError {</span>
+<span id="L108" class="line"><a href="#L108">108</a>     /// No (usable) PIN configured: human sessions are impossible.</span>
+<span id="L109" class="line"><a href="#L109">109</a>     Disabled,</span>
+<span id="L110" class="line"><a href="#L110">110</a>     Wrong,</span>
+<span id="L111" class="line"><a href="#L111">111</a>     Locked,</span>
+<span id="L112" class="line"><a href="#L112">112</a> }</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a> /// Why the installation did not go through.</span>
+<span id="L115" class="line"><a href="#L115">115</a> #[derive(Debug, PartialEq, Eq)]</span>
+<span id="L116" class="line"><a href="#L116">116</a> pub(crate) enum ClaimError {</span>
+<span id="L117" class="line"><a href="#L117">117</a>     /// The house already has its code (or no store to keep one).</span>
+<span id="L118" class="line"><a href="#L118">118</a>     NotNeeded,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     Wrong,</span>
+<span id="L120" class="line"><a href="#L120">120</a>     Locked,</span>
+<span id="L121" class="line"><a href="#L121">121</a>     /// The installation code is too old: a restart gives a fresh one.</span>
+<span id="L122" class="line"><a href="#L122">122</a>     Expired,</span>
+<span id="L123" class="line"><a href="#L123">123</a>     /// The house&#x27;s new code is refused (too short, not digits, not kept).</span>
+<span id="L124" class="line"><a href="#L124">124</a>     Rejected(String),</span>
+<span id="L125" class="line"><a href="#L125">125</a> }</span>
+<span id="L126" class="line"><a href="#L126">126</a> </span>
+<span id="L127" class="line"><a href="#L127">127</a> #[derive(Debug, Default)]</span>
+<span id="L128" class="line"><a href="#L128">128</a> struct Limiter {</span>
+<span id="L129" class="line"><a href="#L129">129</a>     failures: u32,</span>
+<span id="L130" class="line"><a href="#L130">130</a>     lockouts: u32,</span>
+<span id="L131" class="line"><a href="#L131">131</a>     locked_until: Option&lt;Instant&gt;,</span>
+<span id="L132" class="line"><a href="#L132">132</a> }</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> /// Where a guess comes from. Each side has its own hourly budget: the</span>
+<span id="L135" class="line"><a href="#L135">135</a> /// Internet (a password, an invitation) never suspends the household&#x27;s code.</span>
+<span id="L136" class="line"><a href="#L136">136</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L137" class="line"><a href="#L137">137</a> enum Side {</span>
+<span id="L138" class="line"><a href="#L138">138</a>     /// The home network, this machine, a person Cloudflare Access let in.</span>
+<span id="L139" class="line"><a href="#L139">139</a>     Household = 0,</span>
+<span id="L140" class="line"><a href="#L140">140</a>     /// Anywhere else.</span>
+<span id="L141" class="line"><a href="#L141">141</a>     Internet = 1,</span>
+<span id="L142" class="line"><a href="#L142">142</a> }</span>
+<span id="L143" class="line"><a href="#L143">143</a> </span>
+<span id="L144" class="line"><a href="#L144">144</a> impl Side {</span>
+<span id="L145" class="line"><a href="#L145">145</a>     fn of(caller: &amp;Caller) -&gt; Self {</span>
+<span id="L146" class="line"><a href="#L146">146</a>         match caller.via {</span>
+<span id="L147" class="line"><a href="#L147">147</a>             Via::Lan | Via::Loopback | Via::Access { .. } =&gt; Self::Household,</span>
+<span id="L148" class="line"><a href="#L148">148</a>             _ =&gt; Self::Internet,</span>
+<span id="L149" class="line"><a href="#L149">149</a>         }</span>
+<span id="L150" class="line"><a href="#L150">150</a>     }</span>
+<span id="L151" class="line"><a href="#L151">151</a> }</span>
+<span id="L152" class="line"><a href="#L152">152</a> </span>
+<span id="L153" class="line"><a href="#L153">153</a> #[derive(Clone, Debug, Serialize, Deserialize)]</span>
+<span id="L154" class="line"><a href="#L154">154</a> struct Session {</span>
+<span id="L155" class="line"><a href="#L155">155</a>     created: u64,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     /// The caller&#x27;s key (named `ip` when only addresses existed).</span>
+<span id="L157" class="line"><a href="#L157">157</a>     ip: String,</span>
+<span id="L158" class="line"><a href="#L158">158</a> }</span>
+<span id="L159" class="line"><a href="#L159">159</a> </span>
+<span id="L160" class="line"><a href="#L160">160</a> /// What is persisted (encrypted): token hashes, and which PIN they belong to.</span>
+<span id="L161" class="line"><a href="#L161">161</a> #[derive(Debug, Default, Serialize, Deserialize)]</span>
+<span id="L162" class="line"><a href="#L162">162</a> struct Persisted {</span>
+<span id="L163" class="line"><a href="#L163">163</a>     pin: String,</span>
+<span id="L164" class="line"><a href="#L164">164</a>     sessions: HashMap&lt;String, Session&gt;,</span>
+<span id="L165" class="line"><a href="#L165">165</a> }</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> pub(crate) struct Sessions {</span>
+<span id="L168" class="line"><a href="#L168">168</a>     hub: Hub,</span>
+<span id="L169" class="line"><a href="#L169">169</a>     pin: Mutex&lt;Option&lt;UiPin&gt;&gt;,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     /// Who may choose the code from the dashboard (Access e-mails).</span>
+<span id="L171" class="line"><a href="#L171">171</a>     owners: Vec&lt;String&gt;,</span>
+<span id="L172" class="line"><a href="#L172">172</a>     active: Mutex&lt;HashMap&lt;String, Session&gt;&gt;,</span>
+<span id="L173" class="line"><a href="#L173">173</a>     limiters: Mutex&lt;HashMap&lt;String, Limiter&gt;&gt;,</span>
+<span id="L174" class="line"><a href="#L174">174</a>     /// For each [`Side`]: since when, how many wrong codes in all, and until</span>
+<span id="L175" class="line"><a href="#L175">175</a>     /// when its codes are off.</span>
+<span id="L176" class="line"><a href="#L176">176</a>     global: [Mutex&lt;(Instant, u32, Option&lt;Instant&gt;)&gt;; 2],</span>
+<span id="L177" class="line"><a href="#L177">177</a>     /// The installation code&#x27;s digest and birth, while the house has no code.</span>
+<span id="L178" class="line"><a href="#L178">178</a>     setup: Mutex&lt;Option&lt;(String, Instant)&gt;&gt;,</span>
+<span id="L179" class="line"><a href="#L179">179</a>     write: tokio::sync::Mutex&lt;()&gt;,</span>
+<span id="L180" class="line"><a href="#L180">180</a> }</span>
+<span id="L181" class="line"><a href="#L181">181</a> </span>
+<span id="L182" class="line"><a href="#L182">182</a> impl fmt::Debug for Sessions {</span>
+<span id="L183" class="line"><a href="#L183">183</a>     fn fmt(&amp;self, f: &amp;mut fmt::Formatter&lt;&#x27;_&gt;) -&gt; fmt::Result {</span>
+<span id="L184" class="line"><a href="#L184">184</a>         f.debug_struct(&quot;Sessions&quot;)</span>
+<span id="L185" class="line"><a href="#L185">185</a>             .field(&quot;pin_configured&quot;, &amp;self.pin_configured())</span>
+<span id="L186" class="line"><a href="#L186">186</a>             .finish_non_exhaustive()</span>
+<span id="L187" class="line"><a href="#L187">187</a>     }</span>
+<span id="L188" class="line"><a href="#L188">188</a> }</span>
+<span id="L189" class="line"><a href="#L189">189</a> </span>
+<span id="L190" class="line"><a href="#L190">190</a> fn hex(bytes: &amp;[u8]) -&gt; String {</span>
+<span id="L191" class="line"><a href="#L191">191</a>     use std::fmt::Write as _;</span>
+<span id="L192" class="line"><a href="#L192">192</a>     bytes</span>
+<span id="L193" class="line"><a href="#L193">193</a>         .iter()</span>
+<span id="L194" class="line"><a href="#L194">194</a>         .fold(String::with_capacity(bytes.len() * 2), |mut hex, b| {</span>
+<span id="L195" class="line"><a href="#L195">195</a>             let _ = write!(hex, &quot;{b:02x}&quot;);</span>
+<span id="L196" class="line"><a href="#L196">196</a>             hex</span>
+<span id="L197" class="line"><a href="#L197">197</a>         })</span>
+<span id="L198" class="line"><a href="#L198">198</a> }</span>
+<span id="L199" class="line"><a href="#L199">199</a> </span>
+<span id="L200" class="line"><a href="#L200">200</a> fn hash(s: &amp;str) -&gt; String {</span>
+<span id="L201" class="line"><a href="#L201">201</a>     hex(digest(&amp;SHA256, s.as_bytes()).as_ref())</span>
+<span id="L202" class="line"><a href="#L202">202</a> }</span>
+<span id="L203" class="line"><a href="#L203">203</a> </span>
+<span id="L204" class="line"><a href="#L204">204</a> fn pin_fingerprint(pin: &amp;UiPin) -&gt; String {</span>
+<span id="L205" class="line"><a href="#L205">205</a>     hash(&amp;format!(&quot;moli-os ui pin\0{}&quot;, pin.0))</span>
+<span id="L206" class="line"><a href="#L206">206</a> }</span>
+<span id="L207" class="line"><a href="#L207">207</a> </span>
+<span id="L208" class="line"><a href="#L208">208</a> fn cookie_token(headers: &amp;HeaderMap) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L209" class="line"><a href="#L209">209</a>     headers</span>
+<span id="L210" class="line"><a href="#L210">210</a>         .get_all(COOKIE)</span>
+<span id="L211" class="line"><a href="#L211">211</a>         .iter()</span>
+<span id="L212" class="line"><a href="#L212">212</a>         .filter_map(|v| v.to_str().ok())</span>
+<span id="L213" class="line"><a href="#L213">213</a>         .flat_map(|v| v.split(&#x27;;&#x27;))</span>
+<span id="L214" class="line"><a href="#L214">214</a>         .find_map(|kv| kv.trim().strip_prefix(COOKIE_NAME)?.strip_prefix(&#x27;=&#x27;))</span>
+<span id="L215" class="line"><a href="#L215">215</a> }</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> fn lock&lt;T&gt;(m: &amp;Mutex&lt;T&gt;) -&gt; std::sync::MutexGuard&lt;&#x27;_, T&gt; {</span>
+<span id="L218" class="line"><a href="#L218">218</a>     m.lock().unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L219" class="line"><a href="#L219">219</a> }</span>
+<span id="L220" class="line"><a href="#L220">220</a> </span>
+<span id="L221" class="line"><a href="#L221">221</a> /// The installation code of a house that never had a code: none chosen</span>
+<span id="L222" class="line"><a href="#L222">222</a> /// here, none given by the environment, no session ever kept. A house that</span>
+<span id="L223" class="line"><a href="#L223">223</a> /// lost its code never reopens to whoever reads the logs: it says so.</span>
+<span id="L224" class="line"><a href="#L224">224</a> fn installation(hub: &amp;Hub, no_code: bool) -&gt; Option&lt;(String, Instant)&gt; {</span>
+<span id="L225" class="line"><a href="#L225">225</a>     if !no_code {</span>
+<span id="L226" class="line"><a href="#L226">226</a>         return None;</span>
+<span id="L227" class="line"><a href="#L227">227</a>     }</span>
+<span id="L228" class="line"><a href="#L228">228</a>     if !hub.has_secret_store() {</span>
+<span id="L229" class="line"><a href="#L229">229</a>         tracing::warn!(&quot;no dashboard code and no secret store: guarded orders can only wait&quot;);</span>
+<span id="L230" class="line"><a href="#L230">230</a>         return None;</span>
+<span id="L231" class="line"><a href="#L231">231</a>     }</span>
+<span id="L232" class="line"><a href="#L232">232</a>     if hub.core_secret(STORE_KEY).is_some() {</span>
+<span id="L233" class="line"><a href="#L233">233</a>         tracing::error!(</span>
+<span id="L234" class="line"><a href="#L234">234</a>             &quot;this house had a dashboard code and lost it: human sessions disabled (to install it again: moli-os secrets forget core ui_sessions, then restart)&quot;</span>
+<span id="L235" class="line"><a href="#L235">235</a>         );</span>
+<span id="L236" class="line"><a href="#L236">236</a>         return None;</span>
+<span id="L237" class="line"><a href="#L237">237</a>     }</span>
+<span id="L238" class="line"><a href="#L238">238</a>     let code = setup_code()?;</span>
+<span id="L239" class="line"><a href="#L239">239</a>     tracing::warn!(</span>
+<span id="L240" class="line"><a href="#L240">240</a>         code = %code,</span>
+<span id="L241" class="line"><a href="#L241">241</a>         minutes = SETUP_TTL.as_secs() / 60,</span>
+<span id="L242" class="line"><a href="#L242">242</a>         &quot;{}&quot;,</span>
+<span id="L243" class="line"><a href="#L243">243</a>         moli_i18n::tr!(&quot;serveur.code.journal_installation&quot;)</span>
+<span id="L244" class="line"><a href="#L244">244</a>     );</span>
+<span id="L245" class="line"><a href="#L245">245</a>     Some((hash(&amp;normalize_code(&amp;code)), Instant::now()))</span>
+<span id="L246" class="line"><a href="#L246">246</a> }</span>
+<span id="L247" class="line"><a href="#L247">247</a> </span>
+<span id="L248" class="line"><a href="#L248">248</a> /// A fresh installation code, `ABCD-EFGH`.</span>
+<span id="L249" class="line"><a href="#L249">249</a> fn setup_code() -&gt; Option&lt;String&gt; {</span>
+<span id="L250" class="line"><a href="#L250">250</a>     let mut raw = [0u8; SETUP_LEN];</span>
+<span id="L251" class="line"><a href="#L251">251</a>     SystemRandom::new().fill(&amp;mut raw).ok()?;</span>
+<span id="L252" class="line"><a href="#L252">252</a>     // 256 is not a multiple of 31: a slight bias, irrelevant behind lockouts.</span>
+<span id="L253" class="line"><a href="#L253">253</a>     let letters: String = raw</span>
+<span id="L254" class="line"><a href="#L254">254</a>         .iter()</span>
+<span id="L255" class="line"><a href="#L255">255</a>         .map(|b| char::from(SETUP_ALPHABET[usize::from(*b) % SETUP_ALPHABET.len()]))</span>
+<span id="L256" class="line"><a href="#L256">256</a>         .collect();</span>
+<span id="L257" class="line"><a href="#L257">257</a>     Some(format!(&quot;{}-{}&quot;, &amp;letters[..4], &amp;letters[4..]))</span>
+<span id="L258" class="line"><a href="#L258">258</a> }</span>
+<span id="L259" class="line"><a href="#L259">259</a> </span>
+<span id="L260" class="line"><a href="#L260">260</a> /// What the person typed, as the code is kept: letters and digits only,</span>
+<span id="L261" class="line"><a href="#L261">261</a> /// upper case (`abcd efgh` is `ABCD-EFGH`).</span>
+<span id="L262" class="line"><a href="#L262">262</a> fn normalize_code(code: &amp;str) -&gt; String {</span>
+<span id="L263" class="line"><a href="#L263">263</a>     code.chars()</span>
+<span id="L264" class="line"><a href="#L264">264</a>         .filter(char::is_ascii_alphanumeric)</span>
+<span id="L265" class="line"><a href="#L265">265</a>         .map(|c| c.to_ascii_uppercase())</span>
+<span id="L266" class="line"><a href="#L266">266</a>         .collect()</span>
+<span id="L267" class="line"><a href="#L267">267</a> }</span>
+<span id="L268" class="line"><a href="#L268">268</a> </span>
+<span id="L269" class="line"><a href="#L269">269</a> /// A code the house can use: long enough, digits only (the dashboard&#x27;s pad).</span>
+<span id="L270" class="line"><a href="#L270">270</a> fn valid_pin(new: &amp;str, min: usize) -&gt; Result&lt;UiPin, String&gt; {</span>
+<span id="L271" class="line"><a href="#L271">271</a>     let pin = UiPin::new(new);</span>
+<span id="L272" class="line"><a href="#L272">272</a>     if pin.0.chars().count() &lt; min {</span>
+<span id="L273" class="line"><a href="#L273">273</a>         return Err(moli_i18n::tr!(&quot;serveur.code.chiffres_au_moins&quot;, min = min));</span>
+<span id="L274" class="line"><a href="#L274">274</a>     }</span>
+<span id="L275" class="line"><a href="#L275">275</a>     if !pin.0.chars().all(|c| c.is_ascii_digit()) {</span>
+<span id="L276" class="line"><a href="#L276">276</a>         return Err(moli_i18n::tr!(&quot;serveur.code.chiffres_seulement&quot;));</span>
+<span id="L277" class="line"><a href="#L277">277</a>     }</span>
+<span id="L278" class="line"><a href="#L278">278</a>     Ok(pin)</span>
+<span id="L279" class="line"><a href="#L279">279</a> }</span>
+<span id="L280" class="line"><a href="#L280">280</a> </span>
+<span id="L281" class="line"><a href="#L281">281</a> impl Sessions {</span>
+<span id="L282" class="line"><a href="#L282">282</a>     pub(crate) fn new(hub: Hub, pin: Option&lt;UiPin&gt;, owners: &amp;[String]) -&gt; Self {</span>
+<span id="L283" class="line"><a href="#L283">283</a>         // Given by the environment, even empty or too short: this house is</span>
+<span id="L284" class="line"><a href="#L284">284</a>         // set up (its vault is wrong), it never asks for an installation.</span>
+<span id="L285" class="line"><a href="#L285">285</a>         let from_vault = pin.is_some();</span>
+<span id="L286" class="line"><a href="#L286">286</a>         // The code chosen here wins over the vault&#x27;s, when it is one.</span>
+<span id="L287" class="line"><a href="#L287">287</a>         let chosen = hub</span>
+<span id="L288" class="line"><a href="#L288">288</a>             .core_secret(PIN_KEY)</span>
+<span id="L289" class="line"><a href="#L289">289</a>             .map(|p| UiPin::new(&amp;p))</span>
+<span id="L290" class="line"><a href="#L290">290</a>             .filter(UiPin::is_strong);</span>
+<span id="L291" class="line"><a href="#L291">291</a>         let pin = chosen.or(pin).filter(|p| {</span>
+<span id="L292" class="line"><a href="#L292">292</a>             let strong = p.is_strong();</span>
+<span id="L293" class="line"><a href="#L293">293</a>             if !strong {</span>
+<span id="L294" class="line"><a href="#L294">294</a>                 tracing::warn!(</span>
+<span id="L295" class="line"><a href="#L295">295</a>                     &quot;dashboard PIN shorter than {MIN_PIN_LEN} characters: human sessions disabled&quot;</span>
+<span id="L296" class="line"><a href="#L296">296</a>                 );</span>
+<span id="L297" class="line"><a href="#L297">297</a>             }</span>
+<span id="L298" class="line"><a href="#L298">298</a>             strong</span>
+<span id="L299" class="line"><a href="#L299">299</a>         });</span>
+<span id="L300" class="line"><a href="#L300">300</a>         // Sessions opened with another PIN do not survive a PIN change.</span>
+<span id="L301" class="line"><a href="#L301">301</a>         let sessions = match (&amp;pin, hub.core_secret(STORE_KEY)) {</span>
+<span id="L302" class="line"><a href="#L302">302</a>             (Some(pin), Some(json)) =&gt; serde_json::from_str::&lt;Persisted&gt;(&amp;json)</span>
+<span id="L303" class="line"><a href="#L303">303</a>                 .ok()</span>
+<span id="L304" class="line"><a href="#L304">304</a>                 .filter(|p| p.pin == pin_fingerprint(pin))</span>
+<span id="L305" class="line"><a href="#L305">305</a>                 .map(|p| p.sessions)</span>
+<span id="L306" class="line"><a href="#L306">306</a>                 .unwrap_or_default(),</span>
+<span id="L307" class="line"><a href="#L307">307</a>             _ =&gt; HashMap::new(),</span>
+<span id="L308" class="line"><a href="#L308">308</a>         };</span>
+<span id="L309" class="line"><a href="#L309">309</a>         let setup = installation(&amp;hub, pin.is_none() &amp;&amp; !from_vault);</span>
+<span id="L310" class="line"><a href="#L310">310</a>         Self {</span>
+<span id="L311" class="line"><a href="#L311">311</a>             hub,</span>
+<span id="L312" class="line"><a href="#L312">312</a>             pin: Mutex::new(pin),</span>
+<span id="L313" class="line"><a href="#L313">313</a>             owners: owners.iter().map(|o| o.trim().to_lowercase()).collect(),</span>
+<span id="L314" class="line"><a href="#L314">314</a>             active: Mutex::new(sessions),</span>
+<span id="L315" class="line"><a href="#L315">315</a>             limiters: Mutex::new(HashMap::new()),</span>
+<span id="L316" class="line"><a href="#L316">316</a>             global: std::array::from_fn(|_| Mutex::new((Instant::now(), 0, None))),</span>
+<span id="L317" class="line"><a href="#L317">317</a>             setup: Mutex::new(setup),</span>
+<span id="L318" class="line"><a href="#L318">318</a>             write: tokio::sync::Mutex::new(()),</span>
+<span id="L319" class="line"><a href="#L319">319</a>         }</span>
+<span id="L320" class="line"><a href="#L320">320</a>     }</span>
+<span id="L321" class="line"><a href="#L321">321</a> </span>
+<span id="L322" class="line"><a href="#L322">322</a>     /// Whether some owner is proved by Cloudflare Access: then they alone</span>
+<span id="L323" class="line"><a href="#L323">323</a>     /// choose the code, as they always did.</span>
+<span id="L324" class="line"><a href="#L324">324</a>     pub(crate) fn has_owners(&amp;self) -&gt; bool {</span>
+<span id="L325" class="line"><a href="#L325">325</a>         !self.owners.is_empty()</span>
+<span id="L326" class="line"><a href="#L326">326</a>     }</span>
+<span id="L327" class="line"><a href="#L327">327</a> </span>
+<span id="L328" class="line"><a href="#L328">328</a>     /// The shortest code this house accepts.</span>
+<span id="L329" class="line"><a href="#L329">329</a>     pub(crate) fn min_pin_len(&amp;self) -&gt; usize {</span>
+<span id="L330" class="line"><a href="#L330">330</a>         if self.has_owners() {</span>
+<span id="L331" class="line"><a href="#L331">331</a>             MIN_PIN_LEN</span>
+<span id="L332" class="line"><a href="#L332">332</a>         } else {</span>
+<span id="L333" class="line"><a href="#L333">333</a>             MIN_PIN_LEN_ALONE</span>
+<span id="L334" class="line"><a href="#L334">334</a>         }</span>
+<span id="L335" class="line"><a href="#L335">335</a>     }</span>
+<span id="L336" class="line"><a href="#L336">336</a> </span>
+<span id="L337" class="line"><a href="#L337">337</a>     /// Whether the house waits for its installation (no code chosen yet).</span>
+<span id="L338" class="line"><a href="#L338">338</a>     pub(crate) fn setup_pending(&amp;self) -&gt; bool {</span>
+<span id="L339" class="line"><a href="#L339">339</a>         lock(&amp;self.setup)</span>
+<span id="L340" class="line"><a href="#L340">340</a>             .as_ref()</span>
+<span id="L341" class="line"><a href="#L341">341</a>             .is_some_and(|(_, born)| born.elapsed() &lt; SETUP_TTL)</span>
+<span id="L342" class="line"><a href="#L342">342</a>     }</span>
+<span id="L343" class="line"><a href="#L343">343</a> </span>
+<span id="L344" class="line"><a href="#L344">344</a>     pub(crate) fn pin_configured(&amp;self) -&gt; bool {</span>
+<span id="L345" class="line"><a href="#L345">345</a>         lock(&amp;self.pin).is_some()</span>
+<span id="L346" class="line"><a href="#L346">346</a>     }</span>
+<span id="L347" class="line"><a href="#L347">347</a> </span>
+<span id="L348" class="line"><a href="#L348">348</a>     /// Whether this e-mail (proved by Access) may choose the code.</span>
+<span id="L349" class="line"><a href="#L349">349</a>     pub(crate) fn is_owner(&amp;self, email: &amp;str) -&gt; bool {</span>
+<span id="L350" class="line"><a href="#L350">350</a>         let email = email.trim().to_lowercase();</span>
+<span id="L351" class="line"><a href="#L351">351</a>         self.owners.contains(&amp;email)</span>
+<span id="L352" class="line"><a href="#L352">352</a>     }</span>
+<span id="L353" class="line"><a href="#L353">353</a> </span>
+<span id="L354" class="line"><a href="#L354">354</a>     /// A new code, chosen by an owner (or by whoever knows the current one):</span>
+<span id="L355" class="line"><a href="#L355">355</a>     /// kept encrypted, it replaces the vault&#x27;s; every session opened with</span>
+<span id="L356" class="line"><a href="#L356">356</a>     /// the old one ends.</span>
+<span id="L357" class="line"><a href="#L357">357</a>     pub(crate) async fn set_pin(&amp;self, new: &amp;str, by: &amp;str) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L358" class="line"><a href="#L358">358</a>         self.keep_pin(new, by).await?;</span>
+<span id="L359" class="line"><a href="#L359">359</a>         self.tell(moli_i18n::tr!(&quot;serveur.code.notice_change&quot;, by = by));</span>
+<span id="L360" class="line"><a href="#L360">360</a>         Ok(())</span>
+<span id="L361" class="line"><a href="#L361">361</a>     }</span>
+<span id="L362" class="line"><a href="#L362">362</a> </span>
+<span id="L363" class="line"><a href="#L363">363</a>     /// The new code kept, every old session ended (no notice: the caller</span>
+<span id="L364" class="line"><a href="#L364">364</a>     /// tells the house what happened).</span>
+<span id="L365" class="line"><a href="#L365">365</a>     async fn keep_pin(&amp;self, new: &amp;str, by: &amp;str) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L366" class="line"><a href="#L366">366</a>         let pin = valid_pin(new, self.min_pin_len())?;</span>
+<span id="L367" class="line"><a href="#L367">367</a>         self.hub</span>
+<span id="L368" class="line"><a href="#L368">368</a>             .store_core_secret(PIN_KEY, &amp;pin.0)</span>
+<span id="L369" class="line"><a href="#L369">369</a>             .await</span>
+<span id="L370" class="line"><a href="#L370">370</a>             .map_err(|e| moli_i18n::tr!(&quot;serveur.code.non_enregistre&quot;, error = e))?;</span>
+<span id="L371" class="line"><a href="#L371">371</a>         *lock(&amp;self.pin) = Some(pin);</span>
+<span id="L372" class="line"><a href="#L372">372</a>         *lock(&amp;self.setup) = None;</span>
+<span id="L373" class="line"><a href="#L373">373</a>         self.update(HashMap::clear).await;</span>
+<span id="L374" class="line"><a href="#L374">374</a>         tracing::info!(by, &quot;dashboard PIN changed: every session ended&quot;);</span>
+<span id="L375" class="line"><a href="#L375">375</a>         Ok(())</span>
+<span id="L376" class="line"><a href="#L376">376</a>     }</span>
+<span id="L377" class="line"><a href="#L377">377</a> </span>
+<span id="L378" class="line"><a href="#L378">378</a>     /// The installation: the code from the logs, then the house&#x27;s own code,</span>
+<span id="L379" class="line"><a href="#L379">379</a>     /// chosen once. Returns the new session&#x27;s token.</span>
+<span id="L380" class="line"><a href="#L380">380</a>     pub(crate) async fn claim(</span>
+<span id="L381" class="line"><a href="#L381">381</a>         &amp;self,</span>
+<span id="L382" class="line"><a href="#L382">382</a>         code: &amp;str,</span>
+<span id="L383" class="line"><a href="#L383">383</a>         pin: &amp;str,</span>
+<span id="L384" class="line"><a href="#L384">384</a>         caller: &amp;Caller,</span>
+<span id="L385" class="line"><a href="#L385">385</a>     ) -&gt; Result&lt;String, ClaimError&gt; {</span>
+<span id="L386" class="line"><a href="#L386">386</a>         let key = caller.key.as_str();</span>
+<span id="L387" class="line"><a href="#L387">387</a>         let Some((expected, born)) = lock(&amp;self.setup).clone() else {</span>
+<span id="L388" class="line"><a href="#L388">388</a>             return Err(ClaimError::NotNeeded);</span>
+<span id="L389" class="line"><a href="#L389">389</a>         };</span>
+<span id="L390" class="line"><a href="#L390">390</a>         if born.elapsed() &gt;= SETUP_TTL {</span>
+<span id="L391" class="line"><a href="#L391">391</a>             return Err(ClaimError::Expired);</span>
+<span id="L392" class="line"><a href="#L392">392</a>         }</span>
+<span id="L393" class="line"><a href="#L393">393</a>         // Checked before the code: a refused choice costs no attempt.</span>
+<span id="L394" class="line"><a href="#L394">394</a>         valid_pin(pin, self.min_pin_len()).map_err(ClaimError::Rejected)?;</span>
+<span id="L395" class="line"><a href="#L395">395</a>         let typed = hash(&amp;normalize_code(code));</span>
+<span id="L396" class="line"><a href="#L396">396</a>         self.attempt(caller, || typed == expected)</span>
+<span id="L397" class="line"><a href="#L397">397</a>             .map_err(|e| match e {</span>
+<span id="L398" class="line"><a href="#L398">398</a>                 LoginError::Locked =&gt; ClaimError::Locked,</span>
+<span id="L399" class="line"><a href="#L399">399</a>                 LoginError::Wrong | LoginError::Disabled =&gt; ClaimError::Wrong,</span>
+<span id="L400" class="line"><a href="#L400">400</a>             })?;</span>
+<span id="L401" class="line"><a href="#L401">401</a>         // One use only, even for two people typing at the same time.</span>
+<span id="L402" class="line"><a href="#L402">402</a>         let Some(taken) = lock(&amp;self.setup).take() else {</span>
+<span id="L403" class="line"><a href="#L403">403</a>             return Err(ClaimError::NotNeeded);</span>
+<span id="L404" class="line"><a href="#L404">404</a>         };</span>
+<span id="L405" class="line"><a href="#L405">405</a>         if let Err(e) = self.keep_pin(pin, key).await {</span>
+<span id="L406" class="line"><a href="#L406">406</a>             *lock(&amp;self.setup) = Some(taken);</span>
+<span id="L407" class="line"><a href="#L407">407</a>             return Err(ClaimError::Rejected(e));</span>
+<span id="L408" class="line"><a href="#L408">408</a>         }</span>
+<span id="L409" class="line"><a href="#L409">409</a>         tracing::info!(client = key, &quot;installation done: the house has its code&quot;);</span>
+<span id="L410" class="line"><a href="#L410">410</a>         self.tell(moli_i18n::tr!(&quot;serveur.code.notice_installee&quot;, key = key));</span>
+<span id="L411" class="line"><a href="#L411">411</a>         self.open(key).await.map_err(|_| ClaimError::NotNeeded)</span>
+<span id="L412" class="line"><a href="#L412">412</a>     }</span>
+<span id="L413" class="line"><a href="#L413">413</a> </span>
+<span id="L414" class="line"><a href="#L414">414</a>     pub(crate) fn locked(&amp;self, key: &amp;str) -&gt; bool {</span>
+<span id="L415" class="line"><a href="#L415">415</a>         lock(&amp;self.limiters)</span>
+<span id="L416" class="line"><a href="#L416">416</a>             .get(key)</span>
+<span id="L417" class="line"><a href="#L417">417</a>             .and_then(|l| l.locked_until)</span>
+<span id="L418" class="line"><a href="#L418">418</a>             .is_some_and(|t| Instant::now() &lt; t)</span>
+<span id="L419" class="line"><a href="#L419">419</a>     }</span>
+<span id="L420" class="line"><a href="#L420">420</a> </span>
+<span id="L421" class="line"><a href="#L421">421</a>     /// Whether the request carries a valid, unexpired human session opened</span>
+<span id="L422" class="line"><a href="#L422">422</a>     /// from this very client.</span>
+<span id="L423" class="line"><a href="#L423">423</a>     pub(crate) fn is_human(&amp;self, headers: &amp;HeaderMap, key: &amp;str) -&gt; bool {</span>
+<span id="L424" class="line"><a href="#L424">424</a>         let Some(token) = cookie_token(headers).filter(|_| self.pin_configured()) else {</span>
+<span id="L425" class="line"><a href="#L425">425</a>             return false;</span>
+<span id="L426" class="line"><a href="#L426">426</a>         };</span>
+<span id="L427" class="line"><a href="#L427">427</a>         let max_age_ms = COOKIE_MAX_AGE_S * 1000;</span>
+<span id="L428" class="line"><a href="#L428">428</a>         lock(&amp;self.active)</span>
+<span id="L429" class="line"><a href="#L429">429</a>             .get(&amp;hash(token))</span>
+<span id="L430" class="line"><a href="#L430">430</a>             .is_some_and(|s| s.ip == key &amp;&amp; now_ms().saturating_sub(s.created) &lt; max_age_ms)</span>
+<span id="L431" class="line"><a href="#L431">431</a>     }</span>
+<span id="L432" class="line"><a href="#L432">432</a> </span>
+<span id="L433" class="line"><a href="#L433">433</a>     /// An opaque binding to this exact validated PIN session, never just</span>
+<span id="L434" class="line"><a href="#L434">434</a>     /// the caller&#x27;s address. It is not a credential accepted by a surface.</span>
+<span id="L435" class="line"><a href="#L435">435</a>     pub(crate) fn binding(&amp;self, headers: &amp;HeaderMap, key: &amp;str) -&gt; Option&lt;[u8; 32]&gt; {</span>
+<span id="L436" class="line"><a href="#L436">436</a>         if !self.is_human(headers, key) {</span>
+<span id="L437" class="line"><a href="#L437">437</a>             return None;</span>
+<span id="L438" class="line"><a href="#L438">438</a>         }</span>
+<span id="L439" class="line"><a href="#L439">439</a>         let token = cookie_token(headers)?;</span>
+<span id="L440" class="line"><a href="#L440">440</a>         let mut hash = ring::digest::Context::new(&amp;SHA256);</span>
+<span id="L441" class="line"><a href="#L441">441</a>         hash.update(b&quot;moli-os netatmo session\0&quot;);</span>
+<span id="L442" class="line"><a href="#L442">442</a>         hash.update(key.as_bytes());</span>
+<span id="L443" class="line"><a href="#L443">443</a>         hash.update(b&quot;\0&quot;);</span>
+<span id="L444" class="line"><a href="#L444">444</a>         hash.update(token.as_bytes());</span>
+<span id="L445" class="line"><a href="#L445">445</a>         let mut binding = [0; 32];</span>
+<span id="L446" class="line"><a href="#L446">446</a>         binding.copy_from_slice(hash.finish().as_ref());</span>
+<span id="L447" class="line"><a href="#L447">447</a>         Some(binding)</span>
+<span id="L448" class="line"><a href="#L448">448</a>     }</span>
+<span id="L449" class="line"><a href="#L449">449</a> </span>
+<span id="L450" class="line"><a href="#L450">450</a>     /// Checks the PIN; on success returns a new session token bound to the</span>
+<span id="L451" class="line"><a href="#L451">451</a>     /// caller&#x27;s key.</span>
+<span id="L452" class="line"><a href="#L452">452</a>     pub(crate) async fn login(&amp;self, attempt: &amp;str, caller: &amp;Caller) -&gt; Result&lt;String, LoginError&gt; {</span>
+<span id="L453" class="line"><a href="#L453">453</a>         self.verify(attempt, caller)?;</span>
+<span id="L454" class="line"><a href="#L454">454</a>         self.open(&amp;caller.key).await</span>
+<span id="L455" class="line"><a href="#L455">455</a>     }</span>
+<span id="L456" class="line"><a href="#L456">456</a> </span>
+<span id="L457" class="line"><a href="#L457">457</a>     /// Checks the PIN without opening a session (changing the code).</span>
+<span id="L458" class="line"><a href="#L458">458</a>     pub(crate) fn verify(&amp;self, attempt: &amp;str, caller: &amp;Caller) -&gt; Result&lt;(), LoginError&gt; {</span>
+<span id="L459" class="line"><a href="#L459">459</a>         let pin = lock(&amp;self.pin).clone().ok_or(LoginError::Disabled)?;</span>
+<span id="L460" class="line"><a href="#L460">460</a>         // Compare digests, not the PINs: any timing difference reveals</span>
+<span id="L461" class="line"><a href="#L461">461</a>         // something about a hash, nothing about the PIN.</span>
+<span id="L462" class="line"><a href="#L462">462</a>         self.attempt(caller, || hash(&amp;pin.0) == hash(attempt.trim()))</span>
+<span id="L463" class="line"><a href="#L463">463</a>     }</span>
+<span id="L464" class="line"><a href="#L464">464</a> </span>
+<span id="L465" class="line"><a href="#L465">465</a>     /// One attempt at a code (the house&#x27;s, a password, an invitation) from</span>
+<span id="L466" class="line"><a href="#L466">466</a>     /// `caller`, behind its own lockout and its side&#x27;s hourly budget:</span>
+<span id="L467" class="line"><a href="#L467">467</a>     /// `matches` is only asked when neither is spent.</span>
+<span id="L468" class="line"><a href="#L468">468</a>     pub(crate) fn attempt(</span>
+<span id="L469" class="line"><a href="#L469">469</a>         &amp;self,</span>
+<span id="L470" class="line"><a href="#L470">470</a>         caller: &amp;Caller,</span>
+<span id="L471" class="line"><a href="#L471">471</a>         matches: impl FnOnce() -&gt; bool,</span>
+<span id="L472" class="line"><a href="#L472">472</a>     ) -&gt; Result&lt;(), LoginError&gt; {</span>
+<span id="L473" class="line"><a href="#L473">473</a>         let side = Side::of(caller);</span>
+<span id="L474" class="line"><a href="#L474">474</a>         if lock(&amp;self.global[side as usize])</span>
+<span id="L475" class="line"><a href="#L475">475</a>             .2</span>
+<span id="L476" class="line"><a href="#L476">476</a>             .is_some_and(|until| Instant::now() &lt; until)</span>
+<span id="L477" class="line"><a href="#L477">477</a>         {</span>
+<span id="L478" class="line"><a href="#L478">478</a>             return Err(LoginError::Locked);</span>
+<span id="L479" class="line"><a href="#L479">479</a>         }</span>
+<span id="L480" class="line"><a href="#L480">480</a>         let key = caller.key.as_str();</span>
+<span id="L481" class="line"><a href="#L481">481</a>         let mut limiters = lock(&amp;self.limiters);</span>
+<span id="L482" class="line"><a href="#L482">482</a>         if limiters.len() &gt;= MAX_LIMITERS &amp;&amp; !limiters.contains_key(key) {</span>
+<span id="L483" class="line"><a href="#L483">483</a>             let now = Instant::now();</span>
+<span id="L484" class="line"><a href="#L484">484</a>             limiters.retain(|_, l| l.locked_until.is_some_and(|t| now &lt; t));</span>
+<span id="L485" class="line"><a href="#L485">485</a>             crate::limit::evict_oldest(&amp;mut limiters, MAX_LIMITERS, |l| {</span>
+<span id="L486" class="line"><a href="#L486">486</a>                 l.locked_until.unwrap_or(now)</span>
+<span id="L487" class="line"><a href="#L487">487</a>             });</span>
+<span id="L488" class="line"><a href="#L488">488</a>         }</span>
+<span id="L489" class="line"><a href="#L489">489</a>         let limiter = limiters.entry(key.to_owned()).or_default();</span>
+<span id="L490" class="line"><a href="#L490">490</a>         if limiter.locked_until.is_some_and(|t| Instant::now() &lt; t) {</span>
+<span id="L491" class="line"><a href="#L491">491</a>             return Err(LoginError::Locked);</span>
+<span id="L492" class="line"><a href="#L492">492</a>         }</span>
+<span id="L493" class="line"><a href="#L493">493</a>         if !matches() {</span>
+<span id="L494" class="line"><a href="#L494">494</a>             self.count_global_failure(side);</span>
+<span id="L495" class="line"><a href="#L495">495</a>             limiter.failures += 1;</span>
+<span id="L496" class="line"><a href="#L496">496</a>             if limiter.failures &gt;= MAX_FAILURES {</span>
+<span id="L497" class="line"><a href="#L497">497</a>                 let lockout = LOCKOUT</span>
+<span id="L498" class="line"><a href="#L498">498</a>                     .saturating_mul(1 &lt;&lt; limiter.lockouts.min(7))</span>
+<span id="L499" class="line"><a href="#L499">499</a>                     .min(MAX_LOCKOUT);</span>
+<span id="L500" class="line"><a href="#L500">500</a>                 limiter.failures = 0;</span>
+<span id="L501" class="line"><a href="#L501">501</a>                 limiter.lockouts += 1;</span>
+<span id="L502" class="line"><a href="#L502">502</a>                 limiter.locked_until = Some(Instant::now() + lockout);</span>
+<span id="L503" class="line"><a href="#L503">503</a>                 tracing::warn!(</span>
+<span id="L504" class="line"><a href="#L504">504</a>                     client = key,</span>
+<span id="L505" class="line"><a href="#L505">505</a>                     minutes = lockout.as_secs() / 60,</span>
+<span id="L506" class="line"><a href="#L506">506</a>                     &quot;dashboard code: too many failures&quot;</span>
+<span id="L507" class="line"><a href="#L507">507</a>                 );</span>
+<span id="L508" class="line"><a href="#L508">508</a>             }</span>
+<span id="L509" class="line"><a href="#L509">509</a>             return Err(LoginError::Wrong);</span>
+<span id="L510" class="line"><a href="#L510">510</a>         }</span>
+<span id="L511" class="line"><a href="#L511">511</a>         limiters.remove(key);</span>
+<span id="L512" class="line"><a href="#L512">512</a>         Ok(())</span>
+<span id="L513" class="line"><a href="#L513">513</a>     }</span>
+<span id="L514" class="line"><a href="#L514">514</a> </span>
+<span id="L515" class="line"><a href="#L515">515</a>     /// A new session for `key` (the code was just proved).</span>
+<span id="L516" class="line"><a href="#L516">516</a>     async fn open(&amp;self, key: &amp;str) -&gt; Result&lt;String, LoginError&gt; {</span>
+<span id="L517" class="line"><a href="#L517">517</a>         let mut raw = [0u8; 32];</span>
+<span id="L518" class="line"><a href="#L518">518</a>         SystemRandom::new()</span>
+<span id="L519" class="line"><a href="#L519">519</a>             .fill(&amp;mut raw)</span>
+<span id="L520" class="line"><a href="#L520">520</a>             .map_err(|_| LoginError::Disabled)?;</span>
+<span id="L521" class="line"><a href="#L521">521</a>         let token = hex(&amp;raw);</span>
+<span id="L522" class="line"><a href="#L522">522</a>         let session = Session {</span>
+<span id="L523" class="line"><a href="#L523">523</a>             created: now_ms(),</span>
+<span id="L524" class="line"><a href="#L524">524</a>             ip: key.to_owned(),</span>
+<span id="L525" class="line"><a href="#L525">525</a>         };</span>
+<span id="L526" class="line"><a href="#L526">526</a>         self.update(|sessions| {</span>
+<span id="L527" class="line"><a href="#L527">527</a>             let max_age_ms = COOKIE_MAX_AGE_S * 1000;</span>
+<span id="L528" class="line"><a href="#L528">528</a>             sessions.retain(|_, s| now_ms().saturating_sub(s.created) &lt; max_age_ms);</span>
+<span id="L529" class="line"><a href="#L529">529</a>             while sessions.len() &gt;= MAX_SESSIONS {</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 let Some(oldest) = sessions</span>
+<span id="L531" class="line"><a href="#L531">531</a>                     .iter()</span>
+<span id="L532" class="line"><a href="#L532">532</a>                     .min_by_key(|(_, s)| s.created)</span>
+<span id="L533" class="line"><a href="#L533">533</a>                     .map(|(k, _)| k.clone())</span>
+<span id="L534" class="line"><a href="#L534">534</a>                 else {</span>
+<span id="L535" class="line"><a href="#L535">535</a>                     break;</span>
+<span id="L536" class="line"><a href="#L536">536</a>                 };</span>
+<span id="L537" class="line"><a href="#L537">537</a>                 sessions.remove(&amp;oldest);</span>
+<span id="L538" class="line"><a href="#L538">538</a>             }</span>
+<span id="L539" class="line"><a href="#L539">539</a>             sessions.insert(hash(&amp;token), session);</span>
+<span id="L540" class="line"><a href="#L540">540</a>         })</span>
+<span id="L541" class="line"><a href="#L541">541</a>         .await;</span>
+<span id="L542" class="line"><a href="#L542">542</a>         Ok(token)</span>
+<span id="L543" class="line"><a href="#L543">543</a>     }</span>
+<span id="L544" class="line"><a href="#L544">544</a> </span>
+<span id="L545" class="line"><a href="#L545">545</a>     /// Tells the house (its notices: dashboard, Telegram…).</span>
+<span id="L546" class="line"><a href="#L546">546</a>     fn tell(&amp;self, message: String) {</span>
+<span id="L547" class="line"><a href="#L547">547</a>         self.hub.notice(moli_core::Notice {</span>
+<span id="L548" class="line"><a href="#L548">548</a>             title: Some(moli_i18n::tr!(&quot;serveur.code.notice_titre&quot;)),</span>
+<span id="L549" class="line"><a href="#L549">549</a>             message,</span>
+<span id="L550" class="line"><a href="#L550">550</a>             from: Some(&quot;Moli&quot;.into()),</span>
+<span id="L551" class="line"><a href="#L551">551</a>             ts: moli_core::now_ms(),</span>
+<span id="L552" class="line"><a href="#L552">552</a>         });</span>
+<span id="L553" class="line"><a href="#L553">553</a>     }</span>
+<span id="L554" class="line"><a href="#L554">554</a> </span>
+<span id="L555" class="line"><a href="#L555">555</a>     /// One more wrong code, from anyone on `side`: past its hourly budget,</span>
+<span id="L556" class="line"><a href="#L556">556</a>     /// that side&#x27;s codes are off for an hour and the house hears about it.</span>
+<span id="L557" class="line"><a href="#L557">557</a>     fn count_global_failure(&amp;self, side: Side) {</span>
+<span id="L558" class="line"><a href="#L558">558</a>         let now = Instant::now();</span>
+<span id="L559" class="line"><a href="#L559">559</a>         let mut global = lock(&amp;self.global[side as usize]);</span>
+<span id="L560" class="line"><a href="#L560">560</a>         if now.duration_since(global.0) &gt;= GLOBAL_WINDOW {</span>
+<span id="L561" class="line"><a href="#L561">561</a>             *global = (now, 0, global.2);</span>
+<span id="L562" class="line"><a href="#L562">562</a>         }</span>
+<span id="L563" class="line"><a href="#L563">563</a>         global.1 += 1;</span>
+<span id="L564" class="line"><a href="#L564">564</a>         if global.1 == MAX_GLOBAL_FAILURES {</span>
+<span id="L565" class="line"><a href="#L565">565</a>             global.2 = Some(now + GLOBAL_WINDOW);</span>
+<span id="L566" class="line"><a href="#L566">566</a>             drop(global);</span>
+<span id="L567" class="line"><a href="#L567">567</a>             tracing::warn!(</span>
+<span id="L568" class="line"><a href="#L568">568</a>                 ?side,</span>
+<span id="L569" class="line"><a href="#L569">569</a>                 &quot;too many wrong dashboard codes: codes off for an hour&quot;</span>
+<span id="L570" class="line"><a href="#L570">570</a>             );</span>
+<span id="L571" class="line"><a href="#L571">571</a>             let message = match side {</span>
+<span id="L572" class="line"><a href="#L572">572</a>                 Side::Household =&gt; {</span>
+<span id="L573" class="line"><a href="#L573">573</a>                     moli_i18n::tr!(&quot;serveur.code.notice_suspendu&quot;, max = MAX_GLOBAL_FAILURES)</span>
+<span id="L574" class="line"><a href="#L574">574</a>                 }</span>
+<span id="L575" class="line"><a href="#L575">575</a>                 Side::Internet =&gt; moli_i18n::tr!(</span>
+<span id="L576" class="line"><a href="#L576">576</a>                     &quot;serveur.code.notice_suspendu_internet&quot;,</span>
+<span id="L577" class="line"><a href="#L577">577</a>                     max = MAX_GLOBAL_FAILURES</span>
+<span id="L578" class="line"><a href="#L578">578</a>                 ),</span>
+<span id="L579" class="line"><a href="#L579">579</a>             };</span>
+<span id="L580" class="line"><a href="#L580">580</a>             self.hub.notice(moli_core::Notice {</span>
+<span id="L581" class="line"><a href="#L581">581</a>                 title: Some(moli_i18n::tr!(&quot;serveur.code.notice_titre&quot;)),</span>
+<span id="L582" class="line"><a href="#L582">582</a>                 message,</span>
+<span id="L583" class="line"><a href="#L583">583</a>                 from: Some(&quot;Moli&quot;.into()),</span>
+<span id="L584" class="line"><a href="#L584">584</a>                 ts: moli_core::now_ms(),</span>
+<span id="L585" class="line"><a href="#L585">585</a>             });</span>
+<span id="L586" class="line"><a href="#L586">586</a>         }</span>
+<span id="L587" class="line"><a href="#L587">587</a>     }</span>
+<span id="L588" class="line"><a href="#L588">588</a> </span>
+<span id="L589" class="line"><a href="#L589">589</a>     pub(crate) async fn logout(&amp;self, headers: &amp;HeaderMap) {</span>
+<span id="L590" class="line"><a href="#L590">590</a>         if let Some(token) = cookie_token(headers) {</span>
+<span id="L591" class="line"><a href="#L591">591</a>             let hashed = hash(token);</span>
+<span id="L592" class="line"><a href="#L592">592</a>             self.update(|sessions| {</span>
+<span id="L593" class="line"><a href="#L593">593</a>                 sessions.remove(&amp;hashed);</span>
+<span id="L594" class="line"><a href="#L594">594</a>             })</span>
+<span id="L595" class="line"><a href="#L595">595</a>             .await;</span>
+<span id="L596" class="line"><a href="#L596">596</a>         }</span>
+<span id="L597" class="line"><a href="#L597">597</a>     }</span>
+<span id="L598" class="line"><a href="#L598">598</a> </span>
+<span id="L599" class="line"><a href="#L599">599</a>     async fn update(&amp;self, change: impl FnOnce(&amp;mut HashMap&lt;String, Session&gt;)) {</span>
+<span id="L600" class="line"><a href="#L600">600</a>         let _guard = self.write.lock().await;</span>
+<span id="L601" class="line"><a href="#L601">601</a>         let persisted = {</span>
+<span id="L602" class="line"><a href="#L602">602</a>             let mut sessions = lock(&amp;self.active);</span>
+<span id="L603" class="line"><a href="#L603">603</a>             change(&amp;mut sessions);</span>
+<span id="L604" class="line"><a href="#L604">604</a>             Persisted {</span>
+<span id="L605" class="line"><a href="#L605">605</a>                 pin: lock(&amp;self.pin)</span>
+<span id="L606" class="line"><a href="#L606">606</a>                     .as_ref()</span>
+<span id="L607" class="line"><a href="#L607">607</a>                     .map(pin_fingerprint)</span>
+<span id="L608" class="line"><a href="#L608">608</a>                     .unwrap_or_default(),</span>
+<span id="L609" class="line"><a href="#L609">609</a>                 sessions: sessions.clone(),</span>
+<span id="L610" class="line"><a href="#L610">610</a>             }</span>
+<span id="L611" class="line"><a href="#L611">611</a>         };</span>
+<span id="L612" class="line"><a href="#L612">612</a>         let json = serde_json::to_string(&amp;persisted).unwrap_or_default();</span>
+<span id="L613" class="line"><a href="#L613">613</a>         if let Err(e) = self.hub.store_core_secret(STORE_KEY, &amp;json).await {</span>
+<span id="L614" class="line"><a href="#L614">614</a>             // Without a secret store, sessions simply do not survive restarts.</span>
+<span id="L615" class="line"><a href="#L615">615</a>             tracing::debug!(error = %e, &quot;sessions kept in memory only&quot;);</span>
+<span id="L616" class="line"><a href="#L616">616</a>         }</span>
+<span id="L617" class="line"><a href="#L617">617</a>     }</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a>     pub(crate) fn cookie(token: &amp;str) -&gt; String {</span>
+<span id="L620" class="line"><a href="#L620">620</a>         format!(</span>
+<span id="L621" class="line"><a href="#L621">621</a>             &quot;{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE_S}&quot;</span>
+<span id="L622" class="line"><a href="#L622">622</a>         )</span>
+<span id="L623" class="line"><a href="#L623">623</a>     }</span>
+<span id="L624" class="line"><a href="#L624">624</a> </span>
+<span id="L625" class="line"><a href="#L625">625</a>     pub(crate) fn clear_cookie() -&gt; String {</span>
+<span id="L626" class="line"><a href="#L626">626</a>         format!(&quot;{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0&quot;)</span>
+<span id="L627" class="line"><a href="#L627">627</a>     }</span>
+<span id="L628" class="line"><a href="#L628">628</a> }</span>
+<span id="L629" class="line"><a href="#L629">629</a> </span>
+<span id="L630" class="line"><a href="#L630">630</a> /// Route layer for the big uploads (a plan&#x27;s image, a Home Assistant</span>
+<span id="L631" class="line"><a href="#L631">631</a> /// import): only a person sends one, and that is checked before the first</span>
+<span id="L632" class="line"><a href="#L632">632</a> /// byte of the body is read.</span>
+<span id="L633" class="line"><a href="#L633">633</a> pub(crate) async fn human_first(</span>
+<span id="L634" class="line"><a href="#L634">634</a>     axum::extract::State(humans): axum::extract::State&lt;Arc&lt;Sessions&gt;&gt;,</span>
+<span id="L635" class="line"><a href="#L635">635</a>     request: axum::extract::Request,</span>
+<span id="L636" class="line"><a href="#L636">636</a>     next: axum::middleware::Next,</span>
+<span id="L637" class="line"><a href="#L637">637</a> ) -&gt; axum::response::Response {</span>
+<span id="L638" class="line"><a href="#L638">638</a>     use axum::response::IntoResponse as _;</span>
+<span id="L639" class="line"><a href="#L639">639</a>     let human = request</span>
+<span id="L640" class="line"><a href="#L640">640</a>         .extensions()</span>
+<span id="L641" class="line"><a href="#L641">641</a>         .get::&lt;crate::caller::Caller&gt;()</span>
+<span id="L642" class="line"><a href="#L642">642</a>         .is_some_and(|c| humans.is_human(request.headers(), &amp;c.key));</span>
+<span id="L643" class="line"><a href="#L643">643</a>     if !human {</span>
+<span id="L644" class="line"><a href="#L644">644</a>         return (</span>
+<span id="L645" class="line"><a href="#L645">645</a>             axum::http::StatusCode::FORBIDDEN,</span>
+<span id="L646" class="line"><a href="#L646">646</a>             axum::Json(</span>
+<span id="L647" class="line"><a href="#L647">647</a>                 serde_json::json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.session.humain_seulement&quot;) }),</span>
+<span id="L648" class="line"><a href="#L648">648</a>             ),</span>
+<span id="L649" class="line"><a href="#L649">649</a>         )</span>
+<span id="L650" class="line"><a href="#L650">650</a>             .into_response();</span>
+<span id="L651" class="line"><a href="#L651">651</a>     }</span>
+<span id="L652" class="line"><a href="#L652">652</a>     next.run(request).await</span>
+<span id="L653" class="line"><a href="#L653">653</a> }</span>
+<span id="L654" class="line"><a href="#L654">654</a> </span>
+<span id="L655" class="line"><a href="#L655">655</a> #[cfg(test)]</span>
+<span id="L656" class="line"><a href="#L656">656</a> mod tests {</span>
+<span id="L657" class="line"><a href="#L657">657</a>     use super::*;</span>
+<span id="L658" class="line"><a href="#L658">658</a>     use moli_runtime::HubOptions;</span>
+<span id="L659" class="line"><a href="#L659">659</a> </span>
+<span id="L660" class="line"><a href="#L660">660</a>     const HOME: &amp;str = &quot;192.168.0.20&quot;;</span>
+<span id="L661" class="line"><a href="#L661">661</a>     const AGENT: &amp;str = &quot;192.168.0.62&quot;;</span>
+<span id="L662" class="line"><a href="#L662">662</a> </span>
+<span id="L663" class="line"><a href="#L663">663</a>     /// A device of the home network.</span>
+<span id="L664" class="line"><a href="#L664">664</a>     fn lan(ip: &amp;str) -&gt; Caller {</span>
+<span id="L665" class="line"><a href="#L665">665</a>         Caller {</span>
+<span id="L666" class="line"><a href="#L666">666</a>             via: Via::Lan,</span>
+<span id="L667" class="line"><a href="#L667">667</a>             key: ip.to_owned(),</span>
+<span id="L668" class="line"><a href="#L668">668</a>             person: None,</span>
+<span id="L669" class="line"><a href="#L669">669</a>         }</span>
+<span id="L670" class="line"><a href="#L670">670</a>     }</span>
+<span id="L671" class="line"><a href="#L671">671</a> </span>
+<span id="L672" class="line"><a href="#L672">672</a>     /// Someone on the Internet: a password, an invitation.</span>
+<span id="L673" class="line"><a href="#L673">673</a>     fn internet(key: &amp;str) -&gt; Caller {</span>
+<span id="L674" class="line"><a href="#L674">674</a>         Caller {</span>
+<span id="L675" class="line"><a href="#L675">675</a>             via: Via::Outside,</span>
+<span id="L676" class="line"><a href="#L676">676</a>             key: key.to_owned(),</span>
+<span id="L677" class="line"><a href="#L677">677</a>             person: None,</span>
+<span id="L678" class="line"><a href="#L678">678</a>         }</span>
+<span id="L679" class="line"><a href="#L679">679</a>     }</span>
+<span id="L680" class="line"><a href="#L680">680</a> </span>
+<span id="L681" class="line"><a href="#L681">681</a>     fn headers_with(token: &amp;str) -&gt; HeaderMap {</span>
+<span id="L682" class="line"><a href="#L682">682</a>         let mut h = HeaderMap::new();</span>
+<span id="L683" class="line"><a href="#L683">683</a>         h.insert(</span>
+<span id="L684" class="line"><a href="#L684">684</a>             COOKIE,</span>
+<span id="L685" class="line"><a href="#L685">685</a>             format!(&quot;theme=dark; {COOKIE_NAME}={token}&quot;)</span>
+<span id="L686" class="line"><a href="#L686">686</a>                 .parse()</span>
+<span id="L687" class="line"><a href="#L687">687</a>                 .unwrap(),</span>
+<span id="L688" class="line"><a href="#L688">688</a>         );</span>
+<span id="L689" class="line"><a href="#L689">689</a>         h</span>
+<span id="L690" class="line"><a href="#L690">690</a>     }</span>
+<span id="L691" class="line"><a href="#L691">691</a> </span>
+<span id="L692" class="line"><a href="#L692">692</a>     fn sessions(pin: &amp;str) -&gt; Sessions {</span>
+<span id="L693" class="line"><a href="#L693">693</a>         Sessions::new(</span>
+<span id="L694" class="line"><a href="#L694">694</a>             Hub::new(HubOptions::default()).unwrap(),</span>
+<span id="L695" class="line"><a href="#L695">695</a>             Some(UiPin::new(pin)),</span>
+<span id="L696" class="line"><a href="#L696">696</a>             &amp;[&quot;Moi@Example.org&quot;.into()],</span>
+<span id="L697" class="line"><a href="#L697">697</a>         )</span>
+<span id="L698" class="line"><a href="#L698">698</a>     }</span>
+<span id="L699" class="line"><a href="#L699">699</a> </span>
+<span id="L700" class="line"><a href="#L700">700</a>     #[tokio::test]</span>
+<span id="L701" class="line"><a href="#L701">701</a>     async fn sessions_are_bound_to_their_client() {</span>
+<span id="L702" class="line"><a href="#L702">702</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L703" class="line"><a href="#L703">703</a>         assert!(!s.is_human(&amp;HeaderMap::new(), HOME));</span>
+<span id="L704" class="line"><a href="#L704">704</a>         let token = s.login(&quot; 482913 &quot;, &amp;lan(HOME)).await.unwrap();</span>
+<span id="L705" class="line"><a href="#L705">705</a>         assert!(s.is_human(&amp;headers_with(&amp;token), HOME));</span>
+<span id="L706" class="line"><a href="#L706">706</a>         assert!(</span>
+<span id="L707" class="line"><a href="#L707">707</a>             !s.is_human(&amp;headers_with(&amp;token), AGENT),</span>
+<span id="L708" class="line"><a href="#L708">708</a>             &quot;a leaked cookie is useless elsewhere&quot;</span>
+<span id="L709" class="line"><a href="#L709">709</a>         );</span>
+<span id="L710" class="line"><a href="#L710">710</a>         assert!(!s.is_human(&amp;headers_with(&quot;forged&quot;), HOME));</span>
+<span id="L711" class="line"><a href="#L711">711</a>         s.logout(&amp;headers_with(&amp;token)).await;</span>
+<span id="L712" class="line"><a href="#L712">712</a>         assert!(!s.is_human(&amp;headers_with(&amp;token), HOME));</span>
+<span id="L713" class="line"><a href="#L713">713</a>     }</span>
+<span id="L714" class="line"><a href="#L714">714</a> </span>
+<span id="L715" class="line"><a href="#L715">715</a>     #[tokio::test]</span>
+<span id="L716" class="line"><a href="#L716">716</a>     async fn an_agent_can_neither_guess_nor_lock_the_human_out() {</span>
+<span id="L717" class="line"><a href="#L717">717</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L718" class="line"><a href="#L718">718</a>         for _ in 0..MAX_FAILURES {</span>
+<span id="L719" class="line"><a href="#L719">719</a>             assert_eq!(s.login(&quot;000000&quot;, &amp;lan(AGENT)).await, Err(LoginError::Wrong));</span>
+<span id="L720" class="line"><a href="#L720">720</a>         }</span>
+<span id="L721" class="line"><a href="#L721">721</a>         assert_eq!(</span>
+<span id="L722" class="line"><a href="#L722">722</a>             s.login(&quot;482913&quot;, &amp;lan(AGENT)).await,</span>
+<span id="L723" class="line"><a href="#L723">723</a>             Err(LoginError::Locked),</span>
+<span id="L724" class="line"><a href="#L724">724</a>             &quot;even the right PIN&quot;</span>
+<span id="L725" class="line"><a href="#L725">725</a>         );</span>
+<span id="L726" class="line"><a href="#L726">726</a>         assert!(s.locked(AGENT));</span>
+<span id="L727" class="line"><a href="#L727">727</a>         // The human, from their own device, is not affected.</span>
+<span id="L728" class="line"><a href="#L728">728</a>         assert!(!s.locked(HOME));</span>
+<span id="L729" class="line"><a href="#L729">729</a>         assert!(s.login(&quot;482913&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L730" class="line"><a href="#L730">730</a>         assert!(!format!(&quot;{:?}&quot;, UiPin::new(&quot;482913&quot;)).contains(&quot;482913&quot;));</span>
+<span id="L731" class="line"><a href="#L731">731</a>     }</span>
+<span id="L732" class="line"><a href="#L732">732</a> </span>
+<span id="L733" class="line"><a href="#L733">733</a>     #[tokio::test]</span>
+<span id="L734" class="line"><a href="#L734">734</a>     async fn guessing_from_many_places_is_stopped_too() {</span>
+<span id="L735" class="line"><a href="#L735">735</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L736" class="line"><a href="#L736">736</a>         for i in 0..MAX_GLOBAL_FAILURES {</span>
+<span id="L737" class="line"><a href="#L737">737</a>             let from = format!(&quot;192.168.0.{}&quot;, 100 + i);</span>
+<span id="L738" class="line"><a href="#L738">738</a>             assert_eq!(s.login(&quot;000000&quot;, &amp;lan(&amp;from)).await, Err(LoginError::Wrong));</span>
+<span id="L739" class="line"><a href="#L739">739</a>         }</span>
+<span id="L740" class="line"><a href="#L740">740</a>         assert_eq!(</span>
+<span id="L741" class="line"><a href="#L741">741</a>             s.login(&quot;482913&quot;, &amp;lan(&quot;192.168.0.250&quot;)).await,</span>
+<span id="L742" class="line"><a href="#L742">742</a>             Err(LoginError::Locked),</span>
+<span id="L743" class="line"><a href="#L743">743</a>             &quot;codes are off for everyone for an hour&quot;</span>
+<span id="L744" class="line"><a href="#L744">744</a>         );</span>
+<span id="L745" class="line"><a href="#L745">745</a>     }</span>
+<span id="L746" class="line"><a href="#L746">746</a> </span>
+<span id="L747" class="line"><a href="#L747">747</a>     #[test]</span>
+<span id="L748" class="line"><a href="#L748">748</a>     fn the_failure_counters_stay_bounded() {</span>
+<span id="L749" class="line"><a href="#L749">749</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L750" class="line"><a href="#L750">750</a>         // As many callers locked out as are kept, none stale…</span>
+<span id="L751" class="line"><a href="#L751">751</a>         let until = Instant::now() + LOCKOUT;</span>
+<span id="L752" class="line"><a href="#L752">752</a>         for (i, key) in (0..MAX_LIMITERS).map(|i| (i, format!(&quot;fd00::{i:x}&quot;))) {</span>
+<span id="L753" class="line"><a href="#L753">753</a>             let limiter = Limiter {</span>
+<span id="L754" class="line"><a href="#L754">754</a>                 failures: 0,</span>
+<span id="L755" class="line"><a href="#L755">755</a>                 lockouts: 1,</span>
+<span id="L756" class="line"><a href="#L756">756</a>                 locked_until: Some(until + Duration::from_millis(i.try_into().unwrap())),</span>
+<span id="L757" class="line"><a href="#L757">757</a>             };</span>
+<span id="L758" class="line"><a href="#L758">758</a>             lock(&amp;s.limiters).insert(key, limiter);</span>
+<span id="L759" class="line"><a href="#L759">759</a>         }</span>
+<span id="L760" class="line"><a href="#L760">760</a>         // …then a guess from one more.</span>
+<span id="L761" class="line"><a href="#L761">761</a>         assert_eq!(</span>
+<span id="L762" class="line"><a href="#L762">762</a>             s.attempt(&amp;lan(&quot;fd00::ffff&quot;), || false),</span>
+<span id="L763" class="line"><a href="#L763">763</a>             Err(LoginError::Wrong)</span>
+<span id="L764" class="line"><a href="#L764">764</a>         );</span>
+<span id="L765" class="line"><a href="#L765">765</a>         let limiters = lock(&amp;s.limiters);</span>
+<span id="L766" class="line"><a href="#L766">766</a>         assert!(limiters.len() &lt;= MAX_LIMITERS, &quot;{} kept&quot;, limiters.len());</span>
+<span id="L767" class="line"><a href="#L767">767</a>         assert_eq!(limiters[&quot;fd00::ffff&quot;].failures, 1, &quot;the newest stays&quot;);</span>
+<span id="L768" class="line"><a href="#L768">768</a>         assert!(</span>
+<span id="L769" class="line"><a href="#L769">769</a>             limiters.contains_key(&amp;format!(&quot;fd00::{:x}&quot;, MAX_LIMITERS - 1)),</span>
+<span id="L770" class="line"><a href="#L770">770</a>             &quot;the latest lock stays&quot;</span>
+<span id="L771" class="line"><a href="#L771">771</a>         );</span>
+<span id="L772" class="line"><a href="#L772">772</a>     }</span>
+<span id="L773" class="line"><a href="#L773">773</a> </span>
+<span id="L774" class="line"><a href="#L774">774</a>     #[tokio::test]</span>
+<span id="L775" class="line"><a href="#L775">775</a>     async fn strangers_cannot_suspend_the_households_code() {</span>
+<span id="L776" class="line"><a href="#L776">776</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L777" class="line"><a href="#L777">777</a>         // Wrong passwords or invitations, from many places on the Internet…</span>
+<span id="L778" class="line"><a href="#L778">778</a>         for i in 0..MAX_GLOBAL_FAILURES {</span>
+<span id="L779" class="line"><a href="#L779">779</a>             let stranger = internet(&amp;format!(&quot;cf:203.0.113.{i}&quot;));</span>
+<span id="L780" class="line"><a href="#L780">780</a>             assert_eq!(s.attempt(&amp;stranger, || false), Err(LoginError::Wrong));</span>
+<span id="L781" class="line"><a href="#L781">781</a>         }</span>
+<span id="L782" class="line"><a href="#L782">782</a>         // …suspend the Internet&#x27;s attempts for an hour (a person signed in</span>
+<span id="L783" class="line"><a href="#L783">783</a>         // from there included),</span>
+<span id="L784" class="line"><a href="#L784">784</a>         assert_eq!(</span>
+<span id="L785" class="line"><a href="#L785">785</a>             s.attempt(&amp;internet(&quot;cf:198.51.100.7&quot;), || true),</span>
+<span id="L786" class="line"><a href="#L786">786</a>             Err(LoginError::Locked)</span>
+<span id="L787" class="line"><a href="#L787">787</a>         );</span>
+<span id="L788" class="line"><a href="#L788">788</a>         let person = Caller {</span>
+<span id="L789" class="line"><a href="#L789">789</a>             via: Via::Person,</span>
+<span id="L790" class="line"><a href="#L790">790</a>             ..internet(&quot;person:sam&quot;)</span>
+<span id="L791" class="line"><a href="#L791">791</a>         };</span>
+<span id="L792" class="line"><a href="#L792">792</a>         assert_eq!(s.login(&quot;482913&quot;, &amp;person).await, Err(LoginError::Locked));</span>
+<span id="L793" class="line"><a href="#L793">793</a>         // never the household&#x27;s code.</span>
+<span id="L794" class="line"><a href="#L794">794</a>         assert!(s.login(&quot;482913&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L795" class="line"><a href="#L795">795</a> </span>
+<span id="L796" class="line"><a href="#L796">796</a>         // The household&#x27;s own guesses leave the Internet&#x27;s budget alone.</span>
+<span id="L797" class="line"><a href="#L797">797</a>         let s = sessions(&quot;482913&quot;);</span>
+<span id="L798" class="line"><a href="#L798">798</a>         for i in 0..MAX_GLOBAL_FAILURES {</span>
+<span id="L799" class="line"><a href="#L799">799</a>             let from = lan(&amp;format!(&quot;192.168.0.{}&quot;, 100 + i));</span>
+<span id="L800" class="line"><a href="#L800">800</a>             assert_eq!(s.attempt(&amp;from, || false), Err(LoginError::Wrong));</span>
+<span id="L801" class="line"><a href="#L801">801</a>         }</span>
+<span id="L802" class="line"><a href="#L802">802</a>         assert_eq!(s.login(&quot;482913&quot;, &amp;lan(HOME)).await, Err(LoginError::Locked));</span>
+<span id="L803" class="line"><a href="#L803">803</a>         assert!(s.attempt(&amp;internet(&quot;cf:198.51.100.7&quot;), || true).is_ok());</span>
+<span id="L804" class="line"><a href="#L804">804</a>     }</span>
+<span id="L805" class="line"><a href="#L805">805</a> </span>
+<span id="L806" class="line"><a href="#L806">806</a>     #[tokio::test]</span>
+<span id="L807" class="line"><a href="#L807">807</a>     async fn weak_or_missing_pins_disable_humans() {</span>
+<span id="L808" class="line"><a href="#L808">808</a>         let weak = sessions(&quot;123&quot;);</span>
+<span id="L809" class="line"><a href="#L809">809</a>         assert!(!weak.pin_configured());</span>
+<span id="L810" class="line"><a href="#L810">810</a>         assert_eq!(</span>
+<span id="L811" class="line"><a href="#L811">811</a>             weak.login(&quot;123&quot;, &amp;lan(HOME)).await,</span>
+<span id="L812" class="line"><a href="#L812">812</a>             Err(LoginError::Disabled)</span>
+<span id="L813" class="line"><a href="#L813">813</a>         );</span>
+<span id="L814" class="line"><a href="#L814">814</a>         // Four digits are enough (behind the lockouts).</span>
+<span id="L815" class="line"><a href="#L815">815</a>         assert!(sessions(&quot;4821&quot;).pin_configured());</span>
+<span id="L816" class="line"><a href="#L816">816</a>         let none = Sessions::new(Hub::new(HubOptions::default()).unwrap(), None, &amp;[]);</span>
+<span id="L817" class="line"><a href="#L817">817</a>         assert_eq!(none.login(&quot;&quot;, &amp;lan(HOME)).await, Err(LoginError::Disabled));</span>
+<span id="L818" class="line"><a href="#L818">818</a>         assert!(!none.is_human(&amp;headers_with(&quot;anything&quot;), HOME));</span>
+<span id="L819" class="line"><a href="#L819">819</a>     }</span>
+<span id="L820" class="line"><a href="#L820">820</a> </span>
+<span id="L821" class="line"><a href="#L821">821</a>     /// A hub with an encrypted store (in a temporary file).</span>
+<span id="L822" class="line"><a href="#L822">822</a>     fn store_hub(file: &amp;str) -&gt; (Hub, std::path::PathBuf) {</span>
+<span id="L823" class="line"><a href="#L823">823</a>         let path = std::env::temp_dir().join(format!(&quot;moli-pin-{}-{file}&quot;, std::process::id()));</span>
+<span id="L824" class="line"><a href="#L824">824</a>         let _ = std::fs::remove_file(&amp;path);</span>
+<span id="L825" class="line"><a href="#L825">825</a>         let key = &quot;000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f&quot;;</span>
+<span id="L826" class="line"><a href="#L826">826</a>         let hub = Hub::new(HubOptions {</span>
+<span id="L827" class="line"><a href="#L827">827</a>             secrets: Some((path.clone(), moli_runtime::MasterKey::new(key.into()))),</span>
+<span id="L828" class="line"><a href="#L828">828</a>             ..HubOptions::default()</span>
+<span id="L829" class="line"><a href="#L829">829</a>         })</span>
+<span id="L830" class="line"><a href="#L830">830</a>         .unwrap();</span>
+<span id="L831" class="line"><a href="#L831">831</a>         (hub, path)</span>
+<span id="L832" class="line"><a href="#L832">832</a>     }</span>
+<span id="L833" class="line"><a href="#L833">833</a> </span>
+<span id="L834" class="line"><a href="#L834">834</a>     /// With an encrypted store: a chosen code is kept.</span>
+<span id="L835" class="line"><a href="#L835">835</a>     fn sessions_with_store(pin: &amp;str, file: &amp;str) -&gt; (Sessions, std::path::PathBuf) {</span>
+<span id="L836" class="line"><a href="#L836">836</a>         let (hub, path) = store_hub(file);</span>
+<span id="L837" class="line"><a href="#L837">837</a>         (</span>
+<span id="L838" class="line"><a href="#L838">838</a>             Sessions::new(hub, Some(UiPin::new(pin)), &amp;[&quot;Moi@Example.org&quot;.into()]),</span>
+<span id="L839" class="line"><a href="#L839">839</a>             path,</span>
+<span id="L840" class="line"><a href="#L840">840</a>         )</span>
+<span id="L841" class="line"><a href="#L841">841</a>     }</span>
+<span id="L842" class="line"><a href="#L842">842</a> </span>
+<span id="L843" class="line"><a href="#L843">843</a>     #[tokio::test]</span>
+<span id="L844" class="line"><a href="#L844">844</a>     async fn an_owner_chooses_a_new_code_and_old_sessions_end() {</span>
+<span id="L845" class="line"><a href="#L845">845</a>         let (s, path) = sessions_with_store(&quot;482913&quot;, &quot;owner&quot;);</span>
+<span id="L846" class="line"><a href="#L846">846</a>         assert!(s.is_owner(&quot;moi@EXAMPLE.org &quot;));</span>
+<span id="L847" class="line"><a href="#L847">847</a>         assert!(!s.is_owner(&quot;someone@example.net&quot;));</span>
+<span id="L848" class="line"><a href="#L848">848</a>         let old = s.login(&quot;482913&quot;, &amp;lan(HOME)).await.unwrap();</span>
+<span id="L849" class="line"><a href="#L849">849</a>         assert!(s.is_human(&amp;headers_with(&amp;old), HOME));</span>
+<span id="L850" class="line"><a href="#L850">850</a>         assert!(s.set_pin(&quot;12&quot;, HOME).await.is_err(), &quot;too short&quot;);</span>
+<span id="L851" class="line"><a href="#L851">851</a>         assert!(s.set_pin(&quot;12ab&quot;, HOME).await.is_err(), &quot;digits only&quot;);</span>
+<span id="L852" class="line"><a href="#L852">852</a>         s.set_pin(&quot;2604&quot;, HOME).await.unwrap();</span>
+<span id="L853" class="line"><a href="#L853">853</a>         assert!(</span>
+<span id="L854" class="line"><a href="#L854">854</a>             !s.is_human(&amp;headers_with(&amp;old), HOME),</span>
+<span id="L855" class="line"><a href="#L855">855</a>             &quot;the old code&#x27;s sessions end&quot;</span>
+<span id="L856" class="line"><a href="#L856">856</a>         );</span>
+<span id="L857" class="line"><a href="#L857">857</a>         assert_eq!(s.login(&quot;482913&quot;, &amp;lan(HOME)).await, Err(LoginError::Wrong));</span>
+<span id="L858" class="line"><a href="#L858">858</a>         let new = s.login(&quot;2604&quot;, &amp;lan(HOME)).await.unwrap();</span>
+<span id="L859" class="line"><a href="#L859">859</a>         assert!(s.is_human(&amp;headers_with(&amp;new), HOME));</span>
+<span id="L860" class="line"><a href="#L860">860</a>         // Kept: a restart takes the chosen code over the vault&#x27;s.</span>
+<span id="L861" class="line"><a href="#L861">861</a>         let hub = s.hub.clone();</span>
+<span id="L862" class="line"><a href="#L862">862</a>         let again = Sessions::new(hub, Some(UiPin::new(&quot;482913&quot;)), &amp;[]);</span>
+<span id="L863" class="line"><a href="#L863">863</a>         assert_eq!(</span>
+<span id="L864" class="line"><a href="#L864">864</a>             again.login(&quot;482913&quot;, &amp;lan(HOME)).await,</span>
+<span id="L865" class="line"><a href="#L865">865</a>             Err(LoginError::Wrong)</span>
+<span id="L866" class="line"><a href="#L866">866</a>         );</span>
+<span id="L867" class="line"><a href="#L867">867</a>         assert!(again.login(&quot;2604&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L868" class="line"><a href="#L868">868</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L869" class="line"><a href="#L869">869</a>     }</span>
+<span id="L870" class="line"><a href="#L870">870</a> </span>
+<span id="L871" class="line"><a href="#L871">871</a>     /// A new house: a store, no code. The installation code is only in the</span>
+<span id="L872" class="line"><a href="#L872">872</a>     /// logs; here it is set to a known one.</span>
+<span id="L873" class="line"><a href="#L873">873</a>     fn new_house(file: &amp;str) -&gt; (Sessions, std::path::PathBuf) {</span>
+<span id="L874" class="line"><a href="#L874">874</a>         let (hub, path) = store_hub(file);</span>
+<span id="L875" class="line"><a href="#L875">875</a>         let s = Sessions::new(hub, None, &amp;[&quot;Moi@Example.org&quot;.into()]);</span>
+<span id="L876" class="line"><a href="#L876">876</a>         assert!(s.setup_pending(), &quot;no code yet, a store: installation&quot;);</span>
+<span id="L877" class="line"><a href="#L877">877</a>         *lock(&amp;s.setup) = Some((hash(&amp;normalize_code(&quot;ABCD-EFGH&quot;)), Instant::now()));</span>
+<span id="L878" class="line"><a href="#L878">878</a>         (s, path)</span>
+<span id="L879" class="line"><a href="#L879">879</a>     }</span>
+<span id="L880" class="line"><a href="#L880">880</a> </span>
+<span id="L881" class="line"><a href="#L881">881</a>     #[tokio::test]</span>
+<span id="L882" class="line"><a href="#L882">882</a>     async fn a_new_house_is_claimed_once_with_the_installation_code() {</span>
+<span id="L883" class="line"><a href="#L883">883</a>         let (s, path) = new_house(&quot;claim&quot;);</span>
+<span id="L884" class="line"><a href="#L884">884</a>         assert!(!s.pin_configured());</span>
+<span id="L885" class="line"><a href="#L885">885</a>         assert_eq!(</span>
+<span id="L886" class="line"><a href="#L886">886</a>             s.claim(&quot;ABCD-EFGX&quot;, &quot;4821&quot;, &amp;lan(HOME)).await,</span>
+<span id="L887" class="line"><a href="#L887">887</a>             Err(ClaimError::Wrong)</span>
+<span id="L888" class="line"><a href="#L888">888</a>         );</span>
+<span id="L889" class="line"><a href="#L889">889</a>         assert!(</span>
+<span id="L890" class="line"><a href="#L890">890</a>             matches!(</span>
+<span id="L891" class="line"><a href="#L891">891</a>                 s.claim(&quot;ABCD-EFGH&quot;, &quot;12&quot;, &amp;lan(HOME)).await,</span>
+<span id="L892" class="line"><a href="#L892">892</a>                 Err(ClaimError::Rejected(_))</span>
+<span id="L893" class="line"><a href="#L893">893</a>             ),</span>
+<span id="L894" class="line"><a href="#L894">894</a>             &quot;a weak code is refused&quot;</span>
+<span id="L895" class="line"><a href="#L895">895</a>         );</span>
+<span id="L896" class="line"><a href="#L896">896</a>         assert!(s.setup_pending(), &quot;and the installation still waits&quot;);</span>
+<span id="L897" class="line"><a href="#L897">897</a>         // Typed as it comes: lower case, a space instead of the dash.</span>
+<span id="L898" class="line"><a href="#L898">898</a>         let token = s.claim(&quot; abcd efgh &quot;, &quot;4821&quot;, &amp;lan(HOME)).await.unwrap();</span>
+<span id="L899" class="line"><a href="#L899">899</a>         assert!(s.is_human(&amp;headers_with(&amp;token), HOME));</span>
+<span id="L900" class="line"><a href="#L900">900</a>         assert!(s.pin_configured() &amp;&amp; !s.setup_pending());</span>
+<span id="L901" class="line"><a href="#L901">901</a>         assert_eq!(</span>
+<span id="L902" class="line"><a href="#L902">902</a>             s.claim(&quot;ABCD-EFGH&quot;, &quot;9999&quot;, &amp;lan(AGENT)).await,</span>
+<span id="L903" class="line"><a href="#L903">903</a>             Err(ClaimError::NotNeeded),</span>
+<span id="L904" class="line"><a href="#L904">904</a>             &quot;once only&quot;</span>
+<span id="L905" class="line"><a href="#L905">905</a>         );</span>
+<span id="L906" class="line"><a href="#L906">906</a>         assert!(s.login(&quot;4821&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L907" class="line"><a href="#L907">907</a>         // A restart keeps the house&#x27;s code, and asks for no installation.</span>
+<span id="L908" class="line"><a href="#L908">908</a>         let again = Sessions::new(s.hub.clone(), None, &amp;[]);</span>
+<span id="L909" class="line"><a href="#L909">909</a>         assert!(again.pin_configured() &amp;&amp; !again.setup_pending());</span>
+<span id="L910" class="line"><a href="#L910">910</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L911" class="line"><a href="#L911">911</a>     }</span>
+<span id="L912" class="line"><a href="#L912">912</a> </span>
+<span id="L913" class="line"><a href="#L913">913</a>     #[tokio::test]</span>
+<span id="L914" class="line"><a href="#L914">914</a>     async fn the_installation_code_cannot_be_guessed() {</span>
+<span id="L915" class="line"><a href="#L915">915</a>         let (s, path) = new_house(&quot;guess&quot;);</span>
+<span id="L916" class="line"><a href="#L916">916</a>         for _ in 0..MAX_FAILURES {</span>
+<span id="L917" class="line"><a href="#L917">917</a>             assert_eq!(</span>
+<span id="L918" class="line"><a href="#L918">918</a>                 s.claim(&quot;AAAA-AAAA&quot;, &quot;4821&quot;, &amp;lan(AGENT)).await,</span>
+<span id="L919" class="line"><a href="#L919">919</a>                 Err(ClaimError::Wrong)</span>
+<span id="L920" class="line"><a href="#L920">920</a>             );</span>
+<span id="L921" class="line"><a href="#L921">921</a>         }</span>
+<span id="L922" class="line"><a href="#L922">922</a>         assert_eq!(</span>
+<span id="L923" class="line"><a href="#L923">923</a>             s.claim(&quot;ABCD-EFGH&quot;, &quot;4821&quot;, &amp;lan(AGENT)).await,</span>
+<span id="L924" class="line"><a href="#L924">924</a>             Err(ClaimError::Locked),</span>
+<span id="L925" class="line"><a href="#L925">925</a>             &quot;even the right code, after the lockout&quot;</span>
+<span id="L926" class="line"><a href="#L926">926</a>         );</span>
+<span id="L927" class="line"><a href="#L927">927</a>         assert!(s.claim(&quot;ABCD-EFGH&quot;, &quot;4821&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L928" class="line"><a href="#L928">928</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L929" class="line"><a href="#L929">929</a>     }</span>
+<span id="L930" class="line"><a href="#L930">930</a> </span>
+<span id="L931" class="line"><a href="#L931">931</a>     #[tokio::test]</span>
+<span id="L932" class="line"><a href="#L932">932</a>     async fn a_house_that_had_a_code_never_reopens_to_the_logs() {</span>
+<span id="L933" class="line"><a href="#L933">933</a>         // A code given by the environment, even empty: the vault is wrong,</span>
+<span id="L934" class="line"><a href="#L934">934</a>         // this house is set up all the same.</span>
+<span id="L935" class="line"><a href="#L935">935</a>         let (hub, path) = store_hub(&quot;vault-empty&quot;);</span>
+<span id="L936" class="line"><a href="#L936">936</a>         assert!(!Sessions::new(hub, Some(UiPin::new(&quot;&quot;)), &amp;[]).setup_pending());</span>
+<span id="L937" class="line"><a href="#L937">937</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L938" class="line"><a href="#L938">938</a>         // A house whose chosen code was lost: sessions were kept once.</span>
+<span id="L939" class="line"><a href="#L939">939</a>         let (s, path) = new_house(&quot;lost&quot;);</span>
+<span id="L940" class="line"><a href="#L940">940</a>         s.claim(&quot;ABCD-EFGH&quot;, &quot;4821&quot;, &amp;lan(HOME)).await.unwrap();</span>
+<span id="L941" class="line"><a href="#L941">941</a>         s.hub.forget_core_secret(PIN_KEY).await.unwrap();</span>
+<span id="L942" class="line"><a href="#L942">942</a>         let again = Sessions::new(s.hub.clone(), None, &amp;[]);</span>
+<span id="L943" class="line"><a href="#L943">943</a>         assert!(!again.pin_configured() &amp;&amp; !again.setup_pending());</span>
+<span id="L944" class="line"><a href="#L944">944</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L945" class="line"><a href="#L945">945</a>     }</span>
+<span id="L946" class="line"><a href="#L946">946</a> </span>
+<span id="L947" class="line"><a href="#L947">947</a>     #[tokio::test]</span>
+<span id="L948" class="line"><a href="#L948">948</a>     async fn an_installation_code_expires_and_a_house_alone_wants_six_digits() {</span>
+<span id="L949" class="line"><a href="#L949">949</a>         let (hub, path) = store_hub(&quot;alone&quot;);</span>
+<span id="L950" class="line"><a href="#L950">950</a>         let s = Sessions::new(hub, None, &amp;[]);</span>
+<span id="L951" class="line"><a href="#L951">951</a>         assert!(!s.has_owners() &amp;&amp; s.min_pin_len() == 6);</span>
+<span id="L952" class="line"><a href="#L952">952</a>         *lock(&amp;s.setup) = Some((hash(&amp;normalize_code(&quot;ABCD-EFGH&quot;)), Instant::now()));</span>
+<span id="L953" class="line"><a href="#L953">953</a>         assert!(matches!(</span>
+<span id="L954" class="line"><a href="#L954">954</a>             s.claim(&quot;ABCD-EFGH&quot;, &quot;4821&quot;, &amp;lan(HOME)).await,</span>
+<span id="L955" class="line"><a href="#L955">955</a>             Err(ClaimError::Rejected(_))</span>
+<span id="L956" class="line"><a href="#L956">956</a>         ));</span>
+<span id="L957" class="line"><a href="#L957">957</a>         if let Some(old) = Instant::now().checked_sub(SETUP_TTL * 2) {</span>
+<span id="L958" class="line"><a href="#L958">958</a>             *lock(&amp;s.setup) = Some((hash(&amp;normalize_code(&quot;ABCD-EFGH&quot;)), old));</span>
+<span id="L959" class="line"><a href="#L959">959</a>             assert!(!s.setup_pending());</span>
+<span id="L960" class="line"><a href="#L960">960</a>             assert_eq!(</span>
+<span id="L961" class="line"><a href="#L961">961</a>                 s.claim(&quot;ABCD-EFGH&quot;, &quot;482193&quot;, &amp;lan(HOME)).await,</span>
+<span id="L962" class="line"><a href="#L962">962</a>                 Err(ClaimError::Expired)</span>
+<span id="L963" class="line"><a href="#L963">963</a>             );</span>
+<span id="L964" class="line"><a href="#L964">964</a>         }</span>
+<span id="L965" class="line"><a href="#L965">965</a>         *lock(&amp;s.setup) = Some((hash(&amp;normalize_code(&quot;ABCD-EFGH&quot;)), Instant::now()));</span>
+<span id="L966" class="line"><a href="#L966">966</a>         assert!(s.claim(&quot;ABCD-EFGH&quot;, &quot;482193&quot;, &amp;lan(HOME)).await.is_ok());</span>
+<span id="L967" class="line"><a href="#L967">967</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L968" class="line"><a href="#L968">968</a>     }</span>
+<span id="L969" class="line"><a href="#L969">969</a> </span>
+<span id="L970" class="line"><a href="#L970">970</a>     #[test]</span>
+<span id="L971" class="line"><a href="#L971">971</a>     fn no_installation_without_a_store_or_with_a_code() {</span>
+<span id="L972" class="line"><a href="#L972">972</a>         let none = Sessions::new(Hub::new(HubOptions::default()).unwrap(), None, &amp;[]);</span>
+<span id="L973" class="line"><a href="#L973">973</a>         assert!(!none.setup_pending(), &quot;no store: nowhere to keep a code&quot;);</span>
+<span id="L974" class="line"><a href="#L974">974</a>         let (with_code, path) = sessions_with_store(&quot;482913&quot;, &quot;configured&quot;);</span>
+<span id="L975" class="line"><a href="#L975">975</a>         assert!(!with_code.setup_pending());</span>
+<span id="L976" class="line"><a href="#L976">976</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L977" class="line"><a href="#L977">977</a>         let code = setup_code().unwrap();</span>
+<span id="L978" class="line"><a href="#L978">978</a>         assert_eq!(code.len(), SETUP_LEN + 1);</span>
+<span id="L979" class="line"><a href="#L979">979</a>         assert!(</span>
+<span id="L980" class="line"><a href="#L980">980</a>             normalize_code(&amp;code)</span>
+<span id="L981" class="line"><a href="#L981">981</a>                 .bytes()</span>
+<span id="L982" class="line"><a href="#L982">982</a>                 .all(|b| SETUP_ALPHABET.contains(&amp;b))</span>
+<span id="L983" class="line"><a href="#L983">983</a>         );</span>
+<span id="L984" class="line"><a href="#L984">984</a>     }</span>
+<span id="L985" class="line"><a href="#L985">985</a> </span>
+<span id="L986" class="line"><a href="#L986">986</a>     #[tokio::test]</span>
+<span id="L987" class="line"><a href="#L987">987</a>     async fn the_current_code_proves_the_right_to_change_it() {</span>
+<span id="L988" class="line"><a href="#L988">988</a>         let (s, path) = sessions_with_store(&quot;482913&quot;, &quot;verify&quot;);</span>
+<span id="L989" class="line"><a href="#L989">989</a>         assert_eq!(s.verify(&quot;000000&quot;, &amp;lan(HOME)), Err(LoginError::Wrong));</span>
+<span id="L990" class="line"><a href="#L990">990</a>         assert!(s.verify(&quot; 482913&quot;, &amp;lan(HOME)).is_ok());</span>
+<span id="L991" class="line"><a href="#L991">991</a>         let _ = std::fs::remove_file(path);</span>
+<span id="L992" class="line"><a href="#L992">992</a>     }</span>
+<span id="L993" class="line"><a href="#L993">993</a> }</span></pre></body></html>

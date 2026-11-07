@@ -1,0 +1,360 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-alarm/src/coverage.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="coverage.rs">Code brut</a></p><h1>crates/moli-alarm/src/coverage.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>70c043205e1b99917b127402f86a1c8d29dfe68b117fa7845171293029842818</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Pure projections of sensor coverage, separate from the alarm transition engine.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! The adapter supplies point semantics, observation origin, time and policy.</span>
+<span id="L3" class="line"><a href="#L3">3</a> </span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::collections::{BTreeMap, BTreeSet};</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use crate::{Authorization, Mode, Permission, Profiles, RequestId, Source, TimestampMs};</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L9" class="line"><a href="#L9">9</a> pub enum PointSemantic {</span>
+<span id="L10" class="line"><a href="#L10">10</a>     Contact,</span>
+<span id="L11" class="line"><a href="#L11">11</a>     Occupancy,</span>
+<span id="L12" class="line"><a href="#L12">12</a>     Lock,</span>
+<span id="L13" class="line"><a href="#L13">13</a>     Tamper,</span>
+<span id="L14" class="line"><a href="#L14">14</a>     Other,</span>
+<span id="L15" class="line"><a href="#L15">15</a> }</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L18" class="line"><a href="#L18">18</a> pub enum SampleValue&lt;&#x27;a&gt; {</span>
+<span id="L19" class="line"><a href="#L19">19</a>     Bool(bool),</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Null,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Text(&amp;&#x27;a str),</span>
+<span id="L22" class="line"><a href="#L22">22</a>     Other,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     Unavailable,</span>
+<span id="L24" class="line"><a href="#L24">24</a> }</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]</span>
+<span id="L27" class="line"><a href="#L27">27</a> pub enum SensorState {</span>
+<span id="L28" class="line"><a href="#L28">28</a>     #[default]</span>
+<span id="L29" class="line"><a href="#L29">29</a>     Unknown,</span>
+<span id="L30" class="line"><a href="#L30">30</a>     Unavailable,</span>
+<span id="L31" class="line"><a href="#L31">31</a>     Closed,</span>
+<span id="L32" class="line"><a href="#L32">32</a>     Open,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     Tamper,</span>
+<span id="L34" class="line"><a href="#L34">34</a> }</span>
+<span id="L35" class="line"><a href="#L35">35</a> </span>
+<span id="L36" class="line"><a href="#L36">36</a> /// Interpret typed values by semantics; unsupported values remain unknown.</span>
+<span id="L37" class="line"><a href="#L37">37</a> pub fn interpret(semantic: PointSemantic, readable: bool, value: SampleValue&lt;&#x27;_&gt;) -&gt; SensorState {</span>
+<span id="L38" class="line"><a href="#L38">38</a>     match (value, semantic) {</span>
+<span id="L39" class="line"><a href="#L39">39</a>         (SampleValue::Unavailable, _) =&gt; SensorState::Unavailable,</span>
+<span id="L40" class="line"><a href="#L40">40</a>         (SampleValue::Bool(value), PointSemantic::Contact) =&gt; {</span>
+<span id="L41" class="line"><a href="#L41">41</a>             if value {</span>
+<span id="L42" class="line"><a href="#L42">42</a>                 SensorState::Closed</span>
+<span id="L43" class="line"><a href="#L43">43</a>             } else {</span>
+<span id="L44" class="line"><a href="#L44">44</a>                 SensorState::Open</span>
+<span id="L45" class="line"><a href="#L45">45</a>             }</span>
+<span id="L46" class="line"><a href="#L46">46</a>         }</span>
+<span id="L47" class="line"><a href="#L47">47</a>         (SampleValue::Bool(value), PointSemantic::Occupancy) =&gt; {</span>
+<span id="L48" class="line"><a href="#L48">48</a>             if value {</span>
+<span id="L49" class="line"><a href="#L49">49</a>                 SensorState::Open</span>
+<span id="L50" class="line"><a href="#L50">50</a>             } else {</span>
+<span id="L51" class="line"><a href="#L51">51</a>                 SensorState::Closed</span>
+<span id="L52" class="line"><a href="#L52">52</a>             }</span>
+<span id="L53" class="line"><a href="#L53">53</a>         }</span>
+<span id="L54" class="line"><a href="#L54">54</a>         (SampleValue::Bool(value), PointSemantic::Lock) if readable =&gt; {</span>
+<span id="L55" class="line"><a href="#L55">55</a>             if value {</span>
+<span id="L56" class="line"><a href="#L56">56</a>                 SensorState::Closed</span>
+<span id="L57" class="line"><a href="#L57">57</a>             } else {</span>
+<span id="L58" class="line"><a href="#L58">58</a>                 SensorState::Open</span>
+<span id="L59" class="line"><a href="#L59">59</a>             }</span>
+<span id="L60" class="line"><a href="#L60">60</a>         }</span>
+<span id="L61" class="line"><a href="#L61">61</a>         (SampleValue::Bool(value), PointSemantic::Tamper) =&gt; {</span>
+<span id="L62" class="line"><a href="#L62">62</a>             if value {</span>
+<span id="L63" class="line"><a href="#L63">63</a>                 SensorState::Tamper</span>
+<span id="L64" class="line"><a href="#L64">64</a>             } else {</span>
+<span id="L65" class="line"><a href="#L65">65</a>                 SensorState::Closed</span>
+<span id="L66" class="line"><a href="#L66">66</a>             }</span>
+<span id="L67" class="line"><a href="#L67">67</a>         }</span>
+<span id="L68" class="line"><a href="#L68">68</a>         _ =&gt; SensorState::Unknown,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     }</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L73" class="line"><a href="#L73">73</a> pub enum ObservationOrigin {</span>
+<span id="L74" class="line"><a href="#L74">74</a>     Cached,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     Fresh,</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L79" class="line"><a href="#L79">79</a> pub struct Observation {</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub state: SensorState,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     pub origin: ObservationOrigin,</span>
+<span id="L82" class="line"><a href="#L82">82</a>     pub observed_at: TimestampMs,</span>
+<span id="L83" class="line"><a href="#L83">83</a> }</span>
+<span id="L84" class="line"><a href="#L84">84</a> </span>
+<span id="L85" class="line"><a href="#L85">85</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L86" class="line"><a href="#L86">86</a> pub struct ObservationState {</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub(crate) started_at: TimestampMs,</span>
+<span id="L88" class="line"><a href="#L88">88</a>     pub(crate) last: SensorState,</span>
+<span id="L89" class="line"><a href="#L89">89</a>     pub(crate) confirmed: bool,</span>
+<span id="L90" class="line"><a href="#L90">90</a> }</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> impl ObservationState {</span>
+<span id="L93" class="line"><a href="#L93">93</a>     pub fn new(started_at: TimestampMs) -&gt; Self {</span>
+<span id="L94" class="line"><a href="#L94">94</a>         Self {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             started_at,</span>
+<span id="L96" class="line"><a href="#L96">96</a>             last: SensorState::Unknown,</span>
+<span id="L97" class="line"><a href="#L97">97</a>             confirmed: false,</span>
+<span id="L98" class="line"><a href="#L98">98</a>         }</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub fn last(&amp;self) -&gt; SensorState {</span>
+<span id="L102" class="line"><a href="#L102">102</a>         self.last</span>
+<span id="L103" class="line"><a href="#L103">103</a>     }</span>
+<span id="L104" class="line"><a href="#L104">104</a> </span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub fn confirmed(&amp;self) -&gt; bool {</span>
+<span id="L106" class="line"><a href="#L106">106</a>         self.confirmed</span>
+<span id="L107" class="line"><a href="#L107">107</a>     }</span>
+<span id="L108" class="line"><a href="#L108">108</a> }</span>
+<span id="L109" class="line"><a href="#L109">109</a> </span>
+<span id="L110" class="line"><a href="#L110">110</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L111" class="line"><a href="#L111">111</a> pub enum CoverageEvent {</span>
+<span id="L112" class="line"><a href="#L112">112</a>     Open,</span>
+<span id="L113" class="line"><a href="#L113">113</a>     Tamper,</span>
+<span id="L114" class="line"><a href="#L114">114</a> }</span>
+<span id="L115" class="line"><a href="#L115">115</a> </span>
+<span id="L116" class="line"><a href="#L116">116</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L117" class="line"><a href="#L117">117</a> pub struct Observed {</span>
+<span id="L118" class="line"><a href="#L118">118</a>     pub state: ObservationState,</span>
+<span id="L119" class="line"><a href="#L119">119</a>     pub event: Option&lt;CoverageEvent&gt;,</span>
+<span id="L120" class="line"><a href="#L120">120</a> }</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a> /// Record post-start observations, keeping freshness separate from value.</span>
+<span id="L123" class="line"><a href="#L123">123</a> pub fn observe(mut state: ObservationState, observation: Observation, watching: bool) -&gt; Observed {</span>
+<span id="L124" class="line"><a href="#L124">124</a>     if observation.origin == ObservationOrigin::Cached</span>
+<span id="L125" class="line"><a href="#L125">125</a>         || observation.observed_at &lt;= state.started_at</span>
+<span id="L126" class="line"><a href="#L126">126</a>     {</span>
+<span id="L127" class="line"><a href="#L127">127</a>         return Observed { state, event: None };</span>
+<span id="L128" class="line"><a href="#L128">128</a>     }</span>
+<span id="L129" class="line"><a href="#L129">129</a>     let edge = !state.confirmed || state.last != observation.state;</span>
+<span id="L130" class="line"><a href="#L130">130</a>     state.last = observation.state;</span>
+<span id="L131" class="line"><a href="#L131">131</a>     state.confirmed = !matches!(</span>
+<span id="L132" class="line"><a href="#L132">132</a>         observation.state,</span>
+<span id="L133" class="line"><a href="#L133">133</a>         SensorState::Unknown | SensorState::Unavailable</span>
+<span id="L134" class="line"><a href="#L134">134</a>     );</span>
+<span id="L135" class="line"><a href="#L135">135</a>     let event = match observation.state {</span>
+<span id="L136" class="line"><a href="#L136">136</a>         SensorState::Open if watching &amp;&amp; edge =&gt; Some(CoverageEvent::Open),</span>
+<span id="L137" class="line"><a href="#L137">137</a>         SensorState::Tamper if edge =&gt; Some(CoverageEvent::Tamper),</span>
+<span id="L138" class="line"><a href="#L138">138</a>         _ =&gt; None,</span>
+<span id="L139" class="line"><a href="#L139">139</a>     };</span>
+<span id="L140" class="line"><a href="#L140">140</a>     Observed { state, event }</span>
+<span id="L141" class="line"><a href="#L141">141</a> }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]</span>
+<span id="L144" class="line"><a href="#L144">144</a> pub struct SensorId(pub String);</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a> /// An arm period survives phase changes; it is not a timer generation.</span>
+<span id="L147" class="line"><a href="#L147">147</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]</span>
+<span id="L148" class="line"><a href="#L148">148</a> pub struct ArmPeriod(pub u64);</span>
+<span id="L149" class="line"><a href="#L149">149</a> </span>
+<span id="L150" class="line"><a href="#L150">150</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L151" class="line"><a href="#L151">151</a> // Independent descriptor/configuration switches, not alternative machine states.</span>
+<span id="L152" class="line"><a href="#L152">152</a> #[allow(clippy::struct_excessive_bools)]</span>
+<span id="L153" class="line"><a href="#L153">153</a> pub struct SensorPolicy {</span>
+<span id="L154" class="line"><a href="#L154">154</a>     pub id: SensorId,</span>
+<span id="L155" class="line"><a href="#L155">155</a>     pub enabled: bool,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     pub modes: BTreeSet&lt;Mode&gt;,</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub allow_open: bool,</span>
+<span id="L158" class="line"><a href="#L158">158</a>     pub auto_bypass: BTreeSet&lt;Mode&gt;,</span>
+<span id="L159" class="line"><a href="#L159">159</a>     pub exit: bool,</span>
+<span id="L160" class="line"><a href="#L160">160</a>     pub entry: bool,</span>
+<span id="L161" class="line"><a href="#L161">161</a>     pub entry_s: Option&lt;u32&gt;,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     pub arm_on_close: bool,</span>
+<span id="L163" class="line"><a href="#L163">163</a>     pub trigger_unavailable: bool,</span>
+<span id="L164" class="line"><a href="#L164">164</a>     pub always_on: bool,</span>
+<span id="L165" class="line"><a href="#L165">165</a> }</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> impl Default for SensorPolicy {</span>
+<span id="L168" class="line"><a href="#L168">168</a>     fn default() -&gt; Self {</span>
+<span id="L169" class="line"><a href="#L169">169</a>         Self {</span>
+<span id="L170" class="line"><a href="#L170">170</a>             id: SensorId(String::new()),</span>
+<span id="L171" class="line"><a href="#L171">171</a>             enabled: true,</span>
+<span id="L172" class="line"><a href="#L172">172</a>             modes: BTreeSet::new(),</span>
+<span id="L173" class="line"><a href="#L173">173</a>             allow_open: false,</span>
+<span id="L174" class="line"><a href="#L174">174</a>             auto_bypass: BTreeSet::new(),</span>
+<span id="L175" class="line"><a href="#L175">175</a>             exit: true,</span>
+<span id="L176" class="line"><a href="#L176">176</a>             entry: true,</span>
+<span id="L177" class="line"><a href="#L177">177</a>             entry_s: None,</span>
+<span id="L178" class="line"><a href="#L178">178</a>             arm_on_close: false,</span>
+<span id="L179" class="line"><a href="#L179">179</a>             trigger_unavailable: false,</span>
+<span id="L180" class="line"><a href="#L180">180</a>             always_on: false,</span>
+<span id="L181" class="line"><a href="#L181">181</a>         }</span>
+<span id="L182" class="line"><a href="#L182">182</a>     }</span>
+<span id="L183" class="line"><a href="#L183">183</a> }</span>
+<span id="L184" class="line"><a href="#L184">184</a> </span>
+<span id="L185" class="line"><a href="#L185">185</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L186" class="line"><a href="#L186">186</a> pub struct SensorStatus {</span>
+<span id="L187" class="line"><a href="#L187">187</a>     pub state: SensorState,</span>
+<span id="L188" class="line"><a href="#L188">188</a>     pub confirmed: bool,</span>
+<span id="L189" class="line"><a href="#L189">189</a> }</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L192" class="line"><a href="#L192">192</a> pub struct Exclusions {</span>
+<span id="L193" class="line"><a href="#L193">193</a>     pub(crate) period: ArmPeriod,</span>
+<span id="L194" class="line"><a href="#L194">194</a>     pub(crate) mode: Mode,</span>
+<span id="L195" class="line"><a href="#L195">195</a>     pub(crate) automatic: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L196" class="line"><a href="#L196">196</a>     pub(crate) forced: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L197" class="line"><a href="#L197">197</a> }</span>
+<span id="L198" class="line"><a href="#L198">198</a> </span>
+<span id="L199" class="line"><a href="#L199">199</a> impl Exclusions {</span>
+<span id="L200" class="line"><a href="#L200">200</a>     pub fn new(period: ArmPeriod, mode: Mode) -&gt; Self {</span>
+<span id="L201" class="line"><a href="#L201">201</a>         Self {</span>
+<span id="L202" class="line"><a href="#L202">202</a>             period,</span>
+<span id="L203" class="line"><a href="#L203">203</a>             mode,</span>
+<span id="L204" class="line"><a href="#L204">204</a>             automatic: BTreeSet::new(),</span>
+<span id="L205" class="line"><a href="#L205">205</a>             forced: BTreeSet::new(),</span>
+<span id="L206" class="line"><a href="#L206">206</a>         }</span>
+<span id="L207" class="line"><a href="#L207">207</a>     }</span>
+<span id="L208" class="line"><a href="#L208">208</a> </span>
+<span id="L209" class="line"><a href="#L209">209</a>     pub fn automatic(&amp;self) -&gt; &amp;BTreeSet&lt;SensorId&gt; {</span>
+<span id="L210" class="line"><a href="#L210">210</a>         &amp;self.automatic</span>
+<span id="L211" class="line"><a href="#L211">211</a>     }</span>
+<span id="L212" class="line"><a href="#L212">212</a> </span>
+<span id="L213" class="line"><a href="#L213">213</a>     pub fn forced(&amp;self) -&gt; &amp;BTreeSet&lt;SensorId&gt; {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         &amp;self.forced</span>
+<span id="L215" class="line"><a href="#L215">215</a>     }</span>
+<span id="L216" class="line"><a href="#L216">216</a> }</span>
+<span id="L217" class="line"><a href="#L217">217</a> </span>
+<span id="L218" class="line"><a href="#L218">218</a> #[derive(Clone, Debug, Default, PartialEq, Eq)]</span>
+<span id="L219" class="line"><a href="#L219">219</a> pub struct Coverage {</span>
+<span id="L220" class="line"><a href="#L220">220</a>     pub covered: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L221" class="line"><a href="#L221">221</a>     pub monitored: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L222" class="line"><a href="#L222">222</a>     pub blocking: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L223" class="line"><a href="#L223">223</a>     pub degraded: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L224" class="line"><a href="#L224">224</a>     pub bypassed: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L225" class="line"><a href="#L225">225</a> }</span>
+<span id="L226" class="line"><a href="#L226">226</a> </span>
+<span id="L227" class="line"><a href="#L227">227</a> pub fn begin_period(</span>
+<span id="L228" class="line"><a href="#L228">228</a>     period: ArmPeriod,</span>
+<span id="L229" class="line"><a href="#L229">229</a>     mode: Mode,</span>
+<span id="L230" class="line"><a href="#L230">230</a>     policies: &amp;[SensorPolicy],</span>
+<span id="L231" class="line"><a href="#L231">231</a>     states: &amp;BTreeMap&lt;SensorId, SensorStatus&gt;,</span>
+<span id="L232" class="line"><a href="#L232">232</a> ) -&gt; Exclusions {</span>
+<span id="L233" class="line"><a href="#L233">233</a>     let automatic = policies</span>
+<span id="L234" class="line"><a href="#L234">234</a>         .iter()</span>
+<span id="L235" class="line"><a href="#L235">235</a>         .filter(|policy| {</span>
+<span id="L236" class="line"><a href="#L236">236</a>             covers(policy, mode)</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 &amp;&amp; policy.auto_bypass.contains(&amp;mode)</span>
+<span id="L238" class="line"><a href="#L238">238</a>                 &amp;&amp; states</span>
+<span id="L239" class="line"><a href="#L239">239</a>                     .get(&amp;policy.id)</span>
+<span id="L240" class="line"><a href="#L240">240</a>                     .is_some_and(|value| value.confirmed &amp;&amp; value.state == SensorState::Open)</span>
+<span id="L241" class="line"><a href="#L241">241</a>         })</span>
+<span id="L242" class="line"><a href="#L242">242</a>         .map(|policy| policy.id.clone())</span>
+<span id="L243" class="line"><a href="#L243">243</a>         .collect();</span>
+<span id="L244" class="line"><a href="#L244">244</a>     Exclusions {</span>
+<span id="L245" class="line"><a href="#L245">245</a>         period,</span>
+<span id="L246" class="line"><a href="#L246">246</a>         mode,</span>
+<span id="L247" class="line"><a href="#L247">247</a>         automatic,</span>
+<span id="L248" class="line"><a href="#L248">248</a>         forced: BTreeSet::new(),</span>
+<span id="L249" class="line"><a href="#L249">249</a>     }</span>
+<span id="L250" class="line"><a href="#L250">250</a> }</span>
+<span id="L251" class="line"><a href="#L251">251</a> </span>
+<span id="L252" class="line"><a href="#L252">252</a> pub fn snapshot(</span>
+<span id="L253" class="line"><a href="#L253">253</a>     period: ArmPeriod,</span>
+<span id="L254" class="line"><a href="#L254">254</a>     mode: Mode,</span>
+<span id="L255" class="line"><a href="#L255">255</a>     policies: &amp;[SensorPolicy],</span>
+<span id="L256" class="line"><a href="#L256">256</a>     states: &amp;BTreeMap&lt;SensorId, SensorStatus&gt;,</span>
+<span id="L257" class="line"><a href="#L257">257</a>     exclusions: &amp;Exclusions,</span>
+<span id="L258" class="line"><a href="#L258">258</a> ) -&gt; Coverage {</span>
+<span id="L259" class="line"><a href="#L259">259</a>     let mut result = Coverage::default();</span>
+<span id="L260" class="line"><a href="#L260">260</a>     let current = exclusions.period == period &amp;&amp; exclusions.mode == mode;</span>
+<span id="L261" class="line"><a href="#L261">261</a>     for policy in policies.iter().filter(|policy| covers(policy, mode)) {</span>
+<span id="L262" class="line"><a href="#L262">262</a>         result.covered.insert(policy.id.clone());</span>
+<span id="L263" class="line"><a href="#L263">263</a>         if current</span>
+<span id="L264" class="line"><a href="#L264">264</a>             &amp;&amp; (exclusions.automatic.contains(&amp;policy.id) || exclusions.forced.contains(&amp;policy.id))</span>
+<span id="L265" class="line"><a href="#L265">265</a>         {</span>
+<span id="L266" class="line"><a href="#L266">266</a>             result.bypassed.insert(policy.id.clone());</span>
+<span id="L267" class="line"><a href="#L267">267</a>             continue;</span>
+<span id="L268" class="line"><a href="#L268">268</a>         }</span>
+<span id="L269" class="line"><a href="#L269">269</a>         result.monitored.insert(policy.id.clone());</span>
+<span id="L270" class="line"><a href="#L270">270</a>         let value = states.get(&amp;policy.id).copied().unwrap_or(SensorStatus {</span>
+<span id="L271" class="line"><a href="#L271">271</a>             state: SensorState::Unknown,</span>
+<span id="L272" class="line"><a href="#L272">272</a>             confirmed: false,</span>
+<span id="L273" class="line"><a href="#L273">273</a>         });</span>
+<span id="L274" class="line"><a href="#L274">274</a>         if !value.confirmed</span>
+<span id="L275" class="line"><a href="#L275">275</a>             || matches!(value.state, SensorState::Unknown | SensorState::Unavailable)</span>
+<span id="L276" class="line"><a href="#L276">276</a>         {</span>
+<span id="L277" class="line"><a href="#L277">277</a>             result.degraded.insert(policy.id.clone());</span>
+<span id="L278" class="line"><a href="#L278">278</a>         }</span>
+<span id="L279" class="line"><a href="#L279">279</a>         if value.confirmed &amp;&amp; value.state == SensorState::Open &amp;&amp; !policy.allow_open {</span>
+<span id="L280" class="line"><a href="#L280">280</a>             result.blocking.insert(policy.id.clone());</span>
+<span id="L281" class="line"><a href="#L281">281</a>         }</span>
+<span id="L282" class="line"><a href="#L282">282</a>     }</span>
+<span id="L283" class="line"><a href="#L283">283</a>     result</span>
+<span id="L284" class="line"><a href="#L284">284</a> }</span>
+<span id="L285" class="line"><a href="#L285">285</a> </span>
+<span id="L286" class="line"><a href="#L286">286</a> pub fn end_period(mut exclusions: Exclusions) -&gt; Exclusions {</span>
+<span id="L287" class="line"><a href="#L287">287</a>     exclusions.automatic.clear();</span>
+<span id="L288" class="line"><a href="#L288">288</a>     exclusions.forced.clear();</span>
+<span id="L289" class="line"><a href="#L289">289</a>     exclusions</span>
+<span id="L290" class="line"><a href="#L290">290</a> }</span>
+<span id="L291" class="line"><a href="#L291">291</a> </span>
+<span id="L292" class="line"><a href="#L292">292</a> fn covers(policy: &amp;SensorPolicy, mode: Mode) -&gt; bool {</span>
+<span id="L293" class="line"><a href="#L293">293</a>     policy.enabled &amp;&amp; policy.modes.contains(&amp;mode)</span>
+<span id="L294" class="line"><a href="#L294">294</a> }</span>
+<span id="L295" class="line"><a href="#L295">295</a> </span>
+<span id="L296" class="line"><a href="#L296">296</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L297" class="line"><a href="#L297">297</a> pub struct ForceRequest {</span>
+<span id="L298" class="line"><a href="#L298">298</a>     pub id: RequestId,</span>
+<span id="L299" class="line"><a href="#L299">299</a>     pub source: Source,</span>
+<span id="L300" class="line"><a href="#L300">300</a>     pub targets: BTreeSet&lt;SensorId&gt;,</span>
+<span id="L301" class="line"><a href="#L301">301</a> }</span>
+<span id="L302" class="line"><a href="#L302">302</a> </span>
+<span id="L303" class="line"><a href="#L303">303</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L304" class="line"><a href="#L304">304</a> pub enum ForceVerdict {</span>
+<span id="L305" class="line"><a href="#L305">305</a>     Applied,</span>
+<span id="L306" class="line"><a href="#L306">306</a>     CodeRequired,</span>
+<span id="L307" class="line"><a href="#L307">307</a>     InvalidCode,</span>
+<span id="L308" class="line"><a href="#L308">308</a>     SourceDenied,</span>
+<span id="L309" class="line"><a href="#L309">309</a>     TargetsRequired,</span>
+<span id="L310" class="line"><a href="#L310">310</a> }</span>
+<span id="L311" class="line"><a href="#L311">311</a> </span>
+<span id="L312" class="line"><a href="#L312">312</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L313" class="line"><a href="#L313">313</a> pub struct Forced {</span>
+<span id="L314" class="line"><a href="#L314">314</a>     pub exclusions: Exclusions,</span>
+<span id="L315" class="line"><a href="#L315">315</a>     pub verdict: Option&lt;ForceVerdict&gt;,</span>
+<span id="L316" class="line"><a href="#L316">316</a> }</span>
+<span id="L317" class="line"><a href="#L317">317</a> </span>
+<span id="L318" class="line"><a href="#L318">318</a> /// Only an authenticated UI request can add explicitly named covered sensors.</span>
+<span id="L319" class="line"><a href="#L319">319</a> pub fn force(</span>
+<span id="L320" class="line"><a href="#L320">320</a>     mut exclusions: Exclusions,</span>
+<span id="L321" class="line"><a href="#L321">321</a>     request: &amp;ForceRequest,</span>
+<span id="L322" class="line"><a href="#L322">322</a>     now: TimestampMs,</span>
+<span id="L323" class="line"><a href="#L323">323</a>     policies: &amp;[SensorPolicy],</span>
+<span id="L324" class="line"><a href="#L324">324</a>     profiles: &amp;impl Profiles,</span>
+<span id="L325" class="line"><a href="#L325">325</a> ) -&gt; Forced {</span>
+<span id="L326" class="line"><a href="#L326">326</a>     if request.source != Source::Ui {</span>
+<span id="L327" class="line"><a href="#L327">327</a>         return force_refusal(exclusions, ForceVerdict::SourceDenied);</span>
+<span id="L328" class="line"><a href="#L328">328</a>     }</span>
+<span id="L329" class="line"><a href="#L329">329</a>     let eligible: BTreeSet&lt;_&gt; = policies</span>
+<span id="L330" class="line"><a href="#L330">330</a>         .iter()</span>
+<span id="L331" class="line"><a href="#L331">331</a>         .filter(|policy| covers(policy, exclusions.mode))</span>
+<span id="L332" class="line"><a href="#L332">332</a>         .map(|policy| policy.id.clone())</span>
+<span id="L333" class="line"><a href="#L333">333</a>         .collect();</span>
+<span id="L334" class="line"><a href="#L334">334</a>     if request.targets.is_empty() || !request.targets.is_subset(&amp;eligible) {</span>
+<span id="L335" class="line"><a href="#L335">335</a>         return force_refusal(exclusions, ForceVerdict::TargetsRequired);</span>
+<span id="L336" class="line"><a href="#L336">336</a>     }</span>
+<span id="L337" class="line"><a href="#L337">337</a>     match profiles.authorize(</span>
+<span id="L338" class="line"><a href="#L338">338</a>         request.id,</span>
+<span id="L339" class="line"><a href="#L339">339</a>         &amp;request.source,</span>
+<span id="L340" class="line"><a href="#L340">340</a>         Permission::Exclude,</span>
+<span id="L341" class="line"><a href="#L341">341</a>         Some(exclusions.mode),</span>
+<span id="L342" class="line"><a href="#L342">342</a>         now,</span>
+<span id="L343" class="line"><a href="#L343">343</a>     ) {</span>
+<span id="L344" class="line"><a href="#L344">344</a>         Authorization::Missing =&gt; return force_refusal(exclusions, ForceVerdict::CodeRequired),</span>
+<span id="L345" class="line"><a href="#L345">345</a>         Authorization::Invalid(_) =&gt; return force_refusal(exclusions, ForceVerdict::InvalidCode),</span>
+<span id="L346" class="line"><a href="#L346">346</a>         Authorization::Allowed(_) =&gt; {}</span>
+<span id="L347" class="line"><a href="#L347">347</a>     }</span>
+<span id="L348" class="line"><a href="#L348">348</a>     exclusions.forced.extend(request.targets.iter().cloned());</span>
+<span id="L349" class="line"><a href="#L349">349</a>     Forced {</span>
+<span id="L350" class="line"><a href="#L350">350</a>         exclusions,</span>
+<span id="L351" class="line"><a href="#L351">351</a>         verdict: Some(ForceVerdict::Applied),</span>
+<span id="L352" class="line"><a href="#L352">352</a>     }</span>
+<span id="L353" class="line"><a href="#L353">353</a> }</span>
+<span id="L354" class="line"><a href="#L354">354</a> </span>
+<span id="L355" class="line"><a href="#L355">355</a> fn force_refusal(exclusions: Exclusions, verdict: ForceVerdict) -&gt; Forced {</span>
+<span id="L356" class="line"><a href="#L356">356</a>     Forced {</span>
+<span id="L357" class="line"><a href="#L357">357</a>         exclusions,</span>
+<span id="L358" class="line"><a href="#L358">358</a>         verdict: Some(verdict),</span>
+<span id="L359" class="line"><a href="#L359">359</a>     }</span>
+<span id="L360" class="line"><a href="#L360">360</a> }</span></pre></body></html>

@@ -1,0 +1,1383 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-net/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-net/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>da719c10ed41b662bb5189b92fc2192f0ab7634c9c928cedb92853df2574fa39</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! HTTPS to LAN appliances (Hue bridge, Reolink station…).</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! They serve certificates no public CA vouches for. Instead of disabling</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! verification, the certificate&#x27;s SHA-256 fingerprint is pinned the first</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! time (trust on first use) and enforced afterwards: another machine</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! answering on that address is refused.</span>
+<span id="L7" class="line"><a href="#L7">7</a> </span>
+<span id="L8" class="line"><a href="#L8">8</a> #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L9" class="line"><a href="#L9">9</a> pub mod contract_test;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> pub mod lan;</span>
+<span id="L12" class="line"><a href="#L12">12</a> mod legacy;</span>
+<span id="L13" class="line"><a href="#L13">13</a> mod once;</span>
+<span id="L14" class="line"><a href="#L14">14</a> pub use once::{OnceError, web_once, web_once_guarded};</span>
+<span id="L15" class="line"><a href="#L15">15</a> pub mod proto;</span>
+<span id="L16" class="line"><a href="#L16">16</a> pub mod upnp;</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub mod wol;</span>
+<span id="L18" class="line"><a href="#L18">18</a> pub mod ws;</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub mod wyoming;</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use std::time::Duration;</span>
+<span id="L23" class="line"><a href="#L23">23</a> </span>
+<span id="L24" class="line"><a href="#L24">24</a> use anyhow::{Context as _, bail};</span>
+<span id="L25" class="line"><a href="#L25">25</a> use http::{Request, StatusCode};</span>
+<span id="L26" class="line"><a href="#L26">26</a> use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};</span>
+<span id="L27" class="line"><a href="#L27">27</a> use hyper::body::Bytes;</span>
+<span id="L28" class="line"><a href="#L28">28</a> use hyper::client::conn::http1::{self, SendRequest};</span>
+<span id="L29" class="line"><a href="#L29">29</a> use hyper_util::rt::TokioIo;</span>
+<span id="L30" class="line"><a href="#L30">30</a> use ring::digest::{SHA256, digest};</span>
+<span id="L31" class="line"><a href="#L31">31</a> use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};</span>
+<span id="L32" class="line"><a href="#L32">32</a> use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};</span>
+<span id="L33" class="line"><a href="#L33">33</a> use rustls::pki_types::{CertificateDer, ServerName, UnixTime};</span>
+<span id="L34" class="line"><a href="#L34">34</a> use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};</span>
+<span id="L35" class="line"><a href="#L35">35</a> use socket2::{SockRef, TcpKeepalive};</span>
+<span id="L36" class="line"><a href="#L36">36</a> use tokio::net::TcpStream;</span>
+<span id="L37" class="line"><a href="#L37">37</a> use tokio_rustls::TlsConnector;</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> pub use http::Method;</span>
+<span id="L40" class="line"><a href="#L40">40</a> pub use hyper::body::Bytes as Body;</span>
+<span id="L41" class="line"><a href="#L41">41</a> /// A body read as it arrives ([`web_stream`]).</span>
+<span id="L42" class="line"><a href="#L42">42</a> pub use hyper::body::Incoming;</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> /// Per step (connect, handshake, exchange).</span>
+<span id="L45" class="line"><a href="#L45">45</a> pub const TIMEOUT: Duration = Duration::from_secs(4);</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> /// Marker of a pin mismatch in handshake errors.</span>
+<span id="L48" class="line"><a href="#L48">48</a> pub const PIN_MISMATCH: &amp;str = &quot;certificate does not match the pinned fingerprint&quot;;</span>
+<span id="L49" class="line"><a href="#L49">49</a> </span>
+<span id="L50" class="line"><a href="#L50">50</a> const MIB: usize = 1024 * 1024;</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> /// Largest answer read from a device (JSON states, UPnP documents).</span>
+<span id="L53" class="line"><a href="#L53">53</a> pub const MAX_BODY: usize = 4 * MIB;</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> /// Largest answer read by [`PinnedHttps::send_slow`] (camera images).</span>
+<span id="L56" class="line"><a href="#L56">56</a> pub const MAX_SLOW_BODY: usize = 16 * MIB;</span>
+<span id="L57" class="line"><a href="#L57">57</a> </span>
+<span id="L58" class="line"><a href="#L58">58</a> /// An answer over its limit. Never retried: the device would send it again.</span>
+<span id="L59" class="line"><a href="#L59">59</a> #[derive(Debug)]</span>
+<span id="L60" class="line"><a href="#L60">60</a> pub struct BodyTooLarge(usize);</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> impl std::fmt::Display for BodyTooLarge {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         if self.0.is_multiple_of(MIB) {</span>
+<span id="L65" class="line"><a href="#L65">65</a>             write!(f, &quot;body too large (over {} MiB)&quot;, self.0 / MIB)</span>
+<span id="L66" class="line"><a href="#L66">66</a>         } else {</span>
+<span id="L67" class="line"><a href="#L67">67</a>             write!(f, &quot;body too large (over {} bytes)&quot;, self.0)</span>
+<span id="L68" class="line"><a href="#L68">68</a>         }</span>
+<span id="L69" class="line"><a href="#L69">69</a>     }</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> impl std::error::Error for BodyTooLarge {}</span>
+<span id="L73" class="line"><a href="#L73">73</a> </span>
+<span id="L74" class="line"><a href="#L74">74</a> /// A whole answer, at most `limit` bytes: a device (or whatever answers in</span>
+<span id="L75" class="line"><a href="#L75">75</a> /// its place) cannot make us buffer without end.</span>
+<span id="L76" class="line"><a href="#L76">76</a> async fn read_body&lt;B&gt;(body: B, limit: usize) -&gt; anyhow::Result&lt;Bytes&gt;</span>
+<span id="L77" class="line"><a href="#L77">77</a> where</span>
+<span id="L78" class="line"><a href="#L78">78</a>     B: hyper::body::Body&lt;Data = Bytes&gt;,</span>
+<span id="L79" class="line"><a href="#L79">79</a>     B::Error: Into&lt;Box&lt;dyn std::error::Error + Send + Sync&gt;&gt;,</span>
+<span id="L80" class="line"><a href="#L80">80</a> {</span>
+<span id="L81" class="line"><a href="#L81">81</a>     match Limited::new(body, limit).collect().await {</span>
+<span id="L82" class="line"><a href="#L82">82</a>         Ok(collected) =&gt; Ok(collected.to_bytes()),</span>
+<span id="L83" class="line"><a href="#L83">83</a>         Err(e) if e.is::&lt;LengthLimitError&gt;() =&gt; Err(BodyTooLarge(limit).into()),</span>
+<span id="L84" class="line"><a href="#L84">84</a>         Err(e) =&gt; Err(anyhow::anyhow!(e)),</span>
+<span id="L85" class="line"><a href="#L85">85</a>     }</span>
+<span id="L86" class="line"><a href="#L86">86</a> }</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> #[derive(Debug)]</span>
+<span id="L89" class="line"><a href="#L89">89</a> struct Pin {</span>
+<span id="L90" class="line"><a href="#L90">90</a>     /// The fingerprint enforced. `None` until the first handshake, whose</span>
+<span id="L91" class="line"><a href="#L91">91</a>     /// certificate becomes the only one accepted afterwards.</span>
+<span id="L92" class="line"><a href="#L92">92</a>     expected: Mutex&lt;Option&lt;String&gt;&gt;,</span>
+<span id="L93" class="line"><a href="#L93">93</a>     seen: Mutex&lt;Option&lt;String&gt;&gt;,</span>
+<span id="L94" class="line"><a href="#L94">94</a>     provider: Arc&lt;CryptoProvider&gt;,</span>
+<span id="L95" class="line"><a href="#L95">95</a> }</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> /// Lowercase hex without separators: `AB:CD:…` as typed in a config file</span>
+<span id="L98" class="line"><a href="#L98">98</a> /// must match what [`fingerprint`] computes.</span>
+<span id="L99" class="line"><a href="#L99">99</a> fn normalize(pin: &amp;str) -&gt; String {</span>
+<span id="L100" class="line"><a href="#L100">100</a>     pin.chars()</span>
+<span id="L101" class="line"><a href="#L101">101</a>         .filter(|c| *c != &#x27;:&#x27; &amp;&amp; !c.is_whitespace())</span>
+<span id="L102" class="line"><a href="#L102">102</a>         .collect::&lt;String&gt;()</span>
+<span id="L103" class="line"><a href="#L103">103</a>         .to_ascii_lowercase()</span>
+<span id="L104" class="line"><a href="#L104">104</a> }</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> fn fingerprint(cert: &amp;CertificateDer&lt;&#x27;_&gt;) -&gt; String {</span>
+<span id="L107" class="line"><a href="#L107">107</a>     use std::fmt::Write as _;</span>
+<span id="L108" class="line"><a href="#L108">108</a>     digest(&amp;SHA256, cert.as_ref())</span>
+<span id="L109" class="line"><a href="#L109">109</a>         .as_ref()</span>
+<span id="L110" class="line"><a href="#L110">110</a>         .iter()</span>
+<span id="L111" class="line"><a href="#L111">111</a>         .fold(String::with_capacity(64), |mut hex, b| {</span>
+<span id="L112" class="line"><a href="#L112">112</a>             let _ = write!(hex, &quot;{b:02x}&quot;);</span>
+<span id="L113" class="line"><a href="#L113">113</a>             hex</span>
+<span id="L114" class="line"><a href="#L114">114</a>         })</span>
+<span id="L115" class="line"><a href="#L115">115</a> }</span>
+<span id="L116" class="line"><a href="#L116">116</a> </span>
+<span id="L117" class="line"><a href="#L117">117</a> impl ServerCertVerifier for Pin {</span>
+<span id="L118" class="line"><a href="#L118">118</a>     fn verify_server_cert(</span>
+<span id="L119" class="line"><a href="#L119">119</a>         &amp;self,</span>
+<span id="L120" class="line"><a href="#L120">120</a>         end_entity: &amp;CertificateDer&lt;&#x27;_&gt;,</span>
+<span id="L121" class="line"><a href="#L121">121</a>         _intermediates: &amp;[CertificateDer&lt;&#x27;_&gt;],</span>
+<span id="L122" class="line"><a href="#L122">122</a>         _server_name: &amp;ServerName&lt;&#x27;_&gt;,</span>
+<span id="L123" class="line"><a href="#L123">123</a>         _ocsp: &amp;[u8],</span>
+<span id="L124" class="line"><a href="#L124">124</a>         _now: UnixTime,</span>
+<span id="L125" class="line"><a href="#L125">125</a>     ) -&gt; Result&lt;ServerCertVerified, rustls::Error&gt; {</span>
+<span id="L126" class="line"><a href="#L126">126</a>         let seen = fingerprint(end_entity);</span>
+<span id="L127" class="line"><a href="#L127">127</a>         *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen.clone());</span>
+<span id="L128" class="line"><a href="#L128">128</a>         // Check and record under one lock: two first handshakes racing must</span>
+<span id="L129" class="line"><a href="#L129">129</a>         // not both win.</span>
+<span id="L130" class="line"><a href="#L130">130</a>         let mut expected = self.expected.lock().unwrap_or_else(PoisonError::into_inner);</span>
+<span id="L131" class="line"><a href="#L131">131</a>         match expected.as_deref() {</span>
+<span id="L132" class="line"><a href="#L132">132</a>             Some(pinned) if pinned != seen =&gt; Err(rustls::Error::General(PIN_MISMATCH.into())),</span>
+<span id="L133" class="line"><a href="#L133">133</a>             Some(_) =&gt; Ok(ServerCertVerified::assertion()),</span>
+<span id="L134" class="line"><a href="#L134">134</a>             None =&gt; {</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 // First contact: from now on, only this certificate.</span>
+<span id="L136" class="line"><a href="#L136">136</a>                 *expected = Some(seen);</span>
+<span id="L137" class="line"><a href="#L137">137</a>                 Ok(ServerCertVerified::assertion())</span>
+<span id="L138" class="line"><a href="#L138">138</a>             }</span>
+<span id="L139" class="line"><a href="#L139">139</a>         }</span>
+<span id="L140" class="line"><a href="#L140">140</a>     }</span>
+<span id="L141" class="line"><a href="#L141">141</a> </span>
+<span id="L142" class="line"><a href="#L142">142</a>     fn verify_tls12_signature(</span>
+<span id="L143" class="line"><a href="#L143">143</a>         &amp;self,</span>
+<span id="L144" class="line"><a href="#L144">144</a>         message: &amp;[u8],</span>
+<span id="L145" class="line"><a href="#L145">145</a>         cert: &amp;CertificateDer&lt;&#x27;_&gt;,</span>
+<span id="L146" class="line"><a href="#L146">146</a>         dss: &amp;DigitallySignedStruct,</span>
+<span id="L147" class="line"><a href="#L147">147</a>     ) -&gt; Result&lt;HandshakeSignatureValid, rustls::Error&gt; {</span>
+<span id="L148" class="line"><a href="#L148">148</a>         verify_tls12_signature(</span>
+<span id="L149" class="line"><a href="#L149">149</a>             message,</span>
+<span id="L150" class="line"><a href="#L150">150</a>             cert,</span>
+<span id="L151" class="line"><a href="#L151">151</a>             dss,</span>
+<span id="L152" class="line"><a href="#L152">152</a>             &amp;self.provider.signature_verification_algorithms,</span>
+<span id="L153" class="line"><a href="#L153">153</a>         )</span>
+<span id="L154" class="line"><a href="#L154">154</a>         .or_else(|e| legacy_signature(e, message, cert, dss))</span>
+<span id="L155" class="line"><a href="#L155">155</a>     }</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a>     fn verify_tls13_signature(</span>
+<span id="L158" class="line"><a href="#L158">158</a>         &amp;self,</span>
+<span id="L159" class="line"><a href="#L159">159</a>         message: &amp;[u8],</span>
+<span id="L160" class="line"><a href="#L160">160</a>         cert: &amp;CertificateDer&lt;&#x27;_&gt;,</span>
+<span id="L161" class="line"><a href="#L161">161</a>         dss: &amp;DigitallySignedStruct,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     ) -&gt; Result&lt;HandshakeSignatureValid, rustls::Error&gt; {</span>
+<span id="L163" class="line"><a href="#L163">163</a>         verify_tls13_signature(</span>
+<span id="L164" class="line"><a href="#L164">164</a>             message,</span>
+<span id="L165" class="line"><a href="#L165">165</a>             cert,</span>
+<span id="L166" class="line"><a href="#L166">166</a>             dss,</span>
+<span id="L167" class="line"><a href="#L167">167</a>             &amp;self.provider.signature_verification_algorithms,</span>
+<span id="L168" class="line"><a href="#L168">168</a>         )</span>
+<span id="L169" class="line"><a href="#L169">169</a>         .or_else(|e| legacy_signature(e, message, cert, dss))</span>
+<span id="L170" class="line"><a href="#L170">170</a>     }</span>
+<span id="L171" class="line"><a href="#L171">171</a> </span>
+<span id="L172" class="line"><a href="#L172">172</a>     fn supported_verify_schemes(&amp;self) -&gt; Vec&lt;SignatureScheme&gt; {</span>
+<span id="L173" class="line"><a href="#L173">173</a>         self.provider</span>
+<span id="L174" class="line"><a href="#L174">174</a>             .signature_verification_algorithms</span>
+<span id="L175" class="line"><a href="#L175">175</a>             .supported_schemes()</span>
+<span id="L176" class="line"><a href="#L176">176</a>     }</span>
+<span id="L177" class="line"><a href="#L177">177</a> }</span>
+<span id="L178" class="line"><a href="#L178">178</a> </span>
+<span id="L179" class="line"><a href="#L179">179</a> /// webpki cannot parse X.509 v1 certificates: check the handshake</span>
+<span id="L180" class="line"><a href="#L180">180</a> /// signature against such a certificate&#x27;s key directly. Anything else keeps</span>
+<span id="L181" class="line"><a href="#L181">181</a> /// webpki&#x27;s verdict.</span>
+<span id="L182" class="line"><a href="#L182">182</a> fn legacy_signature(</span>
+<span id="L183" class="line"><a href="#L183">183</a>     error: rustls::Error,</span>
+<span id="L184" class="line"><a href="#L184">184</a>     message: &amp;[u8],</span>
+<span id="L185" class="line"><a href="#L185">185</a>     cert: &amp;CertificateDer&lt;&#x27;_&gt;,</span>
+<span id="L186" class="line"><a href="#L186">186</a>     dss: &amp;DigitallySignedStruct,</span>
+<span id="L187" class="line"><a href="#L187">187</a> ) -&gt; Result&lt;HandshakeSignatureValid, rustls::Error&gt; {</span>
+<span id="L188" class="line"><a href="#L188">188</a>     match legacy::verify(cert.as_ref(), dss.scheme, message, dss.signature()) {</span>
+<span id="L189" class="line"><a href="#L189">189</a>         Some(true) =&gt; Ok(HandshakeSignatureValid::assertion()),</span>
+<span id="L190" class="line"><a href="#L190">190</a>         Some(false) =&gt; Err(rustls::Error::General(</span>
+<span id="L191" class="line"><a href="#L191">191</a>             &quot;handshake signature does not match the certificate&quot;.into(),</span>
+<span id="L192" class="line"><a href="#L192">192</a>         )),</span>
+<span id="L193" class="line"><a href="#L193">193</a>         None =&gt; Err(error),</span>
+<span id="L194" class="line"><a href="#L194">194</a>     }</span>
+<span id="L195" class="line"><a href="#L195">195</a> }</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a> /// TLS for web APIs: certificates checked against the public CAs (Mozilla&#x27;s</span>
+<span id="L198" class="line"><a href="#L198">198</a> /// list, built in: the image has no system store).</span>
+<span id="L199" class="line"><a href="#L199">199</a> pub fn public_tls() -&gt; Arc&lt;ClientConfig&gt; {</span>
+<span id="L200" class="line"><a href="#L200">200</a>     static CONFIG: std::sync::OnceLock&lt;Arc&lt;ClientConfig&gt;&gt; = std::sync::OnceLock::new();</span>
+<span id="L201" class="line"><a href="#L201">201</a>     Arc::clone(CONFIG.get_or_init(|| {</span>
+<span id="L202" class="line"><a href="#L202">202</a>         let roots = rustls::RootCertStore {</span>
+<span id="L203" class="line"><a href="#L203">203</a>             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),</span>
+<span id="L204" class="line"><a href="#L204">204</a>         };</span>
+<span id="L205" class="line"><a href="#L205">205</a>         let config =</span>
+<span id="L206" class="line"><a href="#L206">206</a>             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))</span>
+<span id="L207" class="line"><a href="#L207">207</a>                 .with_safe_default_protocol_versions()</span>
+<span id="L208" class="line"><a href="#L208">208</a>                 .expect(&quot;ring supports the default protocol versions&quot;)</span>
+<span id="L209" class="line"><a href="#L209">209</a>                 .with_root_certificates(roots)</span>
+<span id="L210" class="line"><a href="#L210">210</a>                 .with_no_client_auth();</span>
+<span id="L211" class="line"><a href="#L211">211</a>         Arc::new(config)</span>
+<span id="L212" class="line"><a href="#L212">212</a>     }))</span>
+<span id="L213" class="line"><a href="#L213">213</a> }</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a> /// A rustls client configuration that pins a certificate (trust on first</span>
+<span id="L216" class="line"><a href="#L216">216</a> /// use), for any TLS transport (HTTPS here, MQTT in drivers).</span>
+<span id="L217" class="line"><a href="#L217">217</a> #[derive(Clone)]</span>
+<span id="L218" class="line"><a href="#L218">218</a> pub struct PinnedTls {</span>
+<span id="L219" class="line"><a href="#L219">219</a>     pub config: Arc&lt;ClientConfig&gt;,</span>
+<span id="L220" class="line"><a href="#L220">220</a>     pin: Arc&lt;Pin&gt;,</span>
+<span id="L221" class="line"><a href="#L221">221</a> }</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a> impl std::fmt::Debug for PinnedTls {</span>
+<span id="L224" class="line"><a href="#L224">224</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L225" class="line"><a href="#L225">225</a>         f.debug_struct(&quot;PinnedTls&quot;).finish_non_exhaustive()</span>
+<span id="L226" class="line"><a href="#L226">226</a>     }</span>
+<span id="L227" class="line"><a href="#L227">227</a> }</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a> impl PinnedTls {</span>
+<span id="L230" class="line"><a href="#L230">230</a>     /// `pin`: the fingerprint recorded earlier (hex, any case, `:` allowed),</span>
+<span id="L231" class="line"><a href="#L231">231</a>     /// `None` to pin the first certificate seen.</span>
+<span id="L232" class="line"><a href="#L232">232</a>     pub fn new(pin: Option&lt;String&gt;) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L233" class="line"><a href="#L233">233</a>         let provider = Arc::new(rustls::crypto::ring::default_provider());</span>
+<span id="L234" class="line"><a href="#L234">234</a>         let pin = Arc::new(Pin {</span>
+<span id="L235" class="line"><a href="#L235">235</a>             expected: Mutex::new(pin.map(|pin| normalize(&amp;pin))),</span>
+<span id="L236" class="line"><a href="#L236">236</a>             seen: Mutex::new(None),</span>
+<span id="L237" class="line"><a href="#L237">237</a>             provider: Arc::clone(&amp;provider),</span>
+<span id="L238" class="line"><a href="#L238">238</a>         });</span>
+<span id="L239" class="line"><a href="#L239">239</a>         let config = ClientConfig::builder_with_provider(provider)</span>
+<span id="L240" class="line"><a href="#L240">240</a>             .with_safe_default_protocol_versions()?</span>
+<span id="L241" class="line"><a href="#L241">241</a>             .dangerous()</span>
+<span id="L242" class="line"><a href="#L242">242</a>             .with_custom_certificate_verifier(Arc::clone(&amp;pin) as Arc&lt;dyn ServerCertVerifier&gt;)</span>
+<span id="L243" class="line"><a href="#L243">243</a>             .with_no_client_auth();</span>
+<span id="L244" class="line"><a href="#L244">244</a>         Ok(Self {</span>
+<span id="L245" class="line"><a href="#L245">245</a>             config: Arc::new(config),</span>
+<span id="L246" class="line"><a href="#L246">246</a>             pin,</span>
+<span id="L247" class="line"><a href="#L247">247</a>         })</span>
+<span id="L248" class="line"><a href="#L248">248</a>     }</span>
+<span id="L249" class="line"><a href="#L249">249</a> </span>
+<span id="L250" class="line"><a href="#L250">250</a>     /// Same, presenting a client certificate (PEM): appliances that pair a</span>
+<span id="L251" class="line"><a href="#L251">251</a>     /// remote by its certificate (Android TV Remote).</span>
+<span id="L252" class="line"><a href="#L252">252</a>     pub fn with_client_cert(</span>
+<span id="L253" class="line"><a href="#L253">253</a>         pin: Option&lt;String&gt;,</span>
+<span id="L254" class="line"><a href="#L254">254</a>         cert_pem: &amp;str,</span>
+<span id="L255" class="line"><a href="#L255">255</a>         key_pem: &amp;str,</span>
+<span id="L256" class="line"><a href="#L256">256</a>     ) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L257" class="line"><a href="#L257">257</a>         use rustls::pki_types::PrivateKeyDer;</span>
+<span id="L258" class="line"><a href="#L258">258</a>         use rustls::pki_types::pem::PemObject as _;</span>
+<span id="L259" class="line"><a href="#L259">259</a>         let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())</span>
+<span id="L260" class="line"><a href="#L260">260</a>             .collect::&lt;Result&lt;Vec&lt;_&gt;, _&gt;&gt;()</span>
+<span id="L261" class="line"><a href="#L261">261</a>             .context(&quot;client certificate (PEM)&quot;)?;</span>
+<span id="L262" class="line"><a href="#L262">262</a>         if chain.is_empty() {</span>
+<span id="L263" class="line"><a href="#L263">263</a>             bail!(&quot;no certificate in the client certificate PEM&quot;);</span>
+<span id="L264" class="line"><a href="#L264">264</a>         }</span>
+<span id="L265" class="line"><a href="#L265">265</a>         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context(&quot;client key (PEM)&quot;)?;</span>
+<span id="L266" class="line"><a href="#L266">266</a>         let provider = Arc::new(rustls::crypto::ring::default_provider());</span>
+<span id="L267" class="line"><a href="#L267">267</a>         let pin = Arc::new(Pin {</span>
+<span id="L268" class="line"><a href="#L268">268</a>             expected: Mutex::new(pin.map(|pin| normalize(&amp;pin))),</span>
+<span id="L269" class="line"><a href="#L269">269</a>             seen: Mutex::new(None),</span>
+<span id="L270" class="line"><a href="#L270">270</a>             provider: Arc::clone(&amp;provider),</span>
+<span id="L271" class="line"><a href="#L271">271</a>         });</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let config = ClientConfig::builder_with_provider(provider)</span>
+<span id="L273" class="line"><a href="#L273">273</a>             .with_safe_default_protocol_versions()?</span>
+<span id="L274" class="line"><a href="#L274">274</a>             .dangerous()</span>
+<span id="L275" class="line"><a href="#L275">275</a>             .with_custom_certificate_verifier(Arc::clone(&amp;pin) as Arc&lt;dyn ServerCertVerifier&gt;)</span>
+<span id="L276" class="line"><a href="#L276">276</a>             .with_client_auth_cert(chain, key)</span>
+<span id="L277" class="line"><a href="#L277">277</a>             .context(&quot;client certificate&quot;)?;</span>
+<span id="L278" class="line"><a href="#L278">278</a>         Ok(Self {</span>
+<span id="L279" class="line"><a href="#L279">279</a>             config: Arc::new(config),</span>
+<span id="L280" class="line"><a href="#L280">280</a>             pin,</span>
+<span id="L281" class="line"><a href="#L281">281</a>         })</span>
+<span id="L282" class="line"><a href="#L282">282</a>     }</span>
+<span id="L283" class="line"><a href="#L283">283</a> </span>
+<span id="L284" class="line"><a href="#L284">284</a>     /// A TLS stream to `host:port` with these settings (raw protocols:</span>
+<span id="L285" class="line"><a href="#L285">285</a>     /// protobuf over TLS, Cast…).</span>
+<span id="L286" class="line"><a href="#L286">286</a>     pub async fn connect(</span>
+<span id="L287" class="line"><a href="#L287">287</a>         &amp;self,</span>
+<span id="L288" class="line"><a href="#L288">288</a>         host: &amp;str,</span>
+<span id="L289" class="line"><a href="#L289">289</a>         port: u16,</span>
+<span id="L290" class="line"><a href="#L290">290</a>     ) -&gt; anyhow::Result&lt;tokio_rustls::client::TlsStream&lt;TcpStream&gt;&gt; {</span>
+<span id="L291" class="line"><a href="#L291">291</a>         let tcp = tokio::time::timeout(TIMEOUT, TcpStream::connect((host, port)))</span>
+<span id="L292" class="line"><a href="#L292">292</a>             .await</span>
+<span id="L293" class="line"><a href="#L293">293</a>             .context(&quot;connect timeout&quot;)??;</span>
+<span id="L294" class="line"><a href="#L294">294</a>         let _ = tcp.set_nodelay(true);</span>
+<span id="L295" class="line"><a href="#L295">295</a>         let name = ServerName::try_from(host.to_owned()).context(&quot;server name&quot;)?;</span>
+<span id="L296" class="line"><a href="#L296">296</a>         let tls = tokio::time::timeout(</span>
+<span id="L297" class="line"><a href="#L297">297</a>             TIMEOUT,</span>
+<span id="L298" class="line"><a href="#L298">298</a>             TlsConnector::from(Arc::clone(&amp;self.config)).connect(name, tcp),</span>
+<span id="L299" class="line"><a href="#L299">299</a>         )</span>
+<span id="L300" class="line"><a href="#L300">300</a>         .await</span>
+<span id="L301" class="line"><a href="#L301">301</a>         .context(&quot;TLS handshake timeout&quot;)??;</span>
+<span id="L302" class="line"><a href="#L302">302</a>         Ok(tls)</span>
+<span id="L303" class="line"><a href="#L303">303</a>     }</span>
+<span id="L304" class="line"><a href="#L304">304</a> </span>
+<span id="L305" class="line"><a href="#L305">305</a>     /// Fingerprint of the certificate presented during the last handshake.</span>
+<span id="L306" class="line"><a href="#L306">306</a>     pub fn seen_fingerprint(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L307" class="line"><a href="#L307">307</a>         self.pin</span>
+<span id="L308" class="line"><a href="#L308">308</a>             .seen</span>
+<span id="L309" class="line"><a href="#L309">309</a>             .lock()</span>
+<span id="L310" class="line"><a href="#L310">310</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L311" class="line"><a href="#L311">311</a>             .clone()</span>
+<span id="L312" class="line"><a href="#L312">312</a>     }</span>
+<span id="L313" class="line"><a href="#L313">313</a> </span>
+<span id="L314" class="line"><a href="#L314">314</a>     /// Fingerprint enforced: the one given, or the first one seen.</span>
+<span id="L315" class="line"><a href="#L315">315</a>     pub fn pinned_fingerprint(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L316" class="line"><a href="#L316">316</a>         self.pin</span>
+<span id="L317" class="line"><a href="#L317">317</a>             .expected</span>
+<span id="L318" class="line"><a href="#L318">318</a>             .lock()</span>
+<span id="L319" class="line"><a href="#L319">319</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L320" class="line"><a href="#L320">320</a>             .clone()</span>
+<span id="L321" class="line"><a href="#L321">321</a>     }</span>
+<span id="L322" class="line"><a href="#L322">322</a> }</span>
+<span id="L323" class="line"><a href="#L323">323</a> </span>
+<span id="L324" class="line"><a href="#L324">324</a> /// One appliance: TLS settings and a reusable connection for requests</span>
+<span id="L325" class="line"><a href="#L325">325</a> /// (streams get their own).</span>
+<span id="L326" class="line"><a href="#L326">326</a> pub struct PinnedHttps {</span>
+<span id="L327" class="line"><a href="#L327">327</a>     host: String,</span>
+<span id="L328" class="line"><a href="#L328">328</a>     port: u16,</span>
+<span id="L329" class="line"><a href="#L329">329</a>     tls: TlsConnector,</span>
+<span id="L330" class="line"><a href="#L330">330</a>     pinned: PinnedTls,</span>
+<span id="L331" class="line"><a href="#L331">331</a>     conn: tokio::sync::Mutex&lt;Option&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt;&gt;,</span>
+<span id="L332" class="line"><a href="#L332">332</a>     /// Long requests (camera images) keep their own connection between</span>
+<span id="L333" class="line"><a href="#L333">333</a>     /// calls: a new TLS handshake for every image was most of their cost.</span>
+<span id="L334" class="line"><a href="#L334">334</a>     slow: tokio::sync::Mutex&lt;Option&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt;&gt;,</span>
+<span id="L335" class="line"><a href="#L335">335</a> }</span>
+<span id="L336" class="line"><a href="#L336">336</a> </span>
+<span id="L337" class="line"><a href="#L337">337</a> impl std::fmt::Debug for PinnedHttps {</span>
+<span id="L338" class="line"><a href="#L338">338</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L339" class="line"><a href="#L339">339</a>         f.debug_struct(&quot;PinnedHttps&quot;)</span>
+<span id="L340" class="line"><a href="#L340">340</a>             .field(&quot;host&quot;, &amp;self.host)</span>
+<span id="L341" class="line"><a href="#L341">341</a>             .field(&quot;port&quot;, &amp;self.port)</span>
+<span id="L342" class="line"><a href="#L342">342</a>             .finish_non_exhaustive()</span>
+<span id="L343" class="line"><a href="#L343">343</a>     }</span>
+<span id="L344" class="line"><a href="#L344">344</a> }</span>
+<span id="L345" class="line"><a href="#L345">345</a> </span>
+<span id="L346" class="line"><a href="#L346">346</a> impl PinnedHttps {</span>
+<span id="L347" class="line"><a href="#L347">347</a>     /// `pin`: the fingerprint recorded earlier, `None` to pin the first</span>
+<span id="L348" class="line"><a href="#L348">348</a>     /// certificate seen (store it before sending any secret).</span>
+<span id="L349" class="line"><a href="#L349">349</a>     pub fn new(host: &amp;str, port: u16, pin: Option&lt;String&gt;) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L350" class="line"><a href="#L350">350</a>         let pinned = PinnedTls::new(pin)?;</span>
+<span id="L351" class="line"><a href="#L351">351</a>         Ok(Self {</span>
+<span id="L352" class="line"><a href="#L352">352</a>             host: host.to_owned(),</span>
+<span id="L353" class="line"><a href="#L353">353</a>             port,</span>
+<span id="L354" class="line"><a href="#L354">354</a>             tls: TlsConnector::from(Arc::clone(&amp;pinned.config)),</span>
+<span id="L355" class="line"><a href="#L355">355</a>             pinned,</span>
+<span id="L356" class="line"><a href="#L356">356</a>             conn: tokio::sync::Mutex::new(None),</span>
+<span id="L357" class="line"><a href="#L357">357</a>             slow: tokio::sync::Mutex::new(None),</span>
+<span id="L358" class="line"><a href="#L358">358</a>         })</span>
+<span id="L359" class="line"><a href="#L359">359</a>     }</span>
+<span id="L360" class="line"><a href="#L360">360</a> </span>
+<span id="L361" class="line"><a href="#L361">361</a>     #[must_use]</span>
+<span id="L362" class="line"><a href="#L362">362</a>     pub fn host(&amp;self) -&gt; &amp;str {</span>
+<span id="L363" class="line"><a href="#L363">363</a>         &amp;self.host</span>
+<span id="L364" class="line"><a href="#L364">364</a>     }</span>
+<span id="L365" class="line"><a href="#L365">365</a> </span>
+<span id="L366" class="line"><a href="#L366">366</a>     /// Fingerprint of the certificate presented during the last handshake.</span>
+<span id="L367" class="line"><a href="#L367">367</a>     pub fn seen_fingerprint(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L368" class="line"><a href="#L368">368</a>         self.pinned.seen_fingerprint()</span>
+<span id="L369" class="line"><a href="#L369">369</a>     }</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a>     /// Fingerprint enforced: the one given, or the first one seen.</span>
+<span id="L372" class="line"><a href="#L372">372</a>     pub fn pinned_fingerprint(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L373" class="line"><a href="#L373">373</a>         self.pinned.pinned_fingerprint()</span>
+<span id="L374" class="line"><a href="#L374">374</a>     }</span>
+<span id="L375" class="line"><a href="#L375">375</a> </span>
+<span id="L376" class="line"><a href="#L376">376</a>     /// A request builder with the `host` header set.</span>
+<span id="L377" class="line"><a href="#L377">377</a>     #[must_use]</span>
+<span id="L378" class="line"><a href="#L378">378</a>     pub fn request(&amp;self, method: Method, path: &amp;str) -&gt; http::request::Builder {</span>
+<span id="L379" class="line"><a href="#L379">379</a>         // With the port unless it is the default: some appliances route</span>
+<span id="L380" class="line"><a href="#L380">380</a>         // on the whole `Host` (a Philips TV answers 404 otherwise).</span>
+<span id="L381" class="line"><a href="#L381">381</a>         let host = if self.port == 443 {</span>
+<span id="L382" class="line"><a href="#L382">382</a>             self.host.clone()</span>
+<span id="L383" class="line"><a href="#L383">383</a>         } else {</span>
+<span id="L384" class="line"><a href="#L384">384</a>             format!(&quot;{}:{}&quot;, self.host, self.port)</span>
+<span id="L385" class="line"><a href="#L385">385</a>         };</span>
+<span id="L386" class="line"><a href="#L386">386</a>         Request::builder()</span>
+<span id="L387" class="line"><a href="#L387">387</a>             .method(method)</span>
+<span id="L388" class="line"><a href="#L388">388</a>             .uri(path)</span>
+<span id="L389" class="line"><a href="#L389">389</a>             .header(&quot;host&quot;, host)</span>
+<span id="L390" class="line"><a href="#L390">390</a>     }</span>
+<span id="L391" class="line"><a href="#L391">391</a> </span>
+<span id="L392" class="line"><a href="#L392">392</a>     async fn connect(&amp;self) -&gt; anyhow::Result&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt; {</span>
+<span id="L393" class="line"><a href="#L393">393</a>         let tcp =</span>
+<span id="L394" class="line"><a href="#L394">394</a>             tokio::time::timeout(TIMEOUT, TcpStream::connect((self.host.as_str(), self.port)))</span>
+<span id="L395" class="line"><a href="#L395">395</a>                 .await</span>
+<span id="L396" class="line"><a href="#L396">396</a>                 .context(&quot;connect timeout&quot;)?</span>
+<span id="L397" class="line"><a href="#L397">397</a>                 .with_context(|| format!(&quot;cannot reach {}&quot;, self.host))?;</span>
+<span id="L398" class="line"><a href="#L398">398</a>         // An appliance unplugged mid-stream sends nothing, not even a reset:</span>
+<span id="L399" class="line"><a href="#L399">399</a>         // keepalive probes turn that silence into an error within minutes.</span>
+<span id="L400" class="line"><a href="#L400">400</a>         SockRef::from(&amp;tcp).set_tcp_keepalive(</span>
+<span id="L401" class="line"><a href="#L401">401</a>             &amp;TcpKeepalive::new()</span>
+<span id="L402" class="line"><a href="#L402">402</a>                 .with_time(Duration::from_secs(60))</span>
+<span id="L403" class="line"><a href="#L403">403</a>                 .with_interval(Duration::from_secs(15)),</span>
+<span id="L404" class="line"><a href="#L404">404</a>         )?;</span>
+<span id="L405" class="line"><a href="#L405">405</a>         let name = ServerName::try_from(self.host.clone()).context(&quot;host name&quot;)?;</span>
+<span id="L406" class="line"><a href="#L406">406</a>         let tls = tokio::time::timeout(TIMEOUT, self.tls.connect(name, tcp))</span>
+<span id="L407" class="line"><a href="#L407">407</a>             .await</span>
+<span id="L408" class="line"><a href="#L408">408</a>             .context(&quot;tls handshake timeout&quot;)?</span>
+<span id="L409" class="line"><a href="#L409">409</a>             .context(&quot;tls handshake&quot;)?;</span>
+<span id="L410" class="line"><a href="#L410">410</a>         let (sender, connection) = http1::handshake(TokioIo::new(tls)).await?;</span>
+<span id="L411" class="line"><a href="#L411">411</a>         tokio::spawn(async move {</span>
+<span id="L412" class="line"><a href="#L412">412</a>             let _ = connection.await;</span>
+<span id="L413" class="line"><a href="#L413">413</a>         });</span>
+<span id="L414" class="line"><a href="#L414">414</a>         Ok(sender)</span>
+<span id="L415" class="line"><a href="#L415">415</a>     }</span>
+<span id="L416" class="line"><a href="#L416">416</a> </span>
+<span id="L417" class="line"><a href="#L417">417</a>     /// A request on the shared connection. A reused connection the device</span>
+<span id="L418" class="line"><a href="#L418">418</a>     /// silently dropped gets one retry on a fresh one: only send requests</span>
+<span id="L419" class="line"><a href="#L419">419</a>     /// that are safe to repeat.</span>
+<span id="L420" class="line"><a href="#L420">420</a>     pub async fn send(&amp;self, request: Request&lt;Full&lt;Bytes&gt;&gt;) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L421" class="line"><a href="#L421">421</a>         self.send_with_challenge(request)</span>
+<span id="L422" class="line"><a href="#L422">422</a>             .await</span>
+<span id="L423" class="line"><a href="#L423">423</a>             .map(|(status, body, _)| (status, body))</span>
+<span id="L424" class="line"><a href="#L424">424</a>     }</span>
+<span id="L425" class="line"><a href="#L425">425</a> </span>
+<span id="L426" class="line"><a href="#L426">426</a>     /// Like `send`, with the `WWW-Authenticate` header of the answer (for</span>
+<span id="L427" class="line"><a href="#L427">427</a>     /// digest authentication).</span>
+<span id="L428" class="line"><a href="#L428">428</a>     pub async fn send_with_challenge(</span>
+<span id="L429" class="line"><a href="#L429">429</a>         &amp;self,</span>
+<span id="L430" class="line"><a href="#L430">430</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L431" class="line"><a href="#L431">431</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes, Option&lt;String&gt;)&gt; {</span>
+<span id="L432" class="line"><a href="#L432">432</a>         let mut conn = self.conn.lock().await;</span>
+<span id="L433" class="line"><a href="#L433">433</a>         let reused = conn.as_ref().is_some_and(|c| !c.is_closed());</span>
+<span id="L434" class="line"><a href="#L434">434</a>         let retry = reused.then(|| clone_request(&amp;request));</span>
+<span id="L435" class="line"><a href="#L435">435</a>         match self.exchange(&amp;mut conn, request).await {</span>
+<span id="L436" class="line"><a href="#L436">436</a>             Err(e) if retry.is_some() &amp;&amp; !e.is::&lt;BodyTooLarge&gt;() =&gt; {</span>
+<span id="L437" class="line"><a href="#L437">437</a>                 tracing::debug!(host = self.host, error = %e, &quot;stale connection, retrying once&quot;);</span>
+<span id="L438" class="line"><a href="#L438">438</a>                 self.exchange(&amp;mut conn, retry.expect(&quot;checked&quot;)).await</span>
+<span id="L439" class="line"><a href="#L439">439</a>             }</span>
+<span id="L440" class="line"><a href="#L440">440</a>             result =&gt; result,</span>
+<span id="L441" class="line"><a href="#L441">441</a>         }</span>
+<span id="L442" class="line"><a href="#L442">442</a>     }</span>
+<span id="L443" class="line"><a href="#L443">443</a> </span>
+<span id="L444" class="line"><a href="#L444">444</a>     /// A request allowed `limit` instead of the usual few seconds (a</span>
+<span id="L445" class="line"><a href="#L445">445</a>     /// battery camera waking up for an image), never on the shared</span>
+<span id="L446" class="line"><a href="#L446">446</a>     /// connection. It reuses the images&#x27; own connection when that one is</span>
+<span id="L447" class="line"><a href="#L447">447</a>     /// free (one image after another: no handshake each time); a second</span>
+<span id="L448" class="line"><a href="#L448">448</a>     /// image in flight gets a fresh connection. Safe to repeat: a reused</span>
+<span id="L449" class="line"><a href="#L449">449</a>     /// connection the device dropped is retried once on a fresh one. The</span>
+<span id="L450" class="line"><a href="#L450">450</a>     /// answer may reach [`MAX_SLOW_BODY`] (every other one: [`MAX_BODY`]).</span>
+<span id="L451" class="line"><a href="#L451">451</a>     pub async fn send_slow(</span>
+<span id="L452" class="line"><a href="#L452">452</a>         &amp;self,</span>
+<span id="L453" class="line"><a href="#L453">453</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L454" class="line"><a href="#L454">454</a>         limit: Duration,</span>
+<span id="L455" class="line"><a href="#L455">455</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L456" class="line"><a href="#L456">456</a>         let mut slot = self.slow.try_lock().ok();</span>
+<span id="L457" class="line"><a href="#L457">457</a>         let reused = slot</span>
+<span id="L458" class="line"><a href="#L458">458</a>             .as_deref_mut()</span>
+<span id="L459" class="line"><a href="#L459">459</a>             .and_then(Option::take)</span>
+<span id="L460" class="line"><a href="#L460">460</a>             .filter(|s| !s.is_closed());</span>
+<span id="L461" class="line"><a href="#L461">461</a>         let retry = reused.is_some().then(|| clone_request(&amp;request));</span>
+<span id="L462" class="line"><a href="#L462">462</a>         let mut sender = match reused {</span>
+<span id="L463" class="line"><a href="#L463">463</a>             Some(sender) =&gt; sender,</span>
+<span id="L464" class="line"><a href="#L464">464</a>             None =&gt; self.connect().await?,</span>
+<span id="L465" class="line"><a href="#L465">465</a>         };</span>
+<span id="L466" class="line"><a href="#L466">466</a>         let first = Self::exchange_slow(&amp;mut sender, request, limit).await;</span>
+<span id="L467" class="line"><a href="#L467">467</a>         let (result, sender) = match (first, retry) {</span>
+<span id="L468" class="line"><a href="#L468">468</a>             (Err(e), Some(request)) if !e.is::&lt;BodyTooLarge&gt;() =&gt; {</span>
+<span id="L469" class="line"><a href="#L469">469</a>                 let mut fresh = self.connect().await?;</span>
+<span id="L470" class="line"><a href="#L470">470</a>                 let result = Self::exchange_slow(&amp;mut fresh, request, limit).await;</span>
+<span id="L471" class="line"><a href="#L471">471</a>                 (result, fresh)</span>
+<span id="L472" class="line"><a href="#L472">472</a>             }</span>
+<span id="L473" class="line"><a href="#L473">473</a>             (result, _) =&gt; (result, sender),</span>
+<span id="L474" class="line"><a href="#L474">474</a>         };</span>
+<span id="L475" class="line"><a href="#L475">475</a>         match result {</span>
+<span id="L476" class="line"><a href="#L476">476</a>             Ok(answer) =&gt; {</span>
+<span id="L477" class="line"><a href="#L477">477</a>                 if let Some(slot) = slot.as_deref_mut() {</span>
+<span id="L478" class="line"><a href="#L478">478</a>                     *slot = Some(sender);</span>
+<span id="L479" class="line"><a href="#L479">479</a>                 }</span>
+<span id="L480" class="line"><a href="#L480">480</a>                 Ok(answer)</span>
+<span id="L481" class="line"><a href="#L481">481</a>             }</span>
+<span id="L482" class="line"><a href="#L482">482</a>             Err(e) =&gt; Err(e.context(format!(&quot;{} did not answer&quot;, self.host))),</span>
+<span id="L483" class="line"><a href="#L483">483</a>         }</span>
+<span id="L484" class="line"><a href="#L484">484</a>     }</span>
+<span id="L485" class="line"><a href="#L485">485</a> </span>
+<span id="L486" class="line"><a href="#L486">486</a>     async fn exchange_slow(</span>
+<span id="L487" class="line"><a href="#L487">487</a>         sender: &amp;mut SendRequest&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L488" class="line"><a href="#L488">488</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L489" class="line"><a href="#L489">489</a>         limit: Duration,</span>
+<span id="L490" class="line"><a href="#L490">490</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L491" class="line"><a href="#L491">491</a>         let exchange = async {</span>
+<span id="L492" class="line"><a href="#L492">492</a>             sender.ready().await?;</span>
+<span id="L493" class="line"><a href="#L493">493</a>             let response = sender.send_request(request).await?;</span>
+<span id="L494" class="line"><a href="#L494">494</a>             let status = response.status();</span>
+<span id="L495" class="line"><a href="#L495">495</a>             let body = read_body(response.into_body(), MAX_SLOW_BODY).await?;</span>
+<span id="L496" class="line"><a href="#L496">496</a>             anyhow::Ok((status, body))</span>
+<span id="L497" class="line"><a href="#L497">497</a>         };</span>
+<span id="L498" class="line"><a href="#L498">498</a>         tokio::time::timeout(limit, exchange)</span>
+<span id="L499" class="line"><a href="#L499">499</a>             .await</span>
+<span id="L500" class="line"><a href="#L500">500</a>             .context(&quot;no answer in time&quot;)?</span>
+<span id="L501" class="line"><a href="#L501">501</a>     }</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a>     async fn exchange(</span>
+<span id="L504" class="line"><a href="#L504">504</a>         &amp;self,</span>
+<span id="L505" class="line"><a href="#L505">505</a>         conn: &amp;mut Option&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt;,</span>
+<span id="L506" class="line"><a href="#L506">506</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L507" class="line"><a href="#L507">507</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes, Option&lt;String&gt;)&gt; {</span>
+<span id="L508" class="line"><a href="#L508">508</a>         if conn.as_ref().is_none_or(SendRequest::is_closed) {</span>
+<span id="L509" class="line"><a href="#L509">509</a>             *conn = Some(self.connect().await?);</span>
+<span id="L510" class="line"><a href="#L510">510</a>         }</span>
+<span id="L511" class="line"><a href="#L511">511</a>         let sender = conn.as_mut().expect(&quot;connection just ensured&quot;);</span>
+<span id="L512" class="line"><a href="#L512">512</a>         let exchange = async {</span>
+<span id="L513" class="line"><a href="#L513">513</a>             sender.ready().await?;</span>
+<span id="L514" class="line"><a href="#L514">514</a>             let response = sender.send_request(request).await?;</span>
+<span id="L515" class="line"><a href="#L515">515</a>             let status = response.status();</span>
+<span id="L516" class="line"><a href="#L516">516</a>             let challenge = response</span>
+<span id="L517" class="line"><a href="#L517">517</a>                 .headers()</span>
+<span id="L518" class="line"><a href="#L518">518</a>                 .get(http::header::WWW_AUTHENTICATE)</span>
+<span id="L519" class="line"><a href="#L519">519</a>                 .and_then(|v| v.to_str().ok())</span>
+<span id="L520" class="line"><a href="#L520">520</a>                 .map(str::to_owned);</span>
+<span id="L521" class="line"><a href="#L521">521</a>             let body = read_body(response.into_body(), MAX_BODY).await?;</span>
+<span id="L522" class="line"><a href="#L522">522</a>             anyhow::Ok((status, body, challenge))</span>
+<span id="L523" class="line"><a href="#L523">523</a>         };</span>
+<span id="L524" class="line"><a href="#L524">524</a>         match tokio::time::timeout(TIMEOUT, exchange).await {</span>
+<span id="L525" class="line"><a href="#L525">525</a>             Ok(Ok(result)) =&gt; Ok(result),</span>
+<span id="L526" class="line"><a href="#L526">526</a>             Ok(Err(e)) =&gt; {</span>
+<span id="L527" class="line"><a href="#L527">527</a>                 *conn = None;</span>
+<span id="L528" class="line"><a href="#L528">528</a>                 Err(e)</span>
+<span id="L529" class="line"><a href="#L529">529</a>             }</span>
+<span id="L530" class="line"><a href="#L530">530</a>             Err(_) =&gt; {</span>
+<span id="L531" class="line"><a href="#L531">531</a>                 *conn = None;</span>
+<span id="L532" class="line"><a href="#L532">532</a>                 bail!(&quot;{} did not answer in time&quot;, self.host)</span>
+<span id="L533" class="line"><a href="#L533">533</a>             }</span>
+<span id="L534" class="line"><a href="#L534">534</a>         }</span>
+<span id="L535" class="line"><a href="#L535">535</a>     }</span>
+<span id="L536" class="line"><a href="#L536">536</a> </span>
+<span id="L537" class="line"><a href="#L537">537</a>     /// `send_with_challenge`, never retried (a key press: replaying it</span>
+<span id="L538" class="line"><a href="#L538">538</a>     /// would toggle twice).</span>
+<span id="L539" class="line"><a href="#L539">539</a>     pub async fn send_once_with_challenge(</span>
+<span id="L540" class="line"><a href="#L540">540</a>         &amp;self,</span>
+<span id="L541" class="line"><a href="#L541">541</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L542" class="line"><a href="#L542">542</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes, Option&lt;String&gt;)&gt; {</span>
+<span id="L543" class="line"><a href="#L543">543</a>         let mut conn = self.conn.lock().await;</span>
+<span id="L544" class="line"><a href="#L544">544</a>         self.exchange(&amp;mut conn, request).await</span>
+<span id="L545" class="line"><a href="#L545">545</a>     }</span>
+<span id="L546" class="line"><a href="#L546">546</a> </span>
+<span id="L547" class="line"><a href="#L547">547</a>     /// A request sent once, never retried (a login: a retry could open a</span>
+<span id="L548" class="line"><a href="#L548">548</a>     /// second session).</span>
+<span id="L549" class="line"><a href="#L549">549</a>     pub async fn send_once(</span>
+<span id="L550" class="line"><a href="#L550">550</a>         &amp;self,</span>
+<span id="L551" class="line"><a href="#L551">551</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L552" class="line"><a href="#L552">552</a>     ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L553" class="line"><a href="#L553">553</a>         let mut conn = self.conn.lock().await;</span>
+<span id="L554" class="line"><a href="#L554">554</a>         self.exchange(&amp;mut conn, request)</span>
+<span id="L555" class="line"><a href="#L555">555</a>             .await</span>
+<span id="L556" class="line"><a href="#L556">556</a>             .map(|(status, body, _)| (status, body))</span>
+<span id="L557" class="line"><a href="#L557">557</a>     }</span>
+<span id="L558" class="line"><a href="#L558">558</a> </span>
+<span id="L559" class="line"><a href="#L559">559</a>     /// A pinned HTTPS order sent once, with live permission checked after every</span>
+<span id="L560" class="line"><a href="#L560">560</a>     /// connection/handshake wait and directly before handing the request to HTTP.</span>
+<span id="L561" class="line"><a href="#L561">561</a>     /// The absolute deadline includes waiting for the shared connection slot.</span>
+<span id="L562" class="line"><a href="#L562">562</a>     /// After handoff, permission changes never discard the bounded answer.</span>
+<span id="L563" class="line"><a href="#L563">563</a>     ///</span>
+<span id="L564" class="line"><a href="#L564">564</a>     /// # Errors</span>
+<span id="L565" class="line"><a href="#L565">565</a>     /// Returns the conservative before/after-send stage, without downstream text.</span>
+<span id="L566" class="line"><a href="#L566">566</a>     pub async fn send_once_guarded(</span>
+<span id="L567" class="line"><a href="#L567">567</a>         &amp;self,</span>
+<span id="L568" class="line"><a href="#L568">568</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L569" class="line"><a href="#L569">569</a>         deadline: std::time::Instant,</span>
+<span id="L570" class="line"><a href="#L570">570</a>         allowed: impl Fn() -&gt; bool + Send + Sync,</span>
+<span id="L571" class="line"><a href="#L571">571</a>     ) -&gt; Result&lt;(StatusCode, Bytes), OnceError&gt; {</span>
+<span id="L572" class="line"><a href="#L572">572</a>         let mut slot = tokio::time::timeout_at(deadline.into(), self.conn.lock())</span>
+<span id="L573" class="line"><a href="#L573">573</a>             .await</span>
+<span id="L574" class="line"><a href="#L574">574</a>             .map_err(|_| OnceError::BeforeSend)?;</span>
+<span id="L575" class="line"><a href="#L575">575</a>         let connect = async {</span>
+<span id="L576" class="line"><a href="#L576">576</a>             match slot.take().filter(|sender| !sender.is_closed()) {</span>
+<span id="L577" class="line"><a href="#L577">577</a>                 Some(sender) =&gt; Ok(sender),</span>
+<span id="L578" class="line"><a href="#L578">578</a>                 None =&gt; self.connect().await,</span>
+<span id="L579" class="line"><a href="#L579">579</a>             }</span>
+<span id="L580" class="line"><a href="#L580">580</a>         };</span>
+<span id="L581" class="line"><a href="#L581">581</a>         let (status, body, sender) =</span>
+<span id="L582" class="line"><a href="#L582">582</a>             pinned_exchange_guarded(connect, request, deadline, allowed).await?;</span>
+<span id="L583" class="line"><a href="#L583">583</a>         *slot = Some(sender);</span>
+<span id="L584" class="line"><a href="#L584">584</a>         Ok((status, body))</span>
+<span id="L585" class="line"><a href="#L585">585</a>     }</span>
+<span id="L586" class="line"><a href="#L586">586</a> </span>
+<span id="L587" class="line"><a href="#L587">587</a>     /// One exchange, including connection and body collection, with caller-owned</span>
+<span id="L588" class="line"><a href="#L588">588</a>     /// body limit and response headers. Never retries or follows redirects.</span>
+<span id="L589" class="line"><a href="#L589">589</a>     /// The sender is taken out of the shared slot so cancellation closes it.</span>
+<span id="L590" class="line"><a href="#L590">590</a>     pub async fn send_once_limited_with_headers(</span>
+<span id="L591" class="line"><a href="#L591">591</a>         &amp;self,</span>
+<span id="L592" class="line"><a href="#L592">592</a>         request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L593" class="line"><a href="#L593">593</a>         max_body: usize,</span>
+<span id="L594" class="line"><a href="#L594">594</a>     ) -&gt; anyhow::Result&lt;(StatusCode, http::HeaderMap, Bytes)&gt; {</span>
+<span id="L595" class="line"><a href="#L595">595</a>         let exchange = async {</span>
+<span id="L596" class="line"><a href="#L596">596</a>             let mut slot = self.conn.lock().await;</span>
+<span id="L597" class="line"><a href="#L597">597</a>             let mut sender = match slot.take().filter(|sender| !sender.is_closed()) {</span>
+<span id="L598" class="line"><a href="#L598">598</a>                 Some(sender) =&gt; sender,</span>
+<span id="L599" class="line"><a href="#L599">599</a>                 None =&gt; self.connect().await?,</span>
+<span id="L600" class="line"><a href="#L600">600</a>             };</span>
+<span id="L601" class="line"><a href="#L601">601</a>             sender.ready().await?;</span>
+<span id="L602" class="line"><a href="#L602">602</a>             let (head, body) = sender.send_request(request).await?.into_parts();</span>
+<span id="L603" class="line"><a href="#L603">603</a>             let body = read_body(body, max_body).await?;</span>
+<span id="L604" class="line"><a href="#L604">604</a>             anyhow::Ok((head.status, head.headers, body))</span>
+<span id="L605" class="line"><a href="#L605">605</a>         };</span>
+<span id="L606" class="line"><a href="#L606">606</a>         tokio::time::timeout(TIMEOUT, exchange)</span>
+<span id="L607" class="line"><a href="#L607">607</a>             .await</span>
+<span id="L608" class="line"><a href="#L608">608</a>             .context(&quot;bounded HTTPS exchange timed out&quot;)?</span>
+<span id="L609" class="line"><a href="#L609">609</a>     }</span>
+<span id="L610" class="line"><a href="#L610">610</a> </span>
+<span id="L611" class="line"><a href="#L611">611</a>     /// Connects and shakes hands, nothing more: records the certificate&#x27;s</span>
+<span id="L612" class="line"><a href="#L612">612</a>     /// fingerprint before any secret is sent.</span>
+<span id="L613" class="line"><a href="#L613">613</a>     pub async fn handshake(&amp;self) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L614" class="line"><a href="#L614">614</a>         let mut conn = self.conn.lock().await;</span>
+<span id="L615" class="line"><a href="#L615">615</a>         *conn = Some(self.connect().await?);</span>
+<span id="L616" class="line"><a href="#L616">616</a>         Ok(())</span>
+<span id="L617" class="line"><a href="#L617">617</a>     }</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a>     /// A long-lived response (event stream) on a dedicated connection. Its</span>
+<span id="L620" class="line"><a href="#L620">620</a>     /// length has no end by design: the caller bounds what it buffers.</span>
+<span id="L621" class="line"><a href="#L621">621</a>     pub async fn stream(&amp;self, request: Request&lt;Full&lt;Bytes&gt;&gt;) -&gt; anyhow::Result&lt;Incoming&gt; {</span>
+<span id="L622" class="line"><a href="#L622">622</a>         let mut sender = self.connect().await?;</span>
+<span id="L623" class="line"><a href="#L623">623</a>         let response = tokio::time::timeout(TIMEOUT, sender.send_request(request))</span>
+<span id="L624" class="line"><a href="#L624">624</a>             .await</span>
+<span id="L625" class="line"><a href="#L625">625</a>             .context(&quot;stream timeout&quot;)??;</span>
+<span id="L626" class="line"><a href="#L626">626</a>         if !response.status().is_success() {</span>
+<span id="L627" class="line"><a href="#L627">627</a>             bail!(&quot;stream refused: {}&quot;, response.status());</span>
+<span id="L628" class="line"><a href="#L628">628</a>         }</span>
+<span id="L629" class="line"><a href="#L629">629</a>         Ok(response.into_body())</span>
+<span id="L630" class="line"><a href="#L630">630</a>     }</span>
+<span id="L631" class="line"><a href="#L631">631</a> }</span>
+<span id="L632" class="line"><a href="#L632">632</a> </span>
+<span id="L633" class="line"><a href="#L633">633</a> async fn pinned_exchange_guarded(</span>
+<span id="L634" class="line"><a href="#L634">634</a>     connect: impl std::future::Future&lt;Output = anyhow::Result&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt;&gt;,</span>
+<span id="L635" class="line"><a href="#L635">635</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L636" class="line"><a href="#L636">636</a>     deadline: std::time::Instant,</span>
+<span id="L637" class="line"><a href="#L637">637</a>     allowed: impl Fn() -&gt; bool,</span>
+<span id="L638" class="line"><a href="#L638">638</a> ) -&gt; Result&lt;(StatusCode, Bytes, SendRequest&lt;Full&lt;Bytes&gt;&gt;), OnceError&gt; {</span>
+<span id="L639" class="line"><a href="#L639">639</a>     let emitted = std::sync::atomic::AtomicBool::new(false);</span>
+<span id="L640" class="line"><a href="#L640">640</a>     let exchange = async {</span>
+<span id="L641" class="line"><a href="#L641">641</a>         let mut sender = connect.await.map_err(|_| OnceError::BeforeSend)?;</span>
+<span id="L642" class="line"><a href="#L642">642</a>         sender.ready().await.map_err(|_| OnceError::BeforeSend)?;</span>
+<span id="L643" class="line"><a href="#L643">643</a>         if std::time::Instant::now() &gt;= deadline || !allowed() {</span>
+<span id="L644" class="line"><a href="#L644">644</a>             return Err(OnceError::BeforeSend);</span>
+<span id="L645" class="line"><a href="#L645">645</a>         }</span>
+<span id="L646" class="line"><a href="#L646">646</a>         // No await may separate this authorization from HTTP handoff.</span>
+<span id="L647" class="line"><a href="#L647">647</a>         emitted.store(true, std::sync::atomic::Ordering::Release);</span>
+<span id="L648" class="line"><a href="#L648">648</a>         let response = sender</span>
+<span id="L649" class="line"><a href="#L649">649</a>             .send_request(request)</span>
+<span id="L650" class="line"><a href="#L650">650</a>             .await</span>
+<span id="L651" class="line"><a href="#L651">651</a>             .map_err(|_| OnceError::AfterSend)?;</span>
+<span id="L652" class="line"><a href="#L652">652</a>         let status = response.status();</span>
+<span id="L653" class="line"><a href="#L653">653</a>         let body = read_body(response.into_body(), MAX_BODY)</span>
+<span id="L654" class="line"><a href="#L654">654</a>             .await</span>
+<span id="L655" class="line"><a href="#L655">655</a>             .map_err(|_| OnceError::AfterSend)?;</span>
+<span id="L656" class="line"><a href="#L656">656</a>         Ok((status, body, sender))</span>
+<span id="L657" class="line"><a href="#L657">657</a>     };</span>
+<span id="L658" class="line"><a href="#L658">658</a>     tokio::time::timeout_at(deadline.into(), exchange)</span>
+<span id="L659" class="line"><a href="#L659">659</a>         .await</span>
+<span id="L660" class="line"><a href="#L660">660</a>         .unwrap_or_else(|_| {</span>
+<span id="L661" class="line"><a href="#L661">661</a>             Err(if emitted.load(std::sync::atomic::Ordering::Acquire) {</span>
+<span id="L662" class="line"><a href="#L662">662</a>                 OnceError::AfterSend</span>
+<span id="L663" class="line"><a href="#L663">663</a>             } else {</span>
+<span id="L664" class="line"><a href="#L664">664</a>                 OnceError::BeforeSend</span>
+<span id="L665" class="line"><a href="#L665">665</a>             })</span>
+<span id="L666" class="line"><a href="#L666">666</a>         })</span>
+<span id="L667" class="line"><a href="#L667">667</a> }</span>
+<span id="L668" class="line"><a href="#L668">668</a> </span>
+<span id="L669" class="line"><a href="#L669">669</a> fn clone_request(request: &amp;Request&lt;Full&lt;Bytes&gt;&gt;) -&gt; Request&lt;Full&lt;Bytes&gt;&gt; {</span>
+<span id="L670" class="line"><a href="#L670">670</a>     let mut copy = Request::builder()</span>
+<span id="L671" class="line"><a href="#L671">671</a>         .method(request.method().clone())</span>
+<span id="L672" class="line"><a href="#L672">672</a>         .uri(request.uri().clone())</span>
+<span id="L673" class="line"><a href="#L673">673</a>         .version(request.version())</span>
+<span id="L674" class="line"><a href="#L674">674</a>         .body(request.body().clone())</span>
+<span id="L675" class="line"><a href="#L675">675</a>         .expect(&quot;valid request&quot;);</span>
+<span id="L676" class="line"><a href="#L676">676</a>     *copy.headers_mut() = request.headers().clone();</span>
+<span id="L677" class="line"><a href="#L677">677</a>     copy</span>
+<span id="L678" class="line"><a href="#L678">678</a> }</span>
+<span id="L679" class="line"><a href="#L679">679</a> </span>
+<span id="L680" class="line"><a href="#L680">680</a> /// A JSON body for a request builder.</span>
+<span id="L681" class="line"><a href="#L681">681</a> pub fn json_body(</span>
+<span id="L682" class="line"><a href="#L682">682</a>     builder: http::request::Builder,</span>
+<span id="L683" class="line"><a href="#L683">683</a>     body: &amp;serde_json::Value,</span>
+<span id="L684" class="line"><a href="#L684">684</a> ) -&gt; anyhow::Result&lt;Request&lt;Full&lt;Bytes&gt;&gt;&gt; {</span>
+<span id="L685" class="line"><a href="#L685">685</a>     Ok(builder</span>
+<span id="L686" class="line"><a href="#L686">686</a>         .header(&quot;content-type&quot;, &quot;application/json&quot;)</span>
+<span id="L687" class="line"><a href="#L687">687</a>         .body(Full::new(Bytes::from(body.to_string())))?)</span>
+<span id="L688" class="line"><a href="#L688">688</a> }</span>
+<span id="L689" class="line"><a href="#L689">689</a> </span>
+<span id="L690" class="line"><a href="#L690">690</a> /// An empty body for a request builder.</span>
+<span id="L691" class="line"><a href="#L691">691</a> pub fn empty(builder: http::request::Builder) -&gt; anyhow::Result&lt;Request&lt;Full&lt;Bytes&gt;&gt;&gt; {</span>
+<span id="L692" class="line"><a href="#L692">692</a>     Ok(builder.body(Full::new(Bytes::new()))?)</span>
+<span id="L693" class="line"><a href="#L693">693</a> }</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a> /// One plain-HTTP request to a LAN device (UPnP, local JSON APIs), on its</span>
+<span id="L696" class="line"><a href="#L696">696</a> /// own connection: devices like these often close idle ones.</span>
+<span id="L697" class="line"><a href="#L697">697</a> pub async fn plain(</span>
+<span id="L698" class="line"><a href="#L698">698</a>     host: &amp;str,</span>
+<span id="L699" class="line"><a href="#L699">699</a>     port: u16,</span>
+<span id="L700" class="line"><a href="#L700">700</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L701" class="line"><a href="#L701">701</a> ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L702" class="line"><a href="#L702">702</a>     plain_with_headers(host, port, request)</span>
+<span id="L703" class="line"><a href="#L703">703</a>         .await</span>
+<span id="L704" class="line"><a href="#L704">704</a>         .map(|(status, _, body)| (status, body))</span>
+<span id="L705" class="line"><a href="#L705">705</a> }</span>
+<span id="L706" class="line"><a href="#L706">706</a> </span>
+<span id="L707" class="line"><a href="#L707">707</a> /// Same, with the answer&#x27;s headers (cookies, challenges).</span>
+<span id="L708" class="line"><a href="#L708">708</a> pub async fn plain_with_headers(</span>
+<span id="L709" class="line"><a href="#L709">709</a>     host: &amp;str,</span>
+<span id="L710" class="line"><a href="#L710">710</a>     port: u16,</span>
+<span id="L711" class="line"><a href="#L711">711</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L712" class="line"><a href="#L712">712</a> ) -&gt; anyhow::Result&lt;(StatusCode, http::HeaderMap, Bytes)&gt; {</span>
+<span id="L713" class="line"><a href="#L713">713</a>     let exchange = async {</span>
+<span id="L714" class="line"><a href="#L714">714</a>         let tcp = TcpStream::connect((host, port))</span>
+<span id="L715" class="line"><a href="#L715">715</a>             .await</span>
+<span id="L716" class="line"><a href="#L716">716</a>             .with_context(|| format!(&quot;cannot reach {host}:{port}&quot;))?;</span>
+<span id="L717" class="line"><a href="#L717">717</a>         let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;</span>
+<span id="L718" class="line"><a href="#L718">718</a>         tokio::spawn(async move {</span>
+<span id="L719" class="line"><a href="#L719">719</a>             let _ = connection.await;</span>
+<span id="L720" class="line"><a href="#L720">720</a>         });</span>
+<span id="L721" class="line"><a href="#L721">721</a>         let response = sender.send_request(request).await?;</span>
+<span id="L722" class="line"><a href="#L722">722</a>         let status = response.status();</span>
+<span id="L723" class="line"><a href="#L723">723</a>         let headers = response.headers().clone();</span>
+<span id="L724" class="line"><a href="#L724">724</a>         let body = read_body(response.into_body(), MAX_BODY).await?;</span>
+<span id="L725" class="line"><a href="#L725">725</a>         anyhow::Ok((status, headers, body))</span>
+<span id="L726" class="line"><a href="#L726">726</a>     };</span>
+<span id="L727" class="line"><a href="#L727">727</a>     tokio::time::timeout(TIMEOUT, exchange)</span>
+<span id="L728" class="line"><a href="#L728">728</a>         .await</span>
+<span id="L729" class="line"><a href="#L729">729</a>         .with_context(|| format!(&quot;{host} did not answer in time&quot;))?</span>
+<span id="L730" class="line"><a href="#L730">730</a> }</span>
+<span id="L731" class="line"><a href="#L731">731</a> </span>
+<span id="L732" class="line"><a href="#L732">732</a> /// An order that never left: [`plain_if`] found it no longer wanted before</span>
+<span id="L733" class="line"><a href="#L733">733</a> /// sending it. Anything else after that point may have been sent.</span>
+<span id="L734" class="line"><a href="#L734">734</a> #[derive(Debug)]</span>
+<span id="L735" class="line"><a href="#L735">735</a> pub struct NotSent;</span>
+<span id="L736" class="line"><a href="#L736">736</a> </span>
+<span id="L737" class="line"><a href="#L737">737</a> impl std::fmt::Display for NotSent {</span>
+<span id="L738" class="line"><a href="#L738">738</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L739" class="line"><a href="#L739">739</a>         f.write_str(&quot;not sent: no longer wanted&quot;)</span>
+<span id="L740" class="line"><a href="#L740">740</a>     }</span>
+<span id="L741" class="line"><a href="#L741">741</a> }</span>
+<span id="L742" class="line"><a href="#L742">742</a> </span>
+<span id="L743" class="line"><a href="#L743">743</a> impl std::error::Error for NotSent {}</span>
+<span id="L744" class="line"><a href="#L744">744</a> </span>
+<span id="L745" class="line"><a href="#L745">745</a> /// Like [`plain`], for an order that must not leave once nobody wants it:</span>
+<span id="L746" class="line"><a href="#L746">746</a> /// `wanted` is asked before each step up to the request leaving (before</span>
+<span id="L747" class="line"><a href="#L747">747</a> /// connecting, once connected, once the connection is set up), and an</span>
+<span id="L748" class="line"><a href="#L748">748</a> /// order no longer wanted fails with [`NotSent`]. Once the request is</span>
+<span id="L749" class="line"><a href="#L749">749</a> /// handed to the connection it may have left: its answer is then awaited</span>
+<span id="L750" class="line"><a href="#L750">750</a> /// (within the usual bound) whatever `wanted` says, never sent again.</span>
+<span id="L751" class="line"><a href="#L751">751</a> pub async fn plain_if(</span>
+<span id="L752" class="line"><a href="#L752">752</a>     host: &amp;str,</span>
+<span id="L753" class="line"><a href="#L753">753</a>     port: u16,</span>
+<span id="L754" class="line"><a href="#L754">754</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L755" class="line"><a href="#L755">755</a>     wanted: impl Fn() -&gt; bool,</span>
+<span id="L756" class="line"><a href="#L756">756</a> ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L757" class="line"><a href="#L757">757</a>     plain_limited_if(host, port, request, MAX_BODY, wanted).await</span>
+<span id="L758" class="line"><a href="#L758">758</a> }</span>
+<span id="L759" class="line"><a href="#L759">759</a> </span>
+<span id="L760" class="line"><a href="#L760">760</a> /// Like [`plain_if`], with a device-specific response body limit. The</span>
+<span id="L761" class="line"><a href="#L761">761</a> /// limit is enforced while collecting frames, including chunked bodies.</span>
+<span id="L762" class="line"><a href="#L762">762</a> /// An oversized response fails with [`BodyTooLarge`], never retried.</span>
+<span id="L763" class="line"><a href="#L763">763</a> pub async fn plain_limited_if(</span>
+<span id="L764" class="line"><a href="#L764">764</a>     host: &amp;str,</span>
+<span id="L765" class="line"><a href="#L765">765</a>     port: u16,</span>
+<span id="L766" class="line"><a href="#L766">766</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L767" class="line"><a href="#L767">767</a>     max_body: usize,</span>
+<span id="L768" class="line"><a href="#L768">768</a>     wanted: impl Fn() -&gt; bool,</span>
+<span id="L769" class="line"><a href="#L769">769</a> ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L770" class="line"><a href="#L770">770</a>     let still = || {</span>
+<span id="L771" class="line"><a href="#L771">771</a>         if wanted() {</span>
+<span id="L772" class="line"><a href="#L772">772</a>             Ok(())</span>
+<span id="L773" class="line"><a href="#L773">773</a>         } else {</span>
+<span id="L774" class="line"><a href="#L774">774</a>             Err(anyhow::Error::new(NotSent))</span>
+<span id="L775" class="line"><a href="#L775">775</a>         }</span>
+<span id="L776" class="line"><a href="#L776">776</a>     };</span>
+<span id="L777" class="line"><a href="#L777">777</a>     let exchange = async {</span>
+<span id="L778" class="line"><a href="#L778">778</a>         still()?;</span>
+<span id="L779" class="line"><a href="#L779">779</a>         let tcp = TcpStream::connect((host, port))</span>
+<span id="L780" class="line"><a href="#L780">780</a>             .await</span>
+<span id="L781" class="line"><a href="#L781">781</a>             .with_context(|| format!(&quot;cannot reach {host}:{port}&quot;))?;</span>
+<span id="L782" class="line"><a href="#L782">782</a>         still()?;</span>
+<span id="L783" class="line"><a href="#L783">783</a>         let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;</span>
+<span id="L784" class="line"><a href="#L784">784</a>         still()?;</span>
+<span id="L785" class="line"><a href="#L785">785</a>         // From here the connection writes the request: it may have left.</span>
+<span id="L786" class="line"><a href="#L786">786</a>         tokio::spawn(async move {</span>
+<span id="L787" class="line"><a href="#L787">787</a>             let _ = connection.await;</span>
+<span id="L788" class="line"><a href="#L788">788</a>         });</span>
+<span id="L789" class="line"><a href="#L789">789</a>         let response = sender.send_request(request).await?;</span>
+<span id="L790" class="line"><a href="#L790">790</a>         let status = response.status();</span>
+<span id="L791" class="line"><a href="#L791">791</a>         let body = read_body(response.into_body(), max_body).await?;</span>
+<span id="L792" class="line"><a href="#L792">792</a>         anyhow::Ok((status, body))</span>
+<span id="L793" class="line"><a href="#L793">793</a>     };</span>
+<span id="L794" class="line"><a href="#L794">794</a>     tokio::time::timeout(TIMEOUT, exchange)</span>
+<span id="L795" class="line"><a href="#L795">795</a>         .await</span>
+<span id="L796" class="line"><a href="#L796">796</a>         .with_context(|| format!(&quot;{host} did not answer in time&quot;))?</span>
+<span id="L797" class="line"><a href="#L797">797</a> }</span>
+<span id="L798" class="line"><a href="#L798">798</a> /// One request to a web API (an LLM, a cloud service), on its own</span>
+<span id="L799" class="line"><a href="#L799">799</a> /// connection: TLS checked against the public CAs when `tls`, the whole</span>
+<span id="L800" class="line"><a href="#L800">800</a> /// exchange within `limit`, the answer capped at `max_body` bytes. The</span>
+<span id="L801" class="line"><a href="#L801">801</a> /// `host` header is added when missing.</span>
+<span id="L802" class="line"><a href="#L802">802</a> pub async fn web(</span>
+<span id="L803" class="line"><a href="#L803">803</a>     host: &amp;str,</span>
+<span id="L804" class="line"><a href="#L804">804</a>     port: u16,</span>
+<span id="L805" class="line"><a href="#L805">805</a>     tls: bool,</span>
+<span id="L806" class="line"><a href="#L806">806</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L807" class="line"><a href="#L807">807</a>     limit: Duration,</span>
+<span id="L808" class="line"><a href="#L808">808</a>     max_body: usize,</span>
+<span id="L809" class="line"><a href="#L809">809</a> ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L810" class="line"><a href="#L810">810</a>     let exchange = async {</span>
+<span id="L811" class="line"><a href="#L811">811</a>         let (status, body) = web_stream(host, port, tls, request, limit).await?;</span>
+<span id="L812" class="line"><a href="#L812">812</a>         let body = http_body_util::Limited::new(body, max_body)</span>
+<span id="L813" class="line"><a href="#L813">813</a>             .collect()</span>
+<span id="L814" class="line"><a href="#L814">814</a>             .await</span>
+<span id="L815" class="line"><a href="#L815">815</a>             .map_err(|e| anyhow::anyhow!(&quot;{host}: {e}&quot;))?</span>
+<span id="L816" class="line"><a href="#L816">816</a>             .to_bytes();</span>
+<span id="L817" class="line"><a href="#L817">817</a>         anyhow::Ok((status, body))</span>
+<span id="L818" class="line"><a href="#L818">818</a>     };</span>
+<span id="L819" class="line"><a href="#L819">819</a>     tokio::time::timeout(limit, exchange)</span>
+<span id="L820" class="line"><a href="#L820">820</a>         .await</span>
+<span id="L821" class="line"><a href="#L821">821</a>         .with_context(|| format!(&quot;{host} did not answer in time&quot;))?</span>
+<span id="L822" class="line"><a href="#L822">822</a> }</span>
+<span id="L823" class="line"><a href="#L823">823</a> </span>
+<span id="L824" class="line"><a href="#L824">824</a> /// Live authorization for an HTTP order. The final callback also records</span>
+<span id="L825" class="line"><a href="#L825">825</a> /// the conservative emission boundary; it must be synchronous.</span>
+<span id="L826" class="line"><a href="#L826">826</a> pub struct WebGuard&lt;&#x27;a&gt; {</span>
+<span id="L827" class="line"><a href="#L827">827</a>     pub wanted: &amp;&#x27;a (dyn Fn() -&gt; bool + Send + Sync),</span>
+<span id="L828" class="line"><a href="#L828">828</a>     pub begin_send: &amp;&#x27;a (dyn Fn() -&gt; bool + Send + Sync),</span>
+<span id="L829" class="line"><a href="#L829">829</a> }</span>
+<span id="L830" class="line"><a href="#L830">830</a> </span>
+<span id="L831" class="line"><a href="#L831">831</a> impl std::fmt::Debug for WebGuard&lt;&#x27;_&gt; {</span>
+<span id="L832" class="line"><a href="#L832">832</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L833" class="line"><a href="#L833">833</a>         f.debug_struct(&quot;WebGuard&quot;).finish_non_exhaustive()</span>
+<span id="L834" class="line"><a href="#L834">834</a>     }</span>
+<span id="L835" class="line"><a href="#L835">835</a> }</span>
+<span id="L836" class="line"><a href="#L836">836</a> </span>
+<span id="L837" class="line"><a href="#L837">837</a> /// Like [`web`], checking authorization after connection waits and immediately</span>
+<span id="L838" class="line"><a href="#L838">838</a> /// before emission. Once handed to Hyper, the bounded answer is retained.</span>
+<span id="L839" class="line"><a href="#L839">839</a> pub async fn web_if(</span>
+<span id="L840" class="line"><a href="#L840">840</a>     host: &amp;str,</span>
+<span id="L841" class="line"><a href="#L841">841</a>     port: u16,</span>
+<span id="L842" class="line"><a href="#L842">842</a>     tls: bool,</span>
+<span id="L843" class="line"><a href="#L843">843</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L844" class="line"><a href="#L844">844</a>     limit: Duration,</span>
+<span id="L845" class="line"><a href="#L845">845</a>     max_body: usize,</span>
+<span id="L846" class="line"><a href="#L846">846</a>     guard: WebGuard&lt;&#x27;_&gt;,</span>
+<span id="L847" class="line"><a href="#L847">847</a> ) -&gt; anyhow::Result&lt;(StatusCode, Bytes)&gt; {</span>
+<span id="L848" class="line"><a href="#L848">848</a>     let exchange = async {</span>
+<span id="L849" class="line"><a href="#L849">849</a>         let response = web_response_if(host, port, tls, request, limit, Some(&amp;guard)).await?;</span>
+<span id="L850" class="line"><a href="#L850">850</a>         let status = response.status();</span>
+<span id="L851" class="line"><a href="#L851">851</a>         let body = Limited::new(response.into_body(), max_body)</span>
+<span id="L852" class="line"><a href="#L852">852</a>             .collect()</span>
+<span id="L853" class="line"><a href="#L853">853</a>             .await</span>
+<span id="L854" class="line"><a href="#L854">854</a>             .map_err(|e| anyhow::anyhow!(&quot;{host}: {e}&quot;))?</span>
+<span id="L855" class="line"><a href="#L855">855</a>             .to_bytes();</span>
+<span id="L856" class="line"><a href="#L856">856</a>         anyhow::Ok((status, body))</span>
+<span id="L857" class="line"><a href="#L857">857</a>     };</span>
+<span id="L858" class="line"><a href="#L858">858</a>     tokio::time::timeout(limit, exchange)</span>
+<span id="L859" class="line"><a href="#L859">859</a>         .await</span>
+<span id="L860" class="line"><a href="#L860">860</a>         .context(&quot;HTTP order did not answer in time&quot;)?</span>
+<span id="L861" class="line"><a href="#L861">861</a> }</span>
+<span id="L862" class="line"><a href="#L862">862</a> </span>
+<span id="L863" class="line"><a href="#L863">863</a> fn authorized(guard: Option&lt;&amp;WebGuard&lt;&#x27;_&gt;&gt;, emission: bool) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L864" class="line"><a href="#L864">864</a>     if guard.is_some_and(|guard| {</span>
+<span id="L865" class="line"><a href="#L865">865</a>         !(if emission {</span>
+<span id="L866" class="line"><a href="#L866">866</a>             guard.begin_send</span>
+<span id="L867" class="line"><a href="#L867">867</a>         } else {</span>
+<span id="L868" class="line"><a href="#L868">868</a>             guard.wanted</span>
+<span id="L869" class="line"><a href="#L869">869</a>         })()</span>
+<span id="L870" class="line"><a href="#L870">870</a>     }) {</span>
+<span id="L871" class="line"><a href="#L871">871</a>         return Err(NotSent.into());</span>
+<span id="L872" class="line"><a href="#L872">872</a>     }</span>
+<span id="L873" class="line"><a href="#L873">873</a>     Ok(())</span>
+<span id="L874" class="line"><a href="#L874">874</a> }</span>
+<span id="L875" class="line"><a href="#L875">875</a> </span>
+<span id="L876" class="line"><a href="#L876">876</a> /// Like [`web`], with the answer&#x27;s headers too (a service that sets cookies).</span>
+<span id="L877" class="line"><a href="#L877">877</a> pub async fn web_with_headers(</span>
+<span id="L878" class="line"><a href="#L878">878</a>     host: &amp;str,</span>
+<span id="L879" class="line"><a href="#L879">879</a>     port: u16,</span>
+<span id="L880" class="line"><a href="#L880">880</a>     tls: bool,</span>
+<span id="L881" class="line"><a href="#L881">881</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L882" class="line"><a href="#L882">882</a>     limit: Duration,</span>
+<span id="L883" class="line"><a href="#L883">883</a>     max_body: usize,</span>
+<span id="L884" class="line"><a href="#L884">884</a> ) -&gt; anyhow::Result&lt;(StatusCode, http::HeaderMap, Bytes)&gt; {</span>
+<span id="L885" class="line"><a href="#L885">885</a>     let exchange = async {</span>
+<span id="L886" class="line"><a href="#L886">886</a>         let (head, body) = web_response(host, port, tls, request, limit)</span>
+<span id="L887" class="line"><a href="#L887">887</a>             .await?</span>
+<span id="L888" class="line"><a href="#L888">888</a>             .into_parts();</span>
+<span id="L889" class="line"><a href="#L889">889</a>         let body = http_body_util::Limited::new(body, max_body)</span>
+<span id="L890" class="line"><a href="#L890">890</a>             .collect()</span>
+<span id="L891" class="line"><a href="#L891">891</a>             .await</span>
+<span id="L892" class="line"><a href="#L892">892</a>             .map_err(|e| anyhow::anyhow!(&quot;{host}: {e}&quot;))?</span>
+<span id="L893" class="line"><a href="#L893">893</a>             .to_bytes();</span>
+<span id="L894" class="line"><a href="#L894">894</a>         anyhow::Ok((head.status, head.headers, body))</span>
+<span id="L895" class="line"><a href="#L895">895</a>     };</span>
+<span id="L896" class="line"><a href="#L896">896</a>     tokio::time::timeout(limit, exchange)</span>
+<span id="L897" class="line"><a href="#L897">897</a>         .await</span>
+<span id="L898" class="line"><a href="#L898">898</a>         .with_context(|| format!(&quot;{host} did not answer in time&quot;))?</span>
+<span id="L899" class="line"><a href="#L899">899</a> }</span>
+<span id="L900" class="line"><a href="#L900">900</a> </span>
+<span id="L901" class="line"><a href="#L901">901</a> /// Like [`web`], but the answer&#x27;s body is handed over as it arrives (audio</span>
+<span id="L902" class="line"><a href="#L902">902</a> /// played while it is made): `limit` bounds the wait for the answer&#x27;s head</span>
+<span id="L903" class="line"><a href="#L903">903</a> /// only, the caller bounds the body (time and size).</span>
+<span id="L904" class="line"><a href="#L904">904</a> pub async fn web_stream(</span>
+<span id="L905" class="line"><a href="#L905">905</a>     host: &amp;str,</span>
+<span id="L906" class="line"><a href="#L906">906</a>     port: u16,</span>
+<span id="L907" class="line"><a href="#L907">907</a>     tls: bool,</span>
+<span id="L908" class="line"><a href="#L908">908</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L909" class="line"><a href="#L909">909</a>     limit: Duration,</span>
+<span id="L910" class="line"><a href="#L910">910</a> ) -&gt; anyhow::Result&lt;(StatusCode, Incoming)&gt; {</span>
+<span id="L911" class="line"><a href="#L911">911</a>     let response = web_response(host, port, tls, request, limit).await?;</span>
+<span id="L912" class="line"><a href="#L912">912</a>     Ok((response.status(), response.into_body()))</span>
+<span id="L913" class="line"><a href="#L913">913</a> }</span>
+<span id="L914" class="line"><a href="#L914">914</a> </span>
+<span id="L915" class="line"><a href="#L915">915</a> /// The answer&#x27;s head (and its body, still to read), within `limit`.</span>
+<span id="L916" class="line"><a href="#L916">916</a> async fn web_response(</span>
+<span id="L917" class="line"><a href="#L917">917</a>     host: &amp;str,</span>
+<span id="L918" class="line"><a href="#L918">918</a>     port: u16,</span>
+<span id="L919" class="line"><a href="#L919">919</a>     tls: bool,</span>
+<span id="L920" class="line"><a href="#L920">920</a>     request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L921" class="line"><a href="#L921">921</a>     limit: Duration,</span>
+<span id="L922" class="line"><a href="#L922">922</a> ) -&gt; anyhow::Result&lt;http::Response&lt;Incoming&gt;&gt; {</span>
+<span id="L923" class="line"><a href="#L923">923</a>     web_response_if(host, port, tls, request, limit, None).await</span>
+<span id="L924" class="line"><a href="#L924">924</a> }</span>
+<span id="L925" class="line"><a href="#L925">925</a> </span>
+<span id="L926" class="line"><a href="#L926">926</a> async fn web_response_if(</span>
+<span id="L927" class="line"><a href="#L927">927</a>     host: &amp;str,</span>
+<span id="L928" class="line"><a href="#L928">928</a>     port: u16,</span>
+<span id="L929" class="line"><a href="#L929">929</a>     tls: bool,</span>
+<span id="L930" class="line"><a href="#L930">930</a>     mut request: Request&lt;Full&lt;Bytes&gt;&gt;,</span>
+<span id="L931" class="line"><a href="#L931">931</a>     limit: Duration,</span>
+<span id="L932" class="line"><a href="#L932">932</a>     guard: Option&lt;&amp;WebGuard&lt;&#x27;_&gt;&gt;,</span>
+<span id="L933" class="line"><a href="#L933">933</a> ) -&gt; anyhow::Result&lt;http::Response&lt;Incoming&gt;&gt; {</span>
+<span id="L934" class="line"><a href="#L934">934</a>     if !request.headers().contains_key(http::header::HOST) {</span>
+<span id="L935" class="line"><a href="#L935">935</a>         let value = if (tls &amp;&amp; port == 443) || (!tls &amp;&amp; port == 80) {</span>
+<span id="L936" class="line"><a href="#L936">936</a>             host.to_owned()</span>
+<span id="L937" class="line"><a href="#L937">937</a>         } else {</span>
+<span id="L938" class="line"><a href="#L938">938</a>             format!(&quot;{host}:{port}&quot;)</span>
+<span id="L939" class="line"><a href="#L939">939</a>         };</span>
+<span id="L940" class="line"><a href="#L940">940</a>         request</span>
+<span id="L941" class="line"><a href="#L941">941</a>             .headers_mut()</span>
+<span id="L942" class="line"><a href="#L942">942</a>             .insert(http::header::HOST, value.parse().context(&quot;host header&quot;)?);</span>
+<span id="L943" class="line"><a href="#L943">943</a>     }</span>
+<span id="L944" class="line"><a href="#L944">944</a>     #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L945" class="line"><a href="#L945">945</a>     let trace = contract_test::Trace::capture(host, port, tls, &amp;request)?;</span>
+<span id="L946" class="line"><a href="#L946">946</a>     authorized(guard, false)?;</span>
+<span id="L947" class="line"><a href="#L947">947</a>     let exchange = async {</span>
+<span id="L948" class="line"><a href="#L948">948</a>         #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L949" class="line"><a href="#L949">949</a>         trace.stage(contract_test::Stage::BeforeTcp).await;</span>
+<span id="L950" class="line"><a href="#L950">950</a>         authorized(guard, false)?;</span>
+<span id="L951" class="line"><a href="#L951">951</a>         #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L952" class="line"><a href="#L952">952</a>         let tcp = trace.connect(host, port).await?;</span>
+<span id="L953" class="line"><a href="#L953">953</a>         #[cfg(not(feature = &quot;contract-test&quot;))]</span>
+<span id="L954" class="line"><a href="#L954">954</a>         let tcp = TcpStream::connect((host, port))</span>
+<span id="L955" class="line"><a href="#L955">955</a>             .await</span>
+<span id="L956" class="line"><a href="#L956">956</a>             .with_context(|| format!(&quot;cannot reach {host}:{port}&quot;))?;</span>
+<span id="L957" class="line"><a href="#L957">957</a>         #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L958" class="line"><a href="#L958">958</a>         trace.stage(contract_test::Stage::AfterTcp).await;</span>
+<span id="L959" class="line"><a href="#L959">959</a>         authorized(guard, false)?;</span>
+<span id="L960" class="line"><a href="#L960">960</a>         let response = if tls {</span>
+<span id="L961" class="line"><a href="#L961">961</a>             let name = ServerName::try_from(host.to_owned()).context(&quot;host name&quot;)?;</span>
+<span id="L962" class="line"><a href="#L962">962</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L963" class="line"><a href="#L963">963</a>             let tls_config = trace.tls_config();</span>
+<span id="L964" class="line"><a href="#L964">964</a>             #[cfg(not(feature = &quot;contract-test&quot;))]</span>
+<span id="L965" class="line"><a href="#L965">965</a>             let tls_config = public_tls();</span>
+<span id="L966" class="line"><a href="#L966">966</a>             let stream = TlsConnector::from(tls_config)</span>
+<span id="L967" class="line"><a href="#L967">967</a>                 .connect(name, tcp)</span>
+<span id="L968" class="line"><a href="#L968">968</a>                 .await</span>
+<span id="L969" class="line"><a href="#L969">969</a>                 .with_context(|| format!(&quot;{host}: TLS&quot;))?;</span>
+<span id="L970" class="line"><a href="#L970">970</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L971" class="line"><a href="#L971">971</a>             trace.stage(contract_test::Stage::AfterTls).await;</span>
+<span id="L972" class="line"><a href="#L972">972</a>             authorized(guard, false)?;</span>
+<span id="L973" class="line"><a href="#L973">973</a>             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;</span>
+<span id="L974" class="line"><a href="#L974">974</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L975" class="line"><a href="#L975">975</a>             trace.spawn_connection(async move {</span>
+<span id="L976" class="line"><a href="#L976">976</a>                 connection</span>
+<span id="L977" class="line"><a href="#L977">977</a>                     .await</span>
+<span id="L978" class="line"><a href="#L978">978</a>                     .map_err(|error| contract_test::ConnectionFailure::from_hyper(&amp;error))</span>
+<span id="L979" class="line"><a href="#L979">979</a>             });</span>
+<span id="L980" class="line"><a href="#L980">980</a>             #[cfg(not(feature = &quot;contract-test&quot;))]</span>
+<span id="L981" class="line"><a href="#L981">981</a>             tokio::spawn(async move {</span>
+<span id="L982" class="line"><a href="#L982">982</a>                 let _ = connection.await;</span>
+<span id="L983" class="line"><a href="#L983">983</a>             });</span>
+<span id="L984" class="line"><a href="#L984">984</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L985" class="line"><a href="#L985">985</a>             trace.stage(contract_test::Stage::BeforeSend).await;</span>
+<span id="L986" class="line"><a href="#L986">986</a>             authorized(guard, true)?;</span>
+<span id="L987" class="line"><a href="#L987">987</a>             sender.send_request(request).await?</span>
+<span id="L988" class="line"><a href="#L988">988</a>         } else {</span>
+<span id="L989" class="line"><a href="#L989">989</a>             let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;</span>
+<span id="L990" class="line"><a href="#L990">990</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L991" class="line"><a href="#L991">991</a>             trace.spawn_connection(async move {</span>
+<span id="L992" class="line"><a href="#L992">992</a>                 connection</span>
+<span id="L993" class="line"><a href="#L993">993</a>                     .await</span>
+<span id="L994" class="line"><a href="#L994">994</a>                     .map_err(|error| contract_test::ConnectionFailure::from_hyper(&amp;error))</span>
+<span id="L995" class="line"><a href="#L995">995</a>             });</span>
+<span id="L996" class="line"><a href="#L996">996</a>             #[cfg(not(feature = &quot;contract-test&quot;))]</span>
+<span id="L997" class="line"><a href="#L997">997</a>             tokio::spawn(async move {</span>
+<span id="L998" class="line"><a href="#L998">998</a>                 let _ = connection.await;</span>
+<span id="L999" class="line"><a href="#L999">999</a>             });</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>             #[cfg(feature = &quot;contract-test&quot;)]</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>             trace.stage(contract_test::Stage::BeforeSend).await;</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a>             authorized(guard, true)?;</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>             sender.send_request(request).await?</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>         };</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>         anyhow::Ok(response)</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>     };</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a>     tokio::time::timeout(limit, exchange)</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a>         .await</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>         .with_context(|| format!(&quot;{host} did not answer in time&quot;))?</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a> }</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a> </span>
+<span id="L1012" class="line"><a href="#L1012">1012</a> /// An `http(s)://host[:port]/path?query` address, for [`web`].</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a> pub struct WebUrl {</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>     pub tls: bool,</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>     pub host: String,</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>     pub port: u16,</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>     /// Path and query, starting with `/`.</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>     pub path: String,</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a> }</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a> </span>
+<span id="L1022" class="line"><a href="#L1022">1022</a> impl WebUrl {</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>     pub fn parse(url: &amp;str) -&gt; anyhow::Result&lt;Self&gt; {</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>         let url = url.trim();</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>         let (tls, rest) = if let Some(rest) = url.strip_prefix(&quot;https://&quot;) {</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a>             (true, rest)</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a>         } else if let Some(rest) = url.strip_prefix(&quot;http://&quot;) {</span>
+<span id="L1028" class="line"><a href="#L1028">1028</a>             (false, rest)</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a>         } else {</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>             bail!(&quot;the address must start with https:// or http://&quot;);</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>         };</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>         let cut = rest.find([&#x27;/&#x27;, &#x27;?&#x27;]).unwrap_or(rest.len());</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>         let (authority, path) = rest.split_at(cut);</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>         let (host, port) = match authority.rsplit_once(&#x27;:&#x27;) {</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a>             Some((host, port)) =&gt; (host, port.parse().context(&quot;invalid port&quot;)?),</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a>             None =&gt; (authority, if tls { 443 } else { 80 }),</span>
+<span id="L1037" class="line"><a href="#L1037">1037</a>         };</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a>         if host.is_empty() || host.contains(&#x27;@&#x27;) {</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a>             bail!(&quot;the address has no usable host&quot;);</span>
+<span id="L1040" class="line"><a href="#L1040">1040</a>         }</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>         let path = if path.is_empty() {</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>             &quot;/&quot;.to_owned()</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>         } else if path.starts_with(&#x27;?&#x27;) {</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>             format!(&quot;/{path}&quot;)</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>         } else {</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>             path.to_owned()</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>         };</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>         Ok(Self {</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>             tls,</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>             host: host.to_owned(),</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>             port,</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>             path,</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         })</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>     }</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a> }</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a> </span>
+<span id="L1057" class="line"><a href="#L1057">1057</a> #[cfg(test)]</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a> mod pin_tests {</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a>     use super::*;</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a> </span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>     /// The verifier only hashes the certificate&#x27;s bytes: any bytes will do.</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>     fn verify(tls: &amp;PinnedTls, cert: Vec&lt;u8&gt;) -&gt; Result&lt;ServerCertVerified, rustls::Error&gt; {</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a>         tls.pin.verify_server_cert(</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>             &amp;CertificateDer::from(cert),</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a>             &amp;[],</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>             &amp;ServerName::try_from(&quot;bridge&quot;).unwrap(),</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>             &amp;[],</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>             UnixTime::now(),</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>         )</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>     }</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a> </span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>     #[test]</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>     fn first_certificate_is_pinned_then_enforced() {</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a>         let tls = PinnedTls::new(None).unwrap();</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>         assert_eq!(tls.pinned_fingerprint(), None);</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>         assert!(verify(&amp;tls, vec![1, 2, 3]).is_ok());</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>         let pinned = tls.pinned_fingerprint().unwrap();</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>         assert_eq!(tls.seen_fingerprint().as_ref(), Some(&amp;pinned));</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a> </span>
+<span id="L1080" class="line"><a href="#L1080">1080</a>         let refused = verify(&amp;tls, vec![4, 5, 6]).unwrap_err();</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a>         assert!(refused.to_string().contains(PIN_MISMATCH), &quot;{refused}&quot;);</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a>         assert_eq!(tls.pinned_fingerprint().as_ref(), Some(&amp;pinned));</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a>         assert!(verify(&amp;tls, vec![1, 2, 3]).is_ok());</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a>     }</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a> </span>
+<span id="L1086" class="line"><a href="#L1086">1086</a>     #[test]</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a>     fn recorded_fingerprint_is_normalized() {</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a>         let hex = fingerprint(&amp;CertificateDer::from(vec![1, 2, 3]));</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a>         let typed = hex</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a>             .to_uppercase()</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>             .as_bytes()</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>             .chunks(2)</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a>             .map(|pair| String::from_utf8_lossy(pair).into_owned())</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a>             .collect::&lt;Vec&lt;_&gt;&gt;()</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a>             .join(&quot;:&quot;);</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a>         let tls = PinnedTls::new(Some(typed)).unwrap();</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a>         assert_eq!(tls.pinned_fingerprint().as_ref(), Some(&amp;hex));</span>
+<span id="L1098" class="line"><a href="#L1098">1098</a>         assert!(verify(&amp;tls, vec![1, 2, 3]).is_ok());</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a>         assert!(verify(&amp;tls, vec![4, 5, 6]).is_err());</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a>     }</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a> }</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a> </span>
+<span id="L1103" class="line"><a href="#L1103">1103</a> #[cfg(test)]</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a> mod body_tests {</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a>     use super::*;</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a> </span>
+<span id="L1107" class="line"><a href="#L1107">1107</a>     #[tokio::test]</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a>     async fn bodies_are_capped() {</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a>         let body = Full::new(Bytes::from(vec![0u8; 10]));</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a>         assert_eq!(read_body(body.clone(), 10).await.unwrap().len(), 10);</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a>         let refused = read_body(body, 9).await.unwrap_err();</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a>         assert!(refused.is::&lt;BodyTooLarge&gt;());</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a>         assert_eq!(refused.to_string(), &quot;body too large (over 9 bytes)&quot;);</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a>         assert_eq!(</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a>             BodyTooLarge(MAX_BODY).to_string(),</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a>             &quot;body too large (over 4 MiB)&quot;</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a>         );</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a>     }</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a> }</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a> </span>
+<span id="L1121" class="line"><a href="#L1121">1121</a> #[cfg(test)]</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a> mod pinned_guard_tests {</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a>     use super::*;</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a>     use std::sync::atomic::{AtomicBool, Ordering};</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a>     use tokio::io::{AsyncReadExt, AsyncWriteExt};</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a> </span>
+<span id="L1127" class="line"><a href="#L1127">1127</a>     fn order() -&gt; Request&lt;Full&lt;Bytes&gt;&gt; {</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>         empty(</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a>             Request::builder()</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a>                 .method(Method::POST)</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a>                 .uri(&quot;/exec/apply&quot;)</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a>                 .header(&quot;host&quot;, &quot;fixture&quot;),</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a>         )</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a>         .unwrap()</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>     }</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a> </span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>     #[tokio::test]</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>     async fn pinned_send_rechecks_after_connection_wait_and_keeps_an_emitted_answer() {</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a>         for revoke_before_send in [true, false] {</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a>             let (client, mut peer) = tokio::io::duplex(4096);</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a>             let entered = Arc::new(tokio::sync::Notify::new());</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>             let release = Arc::new(tokio::sync::Semaphore::new(0));</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a>             let allowed = Arc::new(AtomicBool::new(true));</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a>             let live = allowed.clone();</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a>             let observed = tokio::spawn(async move {</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a>                 let mut head = Vec::new();</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>                 loop {</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a>                     let mut bytes = [0; 256];</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>                     let size = peer.read(&amp;mut bytes).await.unwrap();</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a>                     if size == 0 {</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a>                         return head;</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a>                     }</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a>                     head.extend_from_slice(&amp;bytes[..size]);</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a>                     assert!(head.len() &lt;= 4096);</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a>                     if head.windows(4).any(|bytes| bytes == b&quot;\r\n\r\n&quot;) {</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a>                         live.store(false, Ordering::Release);</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a>                         peer.write_all(b&quot;HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}&quot;)</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>                             .await</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a>                             .unwrap();</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a>                         return head;</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a>                     }</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a>                 }</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a>             });</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a>             let ready = entered.clone();</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a>             let gate = release.clone();</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a>             let wanted = allowed.clone();</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a>             let sending = tokio::spawn(async move {</span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>                 let connect = async {</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a>                     ready.notify_one();</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a>                     gate.acquire().await.unwrap().forget();</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a>                     let (sender, connection) = http1::handshake(TokioIo::new(client)).await?;</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>                     tokio::spawn(async move {</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a>                         let _ = connection.await;</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a>                     });</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a>                     anyhow::Ok(sender)</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a>                 };</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a>                 pinned_exchange_guarded(</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a>                     connect,</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a>                     order(),</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a>                     std::time::Instant::now() + Duration::from_secs(2),</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a>                     || wanted.load(Ordering::Acquire),</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a>                 )</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a>                 .await</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a>                 .map(|(status, body, _)| (status, body))</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a>             });</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a>             entered.notified().await;</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a>             if revoke_before_send {</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a>                 allowed.store(false, Ordering::Release);</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a>             }</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a>             release.add_permits(1);</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a>             let result = sending.await.unwrap();</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a>             let head = timeout_observation(observed).await;</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a>             if revoke_before_send {</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a>                 assert_eq!(result, Err(OnceError::BeforeSend));</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a>                 assert!(head.is_empty(), &quot;revoked before the first HTTP byte&quot;);</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a>             } else {</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a>                 assert_eq!(result.unwrap(), (StatusCode::OK, Bytes::from_static(b&quot;{}&quot;)));</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a>                 assert!(head.starts_with(b&quot;POST /exec/apply HTTP/1.1\r\n&quot;));</span>
+<span id="L1199" class="line"><a href="#L1199">1199</a>                 assert!(</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a>                     !allowed.load(Ordering::Acquire),</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a>                     &quot;revoked while awaiting the response&quot;</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a>                 );</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a>             }</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a>         }</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a>     }</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a> </span>
+<span id="L1207" class="line"><a href="#L1207">1207</a>     async fn timeout_observation(task: tokio::task::JoinHandle&lt;Vec&lt;u8&gt;&gt;) -&gt; Vec&lt;u8&gt; {</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a>         tokio::time::timeout(Duration::from_secs(2), task)</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a>             .await</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a>             .unwrap()</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a>             .unwrap()</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a>     }</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a> </span>
+<span id="L1214" class="line"><a href="#L1214">1214</a>     #[tokio::test]</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a>     async fn pinned_send_absolute_deadline_includes_the_connection_wait() {</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a>         let started = std::time::Instant::now();</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a>         let connection = std::future::pending::&lt;anyhow::Result&lt;SendRequest&lt;Full&lt;Bytes&gt;&gt;&gt;&gt;();</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a>         let result = pinned_exchange_guarded(</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a>             connection,</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a>             order(),</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a>             started + Duration::from_millis(50),</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a>             || true,</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a>         )</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a>         .await;</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a>         assert!(matches!(result, Err(OnceError::BeforeSend)));</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a>         assert!(started.elapsed() &lt; Duration::from_millis(500));</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a>     }</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a> }</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a> </span>
+<span id="L1230" class="line"><a href="#L1230">1230</a> #[cfg(test)]</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a> mod web_url_tests {</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a>     use super::WebUrl;</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a> </span>
+<span id="L1234" class="line"><a href="#L1234">1234</a>     #[test]</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a>     fn addresses_parse() {</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a>         let u = WebUrl::parse(&quot;https://n8n.example.fr/webhook/abc?x=1&quot;).unwrap();</span>
+<span id="L1237" class="line"><a href="#L1237">1237</a>         assert_eq!(</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a>             (u.tls, u.host.as_str(), u.port, u.path.as_str()),</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a>             (true, &quot;n8n.example.fr&quot;, 443, &quot;/webhook/abc?x=1&quot;)</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a>         );</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a>         let l = WebUrl::parse(&quot;http://192.168.0.62:5678&quot;).unwrap();</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a>         assert_eq!((l.tls, l.port, l.path.as_str()), (false, 5678, &quot;/&quot;));</span>
+<span id="L1243" class="line"><a href="#L1243">1243</a>         assert!(WebUrl::parse(&quot;ftp://x&quot;).is_err());</span>
+<span id="L1244" class="line"><a href="#L1244">1244</a>         assert!(WebUrl::parse(&quot;https://user@host/&quot;).is_err());</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a>     }</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a> }</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a> </span>
+<span id="L1248" class="line"><a href="#L1248">1248</a> #[cfg(test)]</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a> mod plain_if_tests {</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a>     use std::sync::Arc;</span>
+<span id="L1251" class="line"><a href="#L1251">1251</a>     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a> </span>
+<span id="L1253" class="line"><a href="#L1253">1253</a>     use tokio::io::{AsyncReadExt, AsyncWriteExt};</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a>     use tokio::net::TcpListener;</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a> </span>
+<span id="L1256" class="line"><a href="#L1256">1256</a>     use super::{NotSent, empty, plain_if};</span>
+<span id="L1257" class="line"><a href="#L1257">1257</a> </span>
+<span id="L1258" class="line"><a href="#L1258">1258</a>     /// A device that counts the bytes it receives, says when a whole</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a>     /// request arrived (`got`), then answers 200.</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a>     async fn device() -&gt; (u16, Arc&lt;AtomicUsize&gt;, Arc&lt;tokio::sync::Notify&gt;) {</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a>         let listener = TcpListener::bind(&quot;127.0.0.1:0&quot;).await.unwrap();</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a>         let port = listener.local_addr().unwrap().port();</span>
+<span id="L1263" class="line"><a href="#L1263">1263</a>         let bytes = Arc::new(AtomicUsize::new(0));</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a>         let got = Arc::new(tokio::sync::Notify::new());</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a>         let (b, g) = (Arc::clone(&amp;bytes), Arc::clone(&amp;got));</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a>         tokio::spawn(async move {</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a>             while let Ok((mut socket, _)) = listener.accept().await {</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a>                 let (b, g) = (Arc::clone(&amp;b), Arc::clone(&amp;g));</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a>                 tokio::spawn(async move {</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a>                     let mut seen = Vec::new();</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a>                     let mut buf = [0u8; 1024];</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a>                     while let Ok(n) = socket.read(&amp;mut buf).await {</span>
+<span id="L1273" class="line"><a href="#L1273">1273</a>                         if n == 0 {</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a>                             return;</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a>                         }</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a>                         b.fetch_add(n, Ordering::SeqCst);</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a>                         seen.extend_from_slice(&amp;buf[..n]);</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a>                         if seen.windows(4).any(|w| w == b&quot;\r\n\r\n&quot;) {</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a>                             g.notify_one();</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a>                             // Answer a little later: the caller may leave meanwhile.</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a>                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a>                             let _ = socket</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a>                                 .write_all(b&quot;HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n{\&quot;success\&quot;:true}&quot;)</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a>                                 .await;</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a>                             return;</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a>                         }</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a>                     }</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a>                 });</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a>             }</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a>         });</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a>         (port, bytes, got)</span>
+<span id="L1292" class="line"><a href="#L1292">1292</a>     }</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a> </span>
+<span id="L1294" class="line"><a href="#L1294">1294</a>     fn get() -&gt; http::Request&lt;http_body_util::Full&lt;super::Bytes&gt;&gt; {</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a>         empty(</span>
+<span id="L1296" class="line"><a href="#L1296">1296</a>             http::Request::builder()</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a>                 .uri(&quot;/lockAction?action=1&quot;)</span>
+<span id="L1298" class="line"><a href="#L1298">1298</a>                 .header(&quot;host&quot;, &quot;x&quot;),</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a>         )</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a>         .unwrap()</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a>     }</span>
+<span id="L1302" class="line"><a href="#L1302">1302</a> </span>
+<span id="L1303" class="line"><a href="#L1303">1303</a>     #[tokio::test]</span>
+<span id="L1304" class="line"><a href="#L1304">1304</a>     async fn twinkly_http_body_limit_stops_chunked_accumulation() {</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a>         let listener = TcpListener::bind(&quot;127.0.0.1:0&quot;).await.unwrap();</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a>         let port = listener.local_addr().unwrap().port();</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a>         let server = tokio::spawn(async move {</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a>             let (mut socket, _) = listener.accept().await.unwrap();</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a>             let mut request = [0; 2048];</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a>             let _ = socket.read(&amp;mut request).await.unwrap();</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a>             socket</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a>                 .write_all(b&quot;HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n&quot;)</span>
+<span id="L1313" class="line"><a href="#L1313">1313</a>                 .await</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a>                 .unwrap();</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a>             // No Content-Length shortcut: the body limit must hold as it arrives.</span>
+<span id="L1316" class="line"><a href="#L1316">1316</a>             for _ in 0..9 {</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a>                 if socket.write_all(b&quot;400\r\n&quot;).await.is_err() {</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a>                     return;</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a>                 }</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a>                 if socket.write_all(&amp;[b&#x27;x&#x27;; 1024]).await.is_err() {</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a>                     return;</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a>                 }</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a>                 if socket.write_all(b&quot;\r\n&quot;).await.is_err() {</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a>                     return;</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a>                 }</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a>             }</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a>             let _ = socket.write_all(b&quot;0\r\n\r\n&quot;).await;</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a>         });</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a>         let result = super::plain_limited_if(&quot;127.0.0.1&quot;, port, get(), 8192, || true).await;</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a>         server.await.unwrap();</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a>         assert!(result.err().is_some_and(|e| e.is::&lt;super::BodyTooLarge&gt;()));</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a>     }</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a> </span>
+<span id="L1334" class="line"><a href="#L1334">1334</a>     #[tokio::test]</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a>     async fn an_order_no_longer_wanted_never_leaves() {</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a>         let (port, bytes, _) = device().await;</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a>         // Not wanted from the start, or no longer once connected.</span>
+<span id="L1338" class="line"><a href="#L1338">1338</a>         let e = plain_if(&quot;127.0.0.1&quot;, port, get(), || false)</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a>             .await</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a>             .unwrap_err();</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a>         assert!(e.is::&lt;NotSent&gt;(), &quot;{e:#}&quot;);</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a>         let asked = AtomicUsize::new(0);</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a>         let e = plain_if(&quot;127.0.0.1&quot;, port, get(), || {</span>
+<span id="L1344" class="line"><a href="#L1344">1344</a>             asked.fetch_add(1, Ordering::SeqCst) == 0</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a>         })</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a>         .await</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a>         .unwrap_err();</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a>         assert!(e.is::&lt;NotSent&gt;(), &quot;{e:#}&quot;);</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a>         tokio::time::sleep(std::time::Duration::from_millis(50)).await;</span>
+<span id="L1350" class="line"><a href="#L1350">1350</a>         assert_eq!(</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a>             bytes.load(Ordering::SeqCst),</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a>             0,</span>
+<span id="L1353" class="line"><a href="#L1353">1353</a>             &quot;nothing reached the device&quot;</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a>         );</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a>     }</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a> </span>
+<span id="L1357" class="line"><a href="#L1357">1357</a>     #[tokio::test]</span>
+<span id="L1358" class="line"><a href="#L1358">1358</a>     async fn once_sent_its_answer_counts_even_if_the_caller_left() {</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a>         let (port, _, got) = device().await;</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a>         let left = Arc::new(AtomicBool::new(false));</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a>         let leaving = {</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a>             let left = Arc::clone(&amp;left);</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a>             tokio::spawn(async move {</span>
+<span id="L1364" class="line"><a href="#L1364">1364</a>                 got.notified().await;</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a>                 left.store(true, Ordering::SeqCst);</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a>             })</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a>         };</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a>         let wanted = {</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a>             let left = Arc::clone(&amp;left);</span>
+<span id="L1370" class="line"><a href="#L1370">1370</a>             move || !left.load(Ordering::SeqCst)</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a>         };</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a>         let (status, body) = plain_if(&quot;127.0.0.1&quot;, port, get(), wanted).await.unwrap();</span>
+<span id="L1373" class="line"><a href="#L1373">1373</a>         leaving.await.unwrap();</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a>         assert!(</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a>             left.load(Ordering::SeqCst),</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a>             &quot;the caller left after the request arrived&quot;</span>
+<span id="L1377" class="line"><a href="#L1377">1377</a>         );</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a>         assert_eq!(</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a>             (status.as_u16(), &amp;body[..]),</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a>             (200, &amp;b&quot;{\&quot;success\&quot;:true}&quot;[..])</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a>         );</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a>     }</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a> }</span></pre></body></html>

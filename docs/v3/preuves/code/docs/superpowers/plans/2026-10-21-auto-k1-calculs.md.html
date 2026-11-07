@@ -1,0 +1,66 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-21-auto-k1-calculs.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-21-auto-k1-calculs.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-21-auto-k1-calculs.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>0ae79935d62e747b32db4f8f5a7a7d620df86a98a350fec7f0b5bdfe1040dad3</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # AUTO-K1 — Points calculés : plan d’implémentation</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> &gt; **Exécution :** `superpowers:executing-plans`, directement dans la session ; revue finale Database. Les corrections de revue AUTO-H5 passent avant ce lot.</span>
+<span id="L4" class="line"><a href="#L4">4</a> </span>
+<span id="L5" class="line"><a href="#L5">5</a> **Objectif :** publier min, max et moyenne de sources numériques fraîches, avec des définitions déclaratives validées et une propagation déterministe bornée.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> **Architecture :** étendre les définitions typées et le propriétaire `dependencies.json` d’AUTO-H5. Réutiliser sans duplication `VersionedDefinition&lt;T&gt;`, éditions CAS, aperçu des consommateurs, verrou de publication et session PIN. Un index de calculs et un seul ordonnanceur de calcul suivent les sources et leurs expirations ; aucun calcul dans un agent.</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> **Technologies :** Rust, Serde, Tokio et Svelte, sans nouvelle dépendance.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> **Spécification :** `docs/components/automatismes-primitives.md`, AUTO-K1 et contrats rectifiés ; `docs/components/plannings.md` pour le socle H5.</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> ## Contraintes et décisions</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> - Branche du ticket `auto-c1-agregats`, base H5 corrigée `5406d8f`, worktree séparé. Le code canonique est AUTO-K1. Aucun merge, push, contrôle complet ni appareil réel.</span>
+<span id="L16" class="line"><a href="#L16">16</a> - Une définition `AggregateSpec` déclare opération `min|max|mean`, sources triées sans doublons, unité de sortie et fraîcheur en secondes (1..604800).</span>
+<span id="L17" class="line"><a href="#L17">17</a> - 32 sources par calcul ; 128 définitions au total dans le propriétaire partagé, 4 Mio de fichier, profondeur de calcul 16 au plus. Chaque propagation visite au plus 128 calculs et 8192 arêtes/lectures.</span>
+<span id="L18" class="line"><a href="#L18">18</a> - Ne considérer que des points numériques lisibles, des échantillons finis, non futurs, strictement antérieurs à leur expiration et provenant de sources en ligne. Vérifier les unités à la publication puis à chaque lecture ; les conversions connues énergie, tension et durée utilisent des rapports explicites, les autres exigent l’égalité.</span>
+<span id="L19" class="line"><a href="#L19">19</a> - Ensemble vide : `null`, jamais zéro. Moyenne à échelle bornée pour ne pas déborder avec des valeurs finies extrêmes. Horodatage de sortie : plus ancien des échantillons valides utilisés, sans renouveler la date des sources.</span>
+<span id="L20" class="line"><a href="#L20">20</a> - Valeurs dérivées hors cache métier : recomputation à partir des échantillons du hub, dont les horodatages restaurés restent inchangés. Les observations vivantes gardent leur âge monotone ; un saut d’horloge ne renouvelle ni ne ressuscite une observation. Les versions seules sont durables dans le fichier existant.</span>
+<span id="L21" class="line"><a href="#L21">21</a> - Ordre topologique stable ; cycles directs/indirects et profondeur excessive refusés avant activation. Le brouillon reste inerte, même s’il propose une nouvelle topologie.</span>
+<span id="L22" class="line"><a href="#L22">22</a> - L’aperçu lie aussi les versions courantes des sources exécutables et les calculs/graphes concernés en aval. Une modification de ce contexte exige un nouvel aperçu.</span>
+<span id="L23" class="line"><a href="#L23">23</a> - Signal interne ciblé pour tout rafraîchissement de source, même si sa valeur n’a pas changé ; ne pas fabriquer un événement de changement d’état. Traiter aussi disponibilité et changement/disparition de description.</span>
+<span id="L24" class="line"><a href="#L24">24</a> - Coalescer les états dans une file bornée de calculs sales ; calculer une propagation depuis une vue cohérente, puis publier les valeurs modifiées. Aucun balayage global à chaque événement ordinaire et aucune tâche par source.</span>
+<span id="L25" class="line"><a href="#L25">25</a> - Expiration sans événement avec l’ordonnanceur de calcul ; recul/avance d’horloge provoquent une relecture bornée. Une brique sans calcul courant n’entretient aucune minuterie de calcul.</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> ## Points de revue</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> - Retour d’une source après expiration avec exactement la même valeur : elle redevient utilisable.</span>
+<span id="L30" class="line"><a href="#L30">30</a> - Source restaurée ancienne : la lecture du cache ne la rajeunit pas.</span>
+<span id="L31" class="line"><a href="#L31">31</a> - Publication changeant une unité ou fermant un cycle : aucun courant invalide ne devient visible.</span>
+<span id="L32" class="line"><a href="#L32">32</a> - Changement d’une source calculée entre aperçu et confirmation : conflit, même si le graphe conserve son identité.</span>
+<span id="L33" class="line"><a href="#L33">33</a> - Propagation en chaîne : pas de fraîcheur inventée par un calcul intermédiaire ni de doublon pour une valeur égale.</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> ## 1. Domaine pur et contrats numériques</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> Fichiers : `moli-core/src/aggregate.rs`, exports, `Kind::Computed`, identité de dépendance et tests.</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> - [x] Tests rouges : filtrage des absences/nuls/non-finis/hors ligne/périmés/futurs, frontière exacte, moyenne extrême et conversions d’unités.</span>
+<span id="L40" class="line"><a href="#L40">40</a> - [x] Définition normalisée bornée, résultats horodatés et fonction pure d’agrégation.</span>
+<span id="L41" class="line"><a href="#L41">41</a> - [x] Graphe pur : ordre stable, cycles, profondeur et bornes ; tests fan-out/chaîne.</span>
+<span id="L42" class="line"><a href="#L42">42</a> </span>
+<span id="L43" class="line"><a href="#L43">43</a> ## 2. Réutilisation des versions et propriétaire de projection</span>
+<span id="L44" class="line"><a href="#L44">44</a> </span>
+<span id="L45" class="line"><a href="#L45">45</a> Fichiers : `moli-runtime/src/dependencies/`, hub et nouveau module `computed`.</span>
+<span id="L46" class="line"><a href="#L46">46</a> </span>
+<span id="L47" class="line"><a href="#L47">47</a> - [x] Étendre le type de définition et le schéma compatible H5 ; aucune seconde enveloppe de versions.</span>
+<span id="L48" class="line"><a href="#L48">48</a> - [x] Prévalidation de la topologie et des unités avant publication durable ; aperçu des sources versionnées et consommateurs transitifs.</span>
+<span id="L49" class="line"><a href="#L49">49</a> - [x] Initialisation des calculs depuis le courant restauré, projections `value` en lecture seule et métadonnées d’unité atomiques.</span>
+<span id="L50" class="line"><a href="#L50">50</a> - [x] Index inverse, file sale bornée et propagation stable ; branchement sur rafraîchissements de sources et disponibilité.</span>
+<span id="L51" class="line"><a href="#L51">51</a> - [x] Échéances de fraîcheur dans un ordonnanceur global indépendant des écritures ; tests de retour identique, disparition, expiration et restauration.</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> ## 3. Tranche de configuration et surfaces</span>
+<span id="L54" class="line"><a href="#L54">54</a> </span>
+<span id="L55" class="line"><a href="#L55">55</a> Fichiers : `moli-helpers`, REST/MCP/CLI, éditeur web, locales fr/en et documentation.</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> - [x] Configuration `kind=computed` initialisant toujours un brouillon ; autres aides compatibles.</span>
+<span id="L58" class="line"><a href="#L58">58</a> - [x] Routes communes de dépendances avec identité `computed`, MCP et CLI compatibles H5 ; aucune validation déclarative de confiance.</span>
+<span id="L59" class="line"><a href="#L59">59</a> - [x] Éditeur utile des sources, opération, unité et fraîcheur, affichant courant/brouillon et portée avant PIN ; réutilisation des appels de versions et contrôle d’aperçu affiché.</span>
+<span id="L60" class="line"><a href="#L60">60</a> - [x] Documentation automatismes et schéma OpenAPI à jour ; comportement de reprise et limites explicites.</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> ## 4. Vérification et livraison</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> - [x] fmt, Clippy workspace/all-targets stricts ; tests Rust ciblés -j2, H5 inclus. Historique intégral avec TMPDIR isolé ; tout nouvel échec instable relève d’un ticket distinct.</span>
+<span id="L65" class="line"><a href="#L65">65</a> - [x] npm ci/test/build, i18n, catalogue et fuites ; mesure simulée des bornes sans extrapolation physique.</span>
+<span id="L66" class="line"><a href="#L66">66</a> - [ ] Sources figées, empreintes et journaux des phases ; commit en français sur la branche du ticket puis soumission à Database. Contrôle complet au tour d’intégration après approbation.</span></pre></body></html>

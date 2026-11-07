@@ -1,0 +1,932 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-energy/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-energy/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>0c5fc7a786b249b7acfbdcc2330287cf4205c7e5e521c823d99994dd6ee3be19</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Energy: what the home consumes, hour by hour, and what it costs.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Meters are points the user declares in `[energy]` (Linky indexes, a</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! clamp on the main feed, one per circuit…). A recorder listens to the</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! bus, turns each new reading into kWh spread over the hours since the</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! previous one, prices it, and files it in `energy.db`, kept forever.</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! Surfaces read headline figures (`summary`) or series (`report`).</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> pub mod config;</span>
+<span id="L10" class="line"><a href="#L10">10</a> mod estimate;</span>
+<span id="L11" class="line"><a href="#L11">11</a> pub mod meter;</span>
+<span id="L12" class="line"><a href="#L12">12</a> pub mod points;</span>
+<span id="L13" class="line"><a href="#L13">13</a> pub mod report;</span>
+<span id="L14" class="line"><a href="#L14">14</a> mod store;</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> use std::collections::HashMap;</span>
+<span id="L17" class="line"><a href="#L17">17</a> use std::path::Path;</span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::sync::Arc;</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use jiff::tz::TimeZone;</span>
+<span id="L21" class="line"><a href="#L21">21</a> use moli_core::{Event, PointId, Unit, Value, now_ms};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use moli_runtime::Hub;</span>
+<span id="L23" class="line"><a href="#L23">23</a> use serde::Serialize;</span>
+<span id="L24" class="line"><a href="#L24">24</a> use tokio::sync::broadcast::error::RecvError;</span>
+<span id="L25" class="line"><a href="#L25">25</a> use tokio::task::JoinHandle;</span>
+<span id="L26" class="line"><a href="#L26">26</a> use tokio_util::sync::CancellationToken;</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> pub use config::{Config, MeterConfig, Reset, Role, Tariff};</span>
+<span id="L29" class="line"><a href="#L29">29</a> use meter::{Integral, Outcome, Reading, Tracker};</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub use report::{Amount, Bucket, Period, Step};</span>
+<span id="L31" class="line"><a href="#L31">31</a> pub use store::EnergyError;</span>
+<span id="L32" class="line"><a href="#L32">32</a> use store::{HourRow, Store};</span>
+<span id="L33" class="line"><a href="#L33">33</a> </span>
+<span id="L34" class="line"><a href="#L34">34</a> /// Cheap handle for the surfaces.</span>
+<span id="L35" class="line"><a href="#L35">35</a> #[derive(Clone, Debug)]</span>
+<span id="L36" class="line"><a href="#L36">36</a> pub struct Energy {</span>
+<span id="L37" class="line"><a href="#L37">37</a>     inner: Arc&lt;Inner&gt;,</span>
+<span id="L38" class="line"><a href="#L38">38</a> }</span>
+<span id="L39" class="line"><a href="#L39">39</a> </span>
+<span id="L40" class="line"><a href="#L40">40</a> #[derive(Debug)]</span>
+<span id="L41" class="line"><a href="#L41">41</a> struct Inner {</span>
+<span id="L42" class="line"><a href="#L42">42</a>     store: Arc&lt;Store&gt;,</span>
+<span id="L43" class="line"><a href="#L43">43</a>     config: Config,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     tz: TimeZone,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     hub: Hub,</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> /// A meter as the surfaces show it, with its live power if known.</span>
+<span id="L49" class="line"><a href="#L49">49</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L50" class="line"><a href="#L50">50</a> pub struct MeterInfo {</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub id: String,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub name: String,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub role: Role,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub point: String,</span>
+<span id="L55" class="line"><a href="#L55">55</a>     /// Power point, for live updates from the event stream.</span>
+<span id="L56" class="line"><a href="#L56">56</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub power: Option&lt;String&gt;,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L59" class="line"><a href="#L59">59</a>     pub power_w: Option&lt;f64&gt;,</span>
+<span id="L60" class="line"><a href="#L60">60</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L61" class="line"><a href="#L61">61</a>     pub power_ts: Option&lt;u64&gt;,</span>
+<span id="L62" class="line"><a href="#L62">62</a>     /// An appliance&#x27;s circuit, when known.</span>
+<span id="L63" class="line"><a href="#L63">63</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub within: Option&lt;String&gt;,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     /// Devices it feeds (their cards show its power).</span>
+<span id="L66" class="line"><a href="#L66">66</a>     #[serde(skip_serializing_if = &quot;Vec::is_empty&quot;)]</span>
+<span id="L67" class="line"><a href="#L67">67</a>     pub feeds: Vec&lt;String&gt;,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     /// Estimated from the light&#x27;s model, not measured.</span>
+<span id="L69" class="line"><a href="#L69">69</a>     #[serde(skip_serializing_if = &quot;std::ops::Not::not&quot;)]</span>
+<span id="L70" class="line"><a href="#L70">70</a>     pub estimated: bool,</span>
+<span id="L71" class="line"><a href="#L71">71</a> }</span>
+<span id="L72" class="line"><a href="#L72">72</a> </span>
+<span id="L73" class="line"><a href="#L73">73</a> /// The supplier&#x27;s meter right now (`[energy.live]`).</span>
+<span id="L74" class="line"><a href="#L74">74</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L75" class="line"><a href="#L75">75</a> pub struct LiveInfo {</span>
+<span id="L76" class="line"><a href="#L76">76</a>     /// Power point, for live updates from the event stream.</span>
+<span id="L77" class="line"><a href="#L77">77</a>     pub point: String,</span>
+<span id="L78" class="line"><a href="#L78">78</a>     pub max: f64,</span>
+<span id="L79" class="line"><a href="#L79">79</a>     /// From here the draw is « soutenue ».</span>
+<span id="L80" class="line"><a href="#L80">80</a>     pub warn: f64,</span>
+<span id="L81" class="line"><a href="#L81">81</a>     /// The point&#x27;s unit (« VA » for a Linky).</span>
+<span id="L82" class="line"><a href="#L82">82</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L83" class="line"><a href="#L83">83</a>     pub unit: Option&lt;String&gt;,</span>
+<span id="L84" class="line"><a href="#L84">84</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L85" class="line"><a href="#L85">85</a>     pub value: Option&lt;f64&gt;,</span>
+<span id="L86" class="line"><a href="#L86">86</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L87" class="line"><a href="#L87">87</a>     pub ts: Option&lt;u64&gt;,</span>
+<span id="L88" class="line"><a href="#L88">88</a> }</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L91" class="line"><a href="#L91">91</a> pub struct Summary {</span>
+<span id="L92" class="line"><a href="#L92">92</a>     pub currency: String,</span>
+<span id="L93" class="line"><a href="#L93">93</a>     pub timezone: String,</span>
+<span id="L94" class="line"><a href="#L94">94</a>     /// First hour on record.</span>
+<span id="L95" class="line"><a href="#L95">95</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L96" class="line"><a href="#L96">96</a>     pub since: Option&lt;u64&gt;,</span>
+<span id="L97" class="line"><a href="#L97">97</a>     /// Tariff period now (« HP.. ») and its price.</span>
+<span id="L98" class="line"><a href="#L98">98</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L99" class="line"><a href="#L99">99</a>     pub period: Option&lt;String&gt;,</span>
+<span id="L100" class="line"><a href="#L100">100</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L101" class="line"><a href="#L101">101</a>     pub price_now: Option&lt;f64&gt;,</span>
+<span id="L102" class="line"><a href="#L102">102</a>     /// The point holding the period (its history tells the off-peak hours).</span>
+<span id="L103" class="line"><a href="#L103">103</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L104" class="line"><a href="#L104">104</a>     pub period_point: Option&lt;String&gt;,</span>
+<span id="L105" class="line"><a href="#L105">105</a>     pub meters: Vec&lt;MeterInfo&gt;,</span>
+<span id="L106" class="line"><a href="#L106">106</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L107" class="line"><a href="#L107">107</a>     pub live: Option&lt;LiveInfo&gt;,</span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub today: Period,</span>
+<span id="L109" class="line"><a href="#L109">109</a>     pub yesterday: Period,</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub month: Period,</span>
+<span id="L111" class="line"><a href="#L111">111</a>     pub last_month: Period,</span>
+<span id="L112" class="line"><a href="#L112">112</a>     /// This month at the pace so far.</span>
+<span id="L113" class="line"><a href="#L113">113</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L114" class="line"><a href="#L114">114</a>     pub month_projection: Option&lt;Amount&gt;,</span>
+<span id="L115" class="line"><a href="#L115">115</a>     /// The subscription per month, for an estimated bill.</span>
+<span id="L116" class="line"><a href="#L116">116</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L117" class="line"><a href="#L117">117</a>     pub monthly_fee: Option&lt;f64&gt;,</span>
+<span id="L118" class="line"><a href="#L118">118</a>     /// The point holding the monthly budget (a helper the dashboard sets).</span>
+<span id="L119" class="line"><a href="#L119">119</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L120" class="line"><a href="#L120">120</a>     pub budget_point: Option&lt;String&gt;,</span>
+<span id="L121" class="line"><a href="#L121">121</a> }</span>
+<span id="L122" class="line"><a href="#L122">122</a> </span>
+<span id="L123" class="line"><a href="#L123">123</a> /// Readings written / not written since start, the last failure (when,</span>
+<span id="L124" class="line"><a href="#L124">124</a> /// what), the hour rows of the last 24 hours and what counting them cost</span>
+<span id="L125" class="line"><a href="#L125">125</a> /// (absent if they could not be counted: `volume_error` says why).</span>
+<span id="L126" class="line"><a href="#L126">126</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L127" class="line"><a href="#L127">127</a> pub struct Storage {</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub writes_ok: u64,</span>
+<span id="L129" class="line"><a href="#L129">129</a>     pub writes_failed: u64,</span>
+<span id="L130" class="line"><a href="#L130">130</a>     pub last_error: Option&lt;(u64, String)&gt;,</span>
+<span id="L131" class="line"><a href="#L131">131</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L132" class="line"><a href="#L132">132</a>     pub rows_24h: Option&lt;u64&gt;,</span>
+<span id="L133" class="line"><a href="#L133">133</a>     #[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+<span id="L134" class="line"><a href="#L134">134</a>     pub query_ms: Option&lt;f64&gt;,</span>
+<span id="L135" class="line"><a href="#L135">135</a>     pub volume_error: Option&lt;String&gt;,</span>
+<span id="L136" class="line"><a href="#L136">136</a> }</span>
+<span id="L137" class="line"><a href="#L137">137</a> </span>
+<span id="L138" class="line"><a href="#L138">138</a> #[derive(Clone, Debug, Serialize)]</span>
+<span id="L139" class="line"><a href="#L139">139</a> pub struct Report {</span>
+<span id="L140" class="line"><a href="#L140">140</a>     pub step: Step,</span>
+<span id="L141" class="line"><a href="#L141">141</a>     pub from: u64,</span>
+<span id="L142" class="line"><a href="#L142">142</a>     pub to: u64,</span>
+<span id="L143" class="line"><a href="#L143">143</a>     pub currency: String,</span>
+<span id="L144" class="line"><a href="#L144">144</a>     pub timezone: String,</span>
+<span id="L145" class="line"><a href="#L145">145</a>     pub meters: Vec&lt;MeterInfo&gt;,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     pub buckets: Vec&lt;Bucket&gt;,</span>
+<span id="L147" class="line"><a href="#L147">147</a> }</span>
+<span id="L148" class="line"><a href="#L148">148</a> </span>
+<span id="L149" class="line"><a href="#L149">149</a> impl Energy {</span>
+<span id="L150" class="line"><a href="#L150">150</a>     /// Opens `energy.db` and starts recording. Start it before the</span>
+<span id="L151" class="line"><a href="#L151">151</a>     /// drivers, like the history: it subscribes first.</span>
+<span id="L152" class="line"><a href="#L152">152</a>     pub fn start(</span>
+<span id="L153" class="line"><a href="#L153">153</a>         hub: &amp;Hub,</span>
+<span id="L154" class="line"><a href="#L154">154</a>         path: &amp;Path,</span>
+<span id="L155" class="line"><a href="#L155">155</a>         config: Config,</span>
+<span id="L156" class="line"><a href="#L156">156</a>         cancel: CancellationToken,</span>
+<span id="L157" class="line"><a href="#L157">157</a>     ) -&gt; Result&lt;(Self, JoinHandle&lt;()&gt;), EnergyError&gt; {</span>
+<span id="L158" class="line"><a href="#L158">158</a>         config.check().map_err(EnergyError::Invalid)?;</span>
+<span id="L159" class="line"><a href="#L159">159</a>         let tz =</span>
+<span id="L160" class="line"><a href="#L160">160</a>             TimeZone::get(&amp;config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;</span>
+<span id="L161" class="line"><a href="#L161">161</a>         let store = Arc::new(Store::open(path)?);</span>
+<span id="L162" class="line"><a href="#L162">162</a>         // Subscribe before reading anything: no reading falls in between.</span>
+<span id="L163" class="line"><a href="#L163">163</a>         let events = hub.subscribe();</span>
+<span id="L164" class="line"><a href="#L164">164</a>         let last = store.last_readings()?;</span>
+<span id="L165" class="line"><a href="#L165">165</a>         let recorder = Recorder::new(hub.clone(), config.clone(), last, Arc::clone(&amp;store));</span>
+<span id="L166" class="line"><a href="#L166">166</a>         let task = tokio::spawn(recorder.run(events, cancel));</span>
+<span id="L167" class="line"><a href="#L167">167</a>         let energy = Self {</span>
+<span id="L168" class="line"><a href="#L168">168</a>             inner: Arc::new(Inner {</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 store,</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 config,</span>
+<span id="L171" class="line"><a href="#L171">171</a>                 tz,</span>
+<span id="L172" class="line"><a href="#L172">172</a>                 hub: hub.clone(),</span>
+<span id="L173" class="line"><a href="#L173">173</a>             }),</span>
+<span id="L174" class="line"><a href="#L174">174</a>         };</span>
+<span id="L175" class="line"><a href="#L175">175</a>         Ok((energy, task))</span>
+<span id="L176" class="line"><a href="#L176">176</a>     }</span>
+<span id="L177" class="line"><a href="#L177">177</a> </span>
+<span id="L178" class="line"><a href="#L178">178</a>     #[must_use]</span>
+<span id="L179" class="line"><a href="#L179">179</a>     pub fn config(&amp;self) -&gt; &amp;Config {</span>
+<span id="L180" class="line"><a href="#L180">180</a>         &amp;self.inner.config</span>
+<span id="L181" class="line"><a href="#L181">181</a>     }</span>
+<span id="L182" class="line"><a href="#L182">182</a> </span>
+<span id="L183" class="line"><a href="#L183">183</a>     fn meters(&amp;self) -&gt; Vec&lt;MeterInfo&gt; {</span>
+<span id="L184" class="line"><a href="#L184">184</a>         let hub = &amp;self.inner.hub;</span>
+<span id="L185" class="line"><a href="#L185">185</a>         self.inner</span>
+<span id="L186" class="line"><a href="#L186">186</a>             .config</span>
+<span id="L187" class="line"><a href="#L187">187</a>             .meters</span>
+<span id="L188" class="line"><a href="#L188">188</a>             .iter()</span>
+<span id="L189" class="line"><a href="#L189">189</a>             .map(|m| {</span>
+<span id="L190" class="line"><a href="#L190">190</a>                 let power = if m.estimate {</span>
+<span id="L191" class="line"><a href="#L191">191</a>                     device_of(&amp;m.point)</span>
+<span id="L192" class="line"><a href="#L192">192</a>                         .and_then(|d| estimate::watts(hub, &amp;d))</span>
+<span id="L193" class="line"><a href="#L193">193</a>                         .map(|w| (w, now_ms()))</span>
+<span id="L194" class="line"><a href="#L194">194</a>                 } else {</span>
+<span id="L195" class="line"><a href="#L195">195</a>                     m.power_point()</span>
+<span id="L196" class="line"><a href="#L196">196</a>                         .and_then(|p| hub.state(&amp;PointId::from(p.to_owned())))</span>
+<span id="L197" class="line"><a href="#L197">197</a>                         .and_then(|s| s.value.as_f64().map(|w| (w, s.ts)))</span>
+<span id="L198" class="line"><a href="#L198">198</a>                 };</span>
+<span id="L199" class="line"><a href="#L199">199</a>                 MeterInfo {</span>
+<span id="L200" class="line"><a href="#L200">200</a>                     id: m.id.clone(),</span>
+<span id="L201" class="line"><a href="#L201">201</a>                     name: m.name.clone(),</span>
+<span id="L202" class="line"><a href="#L202">202</a>                     role: m.role,</span>
+<span id="L203" class="line"><a href="#L203">203</a>                     point: m.point.clone(),</span>
+<span id="L204" class="line"><a href="#L204">204</a>                     power: m.power_point().map(str::to_owned),</span>
+<span id="L205" class="line"><a href="#L205">205</a>                     power_w: power.map(|(w, _)| w),</span>
+<span id="L206" class="line"><a href="#L206">206</a>                     power_ts: power.map(|(_, ts)| ts),</span>
+<span id="L207" class="line"><a href="#L207">207</a>                     within: m.within.clone(),</span>
+<span id="L208" class="line"><a href="#L208">208</a>                     feeds: m.feeds.clone(),</span>
+<span id="L209" class="line"><a href="#L209">209</a>                     estimated: m.estimate,</span>
+<span id="L210" class="line"><a href="#L210">210</a>                 }</span>
+<span id="L211" class="line"><a href="#L211">211</a>             })</span>
+<span id="L212" class="line"><a href="#L212">212</a>             .collect()</span>
+<span id="L213" class="line"><a href="#L213">213</a>     }</span>
+<span id="L214" class="line"><a href="#L214">214</a> </span>
+<span id="L215" class="line"><a href="#L215">215</a>     fn live(&amp;self) -&gt; Option&lt;LiveInfo&gt; {</span>
+<span id="L216" class="line"><a href="#L216">216</a>         let live = self.inner.config.live.as_ref()?;</span>
+<span id="L217" class="line"><a href="#L217">217</a>         let hub = &amp;self.inner.hub;</span>
+<span id="L218" class="line"><a href="#L218">218</a>         let point = PointId::from(live.power.clone());</span>
+<span id="L219" class="line"><a href="#L219">219</a>         let state = hub</span>
+<span id="L220" class="line"><a href="#L220">220</a>             .state(&amp;point)</span>
+<span id="L221" class="line"><a href="#L221">221</a>             .and_then(|s| s.value.as_f64().map(|v| (v, s.ts)));</span>
+<span id="L222" class="line"><a href="#L222">222</a>         let unit = point.split().and_then(|(device, key)| {</span>
+<span id="L223" class="line"><a href="#L223">223</a>             let unit = hub.device(&amp;device)?.device.point(key)?.unit.clone()?;</span>
+<span id="L224" class="line"><a href="#L224">224</a>             Some(unit.symbol().to_owned())</span>
+<span id="L225" class="line"><a href="#L225">225</a>         });</span>
+<span id="L226" class="line"><a href="#L226">226</a>         Some(LiveInfo {</span>
+<span id="L227" class="line"><a href="#L227">227</a>             point: live.power.clone(),</span>
+<span id="L228" class="line"><a href="#L228">228</a>             max: live.max,</span>
+<span id="L229" class="line"><a href="#L229">229</a>             warn: live.warn(),</span>
+<span id="L230" class="line"><a href="#L230">230</a>             unit,</span>
+<span id="L231" class="line"><a href="#L231">231</a>             value: state.map(|(v, _)| v),</span>
+<span id="L232" class="line"><a href="#L232">232</a>             ts: state.map(|(_, ts)| ts),</span>
+<span id="L233" class="line"><a href="#L233">233</a>         })</span>
+<span id="L234" class="line"><a href="#L234">234</a>     }</span>
+<span id="L235" class="line"><a href="#L235">235</a> </span>
+<span id="L236" class="line"><a href="#L236">236</a>     fn period_now(&amp;self) -&gt; Option&lt;String&gt; {</span>
+<span id="L237" class="line"><a href="#L237">237</a>         let tariff = self.inner.config.tariff.as_ref()?;</span>
+<span id="L238" class="line"><a href="#L238">238</a>         match self</span>
+<span id="L239" class="line"><a href="#L239">239</a>             .inner</span>
+<span id="L240" class="line"><a href="#L240">240</a>             .hub</span>
+<span id="L241" class="line"><a href="#L241">241</a>             .state(&amp;PointId::from(tariff.period.clone()))?</span>
+<span id="L242" class="line"><a href="#L242">242</a>             .value</span>
+<span id="L243" class="line"><a href="#L243">243</a>         {</span>
+<span id="L244" class="line"><a href="#L244">244</a>             Value::Text(s) =&gt; Some(s.to_string()),</span>
+<span id="L245" class="line"><a href="#L245">245</a>             _ =&gt; None,</span>
+<span id="L246" class="line"><a href="#L246">246</a>         }</span>
+<span id="L247" class="line"><a href="#L247">247</a>     }</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a>     pub async fn summary(&amp;self) -&gt; Result&lt;Summary, EnergyError&gt; {</span>
+<span id="L250" class="line"><a href="#L250">250</a>         let (tz, now) = (&amp;self.inner.tz, now_ms());</span>
+<span id="L251" class="line"><a href="#L251">251</a>         let today = report::floor(now, Step::Day, tz)?;</span>
+<span id="L252" class="line"><a href="#L252">252</a>         let yesterday = report::floor(today - 1, Step::Day, tz)?;</span>
+<span id="L253" class="line"><a href="#L253">253</a>         let month = report::floor(now, Step::Month, tz)?;</span>
+<span id="L254" class="line"><a href="#L254">254</a>         let last_month = report::floor(month - 1, Step::Month, tz)?;</span>
+<span id="L255" class="line"><a href="#L255">255</a>         let month_end = report::next(month, Step::Month, tz)?;</span>
+<span id="L256" class="line"><a href="#L256">256</a>         let tomorrow = report::next(today, Step::Day, tz)?;</span>
+<span id="L257" class="line"><a href="#L257">257</a>         let from = last_month.min(yesterday);</span>
+<span id="L258" class="line"><a href="#L258">258</a>         let store = Arc::clone(&amp;self.inner.store);</span>
+<span id="L259" class="line"><a href="#L259">259</a>         let (rows, since) =</span>
+<span id="L260" class="line"><a href="#L260">260</a>             blocking(move || Ok((store.hours(from, tomorrow)?, store.first_hour()?))).await?;</span>
+<span id="L261" class="line"><a href="#L261">261</a>         let config = &amp;self.inner.config;</span>
+<span id="L262" class="line"><a href="#L262">262</a>         let month_period = Period::of(config, &amp;rows, month, month_end);</span>
+<span id="L263" class="line"><a href="#L263">263</a>         let period = self.period_now();</span>
+<span id="L264" class="line"><a href="#L264">264</a>         Ok(Summary {</span>
+<span id="L265" class="line"><a href="#L265">265</a>             currency: config.currency.clone(),</span>
+<span id="L266" class="line"><a href="#L266">266</a>             timezone: config.timezone.clone(),</span>
+<span id="L267" class="line"><a href="#L267">267</a>             since,</span>
+<span id="L268" class="line"><a href="#L268">268</a>             price_now: period.as_deref().and_then(|p| config.period_price(p)),</span>
+<span id="L269" class="line"><a href="#L269">269</a>             period_point: config.tariff.as_ref().map(|t| t.period.clone()),</span>
+<span id="L270" class="line"><a href="#L270">270</a>             period,</span>
+<span id="L271" class="line"><a href="#L271">271</a>             meters: self.meters(),</span>
+<span id="L272" class="line"><a href="#L272">272</a>             live: self.live(),</span>
+<span id="L273" class="line"><a href="#L273">273</a>             today: Period::of(config, &amp;rows, today, tomorrow),</span>
+<span id="L274" class="line"><a href="#L274">274</a>             yesterday: Period::of(config, &amp;rows, yesterday, today),</span>
+<span id="L275" class="line"><a href="#L275">275</a>             month_projection: report::projection(&amp;month_period, now, month_end),</span>
+<span id="L276" class="line"><a href="#L276">276</a>             month: month_period,</span>
+<span id="L277" class="line"><a href="#L277">277</a>             last_month: Period::of(config, &amp;rows, last_month, month),</span>
+<span id="L278" class="line"><a href="#L278">278</a>             monthly_fee: config.monthly_fee,</span>
+<span id="L279" class="line"><a href="#L279">279</a>             budget_point: config.budget.clone(),</span>
+<span id="L280" class="line"><a href="#L280">280</a>         })</span>
+<span id="L281" class="line"><a href="#L281">281</a>     }</span>
+<span id="L282" class="line"><a href="#L282">282</a> </span>
+<span id="L283" class="line"><a href="#L283">283</a>     /// The last `count` buckets of `step`, the current one included</span>
+<span id="L284" class="line"><a href="#L284">284</a>     /// (today&#x27;s hours, the last 30 days, the last 12 months…).</span>
+<span id="L285" class="line"><a href="#L285">285</a>     pub async fn recent(&amp;self, step: Step, count: usize) -&gt; Result&lt;Report, EnergyError&gt; {</span>
+<span id="L286" class="line"><a href="#L286">286</a>         let tz = &amp;self.inner.tz;</span>
+<span id="L287" class="line"><a href="#L287">287</a>         let current = report::floor(now_ms(), step, tz)?;</span>
+<span id="L288" class="line"><a href="#L288">288</a>         let mut from = current;</span>
+<span id="L289" class="line"><a href="#L289">289</a>         for _ in 1..count.clamp(1, report::max_count(step)) {</span>
+<span id="L290" class="line"><a href="#L290">290</a>             let Some(before) = from.checked_sub(1) else {</span>
+<span id="L291" class="line"><a href="#L291">291</a>                 break; // 1970</span>
+<span id="L292" class="line"><a href="#L292">292</a>             };</span>
+<span id="L293" class="line"><a href="#L293">293</a>             from = report::floor(before, step, tz)?;</span>
+<span id="L294" class="line"><a href="#L294">294</a>         }</span>
+<span id="L295" class="line"><a href="#L295">295</a>         self.report(from, report::next(current, step, tz)?, step)</span>
+<span id="L296" class="line"><a href="#L296">296</a>             .await</span>
+<span id="L297" class="line"><a href="#L297">297</a>     }</span>
+<span id="L298" class="line"><a href="#L298">298</a> </span>
+<span id="L299" class="line"><a href="#L299">299</a>     /// How `energy.db` grows and how its writes go (`/api/system`). The</span>
+<span id="L300" class="line"><a href="#L300">300</a>     /// count is not cached: a few hundred rows (meters × 24 hours) through</span>
+<span id="L301" class="line"><a href="#L301">301</a>     /// the `hour` index, its cost measured each time.</span>
+<span id="L302" class="line"><a href="#L302">302</a>     pub async fn storage(&amp;self) -&gt; Storage {</span>
+<span id="L303" class="line"><a href="#L303">303</a>         let store = Arc::clone(&amp;self.inner.store);</span>
+<span id="L304" class="line"><a href="#L304">304</a>         let since = now_ms().saturating_sub(24 * 3_600_000);</span>
+<span id="L305" class="line"><a href="#L305">305</a>         let started = std::time::Instant::now();</span>
+<span id="L306" class="line"><a href="#L306">306</a>         let counted = blocking(move || store.rows_since(since)).await;</span>
+<span id="L307" class="line"><a href="#L307">307</a>         let query_ms = started.elapsed().as_secs_f64() * 1000.0;</span>
+<span id="L308" class="line"><a href="#L308">308</a>         let (writes_ok, writes_failed, last_error) = self.inner.store.writes();</span>
+<span id="L309" class="line"><a href="#L309">309</a>         let (rows_24h, query_ms, volume_error) = match counted {</span>
+<span id="L310" class="line"><a href="#L310">310</a>             Ok(n) =&gt; (Some(n), Some(query_ms), None),</span>
+<span id="L311" class="line"><a href="#L311">311</a>             Err(e) =&gt; (None, None, Some(e.to_string())),</span>
+<span id="L312" class="line"><a href="#L312">312</a>         };</span>
+<span id="L313" class="line"><a href="#L313">313</a>         Storage {</span>
+<span id="L314" class="line"><a href="#L314">314</a>             writes_ok,</span>
+<span id="L315" class="line"><a href="#L315">315</a>             writes_failed,</span>
+<span id="L316" class="line"><a href="#L316">316</a>             last_error,</span>
+<span id="L317" class="line"><a href="#L317">317</a>             rows_24h,</span>
+<span id="L318" class="line"><a href="#L318">318</a>             query_ms,</span>
+<span id="L319" class="line"><a href="#L319">319</a>             volume_error,</span>
+<span id="L320" class="line"><a href="#L320">320</a>         }</span>
+<span id="L321" class="line"><a href="#L321">321</a>     }</span>
+<span id="L322" class="line"><a href="#L322">322</a> </span>
+<span id="L323" class="line"><a href="#L323">323</a>     pub async fn report(&amp;self, from: u64, to: u64, step: Step) -&gt; Result&lt;Report, EnergyError&gt; {</span>
+<span id="L324" class="line"><a href="#L324">324</a>         if to &lt;= from {</span>
+<span id="L325" class="line"><a href="#L325">325</a>             return Err(EnergyError::Invalid(&quot;`to` must be after `from`&quot;.into()));</span>
+<span id="L326" class="line"><a href="#L326">326</a>         }</span>
+<span id="L327" class="line"><a href="#L327">327</a>         let store = Arc::clone(&amp;self.inner.store);</span>
+<span id="L328" class="line"><a href="#L328">328</a>         let rows = blocking(move || store.hours(from, to)).await?;</span>
+<span id="L329" class="line"><a href="#L329">329</a>         let config = &amp;self.inner.config;</span>
+<span id="L330" class="line"><a href="#L330">330</a>         Ok(Report {</span>
+<span id="L331" class="line"><a href="#L331">331</a>             step,</span>
+<span id="L332" class="line"><a href="#L332">332</a>             from,</span>
+<span id="L333" class="line"><a href="#L333">333</a>             to,</span>
+<span id="L334" class="line"><a href="#L334">334</a>             currency: config.currency.clone(),</span>
+<span id="L335" class="line"><a href="#L335">335</a>             timezone: config.timezone.clone(),</span>
+<span id="L336" class="line"><a href="#L336">336</a>             meters: self.meters(),</span>
+<span id="L337" class="line"><a href="#L337">337</a>             buckets: report::buckets(&amp;rows, from, to, step, &amp;self.inner.tz)?,</span>
+<span id="L338" class="line"><a href="#L338">338</a>         })</span>
+<span id="L339" class="line"><a href="#L339">339</a>     }</span>
+<span id="L340" class="line"><a href="#L340">340</a> }</span>
+<span id="L341" class="line"><a href="#L341">341</a> </span>
+<span id="L342" class="line"><a href="#L342">342</a> /// The device of a point id (`device/key`).</span>
+<span id="L343" class="line"><a href="#L343">343</a> fn device_of(point: &amp;str) -&gt; Option&lt;moli_core::DeviceId&gt; {</span>
+<span id="L344" class="line"><a href="#L344">344</a>     PointId::from(point.to_owned()).split().map(|(d, _)| d)</span>
+<span id="L345" class="line"><a href="#L345">345</a> }</span>
+<span id="L346" class="line"><a href="#L346">346</a> </span>
+<span id="L347" class="line"><a href="#L347">347</a> /// One hour of history recorded elsewhere (Home Assistant statistics…).</span>
+<span id="L348" class="line"><a href="#L348">348</a> #[derive(Clone, Debug, serde::Deserialize)]</span>
+<span id="L349" class="line"><a href="#L349">349</a> #[serde(deny_unknown_fields)]</span>
+<span id="L350" class="line"><a href="#L350">350</a> pub struct ImportRow {</span>
+<span id="L351" class="line"><a href="#L351">351</a>     pub meter: String,</span>
+<span id="L352" class="line"><a href="#L352">352</a>     /// Start of the hour, ms since epoch (UTC, on the hour).</span>
+<span id="L353" class="line"><a href="#L353">353</a>     pub hour: u64,</span>
+<span id="L354" class="line"><a href="#L354">354</a>     pub kwh: f64,</span>
+<span id="L355" class="line"><a href="#L355">355</a> }</span>
+<span id="L356" class="line"><a href="#L356">356</a> </span>
+<span id="L357" class="line"><a href="#L357">357</a> #[derive(Clone, Debug, Default, Serialize)]</span>
+<span id="L358" class="line"><a href="#L358">358</a> pub struct ImportReport {</span>
+<span id="L359" class="line"><a href="#L359">359</a>     pub inserted: usize,</span>
+<span id="L360" class="line"><a href="#L360">360</a>     /// Already imported without a cost, now priced.</span>
+<span id="L361" class="line"><a href="#L361">361</a>     pub repriced: usize,</span>
+<span id="L362" class="line"><a href="#L362">362</a>     /// Hours already known, or recorded live by Moli.</span>
+<span id="L363" class="line"><a href="#L363">363</a>     pub skipped: usize,</span>
+<span id="L364" class="line"><a href="#L364">364</a>     /// Unknown meter, misaligned hour, impossible amount.</span>
+<span id="L365" class="line"><a href="#L365">365</a>     pub invalid: usize,</span>
+<span id="L366" class="line"><a href="#L366">366</a> }</span>
+<span id="L367" class="line"><a href="#L367">367</a> </span>
+<span id="L368" class="line"><a href="#L368">368</a> /// Highest credible consumption of one meter in one hour.</span>
+<span id="L369" class="line"><a href="#L369">369</a> const MAX_KWH_PER_HOUR: f64 = 500.0;</span>
+<span id="L370" class="line"><a href="#L370">370</a> </span>
+<span id="L371" class="line"><a href="#L371">371</a> /// Files imported history into `energy.db`, priced like live readings:</span>
+<span id="L372" class="line"><a href="#L372">372</a> /// a meter&#x27;s own price, else that hour&#x27;s billed price (the cost per kWh of</span>
+<span id="L373" class="line"><a href="#L373">373</a> /// the grid meters in the same import: which Linky index moved tells « creuse »</span>
+<span id="L374" class="line"><a href="#L374">374</a> /// from « pleine »). A Linky moves by whole kWh, so most hours show no</span>
+<span id="L375" class="line"><a href="#L375">375</a> /// movement: those get the price learnt for that hour of the day over the</span>
+<span id="L376" class="line"><a href="#L376">376</a> /// whole import (how often it was « creuse »).</span>
+<span id="L377" class="line"><a href="#L377">377</a> pub fn import(</span>
+<span id="L378" class="line"><a href="#L378">378</a>     path: &amp;Path,</span>
+<span id="L379" class="line"><a href="#L379">379</a>     config: &amp;Config,</span>
+<span id="L380" class="line"><a href="#L380">380</a>     rows: &amp;[ImportRow],</span>
+<span id="L381" class="line"><a href="#L381">381</a> ) -&gt; Result&lt;ImportReport, EnergyError&gt; {</span>
+<span id="L382" class="line"><a href="#L382">382</a>     config.check().map_err(EnergyError::Invalid)?;</span>
+<span id="L383" class="line"><a href="#L383">383</a>     let tz = TimeZone::get(&amp;config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;</span>
+<span id="L384" class="line"><a href="#L384">384</a>     let meters: HashMap&lt;&amp;str, &amp;MeterConfig&gt; =</span>
+<span id="L385" class="line"><a href="#L385">385</a>         config.meters.iter().map(|m| (m.id.as_str(), m)).collect();</span>
+<span id="L386" class="line"><a href="#L386">386</a>     let mut report = ImportReport::default();</span>
+<span id="L387" class="line"><a href="#L387">387</a>     let valid: Vec&lt;(&amp;MeterConfig, &amp;ImportRow)&gt; = rows</span>
+<span id="L388" class="line"><a href="#L388">388</a>         .iter()</span>
+<span id="L389" class="line"><a href="#L389">389</a>         .filter_map(|r| {</span>
+<span id="L390" class="line"><a href="#L390">390</a>             let ok = r.hour % meter::HOUR_MS == 0</span>
+<span id="L391" class="line"><a href="#L391">391</a>                 &amp;&amp; r.kwh.is_finite()</span>
+<span id="L392" class="line"><a href="#L392">392</a>                 &amp;&amp; (0.0..=MAX_KWH_PER_HOUR).contains(&amp;r.kwh);</span>
+<span id="L393" class="line"><a href="#L393">393</a>             let meter = meters.get(r.meter.as_str()).filter(|_| ok);</span>
+<span id="L394" class="line"><a href="#L394">394</a>             if meter.is_none() {</span>
+<span id="L395" class="line"><a href="#L395">395</a>                 report.invalid += 1;</span>
+<span id="L396" class="line"><a href="#L396">396</a>             }</span>
+<span id="L397" class="line"><a href="#L397">397</a>             meter.map(|m| (*m, r))</span>
+<span id="L398" class="line"><a href="#L398">398</a>         })</span>
+<span id="L399" class="line"><a href="#L399">399</a>         .collect();</span>
+<span id="L400" class="line"><a href="#L400">400</a>     let local_hour = |hour: u64| -&gt; usize {</span>
+<span id="L401" class="line"><a href="#L401">401</a>         i64::try_from(hour)</span>
+<span id="L402" class="line"><a href="#L402">402</a>             .ok()</span>
+<span id="L403" class="line"><a href="#L403">403</a>             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())</span>
+<span id="L404" class="line"><a href="#L404">404</a>             .map_or(0, |t| {</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 usize::try_from(t.to_zoned(tz.clone()).hour()).unwrap_or(0)</span>
+<span id="L406" class="line"><a href="#L406">406</a>             })</span>
+<span id="L407" class="line"><a href="#L407">407</a>     };</span>
+<span id="L408" class="line"><a href="#L408">408</a>     // (kWh, cost) billed per hour, and per hour of the day.</span>
+<span id="L409" class="line"><a href="#L409">409</a>     let mut billed: HashMap&lt;u64, (f64, f64)&gt; = HashMap::new();</span>
+<span id="L410" class="line"><a href="#L410">410</a>     let mut by_hour_of_day = [(0.0_f64, 0.0_f64); 24];</span>
+<span id="L411" class="line"><a href="#L411">411</a>     for (m, r) in &amp;valid {</span>
+<span id="L412" class="line"><a href="#L412">412</a>         if let (Role::Grid, Some(price)) = (m.role, m.price) {</span>
+<span id="L413" class="line"><a href="#L413">413</a>             let hour = billed.entry(r.hour).or_default();</span>
+<span id="L414" class="line"><a href="#L414">414</a>             hour.0 += r.kwh;</span>
+<span id="L415" class="line"><a href="#L415">415</a>             hour.1 += r.kwh * price;</span>
+<span id="L416" class="line"><a href="#L416">416</a>             let profile = &amp;mut by_hour_of_day[local_hour(r.hour) % 24];</span>
+<span id="L417" class="line"><a href="#L417">417</a>             profile.0 += r.kwh;</span>
+<span id="L418" class="line"><a href="#L418">418</a>             profile.1 += r.kwh * price;</span>
+<span id="L419" class="line"><a href="#L419">419</a>         }</span>
+<span id="L420" class="line"><a href="#L420">420</a>     }</span>
+<span id="L421" class="line"><a href="#L421">421</a>     let ratio = |(kwh, cost): (f64, f64)| (kwh &gt; 0.0).then(|| cost / kwh);</span>
+<span id="L422" class="line"><a href="#L422">422</a>     let priced: Vec&lt;HourRow&gt; = valid</span>
+<span id="L423" class="line"><a href="#L423">423</a>         .iter()</span>
+<span id="L424" class="line"><a href="#L424">424</a>         .map(|(m, r)| {</span>
+<span id="L425" class="line"><a href="#L425">425</a>             let price = m.price.or_else(|| {</span>
+<span id="L426" class="line"><a href="#L426">426</a>                 billed</span>
+<span id="L427" class="line"><a href="#L427">427</a>                     .get(&amp;r.hour)</span>
+<span id="L428" class="line"><a href="#L428">428</a>                     .copied()</span>
+<span id="L429" class="line"><a href="#L429">429</a>                     .and_then(ratio)</span>
+<span id="L430" class="line"><a href="#L430">430</a>                     .or_else(|| ratio(by_hour_of_day[local_hour(r.hour) % 24]))</span>
+<span id="L431" class="line"><a href="#L431">431</a>             });</span>
+<span id="L432" class="line"><a href="#L432">432</a>             HourRow {</span>
+<span id="L433" class="line"><a href="#L433">433</a>                 meter: m.id.clone(),</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 hour: r.hour,</span>
+<span id="L435" class="line"><a href="#L435">435</a>                 kwh: r.kwh,</span>
+<span id="L436" class="line"><a href="#L436">436</a>                 cost: price.map(|p| p * r.kwh),</span>
+<span id="L437" class="line"><a href="#L437">437</a>             }</span>
+<span id="L438" class="line"><a href="#L438">438</a>         })</span>
+<span id="L439" class="line"><a href="#L439">439</a>         .collect();</span>
+<span id="L440" class="line"><a href="#L440">440</a>     let (inserted, repriced, skipped) = Store::open(path)?.import(&amp;priced)?;</span>
+<span id="L441" class="line"><a href="#L441">441</a>     report.inserted = inserted;</span>
+<span id="L442" class="line"><a href="#L442">442</a>     report.repriced = repriced;</span>
+<span id="L443" class="line"><a href="#L443">443</a>     report.skipped = skipped;</span>
+<span id="L444" class="line"><a href="#L444">444</a>     Ok(report)</span>
+<span id="L445" class="line"><a href="#L445">445</a> }</span>
+<span id="L446" class="line"><a href="#L446">446</a> </span>
+<span id="L447" class="line"><a href="#L447">447</a> async fn blocking&lt;T: Send + &#x27;static&gt;(</span>
+<span id="L448" class="line"><a href="#L448">448</a>     f: impl FnOnce() -&gt; Result&lt;T, EnergyError&gt; + Send + &#x27;static,</span>
+<span id="L449" class="line"><a href="#L449">449</a> ) -&gt; Result&lt;T, EnergyError&gt; {</span>
+<span id="L450" class="line"><a href="#L450">450</a>     tokio::task::spawn_blocking(f)</span>
+<span id="L451" class="line"><a href="#L451">451</a>         .await</span>
+<span id="L452" class="line"><a href="#L452">452</a>         .map_err(|e| EnergyError::Internal(e.to_string()))?</span>
+<span id="L453" class="line"><a href="#L453">453</a> }</span>
+<span id="L454" class="line"><a href="#L454">454</a> </span>
+<span id="L455" class="line"><a href="#L455">455</a> /// Tariff periods seen, in time order: what each hour was billed as.</span>
+<span id="L456" class="line"><a href="#L456">456</a> #[derive(Debug, Default)]</span>
+<span id="L457" class="line"><a href="#L457">457</a> struct Periods(Vec&lt;(u64, String)&gt;);</span>
+<span id="L458" class="line"><a href="#L458">458</a> </span>
+<span id="L459" class="line"><a href="#L459">459</a> /// Enough to cover a month of downtime.</span>
+<span id="L460" class="line"><a href="#L460">460</a> const PERIODS_KEPT: usize = 4_000;</span>
+<span id="L461" class="line"><a href="#L461">461</a> </span>
+<span id="L462" class="line"><a href="#L462">462</a> impl Periods {</span>
+<span id="L463" class="line"><a href="#L463">463</a>     /// Records a period change; an older one (backlog after a lag) is</span>
+<span id="L464" class="line"><a href="#L464">464</a>     /// ignored. Returns whether it was taken.</span>
+<span id="L465" class="line"><a href="#L465">465</a>     fn push(&amp;mut self, ts: u64, period: &amp;str) -&gt; bool {</span>
+<span id="L466" class="line"><a href="#L466">466</a>         if self.0.last().is_some_and(|(last, _)| ts &lt; *last) {</span>
+<span id="L467" class="line"><a href="#L467">467</a>             return false;</span>
+<span id="L468" class="line"><a href="#L468">468</a>         }</span>
+<span id="L469" class="line"><a href="#L469">469</a>         if self.0.last().is_none_or(|(_, p)| p != period) {</span>
+<span id="L470" class="line"><a href="#L470">470</a>             self.0.push((ts, period.to_owned()));</span>
+<span id="L471" class="line"><a href="#L471">471</a>             if self.0.len() &gt; PERIODS_KEPT {</span>
+<span id="L472" class="line"><a href="#L472">472</a>                 self.0.remove(0);</span>
+<span id="L473" class="line"><a href="#L473">473</a>             }</span>
+<span id="L474" class="line"><a href="#L474">474</a>         }</span>
+<span id="L475" class="line"><a href="#L475">475</a>         true</span>
+<span id="L476" class="line"><a href="#L476">476</a>     }</span>
+<span id="L477" class="line"><a href="#L477">477</a> </span>
+<span id="L478" class="line"><a href="#L478">478</a>     /// The period at `t` (the earliest known one before records began).</span>
+<span id="L479" class="line"><a href="#L479">479</a>     fn at(&amp;self, t: u64) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L480" class="line"><a href="#L480">480</a>         let i = self.0.partition_point(|(ts, _)| *ts &lt;= t);</span>
+<span id="L481" class="line"><a href="#L481">481</a>         self.0.get(i.saturating_sub(1)).map(|(_, p)| p.as_str())</span>
+<span id="L482" class="line"><a href="#L482">482</a>     }</span>
+<span id="L483" class="line"><a href="#L483">483</a> </span>
+<span id="L484" class="line"><a href="#L484">484</a>     /// Ms of `[a, b)` spent in `period`; before records began, all of it</span>
+<span id="L485" class="line"><a href="#L485">485</a>     /// counts (unknown).</span>
+<span id="L486" class="line"><a href="#L486">486</a>     fn time_in(&amp;self, period: &amp;str, a: u64, b: u64) -&gt; u64 {</span>
+<span id="L487" class="line"><a href="#L487">487</a>         let wanted = config::period_key(period);</span>
+<span id="L488" class="line"><a href="#L488">488</a>         let Some(&amp;(first, _)) = self.0.first() else {</span>
+<span id="L489" class="line"><a href="#L489">489</a>             return b - a;</span>
+<span id="L490" class="line"><a href="#L490">490</a>         };</span>
+<span id="L491" class="line"><a href="#L491">491</a>         let mut eligible = b.min(first).saturating_sub(a);</span>
+<span id="L492" class="line"><a href="#L492">492</a>         for (i, (start, p)) in self.0.iter().enumerate() {</span>
+<span id="L493" class="line"><a href="#L493">493</a>             let end = self.0.get(i + 1).map_or(u64::MAX, |(t, _)| *t);</span>
+<span id="L494" class="line"><a href="#L494">494</a>             let (lo, hi) = (a.max(*start), b.min(end));</span>
+<span id="L495" class="line"><a href="#L495">495</a>             if lo &lt; hi &amp;&amp; config::period_key(p) == wanted {</span>
+<span id="L496" class="line"><a href="#L496">496</a>                 eligible += hi - lo;</span>
+<span id="L497" class="line"><a href="#L497">497</a>             }</span>
+<span id="L498" class="line"><a href="#L498">498</a>         }</span>
+<span id="L499" class="line"><a href="#L499">499</a>         eligible</span>
+<span id="L500" class="line"><a href="#L500">500</a>     }</span>
+<span id="L501" class="line"><a href="#L501">501</a> }</span>
+<span id="L502" class="line"><a href="#L502">502</a> </span>
+<span id="L503" class="line"><a href="#L503">503</a> struct Recorder {</span>
+<span id="L504" class="line"><a href="#L504">504</a>     hub: Hub,</span>
+<span id="L505" class="line"><a href="#L505">505</a>     config: Config,</span>
+<span id="L506" class="line"><a href="#L506">506</a>     store: Arc&lt;Store&gt;,</span>
+<span id="L507" class="line"><a href="#L507">507</a>     /// Meter index by point id.</span>
+<span id="L508" class="line"><a href="#L508">508</a>     by_point: HashMap&lt;String, usize&gt;,</span>
+<span id="L509" class="line"><a href="#L509">509</a>     trackers: HashMap&lt;String, Tracker&gt;,</span>
+<span id="L510" class="line"><a href="#L510">510</a>     /// kWh per unit of each meter&#x27;s point, once its device is known (kW per</span>
+<span id="L511" class="line"><a href="#L511">511</a>     /// unit for an integrated meter).</span>
+<span id="L512" class="line"><a href="#L512">512</a>     factors: HashMap&lt;String, f64&gt;,</span>
+<span id="L513" class="line"><a href="#L513">513</a>     periods: Periods,</span>
+<span id="L514" class="line"><a href="#L514">514</a>     /// Integrated meters (power × time), by meter id.</span>
+<span id="L515" class="line"><a href="#L515">515</a>     integrals: HashMap&lt;String, Integral&gt;,</span>
+<span id="L516" class="line"><a href="#L516">516</a>     /// When recording started: a power known from before is not counted</span>
+<span id="L517" class="line"><a href="#L517">517</a>     /// over the time Moli was stopped.</span>
+<span id="L518" class="line"><a href="#L518">518</a>     started: u64,</span>
+<span id="L519" class="line"><a href="#L519">519</a>     /// Estimated lights by the devices that move them (the light, a</span>
+<span id="L520" class="line"><a href="#L520">520</a>     /// fixture&#x27;s bulbs): most events concern none, and say so at once.</span>
+<span id="L521" class="line"><a href="#L521">521</a>     lit_by: HashMap&lt;moli_core::DeviceId, Vec&lt;usize&gt;&gt;,</span>
+<span id="L522" class="line"><a href="#L522">522</a> }</span>
+<span id="L523" class="line"><a href="#L523">523</a> </span>
+<span id="L524" class="line"><a href="#L524">524</a> /// How often a held power is counted, even if it does not change: the</span>
+<span id="L525" class="line"><a href="#L525">525</a> /// hours fill as they pass.</span>
+<span id="L526" class="line"><a href="#L526">526</a> const HOLD_TICK: std::time::Duration = std::time::Duration::from_secs(300);</span>
+<span id="L527" class="line"><a href="#L527">527</a> </span>
+<span id="L528" class="line"><a href="#L528">528</a> impl Recorder {</span>
+<span id="L529" class="line"><a href="#L529">529</a>     fn new(hub: Hub, config: Config, last: HashMap&lt;String, Reading&gt;, store: Arc&lt;Store&gt;) -&gt; Self {</span>
+<span id="L530" class="line"><a href="#L530">530</a>         let by_point = config</span>
+<span id="L531" class="line"><a href="#L531">531</a>             .meters</span>
+<span id="L532" class="line"><a href="#L532">532</a>             .iter()</span>
+<span id="L533" class="line"><a href="#L533">533</a>             .enumerate()</span>
+<span id="L534" class="line"><a href="#L534">534</a>             .filter(|(_, m)| !m.estimate)</span>
+<span id="L535" class="line"><a href="#L535">535</a>             .map(|(i, m)| (m.point.clone(), i))</span>
+<span id="L536" class="line"><a href="#L536">536</a>             .collect();</span>
+<span id="L537" class="line"><a href="#L537">537</a>         Self {</span>
+<span id="L538" class="line"><a href="#L538">538</a>             hub,</span>
+<span id="L539" class="line"><a href="#L539">539</a>             config,</span>
+<span id="L540" class="line"><a href="#L540">540</a>             store,</span>
+<span id="L541" class="line"><a href="#L541">541</a>             by_point,</span>
+<span id="L542" class="line"><a href="#L542">542</a>             trackers: last</span>
+<span id="L543" class="line"><a href="#L543">543</a>                 .into_iter()</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 .map(|(k, r)| (k, Tracker::new(r)))</span>
+<span id="L545" class="line"><a href="#L545">545</a>                 .collect(),</span>
+<span id="L546" class="line"><a href="#L546">546</a>             factors: HashMap::new(),</span>
+<span id="L547" class="line"><a href="#L547">547</a>             periods: Periods::default(),</span>
+<span id="L548" class="line"><a href="#L548">548</a>             integrals: HashMap::new(),</span>
+<span id="L549" class="line"><a href="#L549">549</a>             started: now_ms(),</span>
+<span id="L550" class="line"><a href="#L550">550</a>             lit_by: HashMap::new(),</span>
+<span id="L551" class="line"><a href="#L551">551</a>         }</span>
+<span id="L552" class="line"><a href="#L552">552</a>     }</span>
+<span id="L553" class="line"><a href="#L553">553</a> </span>
+<span id="L554" class="line"><a href="#L554">554</a>     /// Which devices move which estimated light (at start, and when a</span>
+<span id="L555" class="line"><a href="#L555">555</a>     /// device changes: a fixture&#x27;s members).</span>
+<span id="L556" class="line"><a href="#L556">556</a>     fn index_estimates(&amp;mut self) {</span>
+<span id="L557" class="line"><a href="#L557">557</a>         self.lit_by.clear();</span>
+<span id="L558" class="line"><a href="#L558">558</a>         for (i, m) in self</span>
+<span id="L559" class="line"><a href="#L559">559</a>             .config</span>
+<span id="L560" class="line"><a href="#L560">560</a>             .meters</span>
+<span id="L561" class="line"><a href="#L561">561</a>             .iter()</span>
+<span id="L562" class="line"><a href="#L562">562</a>             .enumerate()</span>
+<span id="L563" class="line"><a href="#L563">563</a>             .filter(|(_, m)| m.estimate)</span>
+<span id="L564" class="line"><a href="#L564">564</a>         {</span>
+<span id="L565" class="line"><a href="#L565">565</a>             let Some(device) = device_of(&amp;m.point) else {</span>
+<span id="L566" class="line"><a href="#L566">566</a>                 continue;</span>
+<span id="L567" class="line"><a href="#L567">567</a>             };</span>
+<span id="L568" class="line"><a href="#L568">568</a>             for source in estimate::sources(&amp;self.hub, &amp;device) {</span>
+<span id="L569" class="line"><a href="#L569">569</a>                 self.lit_by.entry(source).or_default().push(i);</span>
+<span id="L570" class="line"><a href="#L570">570</a>             }</span>
+<span id="L571" class="line"><a href="#L571">571</a>         }</span>
+<span id="L572" class="line"><a href="#L572">572</a>     }</span>
+<span id="L573" class="line"><a href="#L573">573</a> </span>
+<span id="L574" class="line"><a href="#L574">574</a>     async fn run(</span>
+<span id="L575" class="line"><a href="#L575">575</a>         mut self,</span>
+<span id="L576" class="line"><a href="#L576">576</a>         mut events: tokio::sync::broadcast::Receiver&lt;Event&gt;,</span>
+<span id="L577" class="line"><a href="#L577">577</a>         cancel: CancellationToken,</span>
+<span id="L578" class="line"><a href="#L578">578</a>     ) {</span>
+<span id="L579" class="line"><a href="#L579">579</a>         self.read_present().await;</span>
+<span id="L580" class="line"><a href="#L580">580</a>         let mut tick = tokio::time::interval(HOLD_TICK);</span>
+<span id="L581" class="line"><a href="#L581">581</a>         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);</span>
+<span id="L582" class="line"><a href="#L582">582</a>         loop {</span>
+<span id="L583" class="line"><a href="#L583">583</a>             tokio::select! {</span>
+<span id="L584" class="line"><a href="#L584">584</a>                 () = cancel.cancelled() =&gt; break,</span>
+<span id="L585" class="line"><a href="#L585">585</a>                 _ = tick.tick() =&gt; self.hold_powers(None).await,</span>
+<span id="L586" class="line"><a href="#L586">586</a>                 event = events.recv() =&gt; match event {</span>
+<span id="L587" class="line"><a href="#L587">587</a>                     Ok(Event::Availability { device, online }) =&gt; {</span>
+<span id="L588" class="line"><a href="#L588">588</a>                         if !online {</span>
+<span id="L589" class="line"><a href="#L589">589</a>                             // Offline: what was held counts until now, nothing after.</span>
+<span id="L590" class="line"><a href="#L590">590</a>                             self.hold_powers(Some(&amp;device)).await;</span>
+<span id="L591" class="line"><a href="#L591">591</a>                         }</span>
+<span id="L592" class="line"><a href="#L592">592</a>                         // A light without power draws nothing; back, it draws again.</span>
+<span id="L593" class="line"><a href="#L593">593</a>                         self.on_estimate(&amp;device, now_ms()).await;</span>
+<span id="L594" class="line"><a href="#L594">594</a>                     }</span>
+<span id="L595" class="line"><a href="#L595">595</a>                     Ok(Event::State { point, value, ts, .. }) =&gt; {</span>
+<span id="L596" class="line"><a href="#L596">596</a>                         self.on_state(point.as_str(), &amp;value, ts).await;</span>
+<span id="L597" class="line"><a href="#L597">597</a>                         if let Some(device) = device_of(point.as_str()) {</span>
+<span id="L598" class="line"><a href="#L598">598</a>                             self.on_estimate(&amp;device, ts).await;</span>
+<span id="L599" class="line"><a href="#L599">599</a>                         }</span>
+<span id="L600" class="line"><a href="#L600">600</a>                     }</span>
+<span id="L601" class="line"><a href="#L601">601</a>                     Ok(Event::DeviceUpserted { device }) =&gt; {</span>
+<span id="L602" class="line"><a href="#L602">602</a>                         if self.config.meters.iter().any(|m| m.estimate) {</span>
+<span id="L603" class="line"><a href="#L603">603</a>                             self.index_estimates();</span>
+<span id="L604" class="line"><a href="#L604">604</a>                         }</span>
+<span id="L605" class="line"><a href="#L605">605</a>                         // Its units may have changed: look them up again.</span>
+<span id="L606" class="line"><a href="#L606">606</a>                         let prefix = format!(&quot;{}/&quot;, device.id);</span>
+<span id="L607" class="line"><a href="#L607">607</a>                         let meters = &amp;self.config.meters;</span>
+<span id="L608" class="line"><a href="#L608">608</a>                         self.factors.retain(|id, _| {</span>
+<span id="L609" class="line"><a href="#L609">609</a>                             meters.iter().any(|m| &amp;m.id == id &amp;&amp; !m.point.starts_with(&amp;prefix))</span>
+<span id="L610" class="line"><a href="#L610">610</a>                         });</span>
+<span id="L611" class="line"><a href="#L611">611</a>                     }</span>
+<span id="L612" class="line"><a href="#L612">612</a>                     Ok(_) =&gt; {}</span>
+<span id="L613" class="line"><a href="#L613">613</a>                     Err(RecvError::Lagged(missed)) =&gt; {</span>
+<span id="L614" class="line"><a href="#L614">614</a>                         // Counters are cumulative: the present says it all.</span>
+<span id="L615" class="line"><a href="#L615">615</a>                         tracing::warn!(missed, &quot;energy recorder lagged, re-reading the meters&quot;);</span>
+<span id="L616" class="line"><a href="#L616">616</a>                         self.read_present().await;</span>
+<span id="L617" class="line"><a href="#L617">617</a>                     }</span>
+<span id="L618" class="line"><a href="#L618">618</a>                     Err(RecvError::Closed) =&gt; break,</span>
+<span id="L619" class="line"><a href="#L619">619</a>                 },</span>
+<span id="L620" class="line"><a href="#L620">620</a>             }</span>
+<span id="L621" class="line"><a href="#L621">621</a>         }</span>
+<span id="L622" class="line"><a href="#L622">622</a>     }</span>
+<span id="L623" class="line"><a href="#L623">623</a> </span>
+<span id="L624" class="line"><a href="#L624">624</a>     /// The tariff&#x27;s and the meters&#x27; current values (at start, after a lag,</span>
+<span id="L625" class="line"><a href="#L625">625</a>     /// once the tariff is first known).</span>
+<span id="L626" class="line"><a href="#L626">626</a>     async fn read_present(&amp;mut self) {</span>
+<span id="L627" class="line"><a href="#L627">627</a>         let tariff = self.config.tariff.as_ref().map(|t| t.period.clone());</span>
+<span id="L628" class="line"><a href="#L628">628</a>         let points: Vec&lt;String&gt; = tariff</span>
+<span id="L629" class="line"><a href="#L629">629</a>             .into_iter()</span>
+<span id="L630" class="line"><a href="#L630">630</a>             .chain(self.config.meters.iter().map(|m| m.point.clone()))</span>
+<span id="L631" class="line"><a href="#L631">631</a>             .collect();</span>
+<span id="L632" class="line"><a href="#L632">632</a>         for point in points {</span>
+<span id="L633" class="line"><a href="#L633">633</a>             if let Some(sample) = self.hub.state(&amp;PointId::from(point.clone())) {</span>
+<span id="L634" class="line"><a href="#L634">634</a>                 self.on_state(&amp;point, &amp;sample.value, sample.ts).await;</span>
+<span id="L635" class="line"><a href="#L635">635</a>             }</span>
+<span id="L636" class="line"><a href="#L636">636</a>         }</span>
+<span id="L637" class="line"><a href="#L637">637</a>         self.index_estimates();</span>
+<span id="L638" class="line"><a href="#L638">638</a>         let lights: Vec&lt;moli_core::DeviceId&gt; = self</span>
+<span id="L639" class="line"><a href="#L639">639</a>             .config</span>
+<span id="L640" class="line"><a href="#L640">640</a>             .meters</span>
+<span id="L641" class="line"><a href="#L641">641</a>             .iter()</span>
+<span id="L642" class="line"><a href="#L642">642</a>             .filter(|m| m.estimate)</span>
+<span id="L643" class="line"><a href="#L643">643</a>             .filter_map(|m| device_of(&amp;m.point))</span>
+<span id="L644" class="line"><a href="#L644">644</a>             .collect();</span>
+<span id="L645" class="line"><a href="#L645">645</a>         for device in lights {</span>
+<span id="L646" class="line"><a href="#L646">646</a>             self.on_estimate(&amp;device, now_ms()).await;</span>
+<span id="L647" class="line"><a href="#L647">647</a>         }</span>
+<span id="L648" class="line"><a href="#L648">648</a>     }</span>
+<span id="L649" class="line"><a href="#L649">649</a> </span>
+<span id="L650" class="line"><a href="#L650">650</a>     /// A light&#x27;s estimated power, counted over time like an integrated</span>
+<span id="L651" class="line"><a href="#L651">651</a>     /// meter&#x27;s (when its state, or one of its fixture&#x27;s bulbs, moved).</span>
+<span id="L652" class="line"><a href="#L652">652</a>     async fn on_estimate(&amp;mut self, moved: &amp;moli_core::DeviceId, ts: u64) {</span>
+<span id="L653" class="line"><a href="#L653">653</a>         let Some(indexes) = self.lit_by.get(moved) else {</span>
+<span id="L654" class="line"><a href="#L654">654</a>             return; // no light moved</span>
+<span id="L655" class="line"><a href="#L655">655</a>         };</span>
+<span id="L656" class="line"><a href="#L656">656</a>         if self.config.tariff.is_some() &amp;&amp; self.periods.0.is_empty() {</span>
+<span id="L657" class="line"><a href="#L657">657</a>             return; // no price yet: a later state files it</span>
+<span id="L658" class="line"><a href="#L658">658</a>         }</span>
+<span id="L659" class="line"><a href="#L659">659</a>         let meters: Vec&lt;MeterConfig&gt; = indexes</span>
+<span id="L660" class="line"><a href="#L660">660</a>             .iter()</span>
+<span id="L661" class="line"><a href="#L661">661</a>             .map(|&amp;i| self.config.meters[i].clone())</span>
+<span id="L662" class="line"><a href="#L662">662</a>             .collect();</span>
+<span id="L663" class="line"><a href="#L663">663</a>         for meter in meters {</span>
+<span id="L664" class="line"><a href="#L664">664</a>             let Some(w) = device_of(&amp;meter.point).and_then(|d| estimate::watts(&amp;self.hub, &amp;d))</span>
+<span id="L665" class="line"><a href="#L665">665</a>             else {</span>
+<span id="L666" class="line"><a href="#L666">666</a>                 continue;</span>
+<span id="L667" class="line"><a href="#L667">667</a>             };</span>
+<span id="L668" class="line"><a href="#L668">668</a>             let started = self.started;</span>
+<span id="L669" class="line"><a href="#L669">669</a>             let next = self</span>
+<span id="L670" class="line"><a href="#L670">670</a>                 .integral(&amp;meter.id)</span>
+<span id="L671" class="line"><a href="#L671">671</a>                 .observe(Some(w / 1000.0), ts, started);</span>
+<span id="L672" class="line"><a href="#L672">672</a>             self.file(&amp;meter, next).await;</span>
+<span id="L673" class="line"><a href="#L673">673</a>         }</span>
+<span id="L674" class="line"><a href="#L674">674</a>     }</span>
+<span id="L675" class="line"><a href="#L675">675</a> </span>
+<span id="L676" class="line"><a href="#L676">676</a>     async fn on_state(&amp;mut self, point: &amp;str, value: &amp;Value, ts: u64) {</span>
+<span id="L677" class="line"><a href="#L677">677</a>         if self</span>
+<span id="L678" class="line"><a href="#L678">678</a>             .config</span>
+<span id="L679" class="line"><a href="#L679">679</a>             .tariff</span>
+<span id="L680" class="line"><a href="#L680">680</a>             .as_ref()</span>
+<span id="L681" class="line"><a href="#L681">681</a>             .is_some_and(|t| t.period == point)</span>
+<span id="L682" class="line"><a href="#L682">682</a>         {</span>
+<span id="L683" class="line"><a href="#L683">683</a>             if let Value::Text(period) = value {</span>
+<span id="L684" class="line"><a href="#L684">684</a>                 let first = self.periods.0.is_empty();</span>
+<span id="L685" class="line"><a href="#L685">685</a>                 if self.periods.push(ts, period) &amp;&amp; first {</span>
+<span id="L686" class="line"><a href="#L686">686</a>                     // Readings that waited for a price can be filed now.</span>
+<span id="L687" class="line"><a href="#L687">687</a>                     self.read_meters().await;</span>
+<span id="L688" class="line"><a href="#L688">688</a>                 }</span>
+<span id="L689" class="line"><a href="#L689">689</a>             }</span>
+<span id="L690" class="line"><a href="#L690">690</a>             return;</span>
+<span id="L691" class="line"><a href="#L691">691</a>         }</span>
+<span id="L692" class="line"><a href="#L692">692</a>         self.on_meter(point, value, ts).await;</span>
+<span id="L693" class="line"><a href="#L693">693</a>     }</span>
+<span id="L694" class="line"><a href="#L694">694</a> </span>
+<span id="L695" class="line"><a href="#L695">695</a>     async fn read_meters(&amp;mut self) {</span>
+<span id="L696" class="line"><a href="#L696">696</a>         let points: Vec&lt;String&gt; = self.config.meters.iter().map(|m| m.point.clone()).collect();</span>
+<span id="L697" class="line"><a href="#L697">697</a>         for point in points {</span>
+<span id="L698" class="line"><a href="#L698">698</a>             if let Some(sample) = self.hub.state(&amp;PointId::from(point.clone())) {</span>
+<span id="L699" class="line"><a href="#L699">699</a>                 self.on_meter(&amp;point, &amp;sample.value, sample.ts).await;</span>
+<span id="L700" class="line"><a href="#L700">700</a>             }</span>
+<span id="L701" class="line"><a href="#L701">701</a>         }</span>
+<span id="L702" class="line"><a href="#L702">702</a>     }</span>
+<span id="L703" class="line"><a href="#L703">703</a> </span>
+<span id="L704" class="line"><a href="#L704">704</a>     async fn on_meter(&amp;mut self, point: &amp;str, value: &amp;Value, ts: u64) {</span>
+<span id="L705" class="line"><a href="#L705">705</a>         let Some(&amp;index) = self.by_point.get(point) else {</span>
+<span id="L706" class="line"><a href="#L706">706</a>             return;</span>
+<span id="L707" class="line"><a href="#L707">707</a>         };</span>
+<span id="L708" class="line"><a href="#L708">708</a>         let Some(raw) = value.as_f64() else {</span>
+<span id="L709" class="line"><a href="#L709">709</a>             return; // unavailable: nothing to count</span>
+<span id="L710" class="line"><a href="#L710">710</a>         };</span>
+<span id="L711" class="line"><a href="#L711">711</a>         let Some(factor) = self.factor(index) else {</span>
+<span id="L712" class="line"><a href="#L712">712</a>             return;</span>
+<span id="L713" class="line"><a href="#L713">713</a>         };</span>
+<span id="L714" class="line"><a href="#L714">714</a>         let meter = self.config.meters[index].clone();</span>
+<span id="L715" class="line"><a href="#L715">715</a>         if self.config.tariff.is_some() &amp;&amp; meter.price.is_none() &amp;&amp; self.periods.0.is_empty() {</span>
+<span id="L716" class="line"><a href="#L716">716</a>             // No price yet: counters are cumulative, file it later.</span>
+<span id="L717" class="line"><a href="#L717">717</a>             return;</span>
+<span id="L718" class="line"><a href="#L718">718</a>         }</span>
+<span id="L719" class="line"><a href="#L719">719</a>         let started = self.started;</span>
+<span id="L720" class="line"><a href="#L720">720</a>         let next = if meter.integrate {</span>
+<span id="L721" class="line"><a href="#L721">721</a>             self.integral(&amp;meter.id)</span>
+<span id="L722" class="line"><a href="#L722">722</a>                 .observe(Some(raw * factor), ts, started)</span>
+<span id="L723" class="line"><a href="#L723">723</a>         } else {</span>
+<span id="L724" class="line"><a href="#L724">724</a>             Reading {</span>
+<span id="L725" class="line"><a href="#L725">725</a>                 kwh: raw * factor,</span>
+<span id="L726" class="line"><a href="#L726">726</a>                 ts,</span>
+<span id="L727" class="line"><a href="#L727">727</a>             }</span>
+<span id="L728" class="line"><a href="#L728">728</a>         };</span>
+<span id="L729" class="line"><a href="#L729">729</a>         self.file(&amp;meter, next).await;</span>
+<span id="L730" class="line"><a href="#L730">730</a>     }</span>
+<span id="L731" class="line"><a href="#L731">731</a> </span>
+<span id="L732" class="line"><a href="#L732">732</a>     /// An integrated meter&#x27;s running energy (from the last filed reading).</span>
+<span id="L733" class="line"><a href="#L733">733</a>     fn integral(&amp;mut self, id: &amp;str) -&gt; &amp;mut Integral {</span>
+<span id="L734" class="line"><a href="#L734">734</a>         let filed = self.trackers.get(id).map_or(0.0, |t| t.last.kwh);</span>
+<span id="L735" class="line"><a href="#L735">735</a>         self.integrals</span>
+<span id="L736" class="line"><a href="#L736">736</a>             .entry(id.to_owned())</span>
+<span id="L737" class="line"><a href="#L737">737</a>             .or_insert_with(|| Integral::new(filed))</span>
+<span id="L738" class="line"><a href="#L738">738</a>     }</span>
+<span id="L739" class="line"><a href="#L739">739</a> </span>
+<span id="L740" class="line"><a href="#L740">740</a>     /// Counts every held power until now (all meters, or one device&#x27;s going</span>
+<span id="L741" class="line"><a href="#L741">741</a>     /// offline: then nothing more is held).</span>
+<span id="L742" class="line"><a href="#L742">742</a>     async fn hold_powers(&amp;mut self, offline: Option&lt;&amp;moli_core::DeviceId&gt;) {</span>
+<span id="L743" class="line"><a href="#L743">743</a>         let now = now_ms();</span>
+<span id="L744" class="line"><a href="#L744">744</a>         let meters: Vec&lt;MeterConfig&gt; = self</span>
+<span id="L745" class="line"><a href="#L745">745</a>             .config</span>
+<span id="L746" class="line"><a href="#L746">746</a>             .meters</span>
+<span id="L747" class="line"><a href="#L747">747</a>             .iter()</span>
+<span id="L748" class="line"><a href="#L748">748</a>             .filter(|m| m.integrate || m.estimate)</span>
+<span id="L749" class="line"><a href="#L749">749</a>             .filter(|m| {</span>
+<span id="L750" class="line"><a href="#L750">750</a>                 offline.is_none_or(|d| {</span>
+<span id="L751" class="line"><a href="#L751">751</a>                     PointId::from(m.point.clone())</span>
+<span id="L752" class="line"><a href="#L752">752</a>                         .split()</span>
+<span id="L753" class="line"><a href="#L753">753</a>                         .is_some_and(|(device, _)| &amp;device == d)</span>
+<span id="L754" class="line"><a href="#L754">754</a>                 })</span>
+<span id="L755" class="line"><a href="#L755">755</a>             })</span>
+<span id="L756" class="line"><a href="#L756">756</a>             .cloned()</span>
+<span id="L757" class="line"><a href="#L757">757</a>             .collect();</span>
+<span id="L758" class="line"><a href="#L758">758</a>         for meter in meters {</span>
+<span id="L759" class="line"><a href="#L759">759</a>             let started = self.started;</span>
+<span id="L760" class="line"><a href="#L760">760</a>             let integral = self.integral(&amp;meter.id);</span>
+<span id="L761" class="line"><a href="#L761">761</a>             let Some((kw, _)) = integral.held else {</span>
+<span id="L762" class="line"><a href="#L762">762</a>                 continue;</span>
+<span id="L763" class="line"><a href="#L763">763</a>             };</span>
+<span id="L764" class="line"><a href="#L764">764</a>             let held = offline.is_none().then_some(kw);</span>
+<span id="L765" class="line"><a href="#L765">765</a>             let next = integral.observe(held, now, started);</span>
+<span id="L766" class="line"><a href="#L766">766</a>             self.file(&amp;meter, next).await;</span>
+<span id="L767" class="line"><a href="#L767">767</a>         }</span>
+<span id="L768" class="line"><a href="#L768">768</a>     }</span>
+<span id="L769" class="line"><a href="#L769">769</a> </span>
+<span id="L770" class="line"><a href="#L770">770</a>     /// A meter&#x27;s new reading (a counter&#x27;s, or an integral&#x27;s), filed.</span>
+<span id="L771" class="line"><a href="#L771">771</a>     async fn file(&amp;mut self, meter: &amp;MeterConfig, next: Reading) {</span>
+<span id="L772" class="line"><a href="#L772">772</a>         let Some(&amp;tracker) = self.trackers.get(&amp;meter.id) else {</span>
+<span id="L773" class="line"><a href="#L773">773</a>             // First reading ever: the reference for the next ones.</span>
+<span id="L774" class="line"><a href="#L774">774</a>             self.commit(&amp;meter.id, Tracker::new(next), Vec::new()).await;</span>
+<span id="L775" class="line"><a href="#L775">775</a>             return;</span>
+<span id="L776" class="line"><a href="#L776">776</a>         };</span>
+<span id="L777" class="line"><a href="#L777">777</a>         let mut tracker = tracker;</span>
+<span id="L778" class="line"><a href="#L778">778</a>         match tracker.observe(next, meter.reset, self.config.max_power_kw) {</span>
+<span id="L779" class="line"><a href="#L779">779</a>             Outcome::Hold =&gt; {</span>
+<span id="L780" class="line"><a href="#L780">780</a>                 // Remember a suspect reading (memory only).</span>
+<span id="L781" class="line"><a href="#L781">781</a>                 self.trackers.insert(meter.id.clone(), tracker);</span>
+<span id="L782" class="line"><a href="#L782">782</a>             }</span>
+<span id="L783" class="line"><a href="#L783">783</a>             Outcome::Rebase =&gt; {</span>
+<span id="L784" class="line"><a href="#L784">784</a>                 tracing::warn!(</span>
+<span id="L785" class="line"><a href="#L785">785</a>                     meter = meter.id,</span>
+<span id="L786" class="line"><a href="#L786">786</a>                     kwh = next.kwh,</span>
+<span id="L787" class="line"><a href="#L787">787</a>                     &quot;energy counter jumped to a new baseline: followed, nothing counted&quot;</span>
+<span id="L788" class="line"><a href="#L788">788</a>                 );</span>
+<span id="L789" class="line"><a href="#L789">789</a>                 self.commit(&amp;meter.id, tracker, Vec::new()).await;</span>
+<span id="L790" class="line"><a href="#L790">790</a>             }</span>
+<span id="L791" class="line"><a href="#L791">791</a>             Outcome::Consumed { from, kwh } =&gt; {</span>
+<span id="L792" class="line"><a href="#L792">792</a>                 let slices = self.slices(meter, kwh, from, next.ts);</span>
+<span id="L793" class="line"><a href="#L793">793</a>                 self.commit(&amp;meter.id, tracker, slices).await;</span>
+<span id="L794" class="line"><a href="#L794">794</a>             }</span>
+<span id="L795" class="line"><a href="#L795">795</a>         }</span>
+<span id="L796" class="line"><a href="#L796">796</a>     }</span>
+<span id="L797" class="line"><a href="#L797">797</a> </span>
+<span id="L798" class="line"><a href="#L798">798</a>     /// Spreads `kwh` over `[from, to)` and prices each hour.</span>
+<span id="L799" class="line"><a href="#L799">799</a>     fn slices(&amp;self, meter: &amp;MeterConfig, kwh: f64, from: u64, to: u64) -&gt; Vec&lt;HourRow&gt; {</span>
+<span id="L800" class="line"><a href="#L800">800</a>         let pieces = match &amp;meter.period {</span>
+<span id="L801" class="line"><a href="#L801">801</a>             Some(period) =&gt; {</span>
+<span id="L802" class="line"><a href="#L802">802</a>                 meter::spread_weighted(kwh, from, to, |a, b| self.periods.time_in(period, a, b))</span>
+<span id="L803" class="line"><a href="#L803">803</a>             }</span>
+<span id="L804" class="line"><a href="#L804">804</a>             None =&gt; meter::spread(kwh, from, to),</span>
+<span id="L805" class="line"><a href="#L805">805</a>         };</span>
+<span id="L806" class="line"><a href="#L806">806</a>         pieces</span>
+<span id="L807" class="line"><a href="#L807">807</a>             .into_iter()</span>
+<span id="L808" class="line"><a href="#L808">808</a>             .map(|(hour, kwh)| {</span>
+<span id="L809" class="line"><a href="#L809">809</a>                 // The price in the middle of the slice&#x27;s own time.</span>
+<span id="L810" class="line"><a href="#L810">810</a>                 let middle = hour.max(from) / 2 + (hour + meter::HOUR_MS).min(to) / 2;</span>
+<span id="L811" class="line"><a href="#L811">811</a>                 let price = meter.price.or_else(|| {</span>
+<span id="L812" class="line"><a href="#L812">812</a>                     self.periods</span>
+<span id="L813" class="line"><a href="#L813">813</a>                         .at(middle)</span>
+<span id="L814" class="line"><a href="#L814">814</a>                         .and_then(|p| self.config.period_price(p))</span>
+<span id="L815" class="line"><a href="#L815">815</a>                 });</span>
+<span id="L816" class="line"><a href="#L816">816</a>                 HourRow {</span>
+<span id="L817" class="line"><a href="#L817">817</a>                     meter: meter.id.clone(),</span>
+<span id="L818" class="line"><a href="#L818">818</a>                     hour,</span>
+<span id="L819" class="line"><a href="#L819">819</a>                     kwh,</span>
+<span id="L820" class="line"><a href="#L820">820</a>                     cost: price.map(|p| p * kwh),</span>
+<span id="L821" class="line"><a href="#L821">821</a>                 }</span>
+<span id="L822" class="line"><a href="#L822">822</a>             })</span>
+<span id="L823" class="line"><a href="#L823">823</a>             .collect()</span>
+<span id="L824" class="line"><a href="#L824">824</a>     }</span>
+<span id="L825" class="line"><a href="#L825">825</a> </span>
+<span id="L826" class="line"><a href="#L826">826</a>     /// Files a reading; memory follows only once it is on disk, so a failed</span>
+<span id="L827" class="line"><a href="#L827">827</a>     /// write is carried by the next reading instead of being lost.</span>
+<span id="L828" class="line"><a href="#L828">828</a>     async fn commit(&amp;mut self, meter: &amp;str, tracker: Tracker, slices: Vec&lt;HourRow&gt;) {</span>
+<span id="L829" class="line"><a href="#L829">829</a>         let (store, id, last) = (Arc::clone(&amp;self.store), meter.to_owned(), tracker.last);</span>
+<span id="L830" class="line"><a href="#L830">830</a>         match blocking(move || store.record(&amp;id, last, &amp;slices)).await {</span>
+<span id="L831" class="line"><a href="#L831">831</a>             Ok(()) =&gt; {</span>
+<span id="L832" class="line"><a href="#L832">832</a>                 self.trackers.insert(meter.to_owned(), tracker);</span>
+<span id="L833" class="line"><a href="#L833">833</a>             }</span>
+<span id="L834" class="line"><a href="#L834">834</a>             Err(e) =&gt; tracing::warn!(</span>
+<span id="L835" class="line"><a href="#L835">835</a>                 error = %e,</span>
+<span id="L836" class="line"><a href="#L836">836</a>                 meter,</span>
+<span id="L837" class="line"><a href="#L837">837</a>                 &quot;energy reading not written, carried by the next one&quot;</span>
+<span id="L838" class="line"><a href="#L838">838</a>             ),</span>
+<span id="L839" class="line"><a href="#L839">839</a>         }</span>
+<span id="L840" class="line"><a href="#L840">840</a>     }</span>
+<span id="L841" class="line"><a href="#L841">841</a> </span>
+<span id="L842" class="line"><a href="#L842">842</a>     /// kWh per unit of the meter&#x27;s point (Wh → 0.001). Unknown until the</span>
+<span id="L843" class="line"><a href="#L843">843</a>     /// driver published the device; an energy-less unit is refused (looked</span>
+<span id="L844" class="line"><a href="#L844">844</a>     /// up again when the device changes).</span>
+<span id="L845" class="line"><a href="#L845">845</a>     fn factor(&amp;mut self, index: usize) -&gt; Option&lt;f64&gt; {</span>
+<span id="L846" class="line"><a href="#L846">846</a>         let meter = &amp;self.config.meters[index];</span>
+<span id="L847" class="line"><a href="#L847">847</a>         if let Some(&amp;f) = self.factors.get(&amp;meter.id) {</span>
+<span id="L848" class="line"><a href="#L848">848</a>             return f.is_finite().then_some(f);</span>
+<span id="L849" class="line"><a href="#L849">849</a>         }</span>
+<span id="L850" class="line"><a href="#L850">850</a>         let point = PointId::from(meter.point.clone());</span>
+<span id="L851" class="line"><a href="#L851">851</a>         let (device, key) = point.split()?;</span>
+<span id="L852" class="line"><a href="#L852">852</a>         let view = self.hub.device(&amp;device)?;</span>
+<span id="L853" class="line"><a href="#L853">853</a>         let factor = match (meter.integrate, &amp;view.device.point(key)?.unit) {</span>
+<span id="L854" class="line"><a href="#L854">854</a>             (false, Some(Unit::WattHour)) | (true, Some(Unit::Watt)) =&gt; 0.001,</span>
+<span id="L855" class="line"><a href="#L855">855</a>             (false, Some(Unit::KiloWattHour)) =&gt; 1.0,</span>
+<span id="L856" class="line"><a href="#L856">856</a>             (_, other) =&gt; {</span>
+<span id="L857" class="line"><a href="#L857">857</a>                 tracing::warn!(meter = meter.id, unit = ?other, integrate = meter.integrate, &quot;energy meter point is not in Wh or kWh (W to integrate): ignored&quot;);</span>
+<span id="L858" class="line"><a href="#L858">858</a>                 f64::NAN</span>
+<span id="L859" class="line"><a href="#L859">859</a>             }</span>
+<span id="L860" class="line"><a href="#L860">860</a>         };</span>
+<span id="L861" class="line"><a href="#L861">861</a>         self.factors.insert(meter.id.clone(), factor);</span>
+<span id="L862" class="line"><a href="#L862">862</a>         factor.is_finite().then_some(factor)</span>
+<span id="L863" class="line"><a href="#L863">863</a>     }</span>
+<span id="L864" class="line"><a href="#L864">864</a> }</span>
+<span id="L865" class="line"><a href="#L865">865</a> </span>
+<span id="L866" class="line"><a href="#L866">866</a> #[cfg(test)]</span>
+<span id="L867" class="line"><a href="#L867">867</a> mod tests {</span>
+<span id="L868" class="line"><a href="#L868">868</a>     use super::*;</span>
+<span id="L869" class="line"><a href="#L869">869</a> </span>
+<span id="L870" class="line"><a href="#L870">870</a>     const H: u64 = meter::HOUR_MS;</span>
+<span id="L871" class="line"><a href="#L871">871</a> </span>
+<span id="L872" class="line"><a href="#L872">872</a>     #[test]</span>
+<span id="L873" class="line"><a href="#L873">873</a>     fn imports_price_unbilled_hours_by_hour_of_day() {</span>
+<span id="L874" class="line"><a href="#L874">874</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-energy-import-{}&quot;, std::process::id()));</span>
+<span id="L875" class="line"><a href="#L875">875</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L876" class="line"><a href="#L876">876</a>         let config: Config = serde_json::from_value(serde_json::json!({</span>
+<span id="L877" class="line"><a href="#L877">877</a>             &quot;meter&quot;: [</span>
+<span id="L878" class="line"><a href="#L878">878</a>                 { &quot;id&quot;: &quot;hc&quot;, &quot;name&quot;: &quot;HC&quot;, &quot;point&quot;: &quot;z:l/1&quot;, &quot;role&quot;: &quot;grid&quot;, &quot;price&quot;: 0.1 },</span>
+<span id="L879" class="line"><a href="#L879">879</a>                 { &quot;id&quot;: &quot;hp&quot;, &quot;name&quot;: &quot;HP&quot;, &quot;point&quot;: &quot;z:l/2&quot;, &quot;role&quot;: &quot;grid&quot;, &quot;price&quot;: 0.2 },</span>
+<span id="L880" class="line"><a href="#L880">880</a>                 { &quot;id&quot;: &quot;general&quot;, &quot;name&quot;: &quot;G&quot;, &quot;point&quot;: &quot;p:e/1&quot;, &quot;role&quot;: &quot;total&quot; },</span>
+<span id="L881" class="line"><a href="#L881">881</a>             ]</span>
+<span id="L882" class="line"><a href="#L882">882</a>         }))</span>
+<span id="L883" class="line"><a href="#L883">883</a>         .unwrap();</span>
+<span id="L884" class="line"><a href="#L884">884</a>         let day = 24 * H;</span>
+<span id="L885" class="line"><a href="#L885">885</a>         let r = |meter: &amp;str, hour: u64, kwh: f64| ImportRow {</span>
+<span id="L886" class="line"><a href="#L886">886</a>             meter: meter.into(),</span>
+<span id="L887" class="line"><a href="#L887">887</a>             hour,</span>
+<span id="L888" class="line"><a href="#L888">888</a>             kwh,</span>
+<span id="L889" class="line"><a href="#L889">889</a>         };</span>
+<span id="L890" class="line"><a href="#L890">890</a>         let rows = [</span>
+<span id="L891" class="line"><a href="#L891">891</a>             r(&quot;hc&quot;, 3 * H, 1.0),            // 03:00 UTC is « creuse »…</span>
+<span id="L892" class="line"><a href="#L892">892</a>             r(&quot;general&quot;, 3 * H, 1.0),       // …billed that very hour</span>
+<span id="L893" class="line"><a href="#L893">893</a>             r(&quot;general&quot;, day + 3 * H, 2.0), // the Linky did not move: learnt</span>
+<span id="L894" class="line"><a href="#L894">894</a>             r(&quot;hp&quot;, 15 * H, 1.0),</span>
+<span id="L895" class="line"><a href="#L895">895</a>             r(&quot;general&quot;, 9 * H, 1.0),     // nothing known at 09:00</span>
+<span id="L896" class="line"><a href="#L896">896</a>             r(&quot;nope&quot;, 3 * H, 1.0),        // unknown meter</span>
+<span id="L897" class="line"><a href="#L897">897</a>             r(&quot;general&quot;, 3 * H + 5, 1.0), // not on the hour</span>
+<span id="L898" class="line"><a href="#L898">898</a>         ];</span>
+<span id="L899" class="line"><a href="#L899">899</a>         let path = dir.join(&quot;energy.db&quot;);</span>
+<span id="L900" class="line"><a href="#L900">900</a>         let report = import(&amp;path, &amp;config, &amp;rows).unwrap();</span>
+<span id="L901" class="line"><a href="#L901">901</a>         assert_eq!((report.inserted, report.invalid), (5, 2));</span>
+<span id="L902" class="line"><a href="#L902">902</a>         let costs: HashMap&lt;(String, u64), Option&lt;f64&gt;&gt; = Store::open(&amp;path)</span>
+<span id="L903" class="line"><a href="#L903">903</a>             .unwrap()</span>
+<span id="L904" class="line"><a href="#L904">904</a>             .hours(0, 10 * day)</span>
+<span id="L905" class="line"><a href="#L905">905</a>             .unwrap()</span>
+<span id="L906" class="line"><a href="#L906">906</a>             .into_iter()</span>
+<span id="L907" class="line"><a href="#L907">907</a>             .map(|row| ((row.meter, row.hour), row.cost))</span>
+<span id="L908" class="line"><a href="#L908">908</a>             .collect();</span>
+<span id="L909" class="line"><a href="#L909">909</a>         let cost = |m: &amp;str, h: u64| costs[&amp;(m.to_owned(), h)];</span>
+<span id="L910" class="line"><a href="#L910">910</a>         assert_eq!(cost(&quot;general&quot;, 3 * H), Some(0.1));</span>
+<span id="L911" class="line"><a href="#L911">911</a>         assert_eq!(cost(&quot;general&quot;, day + 3 * H), Some(0.2));</span>
+<span id="L912" class="line"><a href="#L912">912</a>         assert_eq!(cost(&quot;general&quot;, 9 * H), None);</span>
+<span id="L913" class="line"><a href="#L913">913</a>         let _ = std::fs::remove_dir_all(dir);</span>
+<span id="L914" class="line"><a href="#L914">914</a>     }</span>
+<span id="L915" class="line"><a href="#L915">915</a> </span>
+<span id="L916" class="line"><a href="#L916">916</a>     #[test]</span>
+<span id="L917" class="line"><a href="#L917">917</a>     fn periods_answer_what_each_moment_was() {</span>
+<span id="L918" class="line"><a href="#L918">918</a>         let mut p = Periods::default();</span>
+<span id="L919" class="line"><a href="#L919">919</a>         assert_eq!(p.time_in(&quot;HC&quot;, 0, H), H, &quot;unknown: all eligible&quot;);</span>
+<span id="L920" class="line"><a href="#L920">920</a>         assert!(p.push(10 * H, &quot;HP..&quot;));</span>
+<span id="L921" class="line"><a href="#L921">921</a>         assert!(p.push(22 * H, &quot;HC..&quot;));</span>
+<span id="L922" class="line"><a href="#L922">922</a>         assert!(!p.push(21 * H, &quot;HP..&quot;), &quot;backlog after a lag: ignored&quot;);</span>
+<span id="L923" class="line"><a href="#L923">923</a>         assert_eq!(p.at(23 * H), Some(&quot;HC..&quot;));</span>
+<span id="L924" class="line"><a href="#L924">924</a>         assert_eq!(p.at(12 * H), Some(&quot;HP..&quot;));</span>
+<span id="L925" class="line"><a href="#L925">925</a>         assert_eq!(p.at(H), Some(&quot;HP..&quot;), &quot;before records: the earliest&quot;);</span>
+<span id="L926" class="line"><a href="#L926">926</a>         // 20:00 → 24:00: two hours of each.</span>
+<span id="L927" class="line"><a href="#L927">927</a>         assert_eq!(p.time_in(&quot;hc&quot;, 20 * H, 24 * H), 2 * H);</span>
+<span id="L928" class="line"><a href="#L928">928</a>         assert_eq!(p.time_in(&quot;HP&quot;, 20 * H, 24 * H), 2 * H);</span>
+<span id="L929" class="line"><a href="#L929">929</a>         // Before 10:00 nothing is known: eligible.</span>
+<span id="L930" class="line"><a href="#L930">930</a>         assert_eq!(p.time_in(&quot;HC&quot;, 8 * H, 11 * H), 2 * H);</span>
+<span id="L931" class="line"><a href="#L931">931</a>     }</span>
+<span id="L932" class="line"><a href="#L932">932</a> }</span></pre></body></html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Aides compteur (AUTO-H2) · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="compteurs.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#ordre-identité-et-rejeu">Ordre, identité et rejeu</a><a class="h2" href="#persistance-et-reprise">Persistance et reprise</a><a class="h2" href="#surfaces">Surfaces</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="aides-compteur-auto-h2">Aides compteur (AUTO-H2)</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Une aide <code>counter</code> expose une valeur entière <code>value</code> en lecture seule et deux
+commandes à <code>null</code>, <code>increment</code> et <code>reset</code>. La garde et le journal du hub s'appliquent
+aux deux commandes. Aucun LLM ni appareil physique ne participe au calcul.</p>
+<pre><code class="language-toml">[[driver.options.helper]]
+id = "cycles"
+name = "Cycles"
+kind = "counter"
+initial = 7
+step = 2
+min = 0
+max = 1000
+</code></pre>
+<p><code>initial</code> vaut 0 et <code>step</code> vaut 1 par défaut. Les bornes omises sont
+−9007199254740991 et 9007199254740991. Les quatre paramètres sont des entiers exacts,
+sans conversion par flottant ; <code>1.0</code> n'est pas un entier de configuration. Le pas
+peut être négatif mais jamais nul. <code>min ≤ initial ≤ max</code> et tous les paramètres
+restent dans cette plage exactement représentable par les clients JSON.
+Un incrément hors bornes ou en dépassement arithmétique est refusé sans changer la
+valeur ; <code>reset</code> revient à l'initial configuré, même non nul.</p>
+<h2 id="ordre-identité-et-rejeu">Ordre, identité et rejeu</h2>
+<p>L'ordre effectif est celui de l'admission par le rédacteur commun <strong>après</strong> la
+garde ; les numéros de requête et l'ordre des clics ne constituent pas une horloge
+d'exécution. Deux commandes distinctes retenues restent deux demandes à approuver.
+Un retry identifié retrouve sa demande en attente.</p>
+<p>Les mêmes surfaces REST, MCP et CLI transportent <code>request_id</code> sous la forme
+<code>&lt;client hexadécimal de 32 caractères&gt;:&lt;séquence positive&gt;</code>, comme AUTO-H4.
+Une nouvelle identité signifie une nouvelle intention. Un retry réutilise exactement
+l'identité et le point d'origine. Sans identité, chaque appel admis est une nouvelle
+opération et n'offre aucune déduplication après une perte de réponse.</p>
+<p>L'espace d'identités des compteurs est global à leurs instances : utiliser la même
+identité sur un autre compteur ou une autre opération est un conflit. Il est distinct
+de celui des boutons AUTO-H4 ; les clients partagent néanmoins leur générateur de
+séquences pour éviter une réutilisation accidentelle entre types.</p>
+<p>Valeur et reçu sont un seul commit. Le reçu d'un refus de bornes ou de dépassement arithmétique est aussi durable :
+une incrémentation refusée à la borne ne devient pas une réussite si on la rejoue
+après un reset. Rejouer une réussite n'applique ni ne republie sa valeur historique :
+<code>increment A → reset B → retry A</code> laisse l'initial de B ;
+<code>reset A → increment B → retry A</code> laisse la valeur de B.
+Les réponses n'exposent aucune valeur historique ; lire <code>value</code> pour l'état courant.</p>
+<h2 id="persistance-et-reprise">Persistance et reprise</h2>
+<p>Un seul propriétaire au niveau du hub écrit <code>data/helper-counters.json</code> pour toutes
+les instances. Le format est versionné, borné à 1 Mio, 128 compteurs au total,
+64 clients et une fenêtre des 32 dernières séquences par client. Aucun client n'est
+évincé ; une séquence sortie de la fenêtre est refusée, jamais exécutée à nouveau.
+Les compteurs retirés de la configuration conservent leur valeur dans ce plafond.
+La file de commandes du pilote et l'échéance du hub restent les limites d'admission.</p>
+<p>Chaque commit écrit l'état entier en temporaire, le synchronise, le renomme puis
+synchronise son répertoire. L'acquittement et la publication de la valeur attendent
+ce commit. Une erreur avant renommage laisse l'ancienne valeur ; après renommage,
+l'issue est incertaine : erreur visible, aucune valeur présentée comme confirmée,
+mutations clôturées jusqu'au redémarrage puis reprise du fichier validé. Une perte
+du demandeur après engagement ne coupe pas le suivi du commit : s'il réussit, la
+nouvelle valeur est publiée. Avant engagement, abandon et échéance sont revérifiés
+après l'attente du propriétaire et avant la première écriture. L'arrêt du pilote
+est aussi revérifié à cette frontière ; il ne coupe pas un commit déjà engagé.</p>
+<p>Le résultat métier final possède aussi une entrée <code>counter</code> au journal avec la
+corrélation de la demande, même lorsque la réponse de transport est perdue.</p>
+<p>Le cache périodique du hub n'est jamais l'autorité du compteur. Un fichier abîmé,
+une version inconnue ou une valeur restaurée incompatible avec la configuration
+produisent une erreur explicite, sans clamp ni remise à zéro silencieuse.
+Sauvegarde et restauration emportent valeurs et reçus dans le même fichier ;
+restaurer une sauvegarde ancienne restaure aussi son horizon de déduplication.</p>
+<p>Les quatre aides historiques (<code>select</code>, <code>switch</code>, <code>number</code>, <code>text</code>) et le bouton
+AUTO-H4 gardent leurs comportements. Aucune tâche ni lecture de ce fichier n'est
+démarrée lorsque les compteurs ne sont pas configurés.</p>
+<h2 id="surfaces">Surfaces</h2>
+<ul>
+<li>REST : <code>POST /api/command</code> avec <code>{"point":"helpers:cycles/increment","value":null,"request_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"}</code> ; même forme pour <code>/reset</code>.</li>
+<li>MCP : outil <code>command</code>, mêmes champs et mêmes erreurs métier.</li>
+<li>CLI : <code>moli-os counter helpers:cycles increment --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1</code> ; remplacer <code>increment</code> par <code>reset</code> pour revenir à l'initial. La CLI contacte le serveur déjà lancé, sans second pilote ni rédacteur.</li>
+<li>Tableau de bord : valeur courante, incrément et retour à l'initial ; une réponse perdue se réessaie avec la même identité. Un 202 reste en attente d'approbation. Une issue incertaine (409, <code>retryable: true</code>) conserve la demande à réessayer après réparation/redémarrage ; les conflits et requêtes trop anciennes restent refusés.</li>
+</ul>
+<p>La description de <code>value</code> porte <code>kind: {"type":"counter","spec":{"initial":7,"step":2,"min":0,"max":1000}}</code>
+et <code>access: {"read":true,"write":false}</code>. Les opérations portent
+<code>kind: {"type":"counter_command","operation":"increment"}</code> (ou <code>reset</code>),
+avec <code>access: {"read":false,"write":true}</code>. Leur dernier état n'est jamais mis en cache.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="compteurs.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

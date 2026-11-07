@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Le cœur : moli-core et moli-runtime · Documentation V3</title><link rel="stylesheet" href="../../../assets/lecture.css"><script defer src="../../../assets/lecture.js"></script></head>
+<body data-home="../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="coeur.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../README.html">Accueil</a><a href="../../../synthese.html">État et cible</a><a href="../../../architecture/README.html">Architecture</a><a href="../../../domaines/README.html">Domaines</a><a href="../../../decisions/README.html">Décisions</a><a href="../../../tests/README.html">Tests et preuves</a><a href="../../../reference/README.html">Référence</a><a href="../../../exploitation/README.html">Exploitation</a><a href="../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#moli-core--le-vocabulaire-aucune-entréesortie">moli-core : le vocabulaire (aucune entrée/sortie)</a><a class="h3" href="#sélections-énumérées-codées">Sélections énumérées codées</a><a class="h2" href="#moli-runtime--le-hub">moli-runtime : le hub</a><a class="h2" href="#la-garde-moli-runtimesrcguardrs">La garde (moli-runtime/src/guard.rs)</a><a class="h2" href="#sessions-humaines-moli-apisrcsessionrs">Sessions humaines (moli-api/src/session.rs)</a><a class="h2" href="#le-coffre-des-secrets-moli-runtimesrcsecretsrs">Le coffre des secrets (moli-runtime/src/secrets.rs)</a><a class="h2" href="#images-des-caméras-moli-runtimesrcmediars">Images des caméras (moli-runtime/src/media.rs)</a><a class="h2" href="#tests">Tests</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="le-cœur--moli-core-et-moli-runtime">Le cœur : <code>moli-core</code> et <code>moli-runtime</code></h1>
+<p>Tout passe par le cœur. Il tient l'état de la maison en mémoire, vérifie chaque ordre, le
+route vers le bon pilote, l'inscrit au journal et diffuse chaque changement. Il ne contient
+aucune logique d'appareil (c'est le rôle des <a href="../../../reference/pilotes.html">pilotes</a>) et aucun LLM.</p>
+<h2 id="moli-core--le-vocabulaire-aucune-entréesortie"><code>moli-core</code> : le vocabulaire (aucune entrée/sortie)</h2>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>InstanceId</code></td>
+<td>une instance de pilote (<code>hue</code>, <code>tuya</code>, <code>clim-salon</code>…)</td>
+</tr>
+<tr>
+<td><code>DeviceId</code></td>
+<td><code>&lt;instance&gt;:&lt;identifiant natif stable&gt;</code> (<code>z2m:0x00158d…</code>, <code>hue:&lt;uuid&gt;</code>, <code>tuya:&lt;devid&gt;</code>). <strong>Jamais dérivé d'un nom.</strong></td>
+</tr>
+<tr>
+<td><code>PointId</code></td>
+<td><code>&lt;device&gt;/&lt;clé&gt;</code> (<code>hue:&lt;uuid&gt;/on</code>) : une valeur d'un appareil</td>
+</tr>
+<tr>
+<td><code>Device</code></td>
+<td>nom natif, fabricant, modèle, pièce native, membres (groupes Hue), <code>points</code></td>
+</tr>
+<tr>
+<td><code>PointSpec</code></td>
+<td>clé, libellé, <code>kind</code> (<code>binary</code> / <code>numeric{min,max,step}</code> / <code>enum{values}</code> / <code>enum_code{catalogue,version,codes}</code> / <code>text</code>), accès lecture/écriture, unité, sémantique (<code>on_off</code>, <code>brightness</code>, <code>power</code>…)</td>
+</tr>
+<tr>
+<td><code>Value</code></td>
+<td><code>Null</code>, <code>Bool</code>, <code>Int</code>, <code>Float</code>, <code>Text</code>, <code>EnumCode(u8)</code> ; <code>validate(kind, value)</code> refuse ce qui ne colle pas</td>
+</tr>
+<tr>
+<td><code>Label</code></td>
+<td>nom et pièce choisis par l'humain : <strong>une étiquette ne change jamais une identité</strong></td>
+</tr>
+<tr>
+<td><code>Event</code></td>
+<td><code>device_upserted</code>, <code>device_removed</code>, <code>state</code>, <code>availability</code>, <code>driver_status</code>, <code>label_changed</code>, <code>journal</code>, <code>approval_requested</code>, <code>approval_resolved</code>, <code>notice</code></td>
+</tr>
+<tr>
+<td><code>Origin</code></td>
+<td><code>ui</code>, <code>api</code>, <code>mcp</code>, <code>cli</code>, <code>system</code>, <code>assistant</code>, <code>automation</code> : par où arrive une action</td>
+</tr>
+</tbody>
+</table>
+<p>La sémantique explicite <code>diagnostic</code> décrit la santé technique de l'équipement lui-même :
+charge, mémoire, durée de fonctionnement, trafic ou température de puce. Une mesure
+ambiante garde sa sémantique physique (<code>temperature</code>, <code>humidity</code>…), même si elle provient
+d'un équipement réseau. <code>diagnostic</code> ne se déduit jamais d'une clé ou d'une unité ; le
+pilote ou le profil doit la déclarer. Les symboles de trafic <code>B</code>, <code>B/s</code>, <code>Mbit/s</code> restent
+des <code>Unit::Other</code> et ne sont jamais des compteurs d'énergie.</p>
+<h3 id="sélections-énumérées-codées">Sélections énumérées codées</h3>
+<p><code>Kind::EnumCode</code> porte une référence de catalogue, sa version et un masque de
+256 codes autorisés (32 octets fixes, sans allocation). <code>Value::EnumCode(u8)</code>
+conserve la sélection sans chaîne et sans vue numérique : <code>as_f64()</code> retourne
+<code>None</code>. Les catalogues natifs et leurs libellés restent à la frontière du
+système, dans l’adaptateur et la description initiale. <code>Kind::Enum</code> demeure
+compatible avec les pilotes historiques qui utilisent des valeurs textuelles.</p>
+<p>Le code est sérialisé comme un entier JSON. Le lecteur générique garde cet
+entier comme <code>Int</code> ; seule la validation contre un schéma <code>EnumCode</code> peut le
+convertir en sélection typée. Une chaîne « 1 » n’est jamais convertie en code
+par le cœur. Les anciens états mis en cache sans référence de catalogue ne
+sont pas restaurés pour ce type. Un changement de référence ou de masque
+invalide la sélection courante jusqu’au prochain état validé.</p>
+<p>L’enveloppe <code>Value</code> reste de 24 octets et <code>Sample</code> de 32 octets sur la plateforme
+64 bits mesurée : le code utilise un octet, sans prétendre ramener tout le
+sample à un octet. L’historique utilise une catégorie distincte pour les codes ;
+ils sont exclus des moyennes, extrema et autres calculs numériques.</p>
+<h2 id="moli-runtime--le-hub"><code>moli-runtime</code> : le hub</h2>
+<p><code>Hub</code> est un handle clonable (<code>Arc</code>) partagé par tout le monde.</p>
+<ul>
+<li><strong>Modèle</strong> : appareils, états (<code>Sample { value, ts }</code>), étiquettes, sources d'images des
+caméras. Lu sous <code>RwLock</code> ; ⚠️ ne jamais reprendre le verrou qu'on tient déjà en lecture
+(blocage total déjà vécu).</li>
+<li><strong>Bus</strong> : <code>broadcast</code> d'<code>Event</code>. Un état n'est émis <strong>que s'il change</strong>. Un abonné trop lent
+reçoit un nouvel instantané au lieu de bloquer les autres (SSE). Les consommateurs qui
+ordonnent un consentement face aux événements retardés utilisent
+<code>subscribe_with_position()</code> et <code>event_position()</code> : émission et abonnement partagent un
+compteur local au hub ; le lecteur avance d’un par événement et de <code>n</code> sur <code>Lagged(n)</code>.
+Les messages d’<code>Event</code> et les flux REST/SSE restent identiques.</li>
+<li><strong>Commandes</strong> : <code>hub.command(point, value, origin, actor)</code> → validation contre le
+<code>PointSpec</code> (lecture seule, valeur invalide : refus) → <strong>garde</strong> → envoi au pilote
+(délai 5 s) → journal. La confirmation arrive ensuite comme un événement <code>state</code>. Un appelant
+qui abandonne (client parti, tâche annulée) : si l'ordre attendait encore dans la file du
+pilote, il est abandonné avec lui et ne s'exécute jamais ; si le pilote l'avait déjà pris,
+<code>CommandRequest::abandoned()</code> le lui dit jusqu'à l'envoi (un ordre pas encore parti ne part
+plus), et la réponse est attendue quand même et journalisée. Si cette attente est elle-même
+interrompue (arrêt du runtime), la ligne est écrite à sa destruction : la réponse si elle est
+arrivée, sinon « résultat inconnu ». Toujours une seule ligne (commande directe comme demande
+libérée par un humain). Prise et abandon sont tranchés de façon atomique
+(<code>CommandRequest::claim</code>).</li>
+<li><strong>Superviseur</strong> : chaque pilote tourne dans sa tâche ; à chaque échec, sa file de commandes
+est vidée et ses appareils passent hors ligne ; un <code>panic</code> est capturé, relance avec
+attente croissante, statut exposé (<code>starting</code>, <code>running</code>, <code>waiting{reason}</code>, <code>backoff</code>,
+<code>stopped</code>). Une panne de pilote n'emporte jamais le cœur.</li>
+<li><strong>Journal</strong> : chaque écriture (commande, étiquette, décision d'approbation, appareil
+retrouvé à une autre adresse) avec origine,
+acteur déclaré (borné à 64 caractères) et résultat ; persistant (<code>data/journal.jsonl</code>,
+réécrit avec ses 2 000 dernières lignes au-delà de 8 Mio) ; les échecs d'écriture sur
+disque sont comptés et visibles dans <code>/api/health</code> (<code>journal_failures</code>).</li>
+<li><strong>Persistance</strong> : <code>data/labels.toml</code> (étiquettes), <code>data/state.json</code> (dernières valeurs,
+rejouées au démarrage avec leur horodatage d'origine), écritures périodiques ;
+<code>data/addresses.json</code> (où chaque pilote a joint son appareil, sa MAC, son identité : de quoi
+le retrouver si la box lui donne une autre adresse ; seulement appris : hors des sauvegardes,
+perdu il se réapprend).
+<code>DriverCtx::known_address</code>, <code>remember_address</code>, <code>moved</code> (journal), <code>known_devices</code>
+(appareils publiés avant un redémarrage).</li>
+<li><strong>Notices</strong> : <code>hub.notice(...)</code> diffuse un message pour la maison (automatismes) : toast
+dans le dashboard.</li>
+<li><strong>Statistiques</strong> : appareils, valeurs, pilotes, <code>rss_bytes</code> (lu dans <code>/proc/self/status</code>),
+uptime.</li>
+</ul>
+<h2 id="la-garde-moli-runtimesrcguardrs">La garde (<code>moli-runtime/src/guard.rs</code>)</h2>
+<p>Règle posée dès le premier jour : <strong>là où dort un enfant, aucun agent ne touche à rien sans
+un humain.</strong></p>
+<ul>
+<li><code>protected_rooms</code> (dans <code>[guard]</code> de <code>moli.toml</code>) : par exemple « Chambre des enfants »,
+plus les autres noms que Hue ou HA donnent à la même pièce. Comparaison sans accents ni
+casse ; un appareil est protégé si <strong>l'une</strong> de ses pièces (étiquette ou pièce native,
+ou celles des membres d'un groupe) l'est.</li>
+<li><code>quiet_hours</code> : une plage horaire (par exemple 21 h → 7 h 30, fuseau de la config), pour
+toutes les pièces ou celles listées dans <code>rooms</code>.</li>
+<li><strong>Commandes de machine</strong> (sémantique <code>control</code> : mettre en pause ou annuler une impression
+3D) : retenues pour un humain <strong>quelle que soit la pièce</strong> dès que l'origine n'est pas de
+confiance (<code>hub.rs</code>, <code>sensitive</code>). Une impression ratée ou un plateau abîmé ne se rattrape
+pas : un agent propose, un humain décide.</li>
+<li><strong>Ouvrir une porte</strong> (sémantique <code>lock</code> : déverrouiller une serrure, tirer son pêne) : retenu
+pour un humain <strong>quelle que soit la pièce</strong>, avec les mêmes origines que les machines
+(<code>hub.rs</code>, <code>sensitive</code>). Verrouiller passe. Un point <code>lock</code> lisible est le pêne (<code>true</code> =
+verrouillé : écrire <code>true</code> verrouille, toute autre valeur ouvre) ; un point <code>lock</code> en écriture
+seule ouvre à chaque écriture (gâche, ouvre-porte). Un automatisme validé par un humain peut
+ouvrir : c'est l'intention de cet humain.</li>
+<li>Origines de confiance (jamais retenues) : <code>ui</code> (le dashboard avec une session PIN),
+<code>system</code>, <code>automation</code> (un automatisme validé par un humain = son intention).</li>
+<li><code>household</code> (le dashboard du foyer <strong>sans</strong> code, mode <code>dashboard = "trusted"</code> : réseau
+local ou personne reconnue par Cloudflare Access) : obéi partout, heures calmes comprises,
+<strong>sauf</strong> dans une pièce protégée, sur une machine (<code>control</code>) et pour sortir un appareil
+d'une pièce protégée, où il est retenu comme un agent. N'importe quel programme du réseau
+peut se dire « dashboard » : seul le code le prouve. Le dashboard Maison ouvre alors la
+feuille du code, puis libère l'ordre.</li>
+<li>Les autres (<code>api</code>, <code>mcp</code>, <code>cli</code>, <code>assistant</code>) dans une pièce protégée ou en heures calmes :
+l'ordre <strong>n'est pas exécuté</strong>, il devient une <strong>demande d'approbation</strong> (202 + id), qui
+expire en 10 min. Seul un humain la libère (<code>/api/approvals/{id}</code>, en nommant le point).</li>
+<li>Une pièce protégée qui ne correspond plus à aucun appareil (renommée) est <strong>signalée</strong>
+(dashboard, santé, MCP, log) : une protection qui ne s'applique plus ne doit pas passer
+inaperçue.</li>
+<li>Un agent ne peut pas sortir un appareil d'une pièce protégée en changeant son étiquette,
+ni renommer un appareil déjà nommé (il peut nommer un appareil sans nom). Avant de valider
+un automatisme, l'éditeur montre pour chaque appareil renommé son nom d'origine et son
+identifiant.</li>
+</ul>
+<h2 id="sessions-humaines-moli-apisrcsessionrs">Sessions humaines (<code>moli-api/src/session.rs</code>)</h2>
+<p>La famille commande sans code depuis le dashboard (décision D0), hors des pièces protégées
+et des machines (resserré le 12 oct.). « Humain » au sens fort (valider un automatisme,
+libérer ce qu'un agent a demandé, commander une chambre, voir sa caméra) = un
+cookie de session obtenu avec le code <strong><code>MOLI_UI_PIN</code></strong> (ou <code>MOLI_UI_PIN_FILE</code> : de
+préférence un fichier tmpfs livré par un gestionnaire de secrets). Lié à l'appelant
+(adresse sur le réseau local, e-mail via Cloudflare Access), valable 30 jours, tous invalidés si le PIN change. Échecs comptés
+par appelant : verrouillage 15 min qui double jusqu'à 24 h. Sans PIN configuré, personne
+n'est humain (sûr par défaut), sauf l'installation d'une maison neuve (code d'installation dans
+les journaux, voir <a href="../../../exploitation/installation.html">installation.md</a>). Détail : <a href="../../../reference/api.html">api.md § 1.2 bis et 1.3</a>.</p>
+<h2 id="le-coffre-des-secrets-moli-runtimesrcsecretsrs">Le coffre des secrets (<code>moli-runtime/src/secrets.rs</code>)</h2>
+<ul>
+<li><code>data/secrets.enc</code>, chiffré (ChaCha20-Poly1305 via <code>ring</code>), espace de noms par instance
+(<code>hue/app_key</code>, <code>tuya/&lt;devid&gt;</code>, <code>assistant/api_key</code>, <code>automations/telegram_webhook</code>…).</li>
+<li>Clé maître (64 chiffres hexadécimaux) : lue dans le fichier nommé par
+<code>MOLI_MASTER_KEY_FILE</code> (de préférence un fichier tmpfs, monté en lecture seule dans le
+conteneur), sinon dans <code>MOLI_MASTER_KEY</code>. Elle vit dans un gestionnaire de secrets, jamais
+sur le disque de Moli (voir <a href="../../../exploitation/operations.html">exploitation.md</a>). ⚠️ <strong>Ne jamais la
+régénérer</strong> : le coffre deviendrait illisible.</li>
+<li>Écriture : <code>… | docker exec -i moli-os /moli-os secrets set &lt;instance&gt; &lt;nom&gt;</code> : <strong>toujours
+par un tube</strong>, jamais au clavier (refusé), jamais affiché. Le coffre relit le fichier avant
+d'écrire (Moli peut tourner pendant l'écriture) ; la valeur est prise en compte au
+redémarrage.</li>
+<li>Le helper atomique partagé synchronise le fichier temporaire avant le renommage,
+puis son répertoire. Toute erreur, y compris la synchronisation du répertoire
+après renommage, est propagée : le coffre n'active pas la nouvelle valeur en mémoire.
+Après une telle erreur, le fichier peut déjà contenir la nouvelle version ; le
+succès de la sauvegarde n'est pas acquis et le pilote doit attendre une intervention.</li>
+<li>Les secrets repris d'une installation Home Assistant passent de la même façon : par tube,
+sans jamais apparaître.</li>
+</ul>
+<h2 id="images-des-caméras-moli-runtimesrcmediars">Images des caméras (<code>moli-runtime/src/media.rs</code>)</h2>
+<p>Un pilote fournit une <code>SnapshotSource</code> par caméra (<code>ctx.provide_snapshots</code>). <code>hub.camera_image</code>
+l'appelle (20 s maxi) sans tenir de verrou. Une caméra d'une pièce protégée n'est montrée
+<strong>qu'à une session humaine</strong> ; l'outil MCP la refuse toujours ; l'assistant ne voit jamais
+d'images.</p>
+<h2 id="tests">Tests</h2>
+<p><code>crates/moli-runtime/tests/hub.rs</code> : pilote factice (prise), aller-retour de commande, panic
+capturé, étiquettes persistantes, cache d'état, garde (pièces, heures calmes, approbations).</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="coeur.md">Source Markdown</a> · <a href="../../../README.html">Accueil</a></footer></main></div></body></html>

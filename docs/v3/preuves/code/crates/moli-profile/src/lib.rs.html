@@ -1,0 +1,1827 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-profile/src/lib.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="lib.rs">Code brut</a></p><h1>crates/moli-profile/src/lib.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>547c44e9558faf193e20661b3fd223e237bf89c5c2f3855bfa9b06fd54b61ca2</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Declarative device profiles.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! A profile (TOML) describes an HTTP device: which requests to make, how</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! often, in which format, and how each answer maps to typed points. One</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! generic driver runs any profile: adding a brand is adding a file, which</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! an agent can write and `moli-os profile check` validates before use. A</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! file runs only once a human approved it (`moli-os profile trust`), and it</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! changes a device only through its declared writes, which are commands.</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! A device of the home network whose address changes (the box gave it a</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! new one) is followed: when it goes silent, the driver looks for its MAC</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! on the same network, checks its identity there, and talks to it at its</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! new address, journaled and remembered (`data/addresses.json`).</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> mod policies;</span>
+<span id="L16" class="line"><a href="#L16">16</a> mod profile;</span>
+<span id="L17" class="line"><a href="#L17">17</a> mod trust;</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> use std::collections::HashMap;</span>
+<span id="L20" class="line"><a href="#L20">20</a> use std::net::Ipv4Addr;</span>
+<span id="L21" class="line"><a href="#L21">21</a> use std::path::PathBuf;</span>
+<span id="L22" class="line"><a href="#L22">22</a> use std::sync::{Arc, Mutex, PoisonError};</span>
+<span id="L23" class="line"><a href="#L23">23</a> use std::time::Duration;</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> use anyhow::{Context as _, bail};</span>
+<span id="L26" class="line"><a href="#L26">26</a> use http_body_util::{BodyExt, Full};</span>
+<span id="L27" class="line"><a href="#L27">27</a> use hyper::body::Bytes;</span>
+<span id="L28" class="line"><a href="#L28">28</a> use hyper_util::rt::TokioIo;</span>
+<span id="L29" class="line"><a href="#L29">29</a> use moli_core::{Device, DeviceId, Value};</span>
+<span id="L30" class="line"><a href="#L30">30</a> use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, KnownAddress};</span>
+<span id="L31" class="line"><a href="#L31">31</a> use serde::Deserialize;</span>
+<span id="L32" class="line"><a href="#L32">32</a> use tokio::net::TcpStream;</span>
+<span id="L33" class="line"><a href="#L33">33</a> use tokio::time::Instant;</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> pub use profile::{</span>
+<span id="L36" class="line"><a href="#L36">36</a>     Answer, BUILTIN, Call, Compiled, CompiledWrite, Format, Profile, ProfileError, Source, builtin,</span>
+<span id="L37" class="line"><a href="#L37">37</a>     parse_every,</span>
+<span id="L38" class="line"><a href="#L38">38</a> };</span>
+<span id="L39" class="line"><a href="#L39">39</a> pub use trust::{ProfileFile, Recorded, TRUST_FILE, record as trust, sha256};</span>
+<span id="L40" class="line"><a href="#L40">40</a> </span>
+<span id="L41" class="line"><a href="#L41">41</a> const TIMEOUT: Duration = Duration::from_secs(5);</span>
+<span id="L42" class="line"><a href="#L42">42</a> /// Consecutive failed polls before the device is shown offline.</span>
+<span id="L43" class="line"><a href="#L43">43</a> const OFFLINE_AFTER: u32 = 3;</span>
+<span id="L44" class="line"><a href="#L44">44</a> const MAX_BODY: usize = 1024 * 1024;</span>
+<span id="L45" class="line"><a href="#L45">45</a> /// A failed request is retried after at most this long.</span>
+<span id="L46" class="line"><a href="#L46">46</a> const RETRY_SOON: Duration = Duration::from_secs(15);</span>
+<span id="L47" class="line"><a href="#L47">47</a> /// A silent device is looked for at once, then after this pause, doubled</span>
+<span id="L48" class="line"><a href="#L48">48</a> /// each time it is still nowhere (unplugged), up to `SEARCH_MAX`.</span>
+<span id="L49" class="line"><a href="#L49">49</a> const SEARCH_PAUSE: Duration = Duration::from_secs(5 * 60);</span>
+<span id="L50" class="line"><a href="#L50">50</a> const SEARCH_MAX: Duration = Duration::from_secs(60 * 60);</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> /// Driver configuration (`[driver.options]` in `moli.toml`).</span>
+<span id="L53" class="line"><a href="#L53">53</a> #[derive(Clone, Debug, Deserialize)]</span>
+<span id="L54" class="line"><a href="#L54">54</a> #[serde(deny_unknown_fields)]</span>
+<span id="L55" class="line"><a href="#L55">55</a> pub struct Config {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     /// A built-in profile id (`daikin-brp069`) or a path to a `.toml`.</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub profile: String,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     /// The device&#x27;s address (web APIs: the profile&#x27;s own host by default).</span>
+<span id="L59" class="line"><a href="#L59">59</a>     #[serde(default)]</span>
+<span id="L60" class="line"><a href="#L60">60</a>     pub host: Option&lt;String&gt;,</span>
+<span id="L61" class="line"><a href="#L61">61</a>     #[serde(default)]</span>
+<span id="L62" class="line"><a href="#L62">62</a>     pub port: Option&lt;u16&gt;,</span>
+<span id="L63" class="line"><a href="#L63">63</a>     /// Values for the profile&#x27;s `{placeholders}` (`lat`, `lon`…).</span>
+<span id="L64" class="line"><a href="#L64">64</a>     #[serde(default)]</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub vars: std::collections::BTreeMap&lt;String, String&gt;,</span>
+<span id="L66" class="line"><a href="#L66">66</a> }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a> /// Where and how to reach the device.</span>
+<span id="L69" class="line"><a href="#L69">69</a> #[derive(Clone, Debug)]</span>
+<span id="L70" class="line"><a href="#L70">70</a> struct Target {</span>
+<span id="L71" class="line"><a href="#L71">71</a>     host: String,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     port: u16,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     tls: bool,</span>
+<span id="L74" class="line"><a href="#L74">74</a>     vars: std::collections::BTreeMap&lt;String, String&gt;,</span>
+<span id="L75" class="line"><a href="#L75">75</a> }</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> impl Target {</span>
+<span id="L78" class="line"><a href="#L78">78</a>     fn of(config: &amp;Config, profile: &amp;Compiled) -&gt; Result&lt;Self, ProfileError&gt; {</span>
+<span id="L79" class="line"><a href="#L79">79</a>         let fail = |message: String| ProfileError {</span>
+<span id="L80" class="line"><a href="#L80">80</a>             profile: profile.meta.id.clone(),</span>
+<span id="L81" class="line"><a href="#L81">81</a>             message,</span>
+<span id="L82" class="line"><a href="#L82">82</a>         };</span>
+<span id="L83" class="line"><a href="#L83">83</a>         let host = config</span>
+<span id="L84" class="line"><a href="#L84">84</a>             .host</span>
+<span id="L85" class="line"><a href="#L85">85</a>             .clone()</span>
+<span id="L86" class="line"><a href="#L86">86</a>             .or_else(|| profile.meta.host.clone())</span>
+<span id="L87" class="line"><a href="#L87">87</a>             .ok_or_else(|| fail(&quot;no host: set `host` in the driver options&quot;.into()))?;</span>
+<span id="L88" class="line"><a href="#L88">88</a>         let missing: Vec&lt;&amp;str&gt; = profile</span>
+<span id="L89" class="line"><a href="#L89">89</a>             .vars</span>
+<span id="L90" class="line"><a href="#L90">90</a>             .iter()</span>
+<span id="L91" class="line"><a href="#L91">91</a>             .filter(|v| !config.vars.contains_key(*v))</span>
+<span id="L92" class="line"><a href="#L92">92</a>             .map(String::as_str)</span>
+<span id="L93" class="line"><a href="#L93">93</a>             .collect();</span>
+<span id="L94" class="line"><a href="#L94">94</a>         if !missing.is_empty() {</span>
+<span id="L95" class="line"><a href="#L95">95</a>             return Err(fail(format!(</span>
+<span id="L96" class="line"><a href="#L96">96</a>                 &quot;the driver options must give vars {{ {} }}&quot;,</span>
+<span id="L97" class="line"><a href="#L97">97</a>                 missing.join(&quot;, &quot;)</span>
+<span id="L98" class="line"><a href="#L98">98</a>             )));</span>
+<span id="L99" class="line"><a href="#L99">99</a>         }</span>
+<span id="L100" class="line"><a href="#L100">100</a>         // A key (sent, or signing messages) goes only to the host its profile</span>
+<span id="L101" class="line"><a href="#L101">101</a>         // names; `compile` lets only a built-in profile go without one.</span>
+<span id="L102" class="line"><a href="#L102">102</a>         if profile.meta.secret.is_some()</span>
+<span id="L103" class="line"><a href="#L103">103</a>             &amp;&amp; let (Some(own), Some(given)) = (&amp;profile.meta.host, &amp;config.host)</span>
+<span id="L104" class="line"><a href="#L104">104</a>             &amp;&amp; own != given</span>
+<span id="L105" class="line"><a href="#L105">105</a>         {</span>
+<span id="L106" class="line"><a href="#L106">106</a>             return Err(fail(format!(</span>
+<span id="L107" class="line"><a href="#L107">107</a>                 &quot;this profile sends its key to {own}: it cannot be pointed at {given}&quot;</span>
+<span id="L108" class="line"><a href="#L108">108</a>             )));</span>
+<span id="L109" class="line"><a href="#L109">109</a>         }</span>
+<span id="L110" class="line"><a href="#L110">110</a>         if profile.meta.fixed_target {</span>
+<span id="L111" class="line"><a href="#L111">111</a>             let valid = if let Ok(ip) = host.parse::&lt;Ipv4Addr&gt;() {</span>
+<span id="L112" class="line"><a href="#L112">112</a>                 ip.is_private() || ip.is_loopback()</span>
+<span id="L113" class="line"><a href="#L113">113</a>             } else {</span>
+<span id="L114" class="line"><a href="#L114">114</a>                 !host.is_empty()</span>
+<span id="L115" class="line"><a href="#L115">115</a>                     &amp;&amp; host.len() &lt;= 253</span>
+<span id="L116" class="line"><a href="#L116">116</a>                     &amp;&amp; host.split(&#x27;.&#x27;).all(|label| {</span>
+<span id="L117" class="line"><a href="#L117">117</a>                         !label.is_empty()</span>
+<span id="L118" class="line"><a href="#L118">118</a>                             &amp;&amp; label.len() &lt;= 63</span>
+<span id="L119" class="line"><a href="#L119">119</a>                             &amp;&amp; !label.starts_with(&#x27;-&#x27;)</span>
+<span id="L120" class="line"><a href="#L120">120</a>                             &amp;&amp; !label.ends_with(&#x27;-&#x27;)</span>
+<span id="L121" class="line"><a href="#L121">121</a>                             &amp;&amp; label</span>
+<span id="L122" class="line"><a href="#L122">122</a>                                 .bytes()</span>
+<span id="L123" class="line"><a href="#L123">123</a>                                 .all(|b| b.is_ascii_alphanumeric() || b == b&#x27;-&#x27;)</span>
+<span id="L124" class="line"><a href="#L124">124</a>                     })</span>
+<span id="L125" class="line"><a href="#L125">125</a>             };</span>
+<span id="L126" class="line"><a href="#L126">126</a>             if !valid || config.port.or(profile.meta.port) == Some(0) {</span>
+<span id="L127" class="line"><a href="#L127">127</a>                 return Err(fail(moli_i18n::tr!(&quot;pilotes.profile.cible_fixe_invalide&quot;)));</span>
+<span id="L128" class="line"><a href="#L128">128</a>             }</span>
+<span id="L129" class="line"><a href="#L129">129</a>         }</span>
+<span id="L130" class="line"><a href="#L130">130</a>         let tls = profile.meta.https;</span>
+<span id="L131" class="line"><a href="#L131">131</a>         Ok(Self {</span>
+<span id="L132" class="line"><a href="#L132">132</a>             host,</span>
+<span id="L133" class="line"><a href="#L133">133</a>             port: config</span>
+<span id="L134" class="line"><a href="#L134">134</a>                 .port</span>
+<span id="L135" class="line"><a href="#L135">135</a>                 .or(profile.meta.port)</span>
+<span id="L136" class="line"><a href="#L136">136</a>                 .unwrap_or(if tls { 443 } else { 80 }),</span>
+<span id="L137" class="line"><a href="#L137">137</a>             tls,</span>
+<span id="L138" class="line"><a href="#L138">138</a>             vars: config.vars.clone(),</span>
+<span id="L139" class="line"><a href="#L139">139</a>         })</span>
+<span id="L140" class="line"><a href="#L140">140</a>     }</span>
+<span id="L141" class="line"><a href="#L141">141</a> }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> /// Reads and validates a profile: a built-in id, or a file (then also its</span>
+<span id="L144" class="line"><a href="#L144">144</a> /// fingerprint, what a human approves).</span>
+<span id="L145" class="line"><a href="#L145">145</a> pub fn open(profile: &amp;str) -&gt; Result&lt;(Compiled, Option&lt;ProfileFile&gt;), ProfileError&gt; {</span>
+<span id="L146" class="line"><a href="#L146">146</a>     if let Some(text) = builtin(profile) {</span>
+<span id="L147" class="line"><a href="#L147">147</a>         return Ok((Profile::parse(text)?.compile(Source::Builtin)?, None));</span>
+<span id="L148" class="line"><a href="#L148">148</a>     }</span>
+<span id="L149" class="line"><a href="#L149">149</a>     let text = std::fs::read_to_string(profile).map_err(|e| ProfileError {</span>
+<span id="L150" class="line"><a href="#L150">150</a>         profile: profile.to_owned(),</span>
+<span id="L151" class="line"><a href="#L151">151</a>         message: format!(&quot;neither a built-in profile nor a readable file: {e}&quot;),</span>
+<span id="L152" class="line"><a href="#L152">152</a>     })?;</span>
+<span id="L153" class="line"><a href="#L153">153</a>     let file = ProfileFile {</span>
+<span id="L154" class="line"><a href="#L154">154</a>         path: std::fs::canonicalize(profile)</span>
+<span id="L155" class="line"><a href="#L155">155</a>             .map_or_else(|_| profile.to_owned(), |p| p.display().to_string()),</span>
+<span id="L156" class="line"><a href="#L156">156</a>         sha256: sha256(&amp;text),</span>
+<span id="L157" class="line"><a href="#L157">157</a>     };</span>
+<span id="L158" class="line"><a href="#L158">158</a>     Ok((Profile::parse(&amp;text)?.compile(Source::File)?, Some(file)))</span>
+<span id="L159" class="line"><a href="#L159">159</a> }</span>
+<span id="L160" class="line"><a href="#L160">160</a> </span>
+<span id="L161" class="line"><a href="#L161">161</a> #[derive(Debug)]</span>
+<span id="L162" class="line"><a href="#L162">162</a> pub struct ProfileDriver {</span>
+<span id="L163" class="line"><a href="#L163">163</a>     config: Config,</span>
+<span id="L164" class="line"><a href="#L164">164</a>     profile: Arc&lt;Compiled&gt;,</span>
+<span id="L165" class="line"><a href="#L165">165</a>     /// Set for a profile file: it runs only once approved in `trust_file`.</span>
+<span id="L166" class="line"><a href="#L166">166</a>     file: Option&lt;ProfileFile&gt;,</span>
+<span id="L167" class="line"><a href="#L167">167</a>     trust_file: PathBuf,</span>
+<span id="L168" class="line"><a href="#L168">168</a>     /// When the device may next be looked for (kept across restarts).</span>
+<span id="L169" class="line"><a href="#L169">169</a>     search: Mutex&lt;Search&gt;,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     lan: Lan,</span>
+<span id="L171" class="line"><a href="#L171">171</a>     pacer: policies::Pacer,</span>
+<span id="L172" class="line"><a href="#L172">172</a> }</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> /// How the driver sees the home network: the real one, or a test&#x27;s.</span>
+<span id="L175" class="line"><a href="#L175">175</a> #[derive(Clone, Copy, Debug)]</span>
+<span id="L176" class="line"><a href="#L176">176</a> struct Lan {</span>
+<span id="L177" class="line"><a href="#L177">177</a>     /// Whether an address belongs to the home network (where a device is followed).</span>
+<span id="L178" class="line"><a href="#L178">178</a>     home: fn(Ipv4Addr) -&gt; bool,</span>
+<span id="L179" class="line"><a href="#L179">179</a>     /// The network&#x27;s neighbour table now: address, MAC.</span>
+<span id="L180" class="line"><a href="#L180">180</a>     table: fn() -&gt; BoxFuture&lt;&#x27;static, Vec&lt;(Ipv4Addr, String)&gt;&gt;,</span>
+<span id="L181" class="line"><a href="#L181">181</a>     /// Where a MAC may answer once the network was asked, other than the</span>
+<span id="L182" class="line"><a href="#L182">182</a>     /// addresses already tried.</span>
+<span id="L183" class="line"><a href="#L183">183</a>     ask: fn(String, Ipv4Addr, Vec&lt;Ipv4Addr&gt;) -&gt; BoxFuture&lt;&#x27;static, Vec&lt;Ipv4Addr&gt;&gt;,</span>
+<span id="L184" class="line"><a href="#L184">184</a> }</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a> impl Lan {</span>
+<span id="L187" class="line"><a href="#L187">187</a>     const REAL: Self = Self {</span>
+<span id="L188" class="line"><a href="#L188">188</a>         home: |ip| ip.is_private(),</span>
+<span id="L189" class="line"><a href="#L189">189</a>         table: || Box::pin(moli_net::lan::neighbours()),</span>
+<span id="L190" class="line"><a href="#L190">190</a>         ask: |mac, old, skip| Box::pin(async move { moli_net::lan::ask(&amp;mac, old, &amp;skip).await }),</span>
+<span id="L191" class="line"><a href="#L191">191</a>     };</span>
+<span id="L192" class="line"><a href="#L192">192</a> </span>
+<span id="L193" class="line"><a href="#L193">193</a>     /// The MAC the network sees at `host`.</span>
+<span id="L194" class="line"><a href="#L194">194</a>     async fn mac_of(self, host: &amp;str) -&gt; Option&lt;String&gt; {</span>
+<span id="L195" class="line"><a href="#L195">195</a>         let ip: Ipv4Addr = host.parse().ok()?;</span>
+<span id="L196" class="line"><a href="#L196">196</a>         (self.table)()</span>
+<span id="L197" class="line"><a href="#L197">197</a>             .await</span>
+<span id="L198" class="line"><a href="#L198">198</a>             .into_iter()</span>
+<span id="L199" class="line"><a href="#L199">199</a>             .find(|(at, _)| *at == ip)</span>
+<span id="L200" class="line"><a href="#L200">200</a>             .map(|(_, mac)| mac)</span>
+<span id="L201" class="line"><a href="#L201">201</a>     }</span>
+<span id="L202" class="line"><a href="#L202">202</a> </span>
+<span id="L203" class="line"><a href="#L203">203</a>     /// Whether the network sees another device than `mac` at `host` (the</span>
+<span id="L204" class="line"><a href="#L204">204</a>     /// box gave its address to someone else).</span>
+<span id="L205" class="line"><a href="#L205">205</a>     async fn someone_else_at(self, host: &amp;str, mac: Option&lt;&amp;str&gt;) -&gt; bool {</span>
+<span id="L206" class="line"><a href="#L206">206</a>         let Some(mac) = mac else {</span>
+<span id="L207" class="line"><a href="#L207">207</a>             return false;</span>
+<span id="L208" class="line"><a href="#L208">208</a>         };</span>
+<span id="L209" class="line"><a href="#L209">209</a>         self.mac_of(host).await.is_some_and(|seen| seen != mac)</span>
+<span id="L210" class="line"><a href="#L210">210</a>     }</span>
+<span id="L211" class="line"><a href="#L211">211</a> }</span>
+<span id="L212" class="line"><a href="#L212">212</a> </span>
+<span id="L213" class="line"><a href="#L213">213</a> /// Another device than the one expected answers at the address: not ours.</span>
+<span id="L214" class="line"><a href="#L214">214</a> #[derive(Debug)]</span>
+<span id="L215" class="line"><a href="#L215">215</a> struct Elsewhere;</span>
+<span id="L216" class="line"><a href="#L216">216</a> </span>
+<span id="L217" class="line"><a href="#L217">217</a> impl std::fmt::Display for Elsewhere {</span>
+<span id="L218" class="line"><a href="#L218">218</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L219" class="line"><a href="#L219">219</a>         f.write_str(&quot;another device answers at this address&quot;)</span>
+<span id="L220" class="line"><a href="#L220">220</a>     }</span>
+<span id="L221" class="line"><a href="#L221">221</a> }</span>
+<span id="L222" class="line"><a href="#L222">222</a> </span>
+<span id="L223" class="line"><a href="#L223">223</a> impl std::error::Error for Elsewhere {}</span>
+<span id="L224" class="line"><a href="#L224">224</a> </span>
+<span id="L225" class="line"><a href="#L225">225</a> /// The pace of looking for a silent device: at once, then less and less often.</span>
+<span id="L226" class="line"><a href="#L226">226</a> #[derive(Debug, Default)]</span>
+<span id="L227" class="line"><a href="#L227">227</a> struct Search {</span>
+<span id="L228" class="line"><a href="#L228">228</a>     next: Option&lt;std::time::Instant&gt;,</span>
+<span id="L229" class="line"><a href="#L229">229</a>     pause: Duration,</span>
+<span id="L230" class="line"><a href="#L230">230</a> }</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a> impl Search {</span>
+<span id="L233" class="line"><a href="#L233">233</a>     /// Whether to look now (and, if so, the next look is put off).</span>
+<span id="L234" class="line"><a href="#L234">234</a>     fn due(&amp;mut self) -&gt; bool {</span>
+<span id="L235" class="line"><a href="#L235">235</a>         let now = std::time::Instant::now();</span>
+<span id="L236" class="line"><a href="#L236">236</a>         if self.next.is_some_and(|at| now &lt; at) {</span>
+<span id="L237" class="line"><a href="#L237">237</a>             return false;</span>
+<span id="L238" class="line"><a href="#L238">238</a>         }</span>
+<span id="L239" class="line"><a href="#L239">239</a>         self.pause = if self.pause.is_zero() {</span>
+<span id="L240" class="line"><a href="#L240">240</a>             SEARCH_PAUSE</span>
+<span id="L241" class="line"><a href="#L241">241</a>         } else {</span>
+<span id="L242" class="line"><a href="#L242">242</a>             (self.pause * 2).min(SEARCH_MAX)</span>
+<span id="L243" class="line"><a href="#L243">243</a>         };</span>
+<span id="L244" class="line"><a href="#L244">244</a>         self.next = Some(now + self.pause);</span>
+<span id="L245" class="line"><a href="#L245">245</a>         true</span>
+<span id="L246" class="line"><a href="#L246">246</a>     }</span>
+<span id="L247" class="line"><a href="#L247">247</a> }</span>
+<span id="L248" class="line"><a href="#L248">248</a> </span>
+<span id="L249" class="line"><a href="#L249">249</a> /// How a session with the device ended, short of a failure.</span>
+<span id="L250" class="line"><a href="#L250">250</a> enum Ended {</span>
+<span id="L251" class="line"><a href="#L251">251</a>     Shutdown,</span>
+<span id="L252" class="line"><a href="#L252">252</a>     /// Found at this address: talk to it there.</span>
+<span id="L253" class="line"><a href="#L253">253</a>     Moved(String),</span>
+<span id="L254" class="line"><a href="#L254">254</a> }</span>
+<span id="L255" class="line"><a href="#L255">255</a> </span>
+<span id="L256" class="line"><a href="#L256">256</a> /// Whether the driver may follow its device to another address: one the</span>
+<span id="L257" class="line"><a href="#L257">257</a> /// instance gives on the home network (a web API&#x27;s own host never), for a</span>
+<span id="L258" class="line"><a href="#L258">258</a> /// built-in profile that says who the device is. A profile file reaches</span>
+<span id="L259" class="line"><a href="#L259">259</a> /// only the host a person gave it.</span>
+<span id="L260" class="line"><a href="#L260">260</a> fn followable(config: &amp;Config, profile: &amp;Compiled, lan: Lan) -&gt; bool {</span>
+<span id="L261" class="line"><a href="#L261">261</a>     !profile.meta.fixed_target</span>
+<span id="L262" class="line"><a href="#L262">262</a>         &amp;&amp; profile.source == Source::Builtin</span>
+<span id="L263" class="line"><a href="#L263">263</a>         &amp;&amp; profile.meta.identity.is_some()</span>
+<span id="L264" class="line"><a href="#L264">264</a>         &amp;&amp; profile.meta.host.is_none()</span>
+<span id="L265" class="line"><a href="#L265">265</a>         &amp;&amp; config</span>
+<span id="L266" class="line"><a href="#L266">266</a>             .host</span>
+<span id="L267" class="line"><a href="#L267">267</a>             .as_deref()</span>
+<span id="L268" class="line"><a href="#L268">268</a>             .and_then(|h| h.parse::&lt;Ipv4Addr&gt;().ok())</span>
+<span id="L269" class="line"><a href="#L269">269</a>             .is_some_and(lan.home)</span>
+<span id="L270" class="line"><a href="#L270">270</a> }</span>
+<span id="L271" class="line"><a href="#L271">271</a> </span>
+<span id="L272" class="line"><a href="#L272">272</a> /// Ids are kept with `/` replaced: compared the same way.</span>
+<span id="L273" class="line"><a href="#L273">273</a> fn same_identity(found: &amp;str, expected: &amp;str) -&gt; bool {</span>
+<span id="L274" class="line"><a href="#L274">274</a>     found.replace(&#x27;/&#x27;, &quot;_&quot;) == expected.replace(&#x27;/&#x27;, &quot;_&quot;)</span>
+<span id="L275" class="line"><a href="#L275">275</a> }</span>
+<span id="L276" class="line"><a href="#L276">276</a> </span>
+<span id="L277" class="line"><a href="#L277">277</a> /// Who the device is and its MAC, as known before it answers in this run:</span>
+<span id="L278" class="line"><a href="#L278">278</a> /// remembered with its address, or the one device this instance published</span>
+<span id="L279" class="line"><a href="#L279">279</a> /// before (whose identity is its MAC, when the profile says so).</span>
+<span id="L280" class="line"><a href="#L280">280</a> fn expected(</span>
+<span id="L281" class="line"><a href="#L281">281</a>     ctx: &amp;DriverCtx,</span>
+<span id="L282" class="line"><a href="#L282">282</a>     profile: &amp;Compiled,</span>
+<span id="L283" class="line"><a href="#L283">283</a>     configured: &amp;str,</span>
+<span id="L284" class="line"><a href="#L284">284</a> ) -&gt; (Option&lt;String&gt;, Option&lt;String&gt;) {</span>
+<span id="L285" class="line"><a href="#L285">285</a>     let known = ctx.known_address();</span>
+<span id="L286" class="line"><a href="#L286">286</a>     if known.as_ref().is_some_and(|a| a.configured != configured) {</span>
+<span id="L287" class="line"><a href="#L287">287</a>         // A person gave another address: whatever answers there is taken.</span>
+<span id="L288" class="line"><a href="#L288">288</a>         return (None, None);</span>
+<span id="L289" class="line"><a href="#L289">289</a>     }</span>
+<span id="L290" class="line"><a href="#L290">290</a>     let identity = known.as_ref().and_then(|a| a.identity.clone()).or_else(|| {</span>
+<span id="L291" class="line"><a href="#L291">291</a>         match ctx.known_devices().as_slice() {</span>
+<span id="L292" class="line"><a href="#L292">292</a>             [only] =&gt; only</span>
+<span id="L293" class="line"><a href="#L293">293</a>                 .as_str()</span>
+<span id="L294" class="line"><a href="#L294">294</a>                 .split_once(&#x27;:&#x27;)</span>
+<span id="L295" class="line"><a href="#L295">295</a>                 .map(|(_, native)| native.to_owned()),</span>
+<span id="L296" class="line"><a href="#L296">296</a>             _ =&gt; None,</span>
+<span id="L297" class="line"><a href="#L297">297</a>         }</span>
+<span id="L298" class="line"><a href="#L298">298</a>     });</span>
+<span id="L299" class="line"><a href="#L299">299</a>     let mac = known.and_then(|a| a.mac).or_else(|| {</span>
+<span id="L300" class="line"><a href="#L300">300</a>         let mac_is_identity =</span>
+<span id="L301" class="line"><a href="#L301">301</a>             profile.meta.mac.is_some() &amp;&amp; profile.meta.mac == profile.meta.identity;</span>
+<span id="L302" class="line"><a href="#L302">302</a>         identity</span>
+<span id="L303" class="line"><a href="#L303">303</a>             .as_deref()</span>
+<span id="L304" class="line"><a href="#L304">304</a>             .filter(|_| mac_is_identity)</span>
+<span id="L305" class="line"><a href="#L305">305</a>             .and_then(moli_net::lan::mac_hex)</span>
+<span id="L306" class="line"><a href="#L306">306</a>     });</span>
+<span id="L307" class="line"><a href="#L307">307</a>     (identity, mac)</span>
+<span id="L308" class="line"><a href="#L308">308</a> }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a> impl ProfileDriver {</span>
+<span id="L311" class="line"><a href="#L311">311</a>     /// `trust_file`: the approvals of the data directory (see [`TRUST_FILE`]).</span>
+<span id="L312" class="line"><a href="#L312">312</a>     /// Given by the host program, never by the driver options: the driver</span>
+<span id="L313" class="line"><a href="#L313">313</a>     /// and `moli-os profile trust` must read the same list.</span>
+<span id="L314" class="line"><a href="#L314">314</a>     pub fn new(config: Config, trust_file: PathBuf) -&gt; Result&lt;Self, ProfileError&gt; {</span>
+<span id="L315" class="line"><a href="#L315">315</a>         let (profile, file) = open(&amp;config.profile)?;</span>
+<span id="L316" class="line"><a href="#L316">316</a>         Target::of(&amp;config, &amp;profile)?;</span>
+<span id="L317" class="line"><a href="#L317">317</a>         let pacer = policies::Pacer::new(profile.meta.min_request_interval_ms);</span>
+<span id="L318" class="line"><a href="#L318">318</a>         Ok(Self {</span>
+<span id="L319" class="line"><a href="#L319">319</a>             pacer,</span>
+<span id="L320" class="line"><a href="#L320">320</a>             config,</span>
+<span id="L321" class="line"><a href="#L321">321</a>             profile: Arc::new(profile),</span>
+<span id="L322" class="line"><a href="#L322">322</a>             file,</span>
+<span id="L323" class="line"><a href="#L323">323</a>             trust_file,</span>
+<span id="L324" class="line"><a href="#L324">324</a>             search: Mutex::new(Search::default()),</span>
+<span id="L325" class="line"><a href="#L325">325</a>             lan: Lan::REAL,</span>
+<span id="L326" class="line"><a href="#L326">326</a>         })</span>
+<span id="L327" class="line"><a href="#L327">327</a>     }</span>
+<span id="L328" class="line"><a href="#L328">328</a> </span>
+<span id="L329" class="line"><a href="#L329">329</a>     /// Looks for the device elsewhere on the home network (by its MAC),</span>
+<span id="L330" class="line"><a href="#L330">330</a>     /// checks it is the one (its identity, asked there) and says where it</span>
+<span id="L331" class="line"><a href="#L331">331</a>     /// is now: journaled, and remembered for the next start.</span>
+<span id="L332" class="line"><a href="#L332">332</a>     async fn relocate(</span>
+<span id="L333" class="line"><a href="#L333">333</a>         &amp;self,</span>
+<span id="L334" class="line"><a href="#L334">334</a>         ctx: &amp;DriverCtx,</span>
+<span id="L335" class="line"><a href="#L335">335</a>         target: &amp;Target,</span>
+<span id="L336" class="line"><a href="#L336">336</a>         configured: &amp;str,</span>
+<span id="L337" class="line"><a href="#L337">337</a>         secret: Option&lt;&amp;str&gt;,</span>
+<span id="L338" class="line"><a href="#L338">338</a>         (identity, mac): (Option&lt;&amp;str&gt;, Option&lt;&amp;str&gt;),</span>
+<span id="L339" class="line"><a href="#L339">339</a>     ) -&gt; Looked {</span>
+<span id="L340" class="line"><a href="#L340">340</a>         let (Ok(old), Some(identity), Some(mac)) = (target.host.parse::&lt;Ipv4Addr&gt;(), identity, mac)</span>
+<span id="L341" class="line"><a href="#L341">341</a>         else {</span>
+<span id="L342" class="line"><a href="#L342">342</a>             return Looked::Unsearchable;</span>
+<span id="L343" class="line"><a href="#L343">343</a>         };</span>
+<span id="L344" class="line"><a href="#L344">344</a>         let table = (self.lan.table)().await;</span>
+<span id="L345" class="line"><a href="#L345">345</a>         if moli_net::lan::still_at(&amp;table, mac, old) {</span>
+<span id="L346" class="line"><a href="#L346">346</a>             return Looked::Later; // it is there: only its service is silent</span>
+<span id="L347" class="line"><a href="#L347">347</a>         }</span>
+<span id="L348" class="line"><a href="#L348">348</a>         if !self</span>
+<span id="L349" class="line"><a href="#L349">349</a>             .search</span>
+<span id="L350" class="line"><a href="#L350">350</a>             .lock()</span>
+<span id="L351" class="line"><a href="#L351">351</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L352" class="line"><a href="#L352">352</a>             .due()</span>
+<span id="L353" class="line"><a href="#L353">353</a>         {</span>
+<span id="L354" class="line"><a href="#L354">354</a>             return Looked::Later;</span>
+<span id="L355" class="line"><a href="#L355">355</a>         }</span>
+<span id="L356" class="line"><a href="#L356">356</a>         // The table may still hold old entries naming it: each is checked,</span>
+<span id="L357" class="line"><a href="#L357">357</a>         // then the network is asked.</span>
+<span id="L358" class="line"><a href="#L358">358</a>         let mut tried = moli_net::lan::pick(&amp;table, mac, old, &amp;[]);</span>
+<span id="L359" class="line"><a href="#L359">359</a>         for &amp;ip in &amp;tried {</span>
+<span id="L360" class="line"><a href="#L360">360</a>             if answers_as(&amp;target.at(ip), &amp;self.profile, secret, identity).await {</span>
+<span id="L361" class="line"><a href="#L361">361</a>                 return Looked::Found(self.found(ctx, target, configured, identity, mac, ip).await);</span>
+<span id="L362" class="line"><a href="#L362">362</a>             }</span>
+<span id="L363" class="line"><a href="#L363">363</a>         }</span>
+<span id="L364" class="line"><a href="#L364">364</a>         for ip in (self.lan.ask)(mac.to_owned(), old, tried.clone()).await {</span>
+<span id="L365" class="line"><a href="#L365">365</a>             if answers_as(&amp;target.at(ip), &amp;self.profile, secret, identity).await {</span>
+<span id="L366" class="line"><a href="#L366">366</a>                 return Looked::Found(self.found(ctx, target, configured, identity, mac, ip).await);</span>
+<span id="L367" class="line"><a href="#L367">367</a>             }</span>
+<span id="L368" class="line"><a href="#L368">368</a>             tried.push(ip);</span>
+<span id="L369" class="line"><a href="#L369">369</a>         }</span>
+<span id="L370" class="line"><a href="#L370">370</a>         if tried.is_empty() {</span>
+<span id="L371" class="line"><a href="#L371">371</a>             tracing::info!(instance = %ctx.instance(), &quot;device not found elsewhere on the home network&quot;);</span>
+<span id="L372" class="line"><a href="#L372">372</a>         } else {</span>
+<span id="L373" class="line"><a href="#L373">373</a>             tracing::info!(instance = %ctx.instance(), at = ?tried, &quot;its MAC is seen there, but nothing answers as this device&quot;);</span>
+<span id="L374" class="line"><a href="#L374">374</a>         }</span>
+<span id="L375" class="line"><a href="#L375">375</a>         Looked::Nowhere</span>
+<span id="L376" class="line"><a href="#L376">376</a>     }</span>
+<span id="L377" class="line"><a href="#L377">377</a> </span>
+<span id="L378" class="line"><a href="#L378">378</a>     /// The device answers at `ip`: remembered, journaled when it is news,</span>
+<span id="L379" class="line"><a href="#L379">379</a>     /// its new address.</span>
+<span id="L380" class="line"><a href="#L380">380</a>     async fn found(</span>
+<span id="L381" class="line"><a href="#L381">381</a>         &amp;self,</span>
+<span id="L382" class="line"><a href="#L382">382</a>         ctx: &amp;DriverCtx,</span>
+<span id="L383" class="line"><a href="#L383">383</a>         target: &amp;Target,</span>
+<span id="L384" class="line"><a href="#L384">384</a>         configured: &amp;str,</span>
+<span id="L385" class="line"><a href="#L385">385</a>         identity: &amp;str,</span>
+<span id="L386" class="line"><a href="#L386">386</a>         mac: &amp;str,</span>
+<span id="L387" class="line"><a href="#L387">387</a>         ip: Ipv4Addr,</span>
+<span id="L388" class="line"><a href="#L388">388</a>     ) -&gt; String {</span>
+<span id="L389" class="line"><a href="#L389">389</a>         let host = ip.to_string();</span>
+<span id="L390" class="line"><a href="#L390">390</a>         let address = KnownAddress {</span>
+<span id="L391" class="line"><a href="#L391">391</a>             configured: configured.to_owned(),</span>
+<span id="L392" class="line"><a href="#L392">392</a>             host: host.clone(),</span>
+<span id="L393" class="line"><a href="#L393">393</a>             mac: Some(mac.to_owned()),</span>
+<span id="L394" class="line"><a href="#L394">394</a>             identity: Some(identity.to_owned()),</span>
+<span id="L395" class="line"><a href="#L395">395</a>         };</span>
+<span id="L396" class="line"><a href="#L396">396</a>         let known = ctx</span>
+<span id="L397" class="line"><a href="#L397">397</a>             .known_address()</span>
+<span id="L398" class="line"><a href="#L398">398</a>             .is_some_and(|a| a.configured == configured &amp;&amp; a.host == host);</span>
+<span id="L399" class="line"><a href="#L399">399</a>         if known {</span>
+<span id="L400" class="line"><a href="#L400">400</a>             // Back where it was found before (it failed there a moment).</span>
+<span id="L401" class="line"><a href="#L401">401</a>             ctx.remember_address(address).await;</span>
+<span id="L402" class="line"><a href="#L402">402</a>         } else {</span>
+<span id="L403" class="line"><a href="#L403">403</a>             tracing::info!(instance = %ctx.instance(), old = %target.host, new = %ip, &quot;device found at a new address&quot;);</span>
+<span id="L404" class="line"><a href="#L404">404</a>             ctx.moved(Some(ctx.device_id(identity)), &amp;target.host, address)</span>
+<span id="L405" class="line"><a href="#L405">405</a>                 .await;</span>
+<span id="L406" class="line"><a href="#L406">406</a>         }</span>
+<span id="L407" class="line"><a href="#L407">407</a>         host</span>
+<span id="L408" class="line"><a href="#L408">408</a>     }</span>
+<span id="L409" class="line"><a href="#L409">409</a> </span>
+<span id="L410" class="line"><a href="#L410">410</a>     /// Looked for long enough without finding it: gone for good, perhaps.</span>
+<span id="L411" class="line"><a href="#L411">411</a>     fn long_sought(&amp;self) -&gt; bool {</span>
+<span id="L412" class="line"><a href="#L412">412</a>         self.search</span>
+<span id="L413" class="line"><a href="#L413">413</a>             .lock()</span>
+<span id="L414" class="line"><a href="#L414">414</a>             .unwrap_or_else(PoisonError::into_inner)</span>
+<span id="L415" class="line"><a href="#L415">415</a>             .pause</span>
+<span id="L416" class="line"><a href="#L416">416</a>             &gt;= SEARCH_MAX</span>
+<span id="L417" class="line"><a href="#L417">417</a>     }</span>
+<span id="L418" class="line"><a href="#L418">418</a> }</span>
+<span id="L419" class="line"><a href="#L419">419</a> </span>
+<span id="L420" class="line"><a href="#L420">420</a> /// What looking for the device gave.</span>
+<span id="L421" class="line"><a href="#L421">421</a> enum Looked {</span>
+<span id="L422" class="line"><a href="#L422">422</a>     /// It answers there (journaled, remembered).</span>
+<span id="L423" class="line"><a href="#L423">423</a>     Found(String),</span>
+<span id="L424" class="line"><a href="#L424">424</a>     /// Looked for: nowhere on the home network.</span>
+<span id="L425" class="line"><a href="#L425">425</a>     Nowhere,</span>
+<span id="L426" class="line"><a href="#L426">426</a>     /// Not looked for now (too soon, or the network still sees it at its address).</span>
+<span id="L427" class="line"><a href="#L427">427</a>     Later,</span>
+<span id="L428" class="line"><a href="#L428">428</a>     /// Nothing to look for it with (its identity or MAC is not known).</span>
+<span id="L429" class="line"><a href="#L429">429</a>     Unsearchable,</span>
+<span id="L430" class="line"><a href="#L430">430</a> }</span>
+<span id="L431" class="line"><a href="#L431">431</a> </span>
+<span id="L432" class="line"><a href="#L432">432</a> impl Target {</span>
+<span id="L433" class="line"><a href="#L433">433</a>     /// The same device at another address.</span>
+<span id="L434" class="line"><a href="#L434">434</a>     fn at(&amp;self, ip: Ipv4Addr) -&gt; Self {</span>
+<span id="L435" class="line"><a href="#L435">435</a>         Self {</span>
+<span id="L436" class="line"><a href="#L436">436</a>             host: ip.to_string(),</span>
+<span id="L437" class="line"><a href="#L437">437</a>             ..self.clone()</span>
+<span id="L438" class="line"><a href="#L438">438</a>         }</span>
+<span id="L439" class="line"><a href="#L439">439</a>     }</span>
+<span id="L440" class="line"><a href="#L440">440</a> }</span>
+<span id="L441" class="line"><a href="#L441">441</a> </span>
+<span id="L442" class="line"><a href="#L442">442</a> /// Whether the device at `target` says it is `identity` (its identity</span>
+<span id="L443" class="line"><a href="#L443">443</a> /// request, answered there).</span>
+<span id="L444" class="line"><a href="#L444">444</a> async fn answers_as(</span>
+<span id="L445" class="line"><a href="#L445">445</a>     target: &amp;Target,</span>
+<span id="L446" class="line"><a href="#L446">446</a>     profile: &amp;Compiled,</span>
+<span id="L447" class="line"><a href="#L447">447</a>     secret: Option&lt;&amp;str&gt;,</span>
+<span id="L448" class="line"><a href="#L448">448</a>     identity: &amp;str,</span>
+<span id="L449" class="line"><a href="#L449">449</a> ) -&gt; bool {</span>
+<span id="L450" class="line"><a href="#L450">450</a>     let Some((request, path)) = profile</span>
+<span id="L451" class="line"><a href="#L451">451</a>         .meta</span>
+<span id="L452" class="line"><a href="#L452">452</a>         .identity</span>
+<span id="L453" class="line"><a href="#L453">453</a>         .as_deref()</span>
+<span id="L454" class="line"><a href="#L454">454</a>         .and_then(|r| r.split_once(&#x27;.&#x27;))</span>
+<span id="L455" class="line"><a href="#L455">455</a>     else {</span>
+<span id="L456" class="line"><a href="#L456">456</a>         return false;</span>
+<span id="L457" class="line"><a href="#L457">457</a>     };</span>
+<span id="L458" class="line"><a href="#L458">458</a>     let Some(request) = profile.requests.iter().find(|r| r.id == request) else {</span>
+<span id="L459" class="line"><a href="#L459">459</a>         return false;</span>
+<span id="L460" class="line"><a href="#L460">460</a>     };</span>
+<span id="L461" class="line"><a href="#L461">461</a>     let path: Vec&lt;String&gt; = path.split(&#x27;.&#x27;).map(str::to_owned).collect();</span>
+<span id="L462" class="line"><a href="#L462">462</a>     fetch(target, request, secret)</span>
+<span id="L463" class="line"><a href="#L463">463</a>         .await</span>
+<span id="L464" class="line"><a href="#L464">464</a>         .ok()</span>
+<span id="L465" class="line"><a href="#L465">465</a>         .and_then(|answer| answer.text(&amp;path))</span>
+<span id="L466" class="line"><a href="#L466">466</a>         .is_some_and(|found| same_identity(&amp;found, identity))</span>
+<span id="L467" class="line"><a href="#L467">467</a> }</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a> impl Driver for ProfileDriver {</span>
+<span id="L470" class="line"><a href="#L470">470</a>     fn kind(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L471" class="line"><a href="#L471">471</a>         &quot;profile&quot;</span>
+<span id="L472" class="line"><a href="#L472">472</a>     }</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a>     /// A built-in profile is its catalogue package; a file belongs to none</span>
+<span id="L475" class="line"><a href="#L475">475</a>     /// (its id is whatever the file says).</span>
+<span id="L476" class="line"><a href="#L476">476</a>     fn integration(&amp;self) -&gt; Arc&lt;str&gt; {</span>
+<span id="L477" class="line"><a href="#L477">477</a>         match self.file {</span>
+<span id="L478" class="line"><a href="#L478">478</a>             None =&gt; Arc::from(self.profile.meta.id.as_str()),</span>
+<span id="L479" class="line"><a href="#L479">479</a>             Some(_) =&gt; Arc::from(&quot;profile&quot;),</span>
+<span id="L480" class="line"><a href="#L480">480</a>         }</span>
+<span id="L481" class="line"><a href="#L481">481</a>     }</span>
+<span id="L482" class="line"><a href="#L482">482</a> </span>
+<span id="L483" class="line"><a href="#L483">483</a>     fn run&lt;&#x27;a&gt;(&amp;&#x27;a self, ctx: &amp;&#x27;a mut DriverCtx) -&gt; BoxFuture&lt;&#x27;a, anyhow::Result&lt;()&gt;&gt; {</span>
+<span id="L484" class="line"><a href="#L484">484</a>         Box::pin(run(self, ctx))</span>
+<span id="L485" class="line"><a href="#L485">485</a>     }</span>
+<span id="L486" class="line"><a href="#L486">486</a> }</span>
+<span id="L487" class="line"><a href="#L487">487</a> </span>
+<span id="L488" class="line"><a href="#L488">488</a> /// One HTTP(S) exchange (`GET`, or `POST` of a JSON body), bounded in time</span>
+<span id="L489" class="line"><a href="#L489">489</a> /// and size. `label` names the request in errors: the path *template*, so a</span>
+<span id="L490" class="line"><a href="#L490">490</a> /// `{secret}` never ends up in a log.</span>
+<span id="L491" class="line"><a href="#L491">491</a> async fn exchange(</span>
+<span id="L492" class="line"><a href="#L492">492</a>     target: &amp;Target,</span>
+<span id="L493" class="line"><a href="#L493">493</a>     path: &amp;str,</span>
+<span id="L494" class="line"><a href="#L494">494</a>     headers: &amp;[(String, String)],</span>
+<span id="L495" class="line"><a href="#L495">495</a>     label: &amp;str,</span>
+<span id="L496" class="line"><a href="#L496">496</a>     json_body: Option&lt;Vec&lt;u8&gt;&gt;,</span>
+<span id="L497" class="line"><a href="#L497">497</a> ) -&gt; anyhow::Result&lt;Bytes&gt; {</span>
+<span id="L498" class="line"><a href="#L498">498</a>     let (host, port) = (target.host.as_str(), target.port);</span>
+<span id="L499" class="line"><a href="#L499">499</a>     let fetch = async {</span>
+<span id="L500" class="line"><a href="#L500">500</a>         let tcp = TcpStream::connect((host, port))</span>
+<span id="L501" class="line"><a href="#L501">501</a>             .await</span>
+<span id="L502" class="line"><a href="#L502">502</a>             .with_context(|| format!(&quot;cannot reach {host}:{port}&quot;))?;</span>
+<span id="L503" class="line"><a href="#L503">503</a>         let builder = http::Request::builder()</span>
+<span id="L504" class="line"><a href="#L504">504</a>             .uri(path)</span>
+<span id="L505" class="line"><a href="#L505">505</a>             .header(&quot;host&quot;, host_header(host, port, target.tls))</span>
+<span id="L506" class="line"><a href="#L506">506</a>             .header(&quot;accept&quot;, &quot;application/json, text/plain, */*&quot;);</span>
+<span id="L507" class="line"><a href="#L507">507</a>         let builder = headers.iter().fold(builder, |b, (name, value)| {</span>
+<span id="L508" class="line"><a href="#L508">508</a>             b.header(name.as_str(), value.as_str())</span>
+<span id="L509" class="line"><a href="#L509">509</a>         });</span>
+<span id="L510" class="line"><a href="#L510">510</a>         let request = match json_body {</span>
+<span id="L511" class="line"><a href="#L511">511</a>             None =&gt; builder</span>
+<span id="L512" class="line"><a href="#L512">512</a>                 .method(http::Method::GET)</span>
+<span id="L513" class="line"><a href="#L513">513</a>                 .body(Full::new(Bytes::new()))?,</span>
+<span id="L514" class="line"><a href="#L514">514</a>             Some(body) =&gt; builder</span>
+<span id="L515" class="line"><a href="#L515">515</a>                 .method(http::Method::POST)</span>
+<span id="L516" class="line"><a href="#L516">516</a>                 .header(&quot;content-type&quot;, &quot;application/json&quot;)</span>
+<span id="L517" class="line"><a href="#L517">517</a>                 .body(Full::new(Bytes::from(body)))?,</span>
+<span id="L518" class="line"><a href="#L518">518</a>         };</span>
+<span id="L519" class="line"><a href="#L519">519</a>         // Embedded HTTP servers are not always RFC-tolerant: Daikin&#x27;s BRP069</span>
+<span id="L520" class="line"><a href="#L520">520</a>         // answers 403 to `host:` and 200 to `Host:`. Title-Case headers</span>
+<span id="L521" class="line"><a href="#L521">521</a>         // satisfy every device seen so far.</span>
+<span id="L522" class="line"><a href="#L522">522</a>         let mut handshake = hyper::client::conn::http1::Builder::new();</span>
+<span id="L523" class="line"><a href="#L523">523</a>         handshake.title_case_headers(true);</span>
+<span id="L524" class="line"><a href="#L524">524</a>         let response = if target.tls {</span>
+<span id="L525" class="line"><a href="#L525">525</a>             let name = rustls::pki_types::ServerName::try_from(host.to_owned())</span>
+<span id="L526" class="line"><a href="#L526">526</a>                 .with_context(|| format!(&quot;{host}: not a valid TLS name&quot;))?;</span>
+<span id="L527" class="line"><a href="#L527">527</a>             let tls = tokio_rustls::TlsConnector::from(moli_net::public_tls())</span>
+<span id="L528" class="line"><a href="#L528">528</a>                 .connect(name, tcp)</span>
+<span id="L529" class="line"><a href="#L529">529</a>                 .await</span>
+<span id="L530" class="line"><a href="#L530">530</a>                 .with_context(|| format!(&quot;{host}: TLS&quot;))?;</span>
+<span id="L531" class="line"><a href="#L531">531</a>             let (mut sender, connection) = handshake.handshake(TokioIo::new(tls)).await?;</span>
+<span id="L532" class="line"><a href="#L532">532</a>             tokio::spawn(async move {</span>
+<span id="L533" class="line"><a href="#L533">533</a>                 let _ = connection.await;</span>
+<span id="L534" class="line"><a href="#L534">534</a>             });</span>
+<span id="L535" class="line"><a href="#L535">535</a>             sender.send_request(request).await?</span>
+<span id="L536" class="line"><a href="#L536">536</a>         } else {</span>
+<span id="L537" class="line"><a href="#L537">537</a>             let (mut sender, connection) = handshake.handshake(TokioIo::new(tcp)).await?;</span>
+<span id="L538" class="line"><a href="#L538">538</a>             tokio::spawn(async move {</span>
+<span id="L539" class="line"><a href="#L539">539</a>                 let _ = connection.await;</span>
+<span id="L540" class="line"><a href="#L540">540</a>             });</span>
+<span id="L541" class="line"><a href="#L541">541</a>             sender.send_request(request).await?</span>
+<span id="L542" class="line"><a href="#L542">542</a>         };</span>
+<span id="L543" class="line"><a href="#L543">543</a>         if !response.status().is_success() {</span>
+<span id="L544" class="line"><a href="#L544">544</a>             bail!(&quot;{label}: HTTP {}&quot;, response.status());</span>
+<span id="L545" class="line"><a href="#L545">545</a>         }</span>
+<span id="L546" class="line"><a href="#L546">546</a>         let body = http_body_util::Limited::new(response.into_body(), MAX_BODY)</span>
+<span id="L547" class="line"><a href="#L547">547</a>             .collect()</span>
+<span id="L548" class="line"><a href="#L548">548</a>             .await</span>
+<span id="L549" class="line"><a href="#L549">549</a>             .map_err(|e| anyhow::anyhow!(&quot;{label}: {e}&quot;))?</span>
+<span id="L550" class="line"><a href="#L550">550</a>             .to_bytes();</span>
+<span id="L551" class="line"><a href="#L551">551</a>         anyhow::Ok(body)</span>
+<span id="L552" class="line"><a href="#L552">552</a>     };</span>
+<span id="L553" class="line"><a href="#L553">553</a>     tokio::time::timeout(TIMEOUT, fetch)</span>
+<span id="L554" class="line"><a href="#L554">554</a>         .await</span>
+<span id="L555" class="line"><a href="#L555">555</a>         .with_context(|| format!(&quot;{host}{label}: no answer in time&quot;))?</span>
+<span id="L556" class="line"><a href="#L556">556</a> }</span>
+<span id="L557" class="line"><a href="#L557">557</a> </span>
+<span id="L558" class="line"><a href="#L558">558</a> /// `Host` value: with the port unless it is 80, IPv6 in brackets.</span>
+<span id="L559" class="line"><a href="#L559">559</a> fn host_header(host: &amp;str, port: u16, tls: bool) -&gt; String {</span>
+<span id="L560" class="line"><a href="#L560">560</a>     let host = if host.contains(&#x27;:&#x27;) {</span>
+<span id="L561" class="line"><a href="#L561">561</a>         format!(&quot;[{host}]&quot;)</span>
+<span id="L562" class="line"><a href="#L562">562</a>     } else {</span>
+<span id="L563" class="line"><a href="#L563">563</a>         host.to_owned()</span>
+<span id="L564" class="line"><a href="#L564">564</a>     };</span>
+<span id="L565" class="line"><a href="#L565">565</a>     if port == if tls { 443 } else { 80 } {</span>
+<span id="L566" class="line"><a href="#L566">566</a>         host</span>
+<span id="L567" class="line"><a href="#L567">567</a>     } else {</span>
+<span id="L568" class="line"><a href="#L568">568</a>         format!(&quot;{host}:{port}&quot;)</span>
+<span id="L569" class="line"><a href="#L569">569</a>     }</span>
+<span id="L570" class="line"><a href="#L570">570</a> }</span>
+<span id="L571" class="line"><a href="#L571">571</a> </span>
+<span id="L572" class="line"><a href="#L572">572</a> async fn fetch(</span>
+<span id="L573" class="line"><a href="#L573">573</a>     target: &amp;Target,</span>
+<span id="L574" class="line"><a href="#L574">574</a>     request: &amp;profile::CompiledRequest,</span>
+<span id="L575" class="line"><a href="#L575">575</a>     secret: Option&lt;&amp;str&gt;,</span>
+<span id="L576" class="line"><a href="#L576">576</a> ) -&gt; anyhow::Result&lt;Answer&gt; {</span>
+<span id="L577" class="line"><a href="#L577">577</a>     let value = |name: &amp;str| {</span>
+<span id="L578" class="line"><a href="#L578">578</a>         if name == &quot;secret&quot; {</span>
+<span id="L579" class="line"><a href="#L579">579</a>             secret.map(str::to_owned)</span>
+<span id="L580" class="line"><a href="#L580">580</a>         } else {</span>
+<span id="L581" class="line"><a href="#L581">581</a>             target.vars.get(name).cloned()</span>
+<span id="L582" class="line"><a href="#L582">582</a>         }</span>
+<span id="L583" class="line"><a href="#L583">583</a>     };</span>
+<span id="L584" class="line"><a href="#L584">584</a>     let path = profile::expand(&amp;request.path, value, true);</span>
+<span id="L585" class="line"><a href="#L585">585</a>     let headers: Vec&lt;(String, String)&gt; = request</span>
+<span id="L586" class="line"><a href="#L586">586</a>         .headers</span>
+<span id="L587" class="line"><a href="#L587">587</a>         .iter()</span>
+<span id="L588" class="line"><a href="#L588">588</a>         .map(|(n, v)| (n.clone(), profile::expand(v, value, false)))</span>
+<span id="L589" class="line"><a href="#L589">589</a>         .collect();</span>
+<span id="L590" class="line"><a href="#L590">590</a>     let body = match &amp;request.call {</span>
+<span id="L591" class="line"><a href="#L591">591</a>         Call::Get =&gt; exchange(target, &amp;path, &amp;headers, &amp;request.path, None).await?,</span>
+<span id="L592" class="line"><a href="#L592">592</a>         Call::Meross { namespace, payload } =&gt; {</span>
+<span id="L593" class="line"><a href="#L593">593</a>             let key = secret.context(&quot;meross request without its key&quot;)?;</span>
+<span id="L594" class="line"><a href="#L594">594</a>             let message = meross_message(namespace, payload, key);</span>
+<span id="L595" class="line"><a href="#L595">595</a>             exchange(</span>
+<span id="L596" class="line"><a href="#L596">596</a>                 target,</span>
+<span id="L597" class="line"><a href="#L597">597</a>                 &amp;path,</span>
+<span id="L598" class="line"><a href="#L598">598</a>                 &amp;headers,</span>
+<span id="L599" class="line"><a href="#L599">599</a>                 &amp;request.path,</span>
+<span id="L600" class="line"><a href="#L600">600</a>                 Some(message.to_string().into_bytes()),</span>
+<span id="L601" class="line"><a href="#L601">601</a>             )</span>
+<span id="L602" class="line"><a href="#L602">602</a>             .await?</span>
+<span id="L603" class="line"><a href="#L603">603</a>         }</span>
+<span id="L604" class="line"><a href="#L604">604</a>     };</span>
+<span id="L605" class="line"><a href="#L605">605</a>     let answer = Answer::parse(request.format, &amp;body)</span>
+<span id="L606" class="line"><a href="#L606">606</a>         .with_context(|| format!(&quot;{}: unreadable {:?} answer&quot;, request.path, request.format))?;</span>
+<span id="L607" class="line"><a href="#L607">607</a>     if let (Call::Meross { namespace, .. }, Answer::Json(json)) = (&amp;request.call, &amp;answer) {</span>
+<span id="L608" class="line"><a href="#L608">608</a>         let method = json[&quot;header&quot;][&quot;method&quot;].as_str().unwrap_or_default();</span>
+<span id="L609" class="line"><a href="#L609">609</a>         if method != &quot;GETACK&quot; {</span>
+<span id="L610" class="line"><a href="#L610">610</a>             bail!(&quot;{namespace}: device answered {method:?} (wrong key or namespace?)&quot;);</span>
+<span id="L611" class="line"><a href="#L611">611</a>         }</span>
+<span id="L612" class="line"><a href="#L612">612</a>     }</span>
+<span id="L613" class="line"><a href="#L613">613</a>     Ok(answer)</span>
+<span id="L614" class="line"><a href="#L614">614</a> }</span>
+<span id="L615" class="line"><a href="#L615">615</a> </span>
+<span id="L616" class="line"><a href="#L616">616</a> /// A signed Meross local-API `GET` message:</span>
+<span id="L617" class="line"><a href="#L617">617</a> /// `sign = md5(messageId ‖ key ‖ timestamp)`.</span>
+<span id="L618" class="line"><a href="#L618">618</a> fn meross_message(namespace: &amp;str, payload: &amp;serde_json::Value, key: &amp;str) -&gt; serde_json::Value {</span>
+<span id="L619" class="line"><a href="#L619">619</a>     use md5::{Digest as _, Md5};</span>
+<span id="L620" class="line"><a href="#L620">620</a>     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);</span>
+<span id="L621" class="line"><a href="#L621">621</a>     let now = std::time::SystemTime::now()</span>
+<span id="L622" class="line"><a href="#L622">622</a>         .duration_since(std::time::UNIX_EPOCH)</span>
+<span id="L623" class="line"><a href="#L623">623</a>         .unwrap_or_default();</span>
+<span id="L624" class="line"><a href="#L624">624</a>     let unique = format!(</span>
+<span id="L625" class="line"><a href="#L625">625</a>         &quot;{}-{}&quot;,</span>
+<span id="L626" class="line"><a href="#L626">626</a>         now.as_nanos(),</span>
+<span id="L627" class="line"><a href="#L627">627</a>         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)</span>
+<span id="L628" class="line"><a href="#L628">628</a>     );</span>
+<span id="L629" class="line"><a href="#L629">629</a>     let message_id = hex(&amp;Md5::digest(unique.as_bytes()));</span>
+<span id="L630" class="line"><a href="#L630">630</a>     let timestamp = now.as_secs();</span>
+<span id="L631" class="line"><a href="#L631">631</a>     let sign = hex(&amp;Md5::digest(</span>
+<span id="L632" class="line"><a href="#L632">632</a>         format!(&quot;{message_id}{key}{timestamp}&quot;).as_bytes(),</span>
+<span id="L633" class="line"><a href="#L633">633</a>     ));</span>
+<span id="L634" class="line"><a href="#L634">634</a>     serde_json::json!({</span>
+<span id="L635" class="line"><a href="#L635">635</a>         &quot;header&quot;: {</span>
+<span id="L636" class="line"><a href="#L636">636</a>             &quot;from&quot;: &quot;/appliance/moli/subscribe&quot;,</span>
+<span id="L637" class="line"><a href="#L637">637</a>             &quot;messageId&quot;: message_id,</span>
+<span id="L638" class="line"><a href="#L638">638</a>             &quot;method&quot;: &quot;GET&quot;,</span>
+<span id="L639" class="line"><a href="#L639">639</a>             &quot;namespace&quot;: namespace,</span>
+<span id="L640" class="line"><a href="#L640">640</a>             &quot;payloadVersion&quot;: 1,</span>
+<span id="L641" class="line"><a href="#L641">641</a>             &quot;sign&quot;: sign,</span>
+<span id="L642" class="line"><a href="#L642">642</a>             &quot;timestamp&quot;: timestamp,</span>
+<span id="L643" class="line"><a href="#L643">643</a>         },</span>
+<span id="L644" class="line"><a href="#L644">644</a>         &quot;payload&quot;: payload,</span>
+<span id="L645" class="line"><a href="#L645">645</a>     })</span>
+<span id="L646" class="line"><a href="#L646">646</a> }</span>
+<span id="L647" class="line"><a href="#L647">647</a> </span>
+<span id="L648" class="line"><a href="#L648">648</a> fn hex(bytes: &amp;[u8]) -&gt; String {</span>
+<span id="L649" class="line"><a href="#L649">649</a>     use std::fmt::Write as _;</span>
+<span id="L650" class="line"><a href="#L650">650</a>     bytes</span>
+<span id="L651" class="line"><a href="#L651">651</a>         .iter()</span>
+<span id="L652" class="line"><a href="#L652">652</a>         .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {</span>
+<span id="L653" class="line"><a href="#L653">653</a>             let _ = write!(s, &quot;{b:02x}&quot;);</span>
+<span id="L654" class="line"><a href="#L654">654</a>             s</span>
+<span id="L655" class="line"><a href="#L655">655</a>         })</span>
+<span id="L656" class="line"><a href="#L656">656</a> }</span>
+<span id="L657" class="line"><a href="#L657">657</a> </span>
+<span id="L658" class="line"><a href="#L658">658</a> /// The key a signing transport needs. `None` once a human has been told</span>
+<span id="L659" class="line"><a href="#L659">659</a> /// how to provide it and the system is shutting down; `Some(None)` when the</span>
+<span id="L660" class="line"><a href="#L660">660</a> /// profile needs no secret.</span>
+<span id="L661" class="line"><a href="#L661">661</a> async fn required_secret(profile: &amp;Compiled, ctx: &amp;DriverCtx) -&gt; Option&lt;Option&lt;String&gt;&gt; {</span>
+<span id="L662" class="line"><a href="#L662">662</a>     let Some(name) = &amp;profile.meta.secret else {</span>
+<span id="L663" class="line"><a href="#L663">663</a>         return Some(None);</span>
+<span id="L664" class="line"><a href="#L664">664</a>     };</span>
+<span id="L665" class="line"><a href="#L665">665</a>     if let Some(value) = ctx.secret(name) {</span>
+<span id="L666" class="line"><a href="#L666">666</a>         return Some(Some(value));</span>
+<span id="L667" class="line"><a href="#L667">667</a>     }</span>
+<span id="L668" class="line"><a href="#L668">668</a>     ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L669" class="line"><a href="#L669">669</a>         &quot;pilotes.profile.cle_absente&quot;,</span>
+<span id="L670" class="line"><a href="#L670">670</a>         profile = profile.meta.name,</span>
+<span id="L671" class="line"><a href="#L671">671</a>         key = name,</span>
+<span id="L672" class="line"><a href="#L672">672</a>         instance = ctx.instance()</span>
+<span id="L673" class="line"><a href="#L673">673</a>     ));</span>
+<span id="L674" class="line"><a href="#L674">674</a>     ctx.cancelled().await;</span>
+<span id="L675" class="line"><a href="#L675">675</a>     None</span>
+<span id="L676" class="line"><a href="#L676">676</a> }</span>
+<span id="L677" class="line"><a href="#L677">677</a> </span>
+<span id="L678" class="line"><a href="#L678">678</a> /// Whether a human approved this profile file. If not, says how on every</span>
+<span id="L679" class="line"><a href="#L679">679</a> /// surface and waits for shutdown (`false`): an unreviewed file never sends</span>
+<span id="L680" class="line"><a href="#L680">680</a> /// a single request.</span>
+<span id="L681" class="line"><a href="#L681">681</a> async fn approved(ctx: &amp;DriverCtx, driver: &amp;ProfileDriver, file: &amp;ProfileFile) -&gt; bool {</span>
+<span id="L682" class="line"><a href="#L682">682</a>     let profile = &amp;driver.config.profile;</span>
+<span id="L683" class="line"><a href="#L683">683</a>     match trust::is_trusted(&amp;driver.trust_file, &amp;file.sha256).await {</span>
+<span id="L684" class="line"><a href="#L684">684</a>         Ok(true) =&gt; return true,</span>
+<span id="L685" class="line"><a href="#L685">685</a>         Ok(false) =&gt; ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L686" class="line"><a href="#L686">686</a>             &quot;pilotes.profile.non_valide&quot;,</span>
+<span id="L687" class="line"><a href="#L687">687</a>             profile = profile</span>
+<span id="L688" class="line"><a href="#L688">688</a>         )),</span>
+<span id="L689" class="line"><a href="#L689">689</a>         Err(e) =&gt; ctx.wait_for(moli_i18n::tr!(</span>
+<span id="L690" class="line"><a href="#L690">690</a>             &quot;pilotes.profile.illisible&quot;,</span>
+<span id="L691" class="line"><a href="#L691">691</a>             file = driver.trust_file.display(),</span>
+<span id="L692" class="line"><a href="#L692">692</a>             error = e</span>
+<span id="L693" class="line"><a href="#L693">693</a>         )),</span>
+<span id="L694" class="line"><a href="#L694">694</a>     }</span>
+<span id="L695" class="line"><a href="#L695">695</a>     ctx.cancelled().await;</span>
+<span id="L696" class="line"><a href="#L696">696</a>     false</span>
+<span id="L697" class="line"><a href="#L697">697</a> }</span>
+<span id="L698" class="line"><a href="#L698">698</a> </span>
+<span id="L699" class="line"><a href="#L699">699</a> /// The device as last read: latest answers, each request&#x27;s schedule and</span>
+<span id="L700" class="line"><a href="#L700">700</a> /// failure count.</span>
+<span id="L701" class="line"><a href="#L701">701</a> struct Session&lt;&#x27;a&gt; {</span>
+<span id="L702" class="line"><a href="#L702">702</a>     target: &amp;&#x27;a Target,</span>
+<span id="L703" class="line"><a href="#L703">703</a>     profile: &amp;&#x27;a Compiled,</span>
+<span id="L704" class="line"><a href="#L704">704</a>     secret: Option&lt;&amp;&#x27;a str&gt;,</span>
+<span id="L705" class="line"><a href="#L705">705</a>     answers: HashMap&lt;String, Answer&gt;,</span>
+<span id="L706" class="line"><a href="#L706">706</a>     due: Vec&lt;Instant&gt;,</span>
+<span id="L707" class="line"><a href="#L707">707</a>     failures: Vec&lt;u32&gt;,</span>
+<span id="L708" class="line"><a href="#L708">708</a>     offline: bool,</span>
+<span id="L709" class="line"><a href="#L709">709</a>     /// Polls in a row that reached nobody at the address (any request).</span>
+<span id="L710" class="line"><a href="#L710">710</a>     silent: u32,</span>
+<span id="L711" class="line"><a href="#L711">711</a>     pacer: policies::Pacer,</span>
+<span id="L712" class="line"><a href="#L712">712</a> }</span>
+<span id="L713" class="line"><a href="#L713">713</a> </span>
+<span id="L714" class="line"><a href="#L714">714</a> /// Nobody answered at the address (refused, unreachable, silent), as</span>
+<span id="L715" class="line"><a href="#L715">715</a> /// opposed to a device that answered something wrong.</span>
+<span id="L716" class="line"><a href="#L716">716</a> fn unreachable(e: &amp;anyhow::Error) -&gt; bool {</span>
+<span id="L717" class="line"><a href="#L717">717</a>     e.chain()</span>
+<span id="L718" class="line"><a href="#L718">718</a>         .any(|c| c.is::&lt;std::io::Error&gt;() || c.is::&lt;tokio::time::error::Elapsed&gt;())</span>
+<span id="L719" class="line"><a href="#L719">719</a> }</span>
+<span id="L720" class="line"><a href="#L720">720</a> </span>
+<span id="L721" class="line"><a href="#L721">721</a> impl&lt;&#x27;a&gt; Session&lt;&#x27;a&gt; {</span>
+<span id="L722" class="line"><a href="#L722">722</a>     fn new(</span>
+<span id="L723" class="line"><a href="#L723">723</a>         target: &amp;&#x27;a Target,</span>
+<span id="L724" class="line"><a href="#L724">724</a>         profile: &amp;&#x27;a Compiled,</span>
+<span id="L725" class="line"><a href="#L725">725</a>         secret: Option&lt;&amp;&#x27;a str&gt;,</span>
+<span id="L726" class="line"><a href="#L726">726</a>         pacer: policies::Pacer,</span>
+<span id="L727" class="line"><a href="#L727">727</a>     ) -&gt; Self {</span>
+<span id="L728" class="line"><a href="#L728">728</a>         Self {</span>
+<span id="L729" class="line"><a href="#L729">729</a>             target,</span>
+<span id="L730" class="line"><a href="#L730">730</a>             profile,</span>
+<span id="L731" class="line"><a href="#L731">731</a>             secret,</span>
+<span id="L732" class="line"><a href="#L732">732</a>             answers: HashMap::new(),</span>
+<span id="L733" class="line"><a href="#L733">733</a>             due: vec![Instant::now(); profile.requests.len()],</span>
+<span id="L734" class="line"><a href="#L734">734</a>             failures: vec![0; profile.requests.len()],</span>
+<span id="L735" class="line"><a href="#L735">735</a>             offline: false,</span>
+<span id="L736" class="line"><a href="#L736">736</a>             silent: 0,</span>
+<span id="L737" class="line"><a href="#L737">737</a>             pacer,</span>
+<span id="L738" class="line"><a href="#L738">738</a>         }</span>
+<span id="L739" class="line"><a href="#L739">739</a>     }</span>
+<span id="L740" class="line"><a href="#L740">740</a> </span>
+<span id="L741" class="line"><a href="#L741">741</a>     async fn fetch(&amp;mut self, i: usize) -&gt; anyhow::Result&lt;Answer&gt; {</span>
+<span id="L742" class="line"><a href="#L742">742</a>         self.pacer.wait().await;</span>
+<span id="L743" class="line"><a href="#L743">743</a>         let result = fetch(self.target, &amp;self.profile.requests[i], self.secret).await;</span>
+<span id="L744" class="line"><a href="#L744">744</a>         self.pacer.finished();</span>
+<span id="L745" class="line"><a href="#L745">745</a>         result</span>
+<span id="L746" class="line"><a href="#L746">746</a>     }</span>
+<span id="L747" class="line"><a href="#L747">747</a> </span>
+<span id="L748" class="line"><a href="#L748">748</a>     /// Nobody has answered at the address for a while: it may have moved.</span>
+<span id="L749" class="line"><a href="#L749">749</a>     fn gone(&amp;self) -&gt; bool {</span>
+<span id="L750" class="line"><a href="#L750">750</a>         self.silent &gt;= OFFLINE_AFTER</span>
+<span id="L751" class="line"><a href="#L751">751</a>     }</span>
+<span id="L752" class="line"><a href="#L752">752</a> </span>
+<span id="L753" class="line"><a href="#L753">753</a>     /// Every request once. Only what tells who the device is must succeed;</span>
+<span id="L754" class="line"><a href="#L754">754</a>     /// the rest may be late (a printer still booting) and is retried soon.</span>
+<span id="L755" class="line"><a href="#L755">755</a>     async fn first_round(&amp;mut self) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L756" class="line"><a href="#L756">756</a>         let profile = self.profile;</span>
+<span id="L757" class="line"><a href="#L757">757</a>         let needed = identity_requests(profile);</span>
+<span id="L758" class="line"><a href="#L758">758</a>         for (i, request) in profile.requests.iter().enumerate() {</span>
+<span id="L759" class="line"><a href="#L759">759</a>             match self.fetch(i).await {</span>
+<span id="L760" class="line"><a href="#L760">760</a>                 Ok(answer) =&gt; {</span>
+<span id="L761" class="line"><a href="#L761">761</a>                     self.answers.insert(request.id.clone(), answer);</span>
+<span id="L762" class="line"><a href="#L762">762</a>                     self.due[i] = Instant::now() + request.every;</span>
+<span id="L763" class="line"><a href="#L763">763</a>                 }</span>
+<span id="L764" class="line"><a href="#L764">764</a>                 Err(e) if profile.meta.fixed_target || needed.contains(&amp;request.id.as_str()) =&gt; {</span>
+<span id="L765" class="line"><a href="#L765">765</a>                     return Err(e);</span>
+<span id="L766" class="line"><a href="#L766">766</a>                 }</span>
+<span id="L767" class="line"><a href="#L767">767</a>                 Err(e) =&gt; {</span>
+<span id="L768" class="line"><a href="#L768">768</a>                     tracing::debug!(error = %e, request = %request.id, &quot;first poll failed, retrying soon&quot;);</span>
+<span id="L769" class="line"><a href="#L769">769</a>                     self.failures[i] = 1;</span>
+<span id="L770" class="line"><a href="#L770">770</a>                     self.due[i] = Instant::now() + RETRY_SOON;</span>
+<span id="L771" class="line"><a href="#L771">771</a>                 }</span>
+<span id="L772" class="line"><a href="#L772">772</a>             }</span>
+<span id="L773" class="line"><a href="#L773">773</a>         }</span>
+<span id="L774" class="line"><a href="#L774">774</a>         Ok(())</span>
+<span id="L775" class="line"><a href="#L775">775</a>     }</span>
+<span id="L776" class="line"><a href="#L776">776</a> </span>
+<span id="L777" class="line"><a href="#L777">777</a>     /// The `(request, when)` due first. `compile` guarantees one request.</span>
+<span id="L778" class="line"><a href="#L778">778</a>     fn next_due(&amp;self) -&gt; Option&lt;(usize, Instant)&gt; {</span>
+<span id="L779" class="line"><a href="#L779">779</a>         self.due</span>
+<span id="L780" class="line"><a href="#L780">780</a>             .iter()</span>
+<span id="L781" class="line"><a href="#L781">781</a>             .enumerate()</span>
+<span id="L782" class="line"><a href="#L782">782</a>             .min_by_key(|(_, at)| **at)</span>
+<span id="L783" class="line"><a href="#L783">783</a>             .map(|(i, at)| (i, *at))</span>
+<span id="L784" class="line"><a href="#L784">784</a>     }</span>
+<span id="L785" class="line"><a href="#L785">785</a> </span>
+<span id="L786" class="line"><a href="#L786">786</a>     /// Request `i` now: fresh values published and kept, or its failure counted.</span>
+<span id="L787" class="line"><a href="#L787">787</a>     async fn poll(&amp;mut self, ctx: &amp;DriverCtx, device: &amp;DeviceId, i: usize) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L788" class="line"><a href="#L788">788</a>         let profile = self.profile;</span>
+<span id="L789" class="line"><a href="#L789">789</a>         let request = &amp;profile.requests[i];</span>
+<span id="L790" class="line"><a href="#L790">790</a>         let fetched = self.fetch(i).await;</span>
+<span id="L791" class="line"><a href="#L791">791</a>         if let Ok(answer) = &amp;fetched {</span>
+<span id="L792" class="line"><a href="#L792">792</a>             policies::verify_read(profile, ctx, device, &amp;request.id, answer)?;</span>
+<span id="L793" class="line"><a href="#L793">793</a>         }</span>
+<span id="L794" class="line"><a href="#L794">794</a>         let result = match fetched {</span>
+<span id="L795" class="line"><a href="#L795">795</a>             Ok(answer) =&gt; {</span>
+<span id="L796" class="line"><a href="#L796">796</a>                 self.failures[i] = 0;</span>
+<span id="L797" class="line"><a href="#L797">797</a>                 self.silent = 0;</span>
+<span id="L798" class="line"><a href="#L798">798</a>                 self.due[i] = Instant::now() + request.every;</span>
+<span id="L799" class="line"><a href="#L799">799</a>                 publish(ctx, profile, device, &amp;request.id, &amp;answer);</span>
+<span id="L800" class="line"><a href="#L800">800</a>                 self.answers.insert(request.id.clone(), answer);</span>
+<span id="L801" class="line"><a href="#L801">801</a>                 Ok(())</span>
+<span id="L802" class="line"><a href="#L802">802</a>             }</span>
+<span id="L803" class="line"><a href="#L803">803</a>             Err(e) =&gt; {</span>
+<span id="L804" class="line"><a href="#L804">804</a>                 self.failures[i] += 1;</span>
+<span id="L805" class="line"><a href="#L805">805</a>                 if unreachable(&amp;e) {</span>
+<span id="L806" class="line"><a href="#L806">806</a>                     self.silent += 1;</span>
+<span id="L807" class="line"><a href="#L807">807</a>                 }</span>
+<span id="L808" class="line"><a href="#L808">808</a>                 // Retry sooner than the normal pace, never faster than RETRY_SOON.</span>
+<span id="L809" class="line"><a href="#L809">809</a>                 self.due[i] = Instant::now() + request.every.min(RETRY_SOON.max(request.every / 4));</span>
+<span id="L810" class="line"><a href="#L810">810</a>                 tracing::debug!(error = %e, request = %request.id, failures = self.failures[i], &quot;poll failed&quot;);</span>
+<span id="L811" class="line"><a href="#L811">811</a>                 if self.failures[i] == OFFLINE_AFTER {</span>
+<span id="L812" class="line"><a href="#L812">812</a>                     // Its values are no longer current: say so instead of</span>
+<span id="L813" class="line"><a href="#L813">813</a>                     // showing stale numbers as if they were fresh.</span>
+<span id="L814" class="line"><a href="#L814">814</a>                     clear(ctx, profile, device, &amp;request.id);</span>
+<span id="L815" class="line"><a href="#L815">815</a>                     tracing::warn!(device = %device, request = %request.id, error = %e, &quot;request failing&quot;);</span>
+<span id="L816" class="line"><a href="#L816">816</a>                 }</span>
+<span id="L817" class="line"><a href="#L817">817</a>                 Err(e)</span>
+<span id="L818" class="line"><a href="#L818">818</a>             }</span>
+<span id="L819" class="line"><a href="#L819">819</a>         };</span>
+<span id="L820" class="line"><a href="#L820">820</a>         // Offline only when nothing answers any more.</span>
+<span id="L821" class="line"><a href="#L821">821</a>         let all_failing = self.failures.iter().all(|f| *f &gt;= OFFLINE_AFTER);</span>
+<span id="L822" class="line"><a href="#L822">822</a>         if all_failing != self.offline {</span>
+<span id="L823" class="line"><a href="#L823">823</a>             self.offline = all_failing;</span>
+<span id="L824" class="line"><a href="#L824">824</a>             ctx.set_availability(device, !self.offline);</span>
+<span id="L825" class="line"><a href="#L825">825</a>         }</span>
+<span id="L826" class="line"><a href="#L826">826</a>         result</span>
+<span id="L827" class="line"><a href="#L827">827</a>     }</span>
+<span id="L828" class="line"><a href="#L828">828</a> </span>
+<span id="L829" class="line"><a href="#L829">829</a>     /// One order, through its declared write; any other point is read-only.</span>
+<span id="L830" class="line"><a href="#L830">830</a>     /// Nothing reaches the device once the hub stopped waiting for it.</span>
+<span id="L831" class="line"><a href="#L831">831</a>     async fn command(&amp;mut self, ctx: &amp;DriverCtx, device: &amp;DeviceId, command: CommandRequest) {</span>
+<span id="L832" class="line"><a href="#L832">832</a>         let profile = self.profile;</span>
+<span id="L833" class="line"><a href="#L833">833</a>         let Some(write) = profile.writes.iter().find(|w| w.key == command.key) else {</span>
+<span id="L834" class="line"><a href="#L834">834</a>             command.reply(Err(moli_i18n::tr!(&quot;pilotes.profile.lecture_seule&quot;)));</span>
+<span id="L835" class="line"><a href="#L835">835</a>             return;</span>
+<span id="L836" class="line"><a href="#L836">836</a>         };</span>
+<span id="L837" class="line"><a href="#L837">837</a>         let deadline = Instant::from_std(command.deadline);</span>
+<span id="L838" class="line"><a href="#L838">838</a>         let outcome =</span>
+<span id="L839" class="line"><a href="#L839">839</a>             tokio::time::timeout_at(deadline, self.write(ctx, device, write, &amp;command.value))</span>
+<span id="L840" class="line"><a href="#L840">840</a>                 .await</span>
+<span id="L841" class="line"><a href="#L841">841</a>                 .unwrap_or_else(|_| Err(moli_i18n::tr!(&quot;pilotes.profile.pas_a_temps&quot;)));</span>
+<span id="L842" class="line"><a href="#L842">842</a>         if let Err(e) = &amp;outcome {</span>
+<span id="L843" class="line"><a href="#L843">843</a>             tracing::info!(device = %device, point = %write.key, error = %e, &quot;write not done&quot;);</span>
+<span id="L844" class="line"><a href="#L844">844</a>         }</span>
+<span id="L845" class="line"><a href="#L845">845</a>         let done = outcome.is_ok();</span>
+<span id="L846" class="line"><a href="#L846">846</a>         command.reply(outcome);</span>
+<span id="L847" class="line"><a href="#L847">847</a>         if done &amp;&amp; let Some(i) = write.refresh {</span>
+<span id="L848" class="line"><a href="#L848">848</a>             // Show what the device did, not what was asked.</span>
+<span id="L849" class="line"><a href="#L849">849</a>             let _ = self.poll(ctx, device, i).await;</span>
+<span id="L850" class="line"><a href="#L850">850</a>         }</span>
+<span id="L851" class="line"><a href="#L851">851</a>     }</span>
+<span id="L852" class="line"><a href="#L852">852</a> </span>
+<span id="L853" class="line"><a href="#L853">853</a>     /// Re-reads what the path echoes (the remote may have changed it since</span>
+<span id="L854" class="line"><a href="#L854">854</a>     /// the last poll: echoing a stale value would undo that), then writes.</span>
+<span id="L855" class="line"><a href="#L855">855</a>     async fn write(</span>
+<span id="L856" class="line"><a href="#L856">856</a>         &amp;mut self,</span>
+<span id="L857" class="line"><a href="#L857">857</a>         ctx: &amp;DriverCtx,</span>
+<span id="L858" class="line"><a href="#L858">858</a>         device: &amp;DeviceId,</span>
+<span id="L859" class="line"><a href="#L859">859</a>         write: &amp;CompiledWrite,</span>
+<span id="L860" class="line"><a href="#L860">860</a>         value: &amp;Value,</span>
+<span id="L861" class="line"><a href="#L861">861</a>     ) -&gt; Result&lt;(), String&gt; {</span>
+<span id="L862" class="line"><a href="#L862">862</a>         for &amp;i in &amp;write.reads {</span>
+<span id="L863" class="line"><a href="#L863">863</a>             self.poll(ctx, device, i).await.map_err(|e| {</span>
+<span id="L864" class="line"><a href="#L864">864</a>                 moli_i18n::tr!(&quot;pilotes.profile.relecture&quot;, error = format!(&quot;{e:#}&quot;))</span>
+<span id="L865" class="line"><a href="#L865">865</a>             })?;</span>
+<span id="L866" class="line"><a href="#L866">866</a>         }</span>
+<span id="L867" class="line"><a href="#L867">867</a>         let path = render(write, value, &amp;self.answers, self.target, self.secret)?;</span>
+<span id="L868" class="line"><a href="#L868">868</a>         let body = exchange(self.target, &amp;path, &amp;[], &amp;write.path, None)</span>
+<span id="L869" class="line"><a href="#L869">869</a>             .await</span>
+<span id="L870" class="line"><a href="#L870">870</a>             .map_err(|e| format!(&quot;{e:#}&quot;))?;</span>
+<span id="L871" class="line"><a href="#L871">871</a>         if let Some(expect) = &amp;write.expect {</span>
+<span id="L872" class="line"><a href="#L872">872</a>             let answer = String::from_utf8_lossy(&amp;body);</span>
+<span id="L873" class="line"><a href="#L873">873</a>             if !answer.contains(expect.as_str()) {</span>
+<span id="L874" class="line"><a href="#L874">874</a>                 let answer: String = answer.trim().chars().take(80).collect();</span>
+<span id="L875" class="line"><a href="#L875">875</a>                 return Err(moli_i18n::tr!(&quot;pilotes.profile.refuse&quot;, answer = answer));</span>
+<span id="L876" class="line"><a href="#L876">876</a>             }</span>
+<span id="L877" class="line"><a href="#L877">877</a>         }</span>
+<span id="L878" class="line"><a href="#L878">878</a>         Ok(())</span>
+<span id="L879" class="line"><a href="#L879">879</a>     }</span>
+<span id="L880" class="line"><a href="#L880">880</a> }</span>
+<span id="L881" class="line"><a href="#L881">881</a> </span>
+<span id="L882" class="line"><a href="#L882">882</a> /// The path a write sends: the command&#x27;s value, the instance&#x27;s vars and the</span>
+<span id="L883" class="line"><a href="#L883">883</a> /// device&#x27;s latest answers.</span>
+<span id="L884" class="line"><a href="#L884">884</a> fn render(</span>
+<span id="L885" class="line"><a href="#L885">885</a>     write: &amp;CompiledWrite,</span>
+<span id="L886" class="line"><a href="#L886">886</a>     value: &amp;Value,</span>
+<span id="L887" class="line"><a href="#L887">887</a>     answers: &amp;HashMap&lt;String, Answer&gt;,</span>
+<span id="L888" class="line"><a href="#L888">888</a>     target: &amp;Target,</span>
+<span id="L889" class="line"><a href="#L889">889</a>     secret: Option&lt;&amp;str&gt;,</span>
+<span id="L890" class="line"><a href="#L890">890</a> ) -&gt; Result&lt;String, String&gt; {</span>
+<span id="L891" class="line"><a href="#L891">891</a>     write.render(value, answers, |name| {</span>
+<span id="L892" class="line"><a href="#L892">892</a>         if name == &quot;secret&quot; {</span>
+<span id="L893" class="line"><a href="#L893">893</a>             secret.map(str::to_owned)</span>
+<span id="L894" class="line"><a href="#L894">894</a>         } else {</span>
+<span id="L895" class="line"><a href="#L895">895</a>             target.vars.get(name).cloned()</span>
+<span id="L896" class="line"><a href="#L896">896</a>         }</span>
+<span id="L897" class="line"><a href="#L897">897</a>     })</span>
+<span id="L898" class="line"><a href="#L898">898</a> }</span>
+<span id="L899" class="line"><a href="#L899">899</a> </span>
+<span id="L900" class="line"><a href="#L900">900</a> /// Request ids the device&#x27;s identity and name come from.</span>
+<span id="L901" class="line"><a href="#L901">901</a> fn identity_requests(profile: &amp;Compiled) -&gt; Vec&lt;&amp;str&gt; {</span>
+<span id="L902" class="line"><a href="#L902">902</a>     [&amp;profile.meta.identity, &amp;profile.meta.name_from]</span>
+<span id="L903" class="line"><a href="#L903">903</a>         .into_iter()</span>
+<span id="L904" class="line"><a href="#L904">904</a>         .flatten()</span>
+<span id="L905" class="line"><a href="#L905">905</a>         .filter_map(|r| r.split_once(&#x27;.&#x27;).map(|(request, _)| request))</span>
+<span id="L906" class="line"><a href="#L906">906</a>         .collect()</span>
+<span id="L907" class="line"><a href="#L907">907</a> }</span>
+<span id="L908" class="line"><a href="#L908">908</a> </span>
+<span id="L909" class="line"><a href="#L909">909</a> async fn run(driver: &amp;ProfileDriver, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L910" class="line"><a href="#L910">910</a>     let mut state = policies::RunGuard::new(ctx, &amp;driver.profile);</span>
+<span id="L911" class="line"><a href="#L911">911</a>     run_inner(driver, state.context()).await</span>
+<span id="L912" class="line"><a href="#L912">912</a> }</span>
+<span id="L913" class="line"><a href="#L913">913</a> </span>
+<span id="L914" class="line"><a href="#L914">914</a> async fn run_inner(driver: &amp;ProfileDriver, ctx: &amp;mut DriverCtx) -&gt; anyhow::Result&lt;()&gt; {</span>
+<span id="L915" class="line"><a href="#L915">915</a>     let profile = &amp;*driver.profile;</span>
+<span id="L916" class="line"><a href="#L916">916</a>     let configured = Target::of(&amp;driver.config, profile)?;</span>
+<span id="L917" class="line"><a href="#L917">917</a>     if let Some(file) = &amp;driver.file</span>
+<span id="L918" class="line"><a href="#L918">918</a>         &amp;&amp; !approved(ctx, driver, file).await</span>
+<span id="L919" class="line"><a href="#L919">919</a>     {</span>
+<span id="L920" class="line"><a href="#L920">920</a>         return Ok(()); // waiting for a human, then shut down</span>
+<span id="L921" class="line"><a href="#L921">921</a>     }</span>
+<span id="L922" class="line"><a href="#L922">922</a>     let Some(secret) = required_secret(profile, ctx).await else {</span>
+<span id="L923" class="line"><a href="#L923">923</a>         return Ok(()); // waiting for a human, then shut down</span>
+<span id="L924" class="line"><a href="#L924">924</a>     };</span>
+<span id="L925" class="line"><a href="#L925">925</a>     let follow = followable(&amp;driver.config, profile, driver.lan);</span>
+<span id="L926" class="line"><a href="#L926">926</a>     let mut target = configured.clone();</span>
+<span id="L927" class="line"><a href="#L927">927</a>     if follow</span>
+<span id="L928" class="line"><a href="#L928">928</a>         &amp;&amp; let Some(known) = ctx</span>
+<span id="L929" class="line"><a href="#L929">929</a>             .known_address()</span>
+<span id="L930" class="line"><a href="#L930">930</a>             .filter(|a| a.configured == configured.host &amp;&amp; a.host != configured.host)</span>
+<span id="L931" class="line"><a href="#L931">931</a>     {</span>
+<span id="L932" class="line"><a href="#L932">932</a>         tracing::info!(instance = %ctx.instance(), host = %known.host, &quot;device reached at the address found earlier&quot;);</span>
+<span id="L933" class="line"><a href="#L933">933</a>         target.host = known.host;</span>
+<span id="L934" class="line"><a href="#L934">934</a>     }</span>
+<span id="L935" class="line"><a href="#L935">935</a>     loop {</span>
+<span id="L936" class="line"><a href="#L936">936</a>         let (identity, mac) = if follow {</span>
+<span id="L937" class="line"><a href="#L937">937</a>             expected(ctx, profile, &amp;configured.host)</span>
+<span id="L938" class="line"><a href="#L938">938</a>         } else {</span>
+<span id="L939" class="line"><a href="#L939">939</a>             (None, None)</span>
+<span id="L940" class="line"><a href="#L940">940</a>         };</span>
+<span id="L941" class="line"><a href="#L941">941</a>         let wanted = (identity.as_deref(), mac.as_deref());</span>
+<span id="L942" class="line"><a href="#L942">942</a>         let failure = match serve(</span>
+<span id="L943" class="line"><a href="#L943">943</a>             driver,</span>
+<span id="L944" class="line"><a href="#L944">944</a>             ctx,</span>
+<span id="L945" class="line"><a href="#L945">945</a>             &amp;target,</span>
+<span id="L946" class="line"><a href="#L946">946</a>             &amp;configured.host,</span>
+<span id="L947" class="line"><a href="#L947">947</a>             secret.as_deref(),</span>
+<span id="L948" class="line"><a href="#L948">948</a>             follow.then_some(wanted),</span>
+<span id="L949" class="line"><a href="#L949">949</a>         )</span>
+<span id="L950" class="line"><a href="#L950">950</a>         .await</span>
+<span id="L951" class="line"><a href="#L951">951</a>         {</span>
+<span id="L952" class="line"><a href="#L952">952</a>             Ok(Ended::Shutdown) =&gt; return Ok(()),</span>
+<span id="L953" class="line"><a href="#L953">953</a>             Ok(Ended::Moved(host)) =&gt; {</span>
+<span id="L954" class="line"><a href="#L954">954</a>                 target.host = host;</span>
+<span id="L955" class="line"><a href="#L955">955</a>                 continue;</span>
+<span id="L956" class="line"><a href="#L956">956</a>             }</span>
+<span id="L957" class="line"><a href="#L957">957</a>             Err(e) =&gt; e,</span>
+<span id="L958" class="line"><a href="#L958">958</a>         };</span>
+<span id="L959" class="line"><a href="#L959">959</a>         if !follow {</span>
+<span id="L960" class="line"><a href="#L960">960</a>             return Err(failure);</span>
+<span id="L961" class="line"><a href="#L961">961</a>         }</span>
+<span id="L962" class="line"><a href="#L962">962</a>         if target.host != configured.host {</span>
+<span id="L963" class="line"><a href="#L963">963</a>             // What was learned no longer holds: the configured address first.</span>
+<span id="L964" class="line"><a href="#L964">964</a>             tracing::info!(instance = %ctx.instance(), host = %target.host, error = %failure, &quot;the address found earlier no longer answers as before&quot;);</span>
+<span id="L965" class="line"><a href="#L965">965</a>             target.host.clone_from(&amp;configured.host);</span>
+<span id="L966" class="line"><a href="#L966">966</a>             continue;</span>
+<span id="L967" class="line"><a href="#L967">967</a>         }</span>
+<span id="L968" class="line"><a href="#L968">968</a>         if not_there(driver.lan, &amp;failure, &amp;target, wanted.1).await</span>
+<span id="L969" class="line"><a href="#L969">969</a>             &amp;&amp; let Looked::Found(host) = driver</span>
+<span id="L970" class="line"><a href="#L970">970</a>                 .relocate(ctx, &amp;target, &amp;configured.host, secret.as_deref(), wanted)</span>
+<span id="L971" class="line"><a href="#L971">971</a>                 .await</span>
+<span id="L972" class="line"><a href="#L972">972</a>         {</span>
+<span id="L973" class="line"><a href="#L973">973</a>             target.host = host;</span>
+<span id="L974" class="line"><a href="#L974">974</a>             continue;</span>
+<span id="L975" class="line"><a href="#L975">975</a>         }</span>
+<span id="L976" class="line"><a href="#L976">976</a>         return Err(failure);</span>
+<span id="L977" class="line"><a href="#L977">977</a>     }</span>
+<span id="L978" class="line"><a href="#L978">978</a> }</span>
+<span id="L979" class="line"><a href="#L979">979</a> </span>
+<span id="L980" class="line"><a href="#L980">980</a> /// The text at `request.path` in the latest answers.</span>
+<span id="L981" class="line"><a href="#L981">981</a> fn read(answers: &amp;HashMap&lt;String, Answer&gt;, reference: Option&lt;&amp;str&gt;) -&gt; Option&lt;String&gt; {</span>
+<span id="L982" class="line"><a href="#L982">982</a>     let (request, path) = reference?.split_once(&#x27;.&#x27;)?;</span>
+<span id="L983" class="line"><a href="#L983">983</a>     let path: Vec&lt;String&gt; = path.split(&#x27;.&#x27;).map(str::to_owned).collect();</span>
+<span id="L984" class="line"><a href="#L984">984</a>     answers.get(request)?.text(&amp;path)</span>
+<span id="L985" class="line"><a href="#L985">985</a> }</span>
+<span id="L986" class="line"><a href="#L986">986</a> </span>
+<span id="L987" class="line"><a href="#L987">987</a> /// Whether a failure says the device is not at `target` any more: nobody</span>
+<span id="L988" class="line"><a href="#L988">988</a> /// answers there, another device does, or the network sees another MAC.</span>
+<span id="L989" class="line"><a href="#L989">989</a> async fn not_there(lan: Lan, e: &amp;anyhow::Error, target: &amp;Target, mac: Option&lt;&amp;str&gt;) -&gt; bool {</span>
+<span id="L990" class="line"><a href="#L990">990</a>     unreachable(e) || e.is::&lt;Elsewhere&gt;() || lan.someone_else_at(&amp;target.host, mac).await</span>
+<span id="L991" class="line"><a href="#L991">991</a> }</span>
+<span id="L992" class="line"><a href="#L992">992</a> </span>
+<span id="L993" class="line"><a href="#L993">993</a> /// When the device answering at `target` (`native`) is not the one</span>
+<span id="L994" class="line"><a href="#L994">994</a> /// expected: never taken at an address only learned (`Elsewhere`); at the</span>
+<span id="L995" class="line"><a href="#L995">995</a> /// configured address, the expected one is looked for first (it moved and</span>
+<span id="L996" class="line"><a href="#L996">996</a> /// another got its address: `Some`, where it is). This one is taken (a</span>
+<span id="L997" class="line"><a href="#L997">997</a> /// person replaced it: `None`) only once the expected one was looked for</span>
+<span id="L998" class="line"><a href="#L998">998</a> /// long enough, or cannot be.</span>
+<span id="L999" class="line"><a href="#L999">999</a> async fn check(</span>
+<span id="L1000" class="line"><a href="#L1000">1000</a>     driver: &amp;ProfileDriver,</span>
+<span id="L1001" class="line"><a href="#L1001">1001</a>     ctx: &amp;DriverCtx,</span>
+<span id="L1002" class="line"><a href="#L1002">1002</a>     target: &amp;Target,</span>
+<span id="L1003" class="line"><a href="#L1003">1003</a>     configured: &amp;str,</span>
+<span id="L1004" class="line"><a href="#L1004">1004</a>     secret: Option&lt;&amp;str&gt;,</span>
+<span id="L1005" class="line"><a href="#L1005">1005</a>     wanted: (Option&lt;&amp;str&gt;, Option&lt;&amp;str&gt;),</span>
+<span id="L1006" class="line"><a href="#L1006">1006</a>     native: &amp;str,</span>
+<span id="L1007" class="line"><a href="#L1007">1007</a> ) -&gt; anyhow::Result&lt;Option&lt;String&gt;&gt; {</span>
+<span id="L1008" class="line"><a href="#L1008">1008</a>     let Some(expected) = wanted.0.filter(|expected| !same_identity(native, expected)) else {</span>
+<span id="L1009" class="line"><a href="#L1009">1009</a>         return Ok(None);</span>
+<span id="L1010" class="line"><a href="#L1010">1010</a>     };</span>
+<span id="L1011" class="line"><a href="#L1011">1011</a>     if target.host != configured {</span>
+<span id="L1012" class="line"><a href="#L1012">1012</a>         return Err(Elsewhere.into());</span>
+<span id="L1013" class="line"><a href="#L1013">1013</a>     }</span>
+<span id="L1014" class="line"><a href="#L1014">1014</a>     match driver</span>
+<span id="L1015" class="line"><a href="#L1015">1015</a>         .relocate(ctx, target, configured, secret, wanted)</span>
+<span id="L1016" class="line"><a href="#L1016">1016</a>         .await</span>
+<span id="L1017" class="line"><a href="#L1017">1017</a>     {</span>
+<span id="L1018" class="line"><a href="#L1018">1018</a>         Looked::Found(host) =&gt; Ok(Some(host)),</span>
+<span id="L1019" class="line"><a href="#L1019">1019</a>         Looked::Nowhere if !driver.long_sought() =&gt; Err(Elsewhere.into()),</span>
+<span id="L1020" class="line"><a href="#L1020">1020</a>         Looked::Later =&gt; Err(Elsewhere.into()),</span>
+<span id="L1021" class="line"><a href="#L1021">1021</a>         Looked::Nowhere | Looked::Unsearchable =&gt; {</span>
+<span id="L1022" class="line"><a href="#L1022">1022</a>             tracing::info!(instance = %ctx.instance(), device = %native, before = %expected, &quot;another device answers at the configured address: it is this instance&#x27;s now&quot;);</span>
+<span id="L1023" class="line"><a href="#L1023">1023</a>             Ok(None)</span>
+<span id="L1024" class="line"><a href="#L1024">1024</a>         }</span>
+<span id="L1025" class="line"><a href="#L1025">1025</a>     }</span>
+<span id="L1026" class="line"><a href="#L1026">1026</a> }</span>
+<span id="L1027" class="line"><a href="#L1027">1027</a> </span>
+<span id="L1028" class="line"><a href="#L1028">1028</a> /// What the poll loop keeps an eye on, for a device that may be followed.</span>
+<span id="L1029" class="line"><a href="#L1029">1029</a> struct Watch {</span>
+<span id="L1030" class="line"><a href="#L1030">1030</a>     native: String,</span>
+<span id="L1031" class="line"><a href="#L1031">1031</a>     mac: Option&lt;String&gt;,</span>
+<span id="L1032" class="line"><a href="#L1032">1032</a>     was_gone: bool,</span>
+<span id="L1033" class="line"><a href="#L1033">1033</a>     /// When the network was last asked who it sees at the address.</span>
+<span id="L1034" class="line"><a href="#L1034">1034</a>     looked: Instant,</span>
+<span id="L1035" class="line"><a href="#L1035">1035</a> }</span>
+<span id="L1036" class="line"><a href="#L1036">1036</a> </span>
+<span id="L1037" class="line"><a href="#L1037">1037</a> /// How often the poll loop asks the network who it sees at the address.</span>
+<span id="L1038" class="line"><a href="#L1038">1038</a> const LOOK_EVERY: Duration = Duration::from_secs(60);</span>
+<span id="L1039" class="line"><a href="#L1039">1039</a> </span>
+<span id="L1040" class="line"><a href="#L1040">1040</a> impl Watch {</span>
+<span id="L1041" class="line"><a href="#L1041">1041</a>     /// After request `i` was polled: whether the device is still the one at</span>
+<span id="L1042" class="line"><a href="#L1042">1042</a>     /// its address. `Ok(Some(host))`: found elsewhere; `Err(Elsewhere)`:</span>
+<span id="L1043" class="line"><a href="#L1043">1043</a>     /// another device answers there now (two swapped their addresses).</span>
+<span id="L1044" class="line"><a href="#L1044">1044</a>     async fn polled(</span>
+<span id="L1045" class="line"><a href="#L1045">1045</a>         &amp;mut self,</span>
+<span id="L1046" class="line"><a href="#L1046">1046</a>         driver: &amp;ProfileDriver,</span>
+<span id="L1047" class="line"><a href="#L1047">1047</a>         ctx: &amp;DriverCtx,</span>
+<span id="L1048" class="line"><a href="#L1048">1048</a>         session: &amp;mut Session&lt;&#x27;_&gt;,</span>
+<span id="L1049" class="line"><a href="#L1049">1049</a>         (i, polled): (usize, &amp;anyhow::Result&lt;()&gt;),</span>
+<span id="L1050" class="line"><a href="#L1050">1050</a>         configured: &amp;str,</span>
+<span id="L1051" class="line"><a href="#L1051">1051</a>     ) -&gt; anyhow::Result&lt;Option&lt;String&gt;&gt; {</span>
+<span id="L1052" class="line"><a href="#L1052">1052</a>         let (lan, profile, target) = (driver.lan, &amp;*driver.profile, session.target);</span>
+<span id="L1053" class="line"><a href="#L1053">1053</a>         match polled {</span>
+<span id="L1054" class="line"><a href="#L1054">1054</a>             Ok(()) =&gt; {</span>
+<span id="L1055" class="line"><a href="#L1055">1055</a>                 let identity = profile.meta.identity.as_deref();</span>
+<span id="L1056" class="line"><a href="#L1056">1056</a>                 if identity_requests(profile).first() == Some(&amp;profile.requests[i].id.as_str())</span>
+<span id="L1057" class="line"><a href="#L1057">1057</a>                     &amp;&amp; read(&amp;session.answers, identity)</span>
+<span id="L1058" class="line"><a href="#L1058">1058</a>                         .is_some_and(|now| !same_identity(&amp;now, &amp;self.native))</span>
+<span id="L1059" class="line"><a href="#L1059">1059</a>                 {</span>
+<span id="L1060" class="line"><a href="#L1060">1060</a>                     return Err(Elsewhere.into());</span>
+<span id="L1061" class="line"><a href="#L1061">1061</a>                 }</span>
+<span id="L1062" class="line"><a href="#L1062">1062</a>                 if self.looked.elapsed() &gt;= LOOK_EVERY {</span>
+<span id="L1063" class="line"><a href="#L1063">1063</a>                     self.looked = Instant::now();</span>
+<span id="L1064" class="line"><a href="#L1064">1064</a>                     if lan.someone_else_at(&amp;target.host, self.mac.as_deref()).await {</span>
+<span id="L1065" class="line"><a href="#L1065">1065</a>                         return Err(Elsewhere.into());</span>
+<span id="L1066" class="line"><a href="#L1066">1066</a>                     }</span>
+<span id="L1067" class="line"><a href="#L1067">1067</a>                 }</span>
+<span id="L1068" class="line"><a href="#L1068">1068</a>             }</span>
+<span id="L1069" class="line"><a href="#L1069">1069</a>             // Something answers there, wrongly: is it still the device?</span>
+<span id="L1070" class="line"><a href="#L1070">1070</a>             Err(e) if !unreachable(e) =&gt; {</span>
+<span id="L1071" class="line"><a href="#L1071">1071</a>                 session.silent = if lan.someone_else_at(&amp;target.host, self.mac.as_deref()).await {</span>
+<span id="L1072" class="line"><a href="#L1072">1072</a>                     session.silent + 1</span>
+<span id="L1073" class="line"><a href="#L1073">1073</a>                 } else {</span>
+<span id="L1074" class="line"><a href="#L1074">1074</a>                     0</span>
+<span id="L1075" class="line"><a href="#L1075">1075</a>                 };</span>
+<span id="L1076" class="line"><a href="#L1076">1076</a>             }</span>
+<span id="L1077" class="line"><a href="#L1077">1077</a>             Err(_) =&gt; {}</span>
+<span id="L1078" class="line"><a href="#L1078">1078</a>         }</span>
+<span id="L1079" class="line"><a href="#L1079">1079</a>         if self.was_gone &amp;&amp; !session.gone() {</span>
+<span id="L1080" class="line"><a href="#L1080">1080</a>             // Back where it was: next time it goes silent, looked for at once.</span>
+<span id="L1081" class="line"><a href="#L1081">1081</a>             *driver.search.lock().unwrap_or_else(PoisonError::into_inner) = Search::default();</span>
+<span id="L1082" class="line"><a href="#L1082">1082</a>         }</span>
+<span id="L1083" class="line"><a href="#L1083">1083</a>         self.was_gone = session.gone();</span>
+<span id="L1084" class="line"><a href="#L1084">1084</a>         if !self.was_gone {</span>
+<span id="L1085" class="line"><a href="#L1085">1085</a>             return Ok(None);</span>
+<span id="L1086" class="line"><a href="#L1086">1086</a>         }</span>
+<span id="L1087" class="line"><a href="#L1087">1087</a>         let wanted = (Some(self.native.as_str()), self.mac.as_deref());</span>
+<span id="L1088" class="line"><a href="#L1088">1088</a>         match driver</span>
+<span id="L1089" class="line"><a href="#L1089">1089</a>             .relocate(ctx, target, configured, session.secret, wanted)</span>
+<span id="L1090" class="line"><a href="#L1090">1090</a>             .await</span>
+<span id="L1091" class="line"><a href="#L1091">1091</a>         {</span>
+<span id="L1092" class="line"><a href="#L1092">1092</a>             Looked::Found(host) =&gt; Ok(Some(host)),</span>
+<span id="L1093" class="line"><a href="#L1093">1093</a>             _ =&gt; Ok(None),</span>
+<span id="L1094" class="line"><a href="#L1094">1094</a>         }</span>
+<span id="L1095" class="line"><a href="#L1095">1095</a>     }</span>
+<span id="L1096" class="line"><a href="#L1096">1096</a> }</span>
+<span id="L1097" class="line"><a href="#L1097">1097</a> </span>
+<span id="L1098" class="line"><a href="#L1098">1098</a> /// The device at `target`, until it moves, the system stops, or it fails.</span>
+<span id="L1099" class="line"><a href="#L1099">1099</a> /// `follow`: who the device should be, when it may be followed elsewhere.</span>
+<span id="L1100" class="line"><a href="#L1100">1100</a> async fn serve(</span>
+<span id="L1101" class="line"><a href="#L1101">1101</a>     driver: &amp;ProfileDriver,</span>
+<span id="L1102" class="line"><a href="#L1102">1102</a>     ctx: &amp;mut DriverCtx,</span>
+<span id="L1103" class="line"><a href="#L1103">1103</a>     target: &amp;Target,</span>
+<span id="L1104" class="line"><a href="#L1104">1104</a>     configured: &amp;str,</span>
+<span id="L1105" class="line"><a href="#L1105">1105</a>     secret: Option&lt;&amp;str&gt;,</span>
+<span id="L1106" class="line"><a href="#L1106">1106</a>     follow: Option&lt;(Option&lt;&amp;str&gt;, Option&lt;&amp;str&gt;)&gt;,</span>
+<span id="L1107" class="line"><a href="#L1107">1107</a> ) -&gt; anyhow::Result&lt;Ended&gt; {</span>
+<span id="L1108" class="line"><a href="#L1108">1108</a>     let profile = &amp;*driver.profile;</span>
+<span id="L1109" class="line"><a href="#L1109">1109</a>     let mut session = Session::new(target, profile, secret, driver.pacer.clone());</span>
+<span id="L1110" class="line"><a href="#L1110">1110</a>     tokio::select! {biased;() = ctx.cancelled() =&gt; return Ok(Ended::Shutdown), result = session.first_round() =&gt; result?};</span>
+<span id="L1111" class="line"><a href="#L1111">1111</a>     let lookup = |reference: &amp;Option&lt;String&gt;| read(&amp;session.answers, reference.as_deref());</span>
+<span id="L1112" class="line"><a href="#L1112">1112</a>     // A declared identity is mandatory: falling back to the address would</span>
+<span id="L1113" class="line"><a href="#L1113">1113</a>     // split one device in two the day the identity comes back.</span>
+<span id="L1114" class="line"><a href="#L1114">1114</a>     let native = if profile.meta.fixed_target {</span>
+<span id="L1115" class="line"><a href="#L1115">1115</a>         let native = policies::native(profile, &amp;session.answers)?;</span>
+<span id="L1116" class="line"><a href="#L1116">1116</a>         policies::admit(ctx, &amp;native)?;</span>
+<span id="L1117" class="line"><a href="#L1117">1117</a>         native</span>
+<span id="L1118" class="line"><a href="#L1118">1118</a>     } else {</span>
+<span id="L1119" class="line"><a href="#L1119">1119</a>         match &amp;profile.meta.identity {</span>
+<span id="L1120" class="line"><a href="#L1120">1120</a>             Some(reference) =&gt; lookup(&amp;profile.meta.identity).with_context(|| {</span>
+<span id="L1121" class="line"><a href="#L1121">1121</a>                 format!(&quot;identity {reference} missing from the device&#x27;s answer&quot;)</span>
+<span id="L1122" class="line"><a href="#L1122">1122</a>             })?,</span>
+<span id="L1123" class="line"><a href="#L1123">1123</a>             None =&gt; format!(&quot;{}:{}&quot;, target.host, target.port),</span>
+<span id="L1124" class="line"><a href="#L1124">1124</a>         }</span>
+<span id="L1125" class="line"><a href="#L1125">1125</a>     };</span>
+<span id="L1126" class="line"><a href="#L1126">1126</a>     let name = lookup(&amp;profile.meta.name_from).unwrap_or_else(|| profile.meta.display_name());</span>
+<span id="L1127" class="line"><a href="#L1127">1127</a>     let declared_mac = lookup(&amp;profile.meta.mac).and_then(|m| moli_net::lan::mac_hex(&amp;m));</span>
+<span id="L1128" class="line"><a href="#L1128">1128</a>     if let Some(wanted) = follow</span>
+<span id="L1129" class="line"><a href="#L1129">1129</a>         &amp;&amp; let Some(host) = check(driver, ctx, target, configured, secret, wanted, &amp;native).await?</span>
+<span id="L1130" class="line"><a href="#L1130">1130</a>     {</span>
+<span id="L1131" class="line"><a href="#L1131">1131</a>         return Ok(Ended::Moved(host));</span>
+<span id="L1132" class="line"><a href="#L1132">1132</a>     }</span>
+<span id="L1133" class="line"><a href="#L1133">1133</a>     let id = ctx.device_id(&amp;native);</span>
+<span id="L1134" class="line"><a href="#L1134">1134</a>     ctx.upsert_device(Device {</span>
+<span id="L1135" class="line"><a href="#L1135">1135</a>         id: id.clone(),</span>
+<span id="L1136" class="line"><a href="#L1136">1136</a>         instance: ctx.instance().clone(),</span>
+<span id="L1137" class="line"><a href="#L1137">1137</a>         native_name: name.as_str().into(),</span>
+<span id="L1138" class="line"><a href="#L1138">1138</a>         manufacturer: profile.meta.manufacturer.as_deref().map(Into::into),</span>
+<span id="L1139" class="line"><a href="#L1139">1139</a>         model: profile.meta.model.as_deref().map(Into::into),</span>
+<span id="L1140" class="line"><a href="#L1140">1140</a>         description: Some(profile.meta.display_name().into()),</span>
+<span id="L1141" class="line"><a href="#L1141">1141</a>         native_room: None,</span>
+<span id="L1142" class="line"><a href="#L1142">1142</a>         members: Vec::new(),</span>
+<span id="L1143" class="line"><a href="#L1143">1143</a>         points: profile</span>
+<span id="L1144" class="line"><a href="#L1144">1144</a>             .points</span>
+<span id="L1145" class="line"><a href="#L1145">1145</a>             .iter()</span>
+<span id="L1146" class="line"><a href="#L1146">1146</a>             .map(profile::CompiledPoint::localized_spec)</span>
+<span id="L1147" class="line"><a href="#L1147">1147</a>             .collect(),</span>
+<span id="L1148" class="line"><a href="#L1148">1148</a>     });</span>
+<span id="L1149" class="line"><a href="#L1149">1149</a>     policies::clear_cache(ctx, profile, &amp;id);</span>
+<span id="L1150" class="line"><a href="#L1150">1150</a>     for (request, answer) in &amp;session.answers {</span>
+<span id="L1151" class="line"><a href="#L1151">1151</a>         publish(ctx, profile, &amp;id, request, answer);</span>
+<span id="L1152" class="line"><a href="#L1152">1152</a>     }</span>
+<span id="L1153" class="line"><a href="#L1153">1153</a>     ctx.set_availability(&amp;id, true);</span>
+<span id="L1154" class="line"><a href="#L1154">1154</a>     ctx.ready();</span>
+<span id="L1155" class="line"><a href="#L1155">1155</a>     tracing::info!(instance = %ctx.instance(), profile = %profile.meta.id, device = %id, &quot;profile device ready&quot;);</span>
+<span id="L1156" class="line"><a href="#L1156">1156</a>     let mut watch = match follow {</span>
+<span id="L1157" class="line"><a href="#L1157">1157</a>         Some(_) =&gt; Some(Watch {</span>
+<span id="L1158" class="line"><a href="#L1158">1158</a>             mac: learn(ctx, driver.lan, target, configured, &amp;native, declared_mac).await,</span>
+<span id="L1159" class="line"><a href="#L1159">1159</a>             native,</span>
+<span id="L1160" class="line"><a href="#L1160">1160</a>             was_gone: false,</span>
+<span id="L1161" class="line"><a href="#L1161">1161</a>             looked: Instant::now(),</span>
+<span id="L1162" class="line"><a href="#L1162">1162</a>         }),</span>
+<span id="L1163" class="line"><a href="#L1163">1163</a>         None =&gt; None,</span>
+<span id="L1164" class="line"><a href="#L1164">1164</a>     };</span>
+<span id="L1165" class="line"><a href="#L1165">1165</a>     // It answers: the next time it goes silent, it is looked for at once.</span>
+<span id="L1166" class="line"><a href="#L1166">1166</a>     *driver.search.lock().unwrap_or_else(PoisonError::into_inner) = Search::default();</span>
+<span id="L1167" class="line"><a href="#L1167">1167</a> </span>
+<span id="L1168" class="line"><a href="#L1168">1168</a>     // Then each request on its own schedule, orders as they come.</span>
+<span id="L1169" class="line"><a href="#L1169">1169</a>     loop {</span>
+<span id="L1170" class="line"><a href="#L1170">1170</a>         let Some((next, at)) = session.next_due() else {</span>
+<span id="L1171" class="line"><a href="#L1171">1171</a>             bail!(&quot;profile without requests&quot;);</span>
+<span id="L1172" class="line"><a href="#L1172">1172</a>         };</span>
+<span id="L1173" class="line"><a href="#L1173">1173</a>         let command = tokio::select! {</span>
+<span id="L1174" class="line"><a href="#L1174">1174</a>             () = tokio::time::sleep_until(at) =&gt; None,</span>
+<span id="L1175" class="line"><a href="#L1175">1175</a>             command = ctx.next_command() =&gt; match command {</span>
+<span id="L1176" class="line"><a href="#L1176">1176</a>                 Some(command) =&gt; Some(command),</span>
+<span id="L1177" class="line"><a href="#L1177">1177</a>                 None =&gt; return Ok(Ended::Shutdown),</span>
+<span id="L1178" class="line"><a href="#L1178">1178</a>             },</span>
+<span id="L1179" class="line"><a href="#L1179">1179</a>         };</span>
+<span id="L1180" class="line"><a href="#L1180">1180</a>         if let Some(command) = command {</span>
+<span id="L1181" class="line"><a href="#L1181">1181</a>             session.command(ctx, &amp;id, command).await;</span>
+<span id="L1182" class="line"><a href="#L1182">1182</a>             continue;</span>
+<span id="L1183" class="line"><a href="#L1183">1183</a>         }</span>
+<span id="L1184" class="line"><a href="#L1184">1184</a>         let polled = tokio::select! {biased;() = ctx.cancelled() =&gt; return Ok(Ended::Shutdown), result = session.poll(ctx, &amp;id, next) =&gt; result};</span>
+<span id="L1185" class="line"><a href="#L1185">1185</a>         let polled = match polled {</span>
+<span id="L1186" class="line"><a href="#L1186">1186</a>             Err(error) if profile.meta.fixed_target =&gt; return Err(error),</span>
+<span id="L1187" class="line"><a href="#L1187">1187</a>             result =&gt; result,</span>
+<span id="L1188" class="line"><a href="#L1188">1188</a>         };</span>
+<span id="L1189" class="line"><a href="#L1189">1189</a>         if let Some(watch) = &amp;mut watch</span>
+<span id="L1190" class="line"><a href="#L1190">1190</a>             &amp;&amp; let Some(host) = watch</span>
+<span id="L1191" class="line"><a href="#L1191">1191</a>                 .polled(driver, ctx, &amp;mut session, (next, &amp;polled), configured)</span>
+<span id="L1192" class="line"><a href="#L1192">1192</a>                 .await?</span>
+<span id="L1193" class="line"><a href="#L1193">1193</a>         {</span>
+<span id="L1194" class="line"><a href="#L1194">1194</a>             return Ok(Ended::Moved(host));</span>
+<span id="L1195" class="line"><a href="#L1195">1195</a>         }</span>
+<span id="L1196" class="line"><a href="#L1196">1196</a>     }</span>
+<span id="L1197" class="line"><a href="#L1197">1197</a> }</span>
+<span id="L1198" class="line"><a href="#L1198">1198</a> </span>
+<span id="L1199" class="line"><a href="#L1199">1199</a> /// Remembers where the device answered, with its MAC (the one the network</span>
+<span id="L1200" class="line"><a href="#L1200">1200</a> /// sees at that address, else the one the device declares, else the one</span>
+<span id="L1201" class="line"><a href="#L1201">1201</a> /// known before): what it takes to find it again. Returns the MAC.</span>
+<span id="L1202" class="line"><a href="#L1202">1202</a> async fn learn(</span>
+<span id="L1203" class="line"><a href="#L1203">1203</a>     ctx: &amp;DriverCtx,</span>
+<span id="L1204" class="line"><a href="#L1204">1204</a>     lan: Lan,</span>
+<span id="L1205" class="line"><a href="#L1205">1205</a>     target: &amp;Target,</span>
+<span id="L1206" class="line"><a href="#L1206">1206</a>     configured: &amp;str,</span>
+<span id="L1207" class="line"><a href="#L1207">1207</a>     identity: &amp;str,</span>
+<span id="L1208" class="line"><a href="#L1208">1208</a>     declared_mac: Option&lt;String&gt;,</span>
+<span id="L1209" class="line"><a href="#L1209">1209</a> ) -&gt; Option&lt;String&gt; {</span>
+<span id="L1210" class="line"><a href="#L1210">1210</a>     let seen = lan.mac_of(&amp;target.host).await;</span>
+<span id="L1211" class="line"><a href="#L1211">1211</a>     if let (Some(seen), Some(declared)) = (&amp;seen, &amp;declared_mac)</span>
+<span id="L1212" class="line"><a href="#L1212">1212</a>         &amp;&amp; seen != declared</span>
+<span id="L1213" class="line"><a href="#L1213">1213</a>     {</span>
+<span id="L1214" class="line"><a href="#L1214">1214</a>         // A device chooses what it says; the network&#x27;s word is kept.</span>
+<span id="L1215" class="line"><a href="#L1215">1215</a>         tracing::info!(instance = %ctx.instance(), &quot;the device declares another MAC than the network sees&quot;);</span>
+<span id="L1216" class="line"><a href="#L1216">1216</a>     }</span>
+<span id="L1217" class="line"><a href="#L1217">1217</a>     let before = ctx</span>
+<span id="L1218" class="line"><a href="#L1218">1218</a>         .known_address()</span>
+<span id="L1219" class="line"><a href="#L1219">1219</a>         .filter(|a| {</span>
+<span id="L1220" class="line"><a href="#L1220">1220</a>             a.configured == configured</span>
+<span id="L1221" class="line"><a href="#L1221">1221</a>                 &amp;&amp; a.identity</span>
+<span id="L1222" class="line"><a href="#L1222">1222</a>                     .as_deref()</span>
+<span id="L1223" class="line"><a href="#L1223">1223</a>                     .is_none_or(|known| same_identity(known, identity))</span>
+<span id="L1224" class="line"><a href="#L1224">1224</a>         })</span>
+<span id="L1225" class="line"><a href="#L1225">1225</a>         .and_then(|a| a.mac);</span>
+<span id="L1226" class="line"><a href="#L1226">1226</a>     let mac = seen.or(declared_mac).or(before);</span>
+<span id="L1227" class="line"><a href="#L1227">1227</a>     ctx.remember_address(KnownAddress {</span>
+<span id="L1228" class="line"><a href="#L1228">1228</a>         configured: configured.to_owned(),</span>
+<span id="L1229" class="line"><a href="#L1229">1229</a>         host: target.host.clone(),</span>
+<span id="L1230" class="line"><a href="#L1230">1230</a>         mac: mac.clone(),</span>
+<span id="L1231" class="line"><a href="#L1231">1231</a>         identity: Some(identity.to_owned()),</span>
+<span id="L1232" class="line"><a href="#L1232">1232</a>     })</span>
+<span id="L1233" class="line"><a href="#L1233">1233</a>     .await;</span>
+<span id="L1234" class="line"><a href="#L1234">1234</a>     mac</span>
+<span id="L1235" class="line"><a href="#L1235">1235</a> }</span>
+<span id="L1236" class="line"><a href="#L1236">1236</a> </span>
+<span id="L1237" class="line"><a href="#L1237">1237</a> fn clear(ctx: &amp;DriverCtx, profile: &amp;Compiled, device: &amp;DeviceId, request: &amp;str) {</span>
+<span id="L1238" class="line"><a href="#L1238">1238</a>     for point in profile.points.iter().filter(|p| p.request == request) {</span>
+<span id="L1239" class="line"><a href="#L1239">1239</a>         ctx.set_state(device, &amp;point.spec.key, moli_core::Value::Null);</span>
+<span id="L1240" class="line"><a href="#L1240">1240</a>     }</span>
+<span id="L1241" class="line"><a href="#L1241">1241</a> }</span>
+<span id="L1242" class="line"><a href="#L1242">1242</a> </span>
+<span id="L1243" class="line"><a href="#L1243">1243</a> fn publish(ctx: &amp;DriverCtx, profile: &amp;Compiled, device: &amp;DeviceId, request: &amp;str, answer: &amp;Answer) {</span>
+<span id="L1244" class="line"><a href="#L1244">1244</a>     for point in profile.points.iter().filter(|p| p.request == request) {</span>
+<span id="L1245" class="line"><a href="#L1245">1245</a>         if let Some(value) = point.read(answer) {</span>
+<span id="L1246" class="line"><a href="#L1246">1246</a>             ctx.set_state(device, &amp;point.spec.key, value);</span>
+<span id="L1247" class="line"><a href="#L1247">1247</a>         }</span>
+<span id="L1248" class="line"><a href="#L1248">1248</a>     }</span>
+<span id="L1249" class="line"><a href="#L1249">1249</a> }</span>
+<span id="L1250" class="line"><a href="#L1250">1250</a> </span>
+<span id="L1251" class="line"><a href="#L1251">1251</a> #[cfg(test)]</span>
+<span id="L1252" class="line"><a href="#L1252">1252</a> mod tests {</span>
+<span id="L1253" class="line"><a href="#L1253">1253</a>     use super::*;</span>
+<span id="L1254" class="line"><a href="#L1254">1254</a>     use md5::{Digest as _, Md5};</span>
+<span id="L1255" class="line"><a href="#L1255">1255</a>     use moli_core::DriverStatus;</span>
+<span id="L1256" class="line"><a href="#L1256">1256</a> </span>
+<span id="L1257" class="line"><a href="#L1257">1257</a>     /// `get_control_info` of a real BRP069, switched off in auto mode.</span>
+<span id="L1258" class="line"><a href="#L1258">1258</a>     /// Each mode remembers its set point (`dt&lt;mode&gt;`), humidity (`dh&lt;mode&gt;`)</span>
+<span id="L1259" class="line"><a href="#L1259">1259</a>     /// and fan speed (`dfr&lt;mode&gt;`); fan-only (6) has no set point.</span>
+<span id="L1260" class="line"><a href="#L1260">1260</a>     const DAIKIN_CONTROL: &amp;[u8] =</span>
+<span id="L1261" class="line"><a href="#L1261">1261</a>         include_bytes!(&quot;../../../integrations/daikin-brp069/fixtures/control_info.kv&quot;);</span>
+<span id="L1262" class="line"><a href="#L1262">1262</a> </span>
+<span id="L1263" class="line"><a href="#L1263">1263</a>     fn config(profile: &amp;str) -&gt; Config {</span>
+<span id="L1264" class="line"><a href="#L1264">1264</a>         Config {</span>
+<span id="L1265" class="line"><a href="#L1265">1265</a>             profile: profile.into(),</span>
+<span id="L1266" class="line"><a href="#L1266">1266</a>             // TEST-NET: nothing here ever connects.</span>
+<span id="L1267" class="line"><a href="#L1267">1267</a>             host: Some(&quot;192.0.2.1&quot;.into()),</span>
+<span id="L1268" class="line"><a href="#L1268">1268</a>             port: None,</span>
+<span id="L1269" class="line"><a href="#L1269">1269</a>             vars: std::collections::BTreeMap::new(),</span>
+<span id="L1270" class="line"><a href="#L1270">1270</a>         }</span>
+<span id="L1271" class="line"><a href="#L1271">1271</a>     }</span>
+<span id="L1272" class="line"><a href="#L1272">1272</a> </span>
+<span id="L1273" class="line"><a href="#L1273">1273</a>     #[test]</span>
+<span id="L1274" class="line"><a href="#L1274">1274</a>     fn daikin_writes_echo_every_parameter_of_the_latest_answer() {</span>
+<span id="L1275" class="line"><a href="#L1275">1275</a>         let (profile, file) = open(&quot;daikin-brp069&quot;).unwrap();</span>
+<span id="L1276" class="line"><a href="#L1276">1276</a>         assert!(file.is_none(), &quot;built in&quot;);</span>
+<span id="L1277" class="line"><a href="#L1277">1277</a>         let target = Target::of(&amp;config(&quot;daikin-brp069&quot;), &amp;profile).unwrap();</span>
+<span id="L1278" class="line"><a href="#L1278">1278</a>         let mut answers = HashMap::new();</span>
+<span id="L1279" class="line"><a href="#L1279">1279</a>         answers.insert(</span>
+<span id="L1280" class="line"><a href="#L1280">1280</a>             &quot;control&quot;.to_owned(),</span>
+<span id="L1281" class="line"><a href="#L1281">1281</a>             Answer::parse(Format::Kv, DAIKIN_CONTROL).unwrap(),</span>
+<span id="L1282" class="line"><a href="#L1282">1282</a>         );</span>
+<span id="L1283" class="line"><a href="#L1283">1283</a>         let write = |key: &amp;str| profile.writes.iter().find(|w| &amp;*w.key == key).unwrap();</span>
+<span id="L1284" class="line"><a href="#L1284">1284</a>         let path = |key: &amp;str, value: Value| {</span>
+<span id="L1285" class="line"><a href="#L1285">1285</a>             render(write(key), &amp;value, &amp;answers, &amp;target, None)</span>
+<span id="L1286" class="line"><a href="#L1286">1286</a>                 .unwrap()</span>
+<span id="L1287" class="line"><a href="#L1287">1287</a>                 .strip_prefix(&quot;/aircon/set_control_info?&quot;)</span>
+<span id="L1288" class="line"><a href="#L1288">1288</a>                 .unwrap()</span>
+<span id="L1289" class="line"><a href="#L1289">1289</a>                 .to_owned()</span>
+<span id="L1290" class="line"><a href="#L1290">1290</a>         };</span>
+<span id="L1291" class="line"><a href="#L1291">1291</a>         assert_eq!(</span>
+<span id="L1292" class="line"><a href="#L1292">1292</a>             path(&quot;on&quot;, Value::Bool(false)),</span>
+<span id="L1293" class="line"><a href="#L1293">1293</a>             &quot;pow=0&amp;mode=1&amp;stemp=25.0&amp;shum=0&amp;f_rate=A&amp;f_dir=1&quot;</span>
+<span id="L1294" class="line"><a href="#L1294">1294</a>         );</span>
+<span id="L1295" class="line"><a href="#L1295">1295</a>         // A mode brings back its own set point, humidity and fan speed…</span>
+<span id="L1296" class="line"><a href="#L1296">1296</a>         assert_eq!(</span>
+<span id="L1297" class="line"><a href="#L1297">1297</a>             path(&quot;mode&quot;, Value::from(&quot;froid&quot;)),</span>
+<span id="L1298" class="line"><a href="#L1298">1298</a>             &quot;pow=0&amp;mode=3&amp;stemp=24.0&amp;shum=0&amp;f_rate=A&amp;f_dir=1&quot;</span>
+<span id="L1299" class="line"><a href="#L1299">1299</a>         );</span>
+<span id="L1300" class="line"><a href="#L1300">1300</a>         assert_eq!(</span>
+<span id="L1301" class="line"><a href="#L1301">1301</a>             path(&quot;mode&quot;, Value::from(&quot;chaud&quot;)),</span>
+<span id="L1302" class="line"><a href="#L1302">1302</a>             &quot;pow=0&amp;mode=4&amp;stemp=25.0&amp;shum=0&amp;f_rate=5&amp;f_dir=1&quot;</span>
+<span id="L1303" class="line"><a href="#L1303">1303</a>         );</span>
+<span id="L1304" class="line"><a href="#L1304">1304</a>         // …and fan-only, which has no set point, keeps the current one.</span>
+<span id="L1305" class="line"><a href="#L1305">1305</a>         assert_eq!(</span>
+<span id="L1306" class="line"><a href="#L1306">1306</a>             path(&quot;mode&quot;, Value::from(&quot;ventilation&quot;)),</span>
+<span id="L1307" class="line"><a href="#L1307">1307</a>             &quot;pow=0&amp;mode=6&amp;stemp=25.0&amp;shum=0&amp;f_rate=5&amp;f_dir=1&quot;</span>
+<span id="L1308" class="line"><a href="#L1308">1308</a>         );</span>
+<span id="L1309" class="line"><a href="#L1309">1309</a>         assert_eq!(</span>
+<span id="L1310" class="line"><a href="#L1310">1310</a>             path(&quot;target_temperature&quot;, Value::Float(22.0)),</span>
+<span id="L1311" class="line"><a href="#L1311">1311</a>             &quot;pow=0&amp;mode=1&amp;stemp=22.0&amp;shum=0&amp;f_rate=A&amp;f_dir=1&quot;</span>
+<span id="L1312" class="line"><a href="#L1312">1312</a>         );</span>
+<span id="L1313" class="line"><a href="#L1313">1313</a>         assert_eq!(</span>
+<span id="L1314" class="line"><a href="#L1314">1314</a>             path(&quot;target_temperature&quot;, Value::Float(21.5)),</span>
+<span id="L1315" class="line"><a href="#L1315">1315</a>             &quot;pow=0&amp;mode=1&amp;stemp=21.5&amp;shum=0&amp;f_rate=A&amp;f_dir=1&quot;</span>
+<span id="L1316" class="line"><a href="#L1316">1316</a>         );</span>
+<span id="L1317" class="line"><a href="#L1317">1317</a>         assert_eq!(</span>
+<span id="L1318" class="line"><a href="#L1318">1318</a>             path(&quot;fan&quot;, Value::from(&quot;3&quot;)),</span>
+<span id="L1319" class="line"><a href="#L1319">1319</a>             &quot;pow=0&amp;mode=1&amp;stemp=25.0&amp;shum=0&amp;f_rate=5&amp;f_dir=1&quot;</span>
+<span id="L1320" class="line"><a href="#L1320">1320</a>         );</span>
+<span id="L1321" class="line"><a href="#L1321">1321</a>         // Never a partial order: without an answer to echo, nothing is sent.</span>
+<span id="L1322" class="line"><a href="#L1322">1322</a>         let err = render(</span>
+<span id="L1323" class="line"><a href="#L1323">1323</a>             write(&quot;on&quot;),</span>
+<span id="L1324" class="line"><a href="#L1324">1324</a>             &amp;Value::Bool(true),</span>
+<span id="L1325" class="line"><a href="#L1325">1325</a>             &amp;HashMap::new(),</span>
+<span id="L1326" class="line"><a href="#L1326">1326</a>             &amp;target,</span>
+<span id="L1327" class="line"><a href="#L1327">1327</a>             None,</span>
+<span id="L1328" class="line"><a href="#L1328">1328</a>         )</span>
+<span id="L1329" class="line"><a href="#L1329">1329</a>         .unwrap_err();</span>
+<span id="L1330" class="line"><a href="#L1330">1330</a>         assert!(err.contains(&quot;control.mode&quot;), &quot;{err}&quot;);</span>
+<span id="L1331" class="line"><a href="#L1331">1331</a>         for w in &amp;profile.writes {</span>
+<span id="L1332" class="line"><a href="#L1332">1332</a>             assert_eq!(w.reads, [2], &quot;control is read again before writing&quot;);</span>
+<span id="L1333" class="line"><a href="#L1333">1333</a>             assert_eq!(w.refresh, Some(2), &quot;and after&quot;);</span>
+<span id="L1334" class="line"><a href="#L1334">1334</a>             assert_eq!(w.expect.as_deref(), Some(&quot;ret=OK&quot;));</span>
+<span id="L1335" class="line"><a href="#L1335">1335</a>         }</span>
+<span id="L1336" class="line"><a href="#L1336">1336</a>     }</span>
+<span id="L1337" class="line"><a href="#L1337">1337</a> </span>
+<span id="L1338" class="line"><a href="#L1338">1338</a>     #[test]</span>
+<span id="L1339" class="line"><a href="#L1339">1339</a>     fn a_builtin_profile_is_its_catalogue_package() {</span>
+<span id="L1340" class="line"><a href="#L1340">1340</a>         let driver = ProfileDriver::new(config(&quot;daikin-brp069&quot;), TRUST_FILE.into()).unwrap();</span>
+<span id="L1341" class="line"><a href="#L1341">1341</a>         assert_eq!(&amp;*driver.integration(), &quot;daikin-brp069&quot;);</span>
+<span id="L1342" class="line"><a href="#L1342">1342</a>     }</span>
+<span id="L1343" class="line"><a href="#L1343">1343</a> </span>
+<span id="L1344" class="line"><a href="#L1344">1344</a>     #[tokio::test]</span>
+<span id="L1345" class="line"><a href="#L1345">1345</a>     async fn an_unapproved_profile_file_waits_for_a_human() {</span>
+<span id="L1346" class="line"><a href="#L1346">1346</a>         let dir = std::env::temp_dir().join(format!(&quot;moli-profile-wait-{}&quot;, std::process::id()));</span>
+<span id="L1347" class="line"><a href="#L1347">1347</a>         std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L1348" class="line"><a href="#L1348">1348</a>         let path = dir.join(&quot;clim.toml&quot;);</span>
+<span id="L1349" class="line"><a href="#L1349">1349</a>         std::fs::write(&amp;path, builtin(&quot;daikin-brp069&quot;).unwrap()).unwrap();</span>
+<span id="L1350" class="line"><a href="#L1350">1350</a>         let driver =</span>
+<span id="L1351" class="line"><a href="#L1351">1351</a>             ProfileDriver::new(config(&amp;path.display().to_string()), dir.join(TRUST_FILE)).unwrap();</span>
+<span id="L1352" class="line"><a href="#L1352">1352</a>         assert_eq!(</span>
+<span id="L1353" class="line"><a href="#L1353">1353</a>             driver.file.as_ref().unwrap().sha256,</span>
+<span id="L1354" class="line"><a href="#L1354">1354</a>             sha256(builtin(&quot;daikin-brp069&quot;).unwrap())</span>
+<span id="L1355" class="line"><a href="#L1355">1355</a>         );</span>
+<span id="L1356" class="line"><a href="#L1356">1356</a>         let hub = moli_runtime::Hub::new(moli_runtime::HubOptions::default()).unwrap();</span>
+<span id="L1357" class="line"><a href="#L1357">1357</a>         let cancel = tokio_util::sync::CancellationToken::new();</span>
+<span id="L1358" class="line"><a href="#L1358">1358</a>         let task =</span>
+<span id="L1359" class="line"><a href="#L1359">1359</a>             moli_runtime::spawn_driver(&amp;hub, &quot;clim&quot;.into(), Arc::new(driver), cancel.clone());</span>
+<span id="L1360" class="line"><a href="#L1360">1360</a>         assert_eq!(</span>
+<span id="L1361" class="line"><a href="#L1361">1361</a>             &amp;*hub.snapshot().drivers[0].integration,</span>
+<span id="L1362" class="line"><a href="#L1362">1362</a>             &quot;profile&quot;,</span>
+<span id="L1363" class="line"><a href="#L1363">1363</a>             &quot;a file belongs to no catalogue package&quot;</span>
+<span id="L1364" class="line"><a href="#L1364">1364</a>         );</span>
+<span id="L1365" class="line"><a href="#L1365">1365</a>         let mut status = DriverStatus::Starting;</span>
+<span id="L1366" class="line"><a href="#L1366">1366</a>         for _ in 0..200 {</span>
+<span id="L1367" class="line"><a href="#L1367">1367</a>             status = hub.snapshot().drivers[0].status.clone();</span>
+<span id="L1368" class="line"><a href="#L1368">1368</a>             if matches!(status, DriverStatus::Waiting { .. }) {</span>
+<span id="L1369" class="line"><a href="#L1369">1369</a>                 break;</span>
+<span id="L1370" class="line"><a href="#L1370">1370</a>             }</span>
+<span id="L1371" class="line"><a href="#L1371">1371</a>             tokio::time::sleep(Duration::from_millis(10)).await;</span>
+<span id="L1372" class="line"><a href="#L1372">1372</a>         }</span>
+<span id="L1373" class="line"><a href="#L1373">1373</a>         let DriverStatus::Waiting { reason } = status else {</span>
+<span id="L1374" class="line"><a href="#L1374">1374</a>             panic!(&quot;{status:?}&quot;);</span>
+<span id="L1375" class="line"><a href="#L1375">1375</a>         };</span>
+<span id="L1376" class="line"><a href="#L1376">1376</a>         assert!(</span>
+<span id="L1377" class="line"><a href="#L1377">1377</a>             reason.contains(&quot;profil non validé&quot;) &amp;&amp; reason.contains(&quot;profile trust&quot;),</span>
+<span id="L1378" class="line"><a href="#L1378">1378</a>             &quot;{reason}&quot;</span>
+<span id="L1379" class="line"><a href="#L1379">1379</a>         );</span>
+<span id="L1380" class="line"><a href="#L1380">1380</a>         assert!(</span>
+<span id="L1381" class="line"><a href="#L1381">1381</a>             hub.snapshot().devices.is_empty(),</span>
+<span id="L1382" class="line"><a href="#L1382">1382</a>             &quot;nothing read, nothing published&quot;</span>
+<span id="L1383" class="line"><a href="#L1383">1383</a>         );</span>
+<span id="L1384" class="line"><a href="#L1384">1384</a>         cancel.cancel();</span>
+<span id="L1385" class="line"><a href="#L1385">1385</a>         task.await.unwrap();</span>
+<span id="L1386" class="line"><a href="#L1386">1386</a>         let _ = std::fs::remove_dir_all(&amp;dir);</span>
+<span id="L1387" class="line"><a href="#L1387">1387</a>     }</span>
+<span id="L1388" class="line"><a href="#L1388">1388</a> </span>
+<span id="L1389" class="line"><a href="#L1389">1389</a>     #[test]</span>
+<span id="L1390" class="line"><a href="#L1390">1390</a>     fn meross_messages_are_signed_like_the_device_expects() {</span>
+<span id="L1391" class="line"><a href="#L1391">1391</a>         let message = meross_message(&quot;Appliance.System.All&quot;, &amp;serde_json::json!({}), &quot;secret-key&quot;);</span>
+<span id="L1392" class="line"><a href="#L1392">1392</a>         let header = &amp;message[&quot;header&quot;];</span>
+<span id="L1393" class="line"><a href="#L1393">1393</a>         let expected = hex(&amp;Md5::digest(</span>
+<span id="L1394" class="line"><a href="#L1394">1394</a>             format!(</span>
+<span id="L1395" class="line"><a href="#L1395">1395</a>                 &quot;{}secret-key{}&quot;,</span>
+<span id="L1396" class="line"><a href="#L1396">1396</a>                 header[&quot;messageId&quot;].as_str().unwrap(),</span>
+<span id="L1397" class="line"><a href="#L1397">1397</a>                 header[&quot;timestamp&quot;].as_u64().unwrap()</span>
+<span id="L1398" class="line"><a href="#L1398">1398</a>             )</span>
+<span id="L1399" class="line"><a href="#L1399">1399</a>             .as_bytes(),</span>
+<span id="L1400" class="line"><a href="#L1400">1400</a>         ));</span>
+<span id="L1401" class="line"><a href="#L1401">1401</a>         assert_eq!(header[&quot;sign&quot;], expected);</span>
+<span id="L1402" class="line"><a href="#L1402">1402</a>         assert_eq!(header[&quot;method&quot;], &quot;GET&quot;);</span>
+<span id="L1403" class="line"><a href="#L1403">1403</a>         assert_eq!(header[&quot;messageId&quot;].as_str().unwrap().len(), 32);</span>
+<span id="L1404" class="line"><a href="#L1404">1404</a>         let other = meross_message(&quot;Appliance.System.All&quot;, &amp;serde_json::json!({}), &quot;secret-key&quot;);</span>
+<span id="L1405" class="line"><a href="#L1405">1405</a>         assert_ne!(</span>
+<span id="L1406" class="line"><a href="#L1406">1406</a>             other[&quot;header&quot;][&quot;messageId&quot;], header[&quot;messageId&quot;],</span>
+<span id="L1407" class="line"><a href="#L1407">1407</a>             &quot;ids never repeat&quot;</span>
+<span id="L1408" class="line"><a href="#L1408">1408</a>         );</span>
+<span id="L1409" class="line"><a href="#L1409">1409</a>         assert!(</span>
+<span id="L1410" class="line"><a href="#L1410">1410</a>             !message.to_string().contains(&quot;secret-key&quot;),</span>
+<span id="L1411" class="line"><a href="#L1411">1411</a>             &quot;the key never travels&quot;</span>
+<span id="L1412" class="line"><a href="#L1412">1412</a>         );</span>
+<span id="L1413" class="line"><a href="#L1413">1413</a>     }</span>
+<span id="L1414" class="line"><a href="#L1414">1414</a> </span>
+<span id="L1415" class="line"><a href="#L1415">1415</a>     #[test]</span>
+<span id="L1416" class="line"><a href="#L1416">1416</a>     fn host_headers() {</span>
+<span id="L1417" class="line"><a href="#L1417">1417</a>         assert_eq!(host_header(&quot;192.168.0.21&quot;, 80, false), &quot;192.168.0.21&quot;);</span>
+<span id="L1418" class="line"><a href="#L1418">1418</a>         assert_eq!(</span>
+<span id="L1419" class="line"><a href="#L1419">1419</a>             host_header(&quot;192.168.0.56&quot;, 7125, false),</span>
+<span id="L1420" class="line"><a href="#L1420">1420</a>             &quot;192.168.0.56:7125&quot;</span>
+<span id="L1421" class="line"><a href="#L1421">1421</a>         );</span>
+<span id="L1422" class="line"><a href="#L1422">1422</a>         assert_eq!(host_header(&quot;fe80::1&quot;, 8080, false), &quot;[fe80::1]:8080&quot;);</span>
+<span id="L1423" class="line"><a href="#L1423">1423</a>     }</span>
+<span id="L1424" class="line"><a href="#L1424">1424</a> </span>
+<span id="L1425" class="line"><a href="#L1425">1425</a>     #[test]</span>
+<span id="L1426" class="line"><a href="#L1426">1426</a>     fn a_silent_device_is_looked_for_less_and_less_often() {</span>
+<span id="L1427" class="line"><a href="#L1427">1427</a>         let mut search = Search::default();</span>
+<span id="L1428" class="line"><a href="#L1428">1428</a>         assert!(search.due(), &quot;at once&quot;);</span>
+<span id="L1429" class="line"><a href="#L1429">1429</a>         assert!(!search.due(), &quot;not again right away&quot;);</span>
+<span id="L1430" class="line"><a href="#L1430">1430</a>         let mut pauses = Vec::new();</span>
+<span id="L1431" class="line"><a href="#L1431">1431</a>         for _ in 0..6 {</span>
+<span id="L1432" class="line"><a href="#L1432">1432</a>             search.next = None; // the pause went by</span>
+<span id="L1433" class="line"><a href="#L1433">1433</a>             assert!(search.due());</span>
+<span id="L1434" class="line"><a href="#L1434">1434</a>             pauses.push(search.pause.as_secs() / 60);</span>
+<span id="L1435" class="line"><a href="#L1435">1435</a>         }</span>
+<span id="L1436" class="line"><a href="#L1436">1436</a>         assert_eq!(pauses, [10, 20, 40, 60, 60, 60]);</span>
+<span id="L1437" class="line"><a href="#L1437">1437</a>     }</span>
+<span id="L1438" class="line"><a href="#L1438">1438</a> </span>
+<span id="L1439" class="line"><a href="#L1439">1439</a>     /// The fixtures&#x27; adapter (MAC `020000000003`).</span>
+<span id="L1440" class="line"><a href="#L1440">1440</a>     const MAC: &amp;str = &quot;020000000003&quot;;</span>
+<span id="L1441" class="line"><a href="#L1441">1441</a>     /// Another adapter of the same kind.</span>
+<span id="L1442" class="line"><a href="#L1442">1442</a>     const OTHER: &amp;str = &quot;020000000099&quot;;</span>
+<span id="L1443" class="line"><a href="#L1443">1443</a> </span>
+<span id="L1444" class="line"><a href="#L1444">1444</a>     /// A Daikin adapter answering the fixtures at `ip` (port 0: any), `mac`</span>
+<span id="L1445" class="line"><a href="#L1445">1445</a>     /// replacing the one its basic info gives. Returns its port.</span>
+<span id="L1446" class="line"><a href="#L1446">1446</a>     async fn adapter(ip: Ipv4Addr, port: u16, mac: &amp;&#x27;static str) -&gt; u16 {</span>
+<span id="L1447" class="line"><a href="#L1447">1447</a>         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};</span>
+<span id="L1448" class="line"><a href="#L1448">1448</a>         let listener = tokio::net::TcpListener::bind((ip, port)).await.unwrap();</span>
+<span id="L1449" class="line"><a href="#L1449">1449</a>         let port = listener.local_addr().unwrap().port();</span>
+<span id="L1450" class="line"><a href="#L1450">1450</a>         tokio::spawn(async move {</span>
+<span id="L1451" class="line"><a href="#L1451">1451</a>             while let Ok((mut tcp, _)) = listener.accept().await {</span>
+<span id="L1452" class="line"><a href="#L1452">1452</a>                 tokio::spawn(async move {</span>
+<span id="L1453" class="line"><a href="#L1453">1453</a>                     let mut request = Vec::new();</span>
+<span id="L1454" class="line"><a href="#L1454">1454</a>                     let mut buf = [0u8; 1024];</span>
+<span id="L1455" class="line"><a href="#L1455">1455</a>                     while !request.windows(4).any(|w| w == b&quot;\r\n\r\n&quot;) {</span>
+<span id="L1456" class="line"><a href="#L1456">1456</a>                         match tcp.read(&amp;mut buf).await {</span>
+<span id="L1457" class="line"><a href="#L1457">1457</a>                             Ok(0) | Err(_) =&gt; return,</span>
+<span id="L1458" class="line"><a href="#L1458">1458</a>                             Ok(n) =&gt; request.extend_from_slice(&amp;buf[..n]),</span>
+<span id="L1459" class="line"><a href="#L1459">1459</a>                         }</span>
+<span id="L1460" class="line"><a href="#L1460">1460</a>                     }</span>
+<span id="L1461" class="line"><a href="#L1461">1461</a>                     let line = String::from_utf8_lossy(&amp;request);</span>
+<span id="L1462" class="line"><a href="#L1462">1462</a>                     let fixture = |name: &amp;str| {</span>
+<span id="L1463" class="line"><a href="#L1463">1463</a>                         let path = format!(</span>
+<span id="L1464" class="line"><a href="#L1464">1464</a>                             &quot;{}/../../integrations/daikin-brp069/fixtures/{name}&quot;,</span>
+<span id="L1465" class="line"><a href="#L1465">1465</a>                             env!(&quot;CARGO_MANIFEST_DIR&quot;)</span>
+<span id="L1466" class="line"><a href="#L1466">1466</a>                         );</span>
+<span id="L1467" class="line"><a href="#L1467">1467</a>                         std::fs::read_to_string(path).unwrap()</span>
+<span id="L1468" class="line"><a href="#L1468">1468</a>                     };</span>
+<span id="L1469" class="line"><a href="#L1469">1469</a>                     let body = if line.contains(&quot;/common/basic_info&quot;) {</span>
+<span id="L1470" class="line"><a href="#L1470">1470</a>                         fixture(&quot;basic_info.kv&quot;).replace(MAC, mac)</span>
+<span id="L1471" class="line"><a href="#L1471">1471</a>                     } else if line.contains(&quot;/aircon/get_sensor_info&quot;) {</span>
+<span id="L1472" class="line"><a href="#L1472">1472</a>                         fixture(&quot;sensor_info.kv&quot;)</span>
+<span id="L1473" class="line"><a href="#L1473">1473</a>                     } else {</span>
+<span id="L1474" class="line"><a href="#L1474">1474</a>                         fixture(&quot;control_info.kv&quot;)</span>
+<span id="L1475" class="line"><a href="#L1475">1475</a>                     };</span>
+<span id="L1476" class="line"><a href="#L1476">1476</a>                     let answer = format!(</span>
+<span id="L1477" class="line"><a href="#L1477">1477</a>                         &quot;HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}&quot;,</span>
+<span id="L1478" class="line"><a href="#L1478">1478</a>                         body.len()</span>
+<span id="L1479" class="line"><a href="#L1479">1479</a>                     );</span>
+<span id="L1480" class="line"><a href="#L1480">1480</a>                     let _ = tcp.write_all(answer.as_bytes()).await;</span>
+<span id="L1481" class="line"><a href="#L1481">1481</a>                 });</span>
+<span id="L1482" class="line"><a href="#L1482">1482</a>             }</span>
+<span id="L1483" class="line"><a href="#L1483">1483</a>         });</span>
+<span id="L1484" class="line"><a href="#L1484">1484</a>         port</span>
+<span id="L1485" class="line"><a href="#L1485">1485</a>     }</span>
+<span id="L1486" class="line"><a href="#L1486">1486</a> </span>
+<span id="L1487" class="line"><a href="#L1487">1487</a>     const CONFIGURED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);</span>
+<span id="L1488" class="line"><a href="#L1488">1488</a>     const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);</span>
+<span id="L1489" class="line"><a href="#L1489">1489</a> </span>
+<span id="L1490" class="line"><a href="#L1490">1490</a>     /// The home network of these tests: the loopback, where asking the</span>
+<span id="L1491" class="line"><a href="#L1491">1491</a>     /// network finds the adapter&#x27;s MAC at 127.0.0.1.</span>
+<span id="L1492" class="line"><a href="#L1492">1492</a>     const LOOPBACK: Lan = Lan {</span>
+<span id="L1493" class="line"><a href="#L1493">1493</a>         home: |ip| ip.is_loopback(),</span>
+<span id="L1494" class="line"><a href="#L1494">1494</a>         table: || Box::pin(async { Vec::new() }),</span>
+<span id="L1495" class="line"><a href="#L1495">1495</a>         ask: |_, _, _| Box::pin(async { vec![Ipv4Addr::LOCALHOST] }),</span>
+<span id="L1496" class="line"><a href="#L1496">1496</a>     };</span>
+<span id="L1497" class="line"><a href="#L1497">1497</a> </span>
+<span id="L1498" class="line"><a href="#L1498">1498</a>     /// Nothing to find: whoever looks finds nobody.</span>
+<span id="L1499" class="line"><a href="#L1499">1499</a>     const NOBODY: Lan = Lan {</span>
+<span id="L1500" class="line"><a href="#L1500">1500</a>         ask: |_, _, _| Box::pin(async { Vec::new() }),</span>
+<span id="L1501" class="line"><a href="#L1501">1501</a>         ..LOOPBACK</span>
+<span id="L1502" class="line"><a href="#L1502">1502</a>     };</span>
+<span id="L1503" class="line"><a href="#L1503">1503</a> </span>
+<span id="L1504" class="line"><a href="#L1504">1504</a>     /// The network sees the adapter at 127.0.0.3 (and another one at the</span>
+<span id="L1505" class="line"><a href="#L1505">1505</a>     /// configured address).</span>
+<span id="L1506" class="line"><a href="#L1506">1506</a>     const TWIN: Lan = Lan {</span>
+<span id="L1507" class="line"><a href="#L1507">1507</a>         table: || {</span>
+<span id="L1508" class="line"><a href="#L1508">1508</a>             Box::pin(async { vec![(CONFIGURED, OTHER.to_owned()), (ELSEWHERE, MAC.to_owned())] })</span>
+<span id="L1509" class="line"><a href="#L1509">1509</a>         },</span>
+<span id="L1510" class="line"><a href="#L1510">1510</a>         ask: |_, _, _| Box::pin(async { Vec::new() }),</span>
+<span id="L1511" class="line"><a href="#L1511">1511</a>         ..LOOPBACK</span>
+<span id="L1512" class="line"><a href="#L1512">1512</a>     };</span>
+<span id="L1513" class="line"><a href="#L1513">1513</a> </span>
+<span id="L1514" class="line"><a href="#L1514">1514</a>     struct House {</span>
+<span id="L1515" class="line"><a href="#L1515">1515</a>         dir: PathBuf,</span>
+<span id="L1516" class="line"><a href="#L1516">1516</a>         hub: moli_runtime::Hub,</span>
+<span id="L1517" class="line"><a href="#L1517">1517</a>         cancel: tokio_util::sync::CancellationToken,</span>
+<span id="L1518" class="line"><a href="#L1518">1518</a>         task: tokio::task::JoinHandle&lt;()&gt;,</span>
+<span id="L1519" class="line"><a href="#L1519">1519</a>         release_table_after_read: std::cell::Cell&lt;Option&lt;&amp;&#x27;static tokio::sync::Notify&gt;&gt;,</span>
+<span id="L1520" class="line"><a href="#L1520">1520</a>     }</span>
+<span id="L1521" class="line"><a href="#L1521">1521</a> </span>
+<span id="L1522" class="line"><a href="#L1522">1522</a>     impl House {</span>
+<span id="L1523" class="line"><a href="#L1523">1523</a>         /// A house that had met the adapter before (named it), whose</span>
+<span id="L1524" class="line"><a href="#L1524">1524</a>         /// configuration still gives its old address (127.0.0.2), with what</span>
+<span id="L1525" class="line"><a href="#L1525">1525</a>         /// it remembers of addresses (`book`, written before it starts).</span>
+<span id="L1526" class="line"><a href="#L1526">1526</a>         fn new(name: &amp;str, port: u16, lan: Lan, book: Option&lt;serde_json::Value&gt;) -&gt; Self {</span>
+<span id="L1527" class="line"><a href="#L1527">1527</a>             let dir =</span>
+<span id="L1528" class="line"><a href="#L1528">1528</a>                 std::env::temp_dir().join(format!(&quot;moli-profile-{name}-{}&quot;, std::process::id()));</span>
+<span id="L1529" class="line"><a href="#L1529">1529</a>             std::fs::create_dir_all(&amp;dir).unwrap();</span>
+<span id="L1530" class="line"><a href="#L1530">1530</a>             let labels = dir.join(&quot;labels.toml&quot;);</span>
+<span id="L1531" class="line"><a href="#L1531">1531</a>             if !labels.exists() {</span>
+<span id="L1532" class="line"><a href="#L1532">1532</a>                 std::fs::write(&amp;labels, format!(&quot;[\&quot;clim:{MAC}\&quot;]\nname = \&quot;Clim\&quot;\n&quot;)).unwrap();</span>
+<span id="L1533" class="line"><a href="#L1533">1533</a>             }</span>
+<span id="L1534" class="line"><a href="#L1534">1534</a>             if let Some(book) = book {</span>
+<span id="L1535" class="line"><a href="#L1535">1535</a>                 std::fs::write(dir.join(&quot;addresses.json&quot;), book.to_string()).unwrap();</span>
+<span id="L1536" class="line"><a href="#L1536">1536</a>             }</span>
+<span id="L1537" class="line"><a href="#L1537">1537</a>             let hub = moli_runtime::Hub::new(moli_runtime::HubOptions {</span>
+<span id="L1538" class="line"><a href="#L1538">1538</a>                 labels_path: Some(labels),</span>
+<span id="L1539" class="line"><a href="#L1539">1539</a>                 addresses_path: Some(dir.join(&quot;addresses.json&quot;)),</span>
+<span id="L1540" class="line"><a href="#L1540">1540</a>                 ..moli_runtime::HubOptions::default()</span>
+<span id="L1541" class="line"><a href="#L1541">1541</a>             })</span>
+<span id="L1542" class="line"><a href="#L1542">1542</a>             .unwrap();</span>
+<span id="L1543" class="line"><a href="#L1543">1543</a>             let config = Config {</span>
+<span id="L1544" class="line"><a href="#L1544">1544</a>                 profile: &quot;daikin-brp069&quot;.into(),</span>
+<span id="L1545" class="line"><a href="#L1545">1545</a>                 host: Some(CONFIGURED.to_string()),</span>
+<span id="L1546" class="line"><a href="#L1546">1546</a>                 port: Some(port),</span>
+<span id="L1547" class="line"><a href="#L1547">1547</a>                 vars: std::collections::BTreeMap::new(),</span>
+<span id="L1548" class="line"><a href="#L1548">1548</a>             };</span>
+<span id="L1549" class="line"><a href="#L1549">1549</a>             let driver = ProfileDriver {</span>
+<span id="L1550" class="line"><a href="#L1550">1550</a>                 lan,</span>
+<span id="L1551" class="line"><a href="#L1551">1551</a>                 ..ProfileDriver::new(config, dir.join(TRUST_FILE)).unwrap()</span>
+<span id="L1552" class="line"><a href="#L1552">1552</a>             };</span>
+<span id="L1553" class="line"><a href="#L1553">1553</a>             let cancel = tokio_util::sync::CancellationToken::new();</span>
+<span id="L1554" class="line"><a href="#L1554">1554</a>             let task =</span>
+<span id="L1555" class="line"><a href="#L1555">1555</a>                 moli_runtime::spawn_driver(&amp;hub, &quot;clim&quot;.into(), Arc::new(driver), cancel.clone());</span>
+<span id="L1556" class="line"><a href="#L1556">1556</a>             Self {</span>
+<span id="L1557" class="line"><a href="#L1557">1557</a>                 dir,</span>
+<span id="L1558" class="line"><a href="#L1558">1558</a>                 hub,</span>
+<span id="L1559" class="line"><a href="#L1559">1559</a>                 cancel,</span>
+<span id="L1560" class="line"><a href="#L1560">1560</a>                 task,</span>
+<span id="L1561" class="line"><a href="#L1561">1561</a>                 release_table_after_read: std::cell::Cell::new(None),</span>
+<span id="L1562" class="line"><a href="#L1562">1562</a>             }</span>
+<span id="L1563" class="line"><a href="#L1563">1563</a>         }</span>
+<span id="L1564" class="line"><a href="#L1564">1564</a> </span>
+<span id="L1565" class="line"><a href="#L1565">1565</a>         /// Whether the adapter with `mac` comes online here soon.</span>
+<span id="L1566" class="line"><a href="#L1566">1566</a>         async fn online(&amp;self, mac: &amp;str) -&gt; bool {</span>
+<span id="L1567" class="line"><a href="#L1567">1567</a>             let id = DeviceId::from(format!(&quot;clim:{mac}&quot;));</span>
+<span id="L1568" class="line"><a href="#L1568">1568</a>             for _ in 0..300 {</span>
+<span id="L1569" class="line"><a href="#L1569">1569</a>                 if self.hub.device(&amp;id).is_some_and(|d| d.online == Some(true)) {</span>
+<span id="L1570" class="line"><a href="#L1570">1570</a>                     return true;</span>
+<span id="L1571" class="line"><a href="#L1571">1571</a>                 }</span>
+<span id="L1572" class="line"><a href="#L1572">1572</a>                 tokio::time::sleep(Duration::from_millis(10)).await;</span>
+<span id="L1573" class="line"><a href="#L1573">1573</a>             }</span>
+<span id="L1574" class="line"><a href="#L1574">1574</a>             false</span>
+<span id="L1575" class="line"><a href="#L1575">1575</a>         }</span>
+<span id="L1576" class="line"><a href="#L1576">1576</a> </span>
+<span id="L1577" class="line"><a href="#L1577">1577</a>         fn moves(&amp;self) -&gt; Vec&lt;(String, String)&gt; {</span>
+<span id="L1578" class="line"><a href="#L1578">1578</a>             self.hub</span>
+<span id="L1579" class="line"><a href="#L1579">1579</a>                 .journal(50)</span>
+<span id="L1580" class="line"><a href="#L1580">1580</a>                 .iter()</span>
+<span id="L1581" class="line"><a href="#L1581">1581</a>                 .filter_map(|e| match &amp;e.action {</span>
+<span id="L1582" class="line"><a href="#L1582">1582</a>                     moli_core::Action::Address {</span>
+<span id="L1583" class="line"><a href="#L1583">1583</a>                         from, to, device, ..</span>
+<span id="L1584" class="line"><a href="#L1584">1584</a>                     } =&gt; {</span>
+<span id="L1585" class="line"><a href="#L1585">1585</a>                         assert_eq!(</span>
+<span id="L1586" class="line"><a href="#L1586">1586</a>                             device.as_ref().map(DeviceId::as_str),</span>
+<span id="L1587" class="line"><a href="#L1587">1587</a>                             Some(&quot;clim:020000000003&quot;)</span>
+<span id="L1588" class="line"><a href="#L1588">1588</a>                         );</span>
+<span id="L1589" class="line"><a href="#L1589">1589</a>                         assert_eq!(e.origin, moli_core::Origin::System);</span>
+<span id="L1590" class="line"><a href="#L1590">1590</a>                         Some((from.clone(), to.clone()))</span>
+<span id="L1591" class="line"><a href="#L1591">1591</a>                     }</span>
+<span id="L1592" class="line"><a href="#L1592">1592</a>                     _ =&gt; None,</span>
+<span id="L1593" class="line"><a href="#L1593">1593</a>                 })</span>
+<span id="L1594" class="line"><a href="#L1594">1594</a>                 .collect()</span>
+<span id="L1595" class="line"><a href="#L1595">1595</a>         }</span>
+<span id="L1596" class="line"><a href="#L1596">1596</a> </span>
+<span id="L1597" class="line"><a href="#L1597">1597</a>         fn remembered(&amp;self) -&gt; serde_json::Value {</span>
+<span id="L1598" class="line"><a href="#L1598">1598</a>             let remembered: serde_json::Value =</span>
+<span id="L1599" class="line"><a href="#L1599">1599</a>                 serde_json::from_slice(&amp;std::fs::read(self.dir.join(&quot;addresses.json&quot;)).unwrap())</span>
+<span id="L1600" class="line"><a href="#L1600">1600</a>                     .unwrap();</span>
+<span id="L1601" class="line"><a href="#L1601">1601</a>             self.release_table(&amp;remembered);</span>
+<span id="L1602" class="line"><a href="#L1602">1602</a>             remembered</span>
+<span id="L1603" class="line"><a href="#L1603">1603</a>         }</span>
+<span id="L1604" class="line"><a href="#L1604">1604</a> </span>
+<span id="L1605" class="line"><a href="#L1605">1605</a>         /// Availability can precede the asynchronous address-book save.</span>
+<span id="L1606" class="line"><a href="#L1606">1606</a>         async fn remembered_until(</span>
+<span id="L1607" class="line"><a href="#L1607">1607</a>             &amp;self,</span>
+<span id="L1608" class="line"><a href="#L1608">1608</a>             description: &amp;str,</span>
+<span id="L1609" class="line"><a href="#L1609">1609</a>             expected: impl Fn(&amp;serde_json::Value) -&gt; bool,</span>
+<span id="L1610" class="line"><a href="#L1610">1610</a>         ) {</span>
+<span id="L1611" class="line"><a href="#L1611">1611</a>             let path = self.dir.join(&quot;addresses.json&quot;);</span>
+<span id="L1612" class="line"><a href="#L1612">1612</a>             let mut last = &quot;no disk read completed&quot;.to_owned();</span>
+<span id="L1613" class="line"><a href="#L1613">1613</a>             let saved = tokio::time::timeout(Duration::from_secs(3), async {</span>
+<span id="L1614" class="line"><a href="#L1614">1614</a>                 loop {</span>
+<span id="L1615" class="line"><a href="#L1615">1615</a>                     last = match tokio::fs::read(&amp;path).await {</span>
+<span id="L1616" class="line"><a href="#L1616">1616</a>                         Ok(bytes) =&gt; match serde_json::from_slice::&lt;serde_json::Value&gt;(&amp;bytes) {</span>
+<span id="L1617" class="line"><a href="#L1617">1617</a>                             Ok(remembered) =&gt; {</span>
+<span id="L1618" class="line"><a href="#L1618">1618</a>                                 self.release_table(&amp;remembered);</span>
+<span id="L1619" class="line"><a href="#L1619">1619</a>                                 if expected(&amp;remembered) {</span>
+<span id="L1620" class="line"><a href="#L1620">1620</a>                                     return;</span>
+<span id="L1621" class="line"><a href="#L1621">1621</a>                                 }</span>
+<span id="L1622" class="line"><a href="#L1622">1622</a>                                 remembered.to_string()</span>
+<span id="L1623" class="line"><a href="#L1623">1623</a>                             }</span>
+<span id="L1624" class="line"><a href="#L1624">1624</a>                             Err(error) =&gt; format!(&quot;invalid address book: {error}&quot;),</span>
+<span id="L1625" class="line"><a href="#L1625">1625</a>                         },</span>
+<span id="L1626" class="line"><a href="#L1626">1626</a>                         Err(error) =&gt; format!(&quot;address book unreadable: {error}&quot;),</span>
+<span id="L1627" class="line"><a href="#L1627">1627</a>                     };</span>
+<span id="L1628" class="line"><a href="#L1628">1628</a>                     tokio::task::yield_now().await;</span>
+<span id="L1629" class="line"><a href="#L1629">1629</a>                 }</span>
+<span id="L1630" class="line"><a href="#L1630">1630</a>             })</span>
+<span id="L1631" class="line"><a href="#L1631">1631</a>             .await;</span>
+<span id="L1632" class="line"><a href="#L1632">1632</a>             assert!(</span>
+<span id="L1633" class="line"><a href="#L1633">1633</a>                 saved.is_ok(),</span>
+<span id="L1634" class="line"><a href="#L1634">1634</a>                 &quot;expected {description} in {} within 3 seconds; last observation: {last}&quot;,</span>
+<span id="L1635" class="line"><a href="#L1635">1635</a>                 path.display()</span>
+<span id="L1636" class="line"><a href="#L1636">1636</a>             );</span>
+<span id="L1637" class="line"><a href="#L1637">1637</a>         }</span>
+<span id="L1638" class="line"><a href="#L1638">1638</a> </span>
+<span id="L1639" class="line"><a href="#L1639">1639</a>         fn release_table(&amp;self, remembered: &amp;serde_json::Value) {</span>
+<span id="L1640" class="line"><a href="#L1640">1640</a>             if let Some(release) = self.release_table_after_read.take() {</span>
+<span id="L1641" class="line"><a href="#L1641">1641</a>                 assert_eq!(</span>
+<span id="L1642" class="line"><a href="#L1642">1642</a>                     remembered[&quot;clim&quot;][&quot;identity&quot;], MAC,</span>
+<span id="L1643" class="line"><a href="#L1643">1643</a>                     &quot;the controlled LAN still holds persistence at the first disk read&quot;</span>
+<span id="L1644" class="line"><a href="#L1644">1644</a>                 );</span>
+<span id="L1645" class="line"><a href="#L1645">1645</a>                 release.notify_one();</span>
+<span id="L1646" class="line"><a href="#L1646">1646</a>             }</span>
+<span id="L1647" class="line"><a href="#L1647">1647</a>         }</span>
+<span id="L1648" class="line"><a href="#L1648">1648</a> </span>
+<span id="L1649" class="line"><a href="#L1649">1649</a>         async fn stop(self) {</span>
+<span id="L1650" class="line"><a href="#L1650">1650</a>             self.cancel.cancel();</span>
+<span id="L1651" class="line"><a href="#L1651">1651</a>             self.task.await.unwrap();</span>
+<span id="L1652" class="line"><a href="#L1652">1652</a>             let _ = std::fs::remove_dir_all(self.dir);</span>
+<span id="L1653" class="line"><a href="#L1653">1653</a>         }</span>
+<span id="L1654" class="line"><a href="#L1654">1654</a>     }</span>
+<span id="L1655" class="line"><a href="#L1655">1655</a> </span>
+<span id="L1656" class="line"><a href="#L1656">1656</a>     fn book(host: Ipv4Addr) -&gt; serde_json::Value {</span>
+<span id="L1657" class="line"><a href="#L1657">1657</a>         serde_json::json!({ &quot;clim&quot;: {</span>
+<span id="L1658" class="line"><a href="#L1658">1658</a>             &quot;configured&quot;: CONFIGURED.to_string(),</span>
+<span id="L1659" class="line"><a href="#L1659">1659</a>             &quot;host&quot;: host.to_string(),</span>
+<span id="L1660" class="line"><a href="#L1660">1660</a>             &quot;mac&quot;: MAC,</span>
+<span id="L1661" class="line"><a href="#L1661">1661</a>             &quot;identity&quot;: MAC,</span>
+<span id="L1662" class="line"><a href="#L1662">1662</a>         }})</span>
+<span id="L1663" class="line"><a href="#L1663">1663</a>     }</span>
+<span id="L1664" class="line"><a href="#L1664">1664</a> </span>
+<span id="L1665" class="line"><a href="#L1665">1665</a>     #[tokio::test]</span>
+<span id="L1666" class="line"><a href="#L1666">1666</a>     async fn a_device_that_changed_address_is_found_and_followed() {</span>
+<span id="L1667" class="line"><a href="#L1667">1667</a>         let port = adapter(Ipv4Addr::LOCALHOST, 0, MAC).await;</span>
+<span id="L1668" class="line"><a href="#L1668">1668</a>         let house = House::new(&quot;moved&quot;, port, LOOPBACK, None);</span>
+<span id="L1669" class="line"><a href="#L1669">1669</a>         assert!(house.online(MAC).await, &quot;found at its new address&quot;);</span>
+<span id="L1670" class="line"><a href="#L1670">1670</a>         assert_eq!(</span>
+<span id="L1671" class="line"><a href="#L1671">1671</a>             house.moves(),</span>
+<span id="L1672" class="line"><a href="#L1672">1672</a>             [(&quot;127.0.0.2&quot;.to_owned(), &quot;127.0.0.1&quot;.to_owned())],</span>
+<span id="L1673" class="line"><a href="#L1673">1673</a>             &quot;journaled once&quot;</span>
+<span id="L1674" class="line"><a href="#L1674">1674</a>         );</span>
+<span id="L1675" class="line"><a href="#L1675">1675</a>         house</span>
+<span id="L1676" class="line"><a href="#L1676">1676</a>             .remembered_until(&quot;the new address&quot;, |saved| {</span>
+<span id="L1677" class="line"><a href="#L1677">1677</a>                 *saved == book(Ipv4Addr::LOCALHOST)</span>
+<span id="L1678" class="line"><a href="#L1678">1678</a>             })</span>
+<span id="L1679" class="line"><a href="#L1679">1679</a>             .await;</span>
+<span id="L1680" class="line"><a href="#L1680">1680</a>         assert_eq!(house.remembered(), book(Ipv4Addr::LOCALHOST));</span>
+<span id="L1681" class="line"><a href="#L1681">1681</a>         let remembered = house.remembered();</span>
+<span id="L1682" class="line"><a href="#L1682">1682</a>         house.stop().await;</span>
+<span id="L1683" class="line"><a href="#L1683">1683</a> </span>
+<span id="L1684" class="line"><a href="#L1684">1684</a>         // Next start: straight to where it was found, nothing to look for.</span>
+<span id="L1685" class="line"><a href="#L1685">1685</a>         let house = House::new(&quot;moved-again&quot;, port, NOBODY, Some(remembered));</span>
+<span id="L1686" class="line"><a href="#L1686">1686</a>         assert!(house.online(MAC).await, &quot;reached at the address remembered&quot;);</span>
+<span id="L1687" class="line"><a href="#L1687">1687</a>         assert!(house.moves().is_empty());</span>
+<span id="L1688" class="line"><a href="#L1688">1688</a>         house.stop().await;</span>
+<span id="L1689" class="line"><a href="#L1689">1689</a>     }</span>
+<span id="L1690" class="line"><a href="#L1690">1690</a> </span>
+<span id="L1691" class="line"><a href="#L1691">1691</a>     #[tokio::test]</span>
+<span id="L1692" class="line"><a href="#L1692">1692</a>     async fn another_device_with_its_mac_is_not_followed() {</span>
+<span id="L1693" class="line"><a href="#L1693">1693</a>         let port = adapter(Ipv4Addr::LOCALHOST, 0, OTHER).await;</span>
+<span id="L1694" class="line"><a href="#L1694">1694</a>         let house = House::new(&quot;impostor&quot;, port, LOOPBACK, None);</span>
+<span id="L1695" class="line"><a href="#L1695">1695</a>         assert!(!house.online(OTHER).await, &quot;not the same identity&quot;);</span>
+<span id="L1696" class="line"><a href="#L1696">1696</a>         assert!(house.moves().is_empty(), &quot;nothing journaled&quot;);</span>
+<span id="L1697" class="line"><a href="#L1697">1697</a>         assert!(</span>
+<span id="L1698" class="line"><a href="#L1698">1698</a>             !house.dir.join(&quot;addresses.json&quot;).exists(),</span>
+<span id="L1699" class="line"><a href="#L1699">1699</a>             &quot;nothing remembered&quot;</span>
+<span id="L1700" class="line"><a href="#L1700">1700</a>         );</span>
+<span id="L1701" class="line"><a href="#L1701">1701</a>         house.stop().await;</span>
+<span id="L1702" class="line"><a href="#L1702">1702</a>     }</span>
+<span id="L1703" class="line"><a href="#L1703">1703</a> </span>
+<span id="L1704" class="line"><a href="#L1704">1704</a>     #[tokio::test]</span>
+<span id="L1705" class="line"><a href="#L1705">1705</a>     async fn another_device_at_the_address_found_earlier_is_never_taken() {</span>
+<span id="L1706" class="line"><a href="#L1706">1706</a>         let port = adapter(Ipv4Addr::LOCALHOST, 0, OTHER).await;</span>
+<span id="L1707" class="line"><a href="#L1707">1707</a>         let house = House::new(&quot;taken&quot;, port, NOBODY, Some(book(Ipv4Addr::LOCALHOST)));</span>
+<span id="L1708" class="line"><a href="#L1708">1708</a>         assert!(!house.online(OTHER).await, &quot;not adopted&quot;);</span>
+<span id="L1709" class="line"><a href="#L1709">1709</a>         assert!(!house.online(MAC).await, &quot;and the adapter is nowhere&quot;);</span>
+<span id="L1710" class="line"><a href="#L1710">1710</a>         assert_eq!(</span>
+<span id="L1711" class="line"><a href="#L1711">1711</a>             house.remembered(),</span>
+<span id="L1712" class="line"><a href="#L1712">1712</a>             book(Ipv4Addr::LOCALHOST),</span>
+<span id="L1713" class="line"><a href="#L1713">1713</a>             &quot;nothing learned about the other one&quot;</span>
+<span id="L1714" class="line"><a href="#L1714">1714</a>         );</span>
+<span id="L1715" class="line"><a href="#L1715">1715</a>         house.stop().await;</span>
+<span id="L1716" class="line"><a href="#L1716">1716</a>     }</span>
+<span id="L1717" class="line"><a href="#L1717">1717</a> </span>
+<span id="L1718" class="line"><a href="#L1718">1718</a>     #[tokio::test]</span>
+<span id="L1719" class="line"><a href="#L1719">1719</a>     async fn the_device_whose_address_another_one_took_is_found_elsewhere() {</span>
+<span id="L1720" class="line"><a href="#L1720">1720</a>         // Another adapter got the configured address; ours is at .3.</span>
+<span id="L1721" class="line"><a href="#L1721">1721</a>         let port = adapter(ELSEWHERE, 0, MAC).await;</span>
+<span id="L1722" class="line"><a href="#L1722">1722</a>         adapter(CONFIGURED, port, OTHER).await;</span>
+<span id="L1723" class="line"><a href="#L1723">1723</a>         let house = House::new(&quot;twin&quot;, port, TWIN, Some(book(CONFIGURED)));</span>
+<span id="L1724" class="line"><a href="#L1724">1724</a>         assert!(house.online(MAC).await, &quot;followed to its new address&quot;);</span>
+<span id="L1725" class="line"><a href="#L1725">1725</a>         assert!(</span>
+<span id="L1726" class="line"><a href="#L1726">1726</a>             house</span>
+<span id="L1727" class="line"><a href="#L1727">1727</a>                 .hub</span>
+<span id="L1728" class="line"><a href="#L1728">1728</a>                 .device(&amp;DeviceId::from(format!(&quot;clim:{OTHER}&quot;)))</span>
+<span id="L1729" class="line"><a href="#L1729">1729</a>                 .is_none()</span>
+<span id="L1730" class="line"><a href="#L1730">1730</a>         );</span>
+<span id="L1731" class="line"><a href="#L1731">1731</a>         assert_eq!(</span>
+<span id="L1732" class="line"><a href="#L1732">1732</a>             house.moves(),</span>
+<span id="L1733" class="line"><a href="#L1733">1733</a>             [(&quot;127.0.0.2&quot;.to_owned(), &quot;127.0.0.3&quot;.to_owned())]</span>
+<span id="L1734" class="line"><a href="#L1734">1734</a>         );</span>
+<span id="L1735" class="line"><a href="#L1735">1735</a>         house</span>
+<span id="L1736" class="line"><a href="#L1736">1736</a>             .remembered_until(&quot;the address found elsewhere&quot;, |saved| {</span>
+<span id="L1737" class="line"><a href="#L1737">1737</a>                 *saved == book(ELSEWHERE)</span>
+<span id="L1738" class="line"><a href="#L1738">1738</a>             })</span>
+<span id="L1739" class="line"><a href="#L1739">1739</a>             .await;</span>
+<span id="L1740" class="line"><a href="#L1740">1740</a>         assert_eq!(house.remembered(), book(ELSEWHERE));</span>
+<span id="L1741" class="line"><a href="#L1741">1741</a>         house.stop().await;</span>
+<span id="L1742" class="line"><a href="#L1742">1742</a>     }</span>
+<span id="L1743" class="line"><a href="#L1743">1743</a> </span>
+<span id="L1744" class="line"><a href="#L1744">1744</a>     #[tokio::test]</span>
+<span id="L1745" class="line"><a href="#L1745">1745</a>     async fn another_device_at_its_configured_address_is_not_taken_before_a_long_search() {</span>
+<span id="L1746" class="line"><a href="#L1746">1746</a>         // Ours is off (nowhere); another one got its address.</span>
+<span id="L1747" class="line"><a href="#L1747">1747</a>         let port = adapter(CONFIGURED, 0, OTHER).await;</span>
+<span id="L1748" class="line"><a href="#L1748">1748</a>         let house = House::new(&quot;off&quot;, port, NOBODY, Some(book(CONFIGURED)));</span>
+<span id="L1749" class="line"><a href="#L1749">1749</a>         assert!(!house.online(OTHER).await, &quot;not taken at once&quot;);</span>
+<span id="L1750" class="line"><a href="#L1750">1750</a>         assert_eq!(house.remembered(), book(CONFIGURED));</span>
+<span id="L1751" class="line"><a href="#L1751">1751</a>         house.stop().await;</span>
+<span id="L1752" class="line"><a href="#L1752">1752</a>     }</span>
+<span id="L1753" class="line"><a href="#L1753">1753</a> </span>
+<span id="L1754" class="line"><a href="#L1754">1754</a>     #[tokio::test]</span>
+<span id="L1755" class="line"><a href="#L1755">1755</a>     async fn an_address_a_person_changed_is_obeyed() {</span>
+<span id="L1756" class="line"><a href="#L1756">1756</a>         fn table_release() -&gt; &amp;&#x27;static tokio::sync::Notify {</span>
+<span id="L1757" class="line"><a href="#L1757">1757</a>             static RELEASE: std::sync::OnceLock&lt;tokio::sync::Notify&gt; = std::sync::OnceLock::new();</span>
+<span id="L1758" class="line"><a href="#L1758">1758</a>             RELEASE.get_or_init(tokio::sync::Notify::new)</span>
+<span id="L1759" class="line"><a href="#L1759">1759</a>         }</span>
+<span id="L1760" class="line"><a href="#L1760">1760</a>         // Online is published before this controlled table permits learning.</span>
+<span id="L1761" class="line"><a href="#L1761">1761</a>         // The first disk read captures the old book, then releases learning.</span>
+<span id="L1762" class="line"><a href="#L1762">1762</a>         let delayed = Lan {</span>
+<span id="L1763" class="line"><a href="#L1763">1763</a>             table: || {</span>
+<span id="L1764" class="line"><a href="#L1764">1764</a>                 Box::pin(async {</span>
+<span id="L1765" class="line"><a href="#L1765">1765</a>                     table_release().notified().await;</span>
+<span id="L1766" class="line"><a href="#L1766">1766</a>                     Vec::new()</span>
+<span id="L1767" class="line"><a href="#L1767">1767</a>                 })</span>
+<span id="L1768" class="line"><a href="#L1768">1768</a>             },</span>
+<span id="L1769" class="line"><a href="#L1769">1769</a>             ..LOOPBACK</span>
+<span id="L1770" class="line"><a href="#L1770">1770</a>         };</span>
+<span id="L1771" class="line"><a href="#L1771">1771</a>         // Learned for another configured address: the person&#x27;s word wins.</span>
+<span id="L1772" class="line"><a href="#L1772">1772</a>         let port = adapter(CONFIGURED, 0, OTHER).await;</span>
+<span id="L1773" class="line"><a href="#L1773">1773</a>         let mut before = book(Ipv4Addr::LOCALHOST);</span>
+<span id="L1774" class="line"><a href="#L1774">1774</a>         before[&quot;clim&quot;][&quot;configured&quot;] = &quot;127.0.0.9&quot;.into();</span>
+<span id="L1775" class="line"><a href="#L1775">1775</a>         let house = House::new(&quot;edited&quot;, port, delayed, Some(before));</span>
+<span id="L1776" class="line"><a href="#L1776">1776</a>         house.release_table_after_read.set(Some(table_release()));</span>
+<span id="L1777" class="line"><a href="#L1777">1777</a>         assert!(house.online(OTHER).await, &quot;what answers there is taken&quot;);</span>
+<span id="L1778" class="line"><a href="#L1778">1778</a>         assert!(house.moves().is_empty(), &quot;nothing was looked for&quot;);</span>
+<span id="L1779" class="line"><a href="#L1779">1779</a>         house</span>
+<span id="L1780" class="line"><a href="#L1780">1780</a>             .remembered_until(&quot;the identity at the edited address&quot;, |saved| {</span>
+<span id="L1781" class="line"><a href="#L1781">1781</a>                 saved[&quot;clim&quot;][&quot;identity&quot;] == OTHER</span>
+<span id="L1782" class="line"><a href="#L1782">1782</a>             })</span>
+<span id="L1783" class="line"><a href="#L1783">1783</a>             .await;</span>
+<span id="L1784" class="line"><a href="#L1784">1784</a>         assert_eq!(house.remembered()[&quot;clim&quot;][&quot;identity&quot;], OTHER);</span>
+<span id="L1785" class="line"><a href="#L1785">1785</a>         house.stop().await;</span>
+<span id="L1786" class="line"><a href="#L1786">1786</a>     }</span>
+<span id="L1787" class="line"><a href="#L1787">1787</a> </span>
+<span id="L1788" class="line"><a href="#L1788">1788</a>     #[test]</span>
+<span id="L1789" class="line"><a href="#L1789">1789</a>     fn only_builtin_profiles_of_home_devices_are_followed() {</span>
+<span id="L1790" class="line"><a href="#L1790">1790</a>         let (profile, _) = open(&quot;open-meteo&quot;).unwrap();</span>
+<span id="L1791" class="line"><a href="#L1791">1791</a>         let web = Config {</span>
+<span id="L1792" class="line"><a href="#L1792">1792</a>             host: Some(&quot;10.0.0.30&quot;.into()),</span>
+<span id="L1793" class="line"><a href="#L1793">1793</a>             ..config(&quot;open-meteo&quot;)</span>
+<span id="L1794" class="line"><a href="#L1794">1794</a>         };</span>
+<span id="L1795" class="line"><a href="#L1795">1795</a>         assert!(!followable(&amp;web, &amp;profile, Lan::REAL), &quot;its own host&quot;);</span>
+<span id="L1796" class="line"><a href="#L1796">1796</a>         let (daikin, _) = open(&quot;daikin-brp069&quot;).unwrap();</span>
+<span id="L1797" class="line"><a href="#L1797">1797</a>         let mut home = Config {</span>
+<span id="L1798" class="line"><a href="#L1798">1798</a>             host: Some(&quot;10.0.0.21&quot;.into()),</span>
+<span id="L1799" class="line"><a href="#L1799">1799</a>             ..config(&quot;daikin-brp069&quot;)</span>
+<span id="L1800" class="line"><a href="#L1800">1800</a>         };</span>
+<span id="L1801" class="line"><a href="#L1801">1801</a>         assert!(followable(&amp;home, &amp;daikin, Lan::REAL));</span>
+<span id="L1802" class="line"><a href="#L1802">1802</a>         let file = Profile::parse(builtin(&quot;daikin-brp069&quot;).unwrap())</span>
+<span id="L1803" class="line"><a href="#L1803">1803</a>             .unwrap()</span>
+<span id="L1804" class="line"><a href="#L1804">1804</a>             .compile(Source::File)</span>
+<span id="L1805" class="line"><a href="#L1805">1805</a>             .unwrap();</span>
+<span id="L1806" class="line"><a href="#L1806">1806</a>         assert!(</span>
+<span id="L1807" class="line"><a href="#L1807">1807</a>             !followable(&amp;home, &amp;file, Lan::REAL),</span>
+<span id="L1808" class="line"><a href="#L1808">1808</a>             &quot;a file reaches only the host a person gave&quot;</span>
+<span id="L1809" class="line"><a href="#L1809">1809</a>         );</span>
+<span id="L1810" class="line"><a href="#L1810">1810</a>         home.host = Some(&quot;8.8.8.8&quot;.into());</span>
+<span id="L1811" class="line"><a href="#L1811">1811</a>         assert!(</span>
+<span id="L1812" class="line"><a href="#L1812">1812</a>             !followable(&amp;home, &amp;daikin, Lan::REAL),</span>
+<span id="L1813" class="line"><a href="#L1813">1813</a>             &quot;not the home network&quot;</span>
+<span id="L1814" class="line"><a href="#L1814">1814</a>         );</span>
+<span id="L1815" class="line"><a href="#L1815">1815</a>         home.host = Some(&quot;clim.local&quot;.into());</span>
+<span id="L1816" class="line"><a href="#L1816">1816</a>         assert!(</span>
+<span id="L1817" class="line"><a href="#L1817">1817</a>             !followable(&amp;home, &amp;daikin, Lan::REAL),</span>
+<span id="L1818" class="line"><a href="#L1818">1818</a>             &quot;a name, not an address&quot;</span>
+<span id="L1819" class="line"><a href="#L1819">1819</a>         );</span>
+<span id="L1820" class="line"><a href="#L1820">1820</a>     }</span>
+<span id="L1821" class="line"><a href="#L1821">1821</a> }</span>
+<span id="L1822" class="line"><a href="#L1822">1822</a> </span>
+<span id="L1823" class="line"><a href="#L1823">1823</a> #[cfg(test)]</span>
+<span id="L1824" class="line"><a href="#L1824">1824</a> mod smlight_tests;</span>
+<span id="L1825" class="line"><a href="#L1825">1825</a> </span>
+<span id="L1826" class="line"><a href="#L1826">1826</a> #[cfg(test)]</span>
+<span id="L1827" class="line"><a href="#L1827">1827</a> mod smlight_wire_tests;</span></pre></body></html>

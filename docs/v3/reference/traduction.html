@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Traduire Moli · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="traduction.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#les-catalogues">Les catalogues</a><a class="h2" href="#dans-le-tableau-de-bord">Dans le tableau de bord</a><a class="h2" href="#vérifier">Vérifier</a><a class="h2" href="#ajouter-une-langue">Ajouter une langue</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="traduire-moli">Traduire Moli</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Une maison parle <strong>une</strong> langue : celle choisie à l'installation (<code>data/settings.json</code>), sinon
+<code>[server] language</code> de <code>moli.toml</code> (défaut <code>fr</code>). Le serveur (erreurs, notices, assistant) et le tableau
+de bord la parlent tous les deux.</p>
+<h2 id="les-catalogues">Les catalogues</h2>
+<p><code>shared/locales/&lt;langue&gt;/&lt;zone&gt;.json</code>, à la racine du dépôt, partagés par le serveur (crate <code>moli-i18n</code>, embarqués
+à la compilation) et le tableau de bord (<code>clients/web/src/lib/i18n.svelte.js</code>).</p>
+<ul>
+<li>Un objet plat. Chaque clé commence par le nom de sa zone : <code>installation.titre</code> dans <code>installation.json</code>.
+Après la zone, des minuscules ASCII, chiffres, <code>_</code> et <code>.</code> pour regrouper : <code>energie.carte.titre</code>.</li>
+<li>Paramètres : <code>{nom}</code>, remplis par <code>t('zone.cle', { nom })</code>. Les mêmes paramètres dans chaque langue.</li>
+<li>Pluriel : <code>zone.cle_one</code> et <code>zone.cle_other</code>, choisis par le paramètre <code>count</code>.</li>
+<li>Le français est la référence et le repli : une clé absente ailleurs s'affiche en français, une clé absente
+partout s'affiche telle quelle (visible, donc trouvée).</li>
+<li><strong>Le français reproduit mot pour mot le texte d'origine</strong> (apostrophes typographiques, espaces, majuscules) :
+traduire ne change rien pour une maison française.</li>
+</ul>
+<h2 id="dans-le-tableau-de-bord">Dans le tableau de bord</h2>
+<pre><code class="language-js">import { t, locale } from '../../lib/i18n.svelte.js';   // chemin relatif depuis le fichier
+</code></pre>
+<ul>
+<li>Dans le balisage : <code>{t('salon.titre')}</code>, <code>title={t('salon.volume')}</code>.</li>
+<li><strong>Jamais <code>t()</code> au niveau du module ni dans une constante calculée une seule fois</strong> : la langue arrive
+avec la session, après le premier rendu. Dans un composant : <code>$derived(t(...))</code> ou un appel dans le
+balisage ou une fonction. Dans un module JS : <code>t()</code> à l'intérieur des fonctions ; une table de libellés
+devient une table de <strong>clés</strong>, traduites à l'usage.</li>
+<li>Nombres et dates : <code>toLocaleString(locale(), …)</code>, jamais <code>'fr-FR'</code> en dur.</li>
+<li>Pas de <code>{@html}</code> pour du texte traduit : couper la phrase autrement (une commande sur sa propre ligne,
+par exemple, comme l'écran Bienvenue).</li>
+<li>Ne se traduisent pas : identifiants, valeurs envoyées à l'API ou stockées (<code>chaud</code>, <code>froid</code>, un mode de la
+maison…), noms donnés par la maison (pièces, appareils), unités (<code>°C</code>, <code>kWh</code>, <code>W</code>), classes CSS, URL.
+Pour <strong>afficher</strong> une valeur, une clé : <code>t('energie.periode.' + id)</code>, avec la valeur brute en repli.</li>
+</ul>
+<h2 id="vérifier">Vérifier</h2>
+<pre><code class="language-sh">node scripts/i18n-check.mjs            # clés identiques dans chaque langue, aucun texte en dur dans clients/web/src
+node scripts/i18n-check.mjs --report   # le décompte par fichier
+</code></pre>
+<p>Une exception (texte qui doit rester tel quel, comme le nom d'une langue écrit dans cette langue) va dans
+<code>scripts/i18n-allow.txt</code>, avec sa raison.</p>
+<h2 id="ajouter-une-langue">Ajouter une langue</h2>
+<p>Copier <code>shared/locales/fr/</code> vers <code>shared/locales/&lt;code&gt;/</code>, traduire chaque valeur (jamais les clés), lancer le contrôle.
+La langue apparaît d'elle-même dans le choix de l'écran Bienvenue.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="traduction.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

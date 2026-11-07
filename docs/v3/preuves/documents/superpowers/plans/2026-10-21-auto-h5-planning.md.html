@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>AUTO-H5 — Planning hebdomadaire : plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-auto-h5-planning.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes">Contraintes</a><a class="h2" href="#points-de-revue">Points de revue</a><a class="h2" href="#1-contrat-commun-additif--commit-distinct">1. Contrat commun additif — commit distinct</a><a class="h2" href="#2-planning-propriétaire-durable-et-projection">2. Planning, propriétaire durable et projection</a><a class="h2" href="#3-dépendances-des-graphes-et-confirmation-humaine">3. Dépendances des graphes et confirmation humaine</a><a class="h2" href="#4-surfaces-et-vérification-finale">4. Surfaces et vérification finale</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="auto-h5--planning-hebdomadaire--plan-dimplémentation">AUTO-H5 — Planning hebdomadaire : plan d’implémentation</h1>
+<blockquote>
+<p><strong>Exécution :</strong> compétence <code>superpowers:executing-plans</code>, directement dans cette session. La revue finale appartient à Rust ; aucune revue intermédiaire n’est attendue.</p>
+</blockquote>
+<p><strong>Objectif :</strong> éditer des plannings hebdomadaires durables, dont seule la version explicitement validée par un humain alimente les graphes.</p>
+<p><strong>Architecture :</strong> identités stables et enveloppe générique brouillon/courant dans le domaine pur ; un propriétaire runtime écrit un fichier métier borné via <code>StateFile</code>. Un index des graphes concernés et un verrou commun de publication rendent la confirmation exacte malgré les éditions concurrentes. Le planning publie un état booléen en lecture seule, calculé dans son fuseau.</p>
+<p><strong>Technologies :</strong> Rust, Serde, Tokio, Jiff et Svelte ; aucune dépendance nouvelle.</p>
+<p><strong>Spécification :</strong> <code>docs/components/automatismes-primitives.md</code>, contrat rectifié et AUTO-H5. Le cadrage du premier lot est soumis avec son code au relecteur Rust.</p>
+<h2 id="contraintes">Contraintes</h2>
+<ul>
+<li>Base <code>ecf16e9</code>, branche <code>auto-h5-planning</code>, candidat H3 immuable ; aucun merge ni push.</li>
+<li>Aucun LLM ni appareil réel. Les valeurs des autres aides restent sans version de définition.</li>
+<li>Brouillon initial et toute édition inertes ; publication avec session PIN existante, version attendue et liste des graphes concernés.</li>
+<li>Identités des dépendances couvertes par l’empreinte du graphe ; résolution de leur version validée courante, sans figer son numéro dans l’empreinte.</li>
+<li>Un fichier <code>dependencies.json</code>, schéma versionné, 128 définitions, 4 Mio ; 256 créneaux après découpage, au plus deux versions par définition.</li>
+<li>Jours lundi=1 à dimanche=7 ; minutes 0..1440, intervalles semi-ouverts ; traversées de minuit découpées, chevauchements rejetés.</li>
+<li>État durable écrit en temporaire, fsync, rename, fsync du répertoire avant acquittement. Issue incertaine : fermer mutations et projections jusqu’à reprise.</li>
+<li>Textes fr/en ; REST, MCP, CLI, éditeur, OpenAPI et sauvegarde cohérents.</li>
+</ul>
+<h2 id="points-de-revue">Points de revue</h2>
+<ul>
+<li>Une simple origine UI sans session ne publie aucune définition.</li>
+<li>Un graphe ajouté entre aperçu et confirmation invalide la confirmation.</li>
+<li>Une heure sautée n’invente aucun instant ; les deux copies d’une heure répétée suivent le même prédicat civil.</li>
+<li>La reprise projette l’état actuel sans rejouer les transitions manquées ni un événement déjà consommé.</li>
+<li>Un demandeur parti après engagement n’annule pas l’écriture ; une erreur après rename ne permet aucun nouvel essai aveugle.</li>
+</ul>
+<h2 id="1-contrat-commun-additif--commit-distinct">1. Contrat commun additif — commit distinct</h2>
+<p>Fichiers : <code>crates/moli-core/src/dependency.rs</code>, exports et tests de contrat.</p>
+<ul>
+<li>[x] Tests rouges : édition concurrente, brouillon inerte, publication de la version exacte, version maximale, restauration invalide.</li>
+<li>[x] Enveloppe <code>VersionedDefinition&lt;T&gt;</code> à deux têtes, <code>DefinitionVersion&lt;T&gt;</code>, préconditions de publication et identités typées réutilisables.</li>
+<li>[x] Exécuter les contrats purs et Clippy ; commit séparé du planning.</li>
+</ul>
+<h2 id="2-planning-propriétaire-durable-et-projection">2. Planning, propriétaire durable et projection</h2>
+<p>Fichiers : domaine <code>weekly.rs</code>, runtime <code>dependencies/</code>, point <code>Kind::Schedule</code>, <code>moli-helpers</code> et intégration du démarrage.</p>
+<ul>
+<li>[x] Tests rouges : dimanche/minuit, chevauchements, limite après découpage, DST, redémarrage et coupures.</li>
+<li>[x] Normalisation pure ; validation de fuseau et recherche du prochain changement incluant les transitions de fuseau dans Jiff.</li>
+<li>[x] Propriétaire global paresseux, chargement validé, éditions CAS, publication durable et journalisée ; un ordonnanceur global borné.</li>
+<li>[x] Projection sans cache périodique ni commande directe ; le brouillon ne publie aucun état.</li>
+</ul>
+<h2 id="3-dépendances-des-graphes-et-confirmation-humaine">3. Dépendances des graphes et confirmation humaine</h2>
+<p>Fichiers : <code>moli-automation</code> (index et vérification), <code>moli-runtime</code> (verrou de définition et instantané des consommateurs).</p>
+<ul>
+<li>[x] Tests rouges : brouillon sans effet, graphe sans version courante inexécutable, mutation concurrente des consommateurs.</li>
+<li>[x] Index par identité ; graphe validé utilisant le courant ; verrou partagé pour save/approve/restore/delete et publication.</li>
+<li>[x] Aperçu signé par empreinte des versions et consommateurs ; tout changement pertinent exige un nouvel aperçu.</li>
+</ul>
+<h2 id="4-surfaces-et-vérification-finale">4. Surfaces et vérification finale</h2>
+<p>Fichiers : API dépendances/MCP/OpenAPI, CLI, sauvegarde, éditeur web, locales, documentation automatismes.</p>
+<ul>
+<li>[x] Contrats API pour brouillon/CAS/aperçu/publication PIN et refus invité ; CLI et MCP ne contournent aucune validation.</li>
+<li>[x] Éditeur avec fuseau, créneaux, versions, conflits et graphes concernés avant confirmation ; tests de conversion des horaires.</li>
+<li>[x] fmt, Clippy workspace strict, suites Rust ciblées (-j2), npm ci/test/build, i18n, catalogue et fuites.</li>
+<li>[ ] Commit final et soumission à Rust avec preuves ; contrôle complet au tour d’intégration selon la file existante.</li>
+</ul>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-auto-h5-planning.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

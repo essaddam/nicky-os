@@ -1,0 +1,177 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/components/coeur.md</title><link rel="stylesheet" href="../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../tests/README.html">Tests et preuves</a> · <a href="coeur.md">Code brut</a></p><h1>docs/components/coeur.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>20cc5ab2cfdbda8934ad89b45fa0a1bc579a2ab851a08cc2748f8258fee46747</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Le cœur : `moli-core` et `moli-runtime`</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> Tout passe par le cœur. Il tient l&#x27;état de la maison en mémoire, vérifie chaque ordre, le</span>
+<span id="L4" class="line"><a href="#L4">4</a> route vers le bon pilote, l&#x27;inscrit au journal et diffuse chaque changement. Il ne contient</span>
+<span id="L5" class="line"><a href="#L5">5</a> aucune logique d&#x27;appareil (c&#x27;est le rôle des [pilotes](pilotes.md)) et aucun LLM.</span>
+<span id="L6" class="line"><a href="#L6">6</a> </span>
+<span id="L7" class="line"><a href="#L7">7</a> ## `moli-core` : le vocabulaire (aucune entrée/sortie)</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> | Type | Rôle |</span>
+<span id="L10" class="line"><a href="#L10">10</a> |---|---|</span>
+<span id="L11" class="line"><a href="#L11">11</a> | `InstanceId` | une instance de pilote (`hue`, `tuya`, `clim-salon`…) |</span>
+<span id="L12" class="line"><a href="#L12">12</a> | `DeviceId` | `&lt;instance&gt;:&lt;identifiant natif stable&gt;` (`z2m:0x00158d…`, `hue:&lt;uuid&gt;`, `tuya:&lt;devid&gt;`). **Jamais dérivé d&#x27;un nom.** |</span>
+<span id="L13" class="line"><a href="#L13">13</a> | `PointId` | `&lt;device&gt;/&lt;clé&gt;` (`hue:&lt;uuid&gt;/on`) : une valeur d&#x27;un appareil |</span>
+<span id="L14" class="line"><a href="#L14">14</a> | `Device` | nom natif, fabricant, modèle, pièce native, membres (groupes Hue), `points` |</span>
+<span id="L15" class="line"><a href="#L15">15</a> | `PointSpec` | clé, libellé, `kind` (`binary` / `numeric{min,max,step}` / `enum{values}` / `enum_code{catalogue,version,codes}` / `text`), accès lecture/écriture, unité, sémantique (`on_off`, `brightness`, `power`…) |</span>
+<span id="L16" class="line"><a href="#L16">16</a> | `Value` | `Null`, `Bool`, `Int`, `Float`, `Text`, `EnumCode(u8)` ; `validate(kind, value)` refuse ce qui ne colle pas |</span>
+<span id="L17" class="line"><a href="#L17">17</a> | `Label` | nom et pièce choisis par l&#x27;humain : **une étiquette ne change jamais une identité** |</span>
+<span id="L18" class="line"><a href="#L18">18</a> | `Event` | `device_upserted`, `device_removed`, `state`, `availability`, `driver_status`, `label_changed`, `journal`, `approval_requested`, `approval_resolved`, `notice` |</span>
+<span id="L19" class="line"><a href="#L19">19</a> | `Origin` | `ui`, `api`, `mcp`, `cli`, `system`, `assistant`, `automation` : par où arrive une action |</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> La sémantique explicite `diagnostic` décrit la santé technique de l&#x27;équipement lui-même :</span>
+<span id="L22" class="line"><a href="#L22">22</a> charge, mémoire, durée de fonctionnement, trafic ou température de puce. Une mesure</span>
+<span id="L23" class="line"><a href="#L23">23</a> ambiante garde sa sémantique physique (`temperature`, `humidity`…), même si elle provient</span>
+<span id="L24" class="line"><a href="#L24">24</a> d&#x27;un équipement réseau. `diagnostic` ne se déduit jamais d&#x27;une clé ou d&#x27;une unité ; le</span>
+<span id="L25" class="line"><a href="#L25">25</a> pilote ou le profil doit la déclarer. Les symboles de trafic `B`, `B/s`, `Mbit/s` restent</span>
+<span id="L26" class="line"><a href="#L26">26</a> des `Unit::Other` et ne sont jamais des compteurs d&#x27;énergie.</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> ### Sélections énumérées codées</span>
+<span id="L29" class="line"><a href="#L29">29</a> </span>
+<span id="L30" class="line"><a href="#L30">30</a> `Kind::EnumCode` porte une référence de catalogue, sa version et un masque de</span>
+<span id="L31" class="line"><a href="#L31">31</a> 256 codes autorisés (32 octets fixes, sans allocation). `Value::EnumCode(u8)`</span>
+<span id="L32" class="line"><a href="#L32">32</a> conserve la sélection sans chaîne et sans vue numérique : `as_f64()` retourne</span>
+<span id="L33" class="line"><a href="#L33">33</a> `None`. Les catalogues natifs et leurs libellés restent à la frontière du</span>
+<span id="L34" class="line"><a href="#L34">34</a> système, dans l’adaptateur et la description initiale. `Kind::Enum` demeure</span>
+<span id="L35" class="line"><a href="#L35">35</a> compatible avec les pilotes historiques qui utilisent des valeurs textuelles.</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> Le code est sérialisé comme un entier JSON. Le lecteur générique garde cet</span>
+<span id="L38" class="line"><a href="#L38">38</a> entier comme `Int` ; seule la validation contre un schéma `EnumCode` peut le</span>
+<span id="L39" class="line"><a href="#L39">39</a> convertir en sélection typée. Une chaîne « 1 » n’est jamais convertie en code</span>
+<span id="L40" class="line"><a href="#L40">40</a> par le cœur. Les anciens états mis en cache sans référence de catalogue ne</span>
+<span id="L41" class="line"><a href="#L41">41</a> sont pas restaurés pour ce type. Un changement de référence ou de masque</span>
+<span id="L42" class="line"><a href="#L42">42</a> invalide la sélection courante jusqu’au prochain état validé.</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> L’enveloppe `Value` reste de 24 octets et `Sample` de 32 octets sur la plateforme</span>
+<span id="L45" class="line"><a href="#L45">45</a> 64 bits mesurée : le code utilise un octet, sans prétendre ramener tout le</span>
+<span id="L46" class="line"><a href="#L46">46</a> sample à un octet. L’historique utilise une catégorie distincte pour les codes ;</span>
+<span id="L47" class="line"><a href="#L47">47</a> ils sont exclus des moyennes, extrema et autres calculs numériques.</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> ## `moli-runtime` : le hub</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> `Hub` est un handle clonable (`Arc`) partagé par tout le monde.</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> - **Modèle** : appareils, états (`Sample { value, ts }`), étiquettes, sources d&#x27;images des</span>
+<span id="L54" class="line"><a href="#L54">54</a>   caméras. Lu sous `RwLock` ; ⚠️ ne jamais reprendre le verrou qu&#x27;on tient déjà en lecture</span>
+<span id="L55" class="line"><a href="#L55">55</a>   (blocage total déjà vécu).</span>
+<span id="L56" class="line"><a href="#L56">56</a> - **Bus** : `broadcast` d&#x27;`Event`. Un état n&#x27;est émis **que s&#x27;il change**. Un abonné trop lent</span>
+<span id="L57" class="line"><a href="#L57">57</a>   reçoit un nouvel instantané au lieu de bloquer les autres (SSE). Les consommateurs qui</span>
+<span id="L58" class="line"><a href="#L58">58</a>   ordonnent un consentement face aux événements retardés utilisent</span>
+<span id="L59" class="line"><a href="#L59">59</a>   `subscribe_with_position()` et `event_position()` : émission et abonnement partagent un</span>
+<span id="L60" class="line"><a href="#L60">60</a>   compteur local au hub ; le lecteur avance d’un par événement et de `n` sur `Lagged(n)`.</span>
+<span id="L61" class="line"><a href="#L61">61</a>   Les messages d’`Event` et les flux REST/SSE restent identiques.</span>
+<span id="L62" class="line"><a href="#L62">62</a> - **Commandes** : `hub.command(point, value, origin, actor)` → validation contre le</span>
+<span id="L63" class="line"><a href="#L63">63</a>   `PointSpec` (lecture seule, valeur invalide : refus) → **garde** → envoi au pilote</span>
+<span id="L64" class="line"><a href="#L64">64</a>   (délai 5 s) → journal. La confirmation arrive ensuite comme un événement `state`. Un appelant</span>
+<span id="L65" class="line"><a href="#L65">65</a>   qui abandonne (client parti, tâche annulée) : si l&#x27;ordre attendait encore dans la file du</span>
+<span id="L66" class="line"><a href="#L66">66</a>   pilote, il est abandonné avec lui et ne s&#x27;exécute jamais ; si le pilote l&#x27;avait déjà pris,</span>
+<span id="L67" class="line"><a href="#L67">67</a>   `CommandRequest::abandoned()` le lui dit jusqu&#x27;à l&#x27;envoi (un ordre pas encore parti ne part</span>
+<span id="L68" class="line"><a href="#L68">68</a>   plus), et la réponse est attendue quand même et journalisée. Si cette attente est elle-même</span>
+<span id="L69" class="line"><a href="#L69">69</a>   interrompue (arrêt du runtime), la ligne est écrite à sa destruction : la réponse si elle est</span>
+<span id="L70" class="line"><a href="#L70">70</a>   arrivée, sinon « résultat inconnu ». Toujours une seule ligne (commande directe comme demande</span>
+<span id="L71" class="line"><a href="#L71">71</a>   libérée par un humain). Prise et abandon sont tranchés de façon atomique</span>
+<span id="L72" class="line"><a href="#L72">72</a>   (`CommandRequest::claim`).</span>
+<span id="L73" class="line"><a href="#L73">73</a> - **Superviseur** : chaque pilote tourne dans sa tâche ; à chaque échec, sa file de commandes</span>
+<span id="L74" class="line"><a href="#L74">74</a>   est vidée et ses appareils passent hors ligne ; un `panic` est capturé, relance avec</span>
+<span id="L75" class="line"><a href="#L75">75</a>   attente croissante, statut exposé (`starting`, `running`, `waiting{reason}`, `backoff`,</span>
+<span id="L76" class="line"><a href="#L76">76</a>   `stopped`). Une panne de pilote n&#x27;emporte jamais le cœur.</span>
+<span id="L77" class="line"><a href="#L77">77</a> - **Journal** : chaque écriture (commande, étiquette, décision d&#x27;approbation, appareil</span>
+<span id="L78" class="line"><a href="#L78">78</a>   retrouvé à une autre adresse) avec origine,</span>
+<span id="L79" class="line"><a href="#L79">79</a>   acteur déclaré (borné à 64 caractères) et résultat ; persistant (`data/journal.jsonl`,</span>
+<span id="L80" class="line"><a href="#L80">80</a>   réécrit avec ses 2 000 dernières lignes au-delà de 8 Mio) ; les échecs d&#x27;écriture sur</span>
+<span id="L81" class="line"><a href="#L81">81</a>   disque sont comptés et visibles dans `/api/health` (`journal_failures`).</span>
+<span id="L82" class="line"><a href="#L82">82</a> - **Persistance** : `data/labels.toml` (étiquettes), `data/state.json` (dernières valeurs,</span>
+<span id="L83" class="line"><a href="#L83">83</a>   rejouées au démarrage avec leur horodatage d&#x27;origine), écritures périodiques ;</span>
+<span id="L84" class="line"><a href="#L84">84</a>   `data/addresses.json` (où chaque pilote a joint son appareil, sa MAC, son identité : de quoi</span>
+<span id="L85" class="line"><a href="#L85">85</a>   le retrouver si la box lui donne une autre adresse ; seulement appris : hors des sauvegardes,</span>
+<span id="L86" class="line"><a href="#L86">86</a>   perdu il se réapprend).</span>
+<span id="L87" class="line"><a href="#L87">87</a>   `DriverCtx::known_address`, `remember_address`, `moved` (journal), `known_devices`</span>
+<span id="L88" class="line"><a href="#L88">88</a>   (appareils publiés avant un redémarrage).</span>
+<span id="L89" class="line"><a href="#L89">89</a> - **Notices** : `hub.notice(...)` diffuse un message pour la maison (automatismes) : toast</span>
+<span id="L90" class="line"><a href="#L90">90</a>   dans le dashboard.</span>
+<span id="L91" class="line"><a href="#L91">91</a> - **Statistiques** : appareils, valeurs, pilotes, `rss_bytes` (lu dans `/proc/self/status`),</span>
+<span id="L92" class="line"><a href="#L92">92</a>   uptime.</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> ## La garde (`moli-runtime/src/guard.rs`)</span>
+<span id="L95" class="line"><a href="#L95">95</a> </span>
+<span id="L96" class="line"><a href="#L96">96</a> Règle posée dès le premier jour : **là où dort un enfant, aucun agent ne touche à rien sans</span>
+<span id="L97" class="line"><a href="#L97">97</a> un humain.**</span>
+<span id="L98" class="line"><a href="#L98">98</a> </span>
+<span id="L99" class="line"><a href="#L99">99</a> - `protected_rooms` (dans `[guard]` de `moli.toml`) : par exemple « Chambre des enfants »,</span>
+<span id="L100" class="line"><a href="#L100">100</a>   plus les autres noms que Hue ou HA donnent à la même pièce. Comparaison sans accents ni</span>
+<span id="L101" class="line"><a href="#L101">101</a>   casse ; un appareil est protégé si **l&#x27;une** de ses pièces (étiquette ou pièce native,</span>
+<span id="L102" class="line"><a href="#L102">102</a>   ou celles des membres d&#x27;un groupe) l&#x27;est.</span>
+<span id="L103" class="line"><a href="#L103">103</a> - `quiet_hours` : une plage horaire (par exemple 21 h → 7 h 30, fuseau de la config), pour</span>
+<span id="L104" class="line"><a href="#L104">104</a>   toutes les pièces ou celles listées dans `rooms`.</span>
+<span id="L105" class="line"><a href="#L105">105</a> - **Commandes de machine** (sémantique `control` : mettre en pause ou annuler une impression</span>
+<span id="L106" class="line"><a href="#L106">106</a>   3D) : retenues pour un humain **quelle que soit la pièce** dès que l&#x27;origine n&#x27;est pas de</span>
+<span id="L107" class="line"><a href="#L107">107</a>   confiance (`hub.rs`, `sensitive`). Une impression ratée ou un plateau abîmé ne se rattrape</span>
+<span id="L108" class="line"><a href="#L108">108</a>   pas : un agent propose, un humain décide.</span>
+<span id="L109" class="line"><a href="#L109">109</a> - **Ouvrir une porte** (sémantique `lock` : déverrouiller une serrure, tirer son pêne) : retenu</span>
+<span id="L110" class="line"><a href="#L110">110</a>   pour un humain **quelle que soit la pièce**, avec les mêmes origines que les machines</span>
+<span id="L111" class="line"><a href="#L111">111</a>   (`hub.rs`, `sensitive`). Verrouiller passe. Un point `lock` lisible est le pêne (`true` =</span>
+<span id="L112" class="line"><a href="#L112">112</a>   verrouillé : écrire `true` verrouille, toute autre valeur ouvre) ; un point `lock` en écriture</span>
+<span id="L113" class="line"><a href="#L113">113</a>   seule ouvre à chaque écriture (gâche, ouvre-porte). Un automatisme validé par un humain peut</span>
+<span id="L114" class="line"><a href="#L114">114</a>   ouvrir : c&#x27;est l&#x27;intention de cet humain.</span>
+<span id="L115" class="line"><a href="#L115">115</a> - Origines de confiance (jamais retenues) : `ui` (le dashboard avec une session PIN),</span>
+<span id="L116" class="line"><a href="#L116">116</a>   `system`, `automation` (un automatisme validé par un humain = son intention).</span>
+<span id="L117" class="line"><a href="#L117">117</a> - `household` (le dashboard du foyer **sans** code, mode `dashboard = &quot;trusted&quot;` : réseau</span>
+<span id="L118" class="line"><a href="#L118">118</a>   local ou personne reconnue par Cloudflare Access) : obéi partout, heures calmes comprises,</span>
+<span id="L119" class="line"><a href="#L119">119</a>   **sauf** dans une pièce protégée, sur une machine (`control`) et pour sortir un appareil</span>
+<span id="L120" class="line"><a href="#L120">120</a>   d&#x27;une pièce protégée, où il est retenu comme un agent. N&#x27;importe quel programme du réseau</span>
+<span id="L121" class="line"><a href="#L121">121</a>   peut se dire « dashboard » : seul le code le prouve. Le dashboard Maison ouvre alors la</span>
+<span id="L122" class="line"><a href="#L122">122</a>   feuille du code, puis libère l&#x27;ordre.</span>
+<span id="L123" class="line"><a href="#L123">123</a> - Les autres (`api`, `mcp`, `cli`, `assistant`) dans une pièce protégée ou en heures calmes :</span>
+<span id="L124" class="line"><a href="#L124">124</a>   l&#x27;ordre **n&#x27;est pas exécuté**, il devient une **demande d&#x27;approbation** (202 + id), qui</span>
+<span id="L125" class="line"><a href="#L125">125</a>   expire en 10 min. Seul un humain la libère (`/api/approvals/{id}`, en nommant le point).</span>
+<span id="L126" class="line"><a href="#L126">126</a> - Une pièce protégée qui ne correspond plus à aucun appareil (renommée) est **signalée**</span>
+<span id="L127" class="line"><a href="#L127">127</a>   (dashboard, santé, MCP, log) : une protection qui ne s&#x27;applique plus ne doit pas passer</span>
+<span id="L128" class="line"><a href="#L128">128</a>   inaperçue.</span>
+<span id="L129" class="line"><a href="#L129">129</a> - Un agent ne peut pas sortir un appareil d&#x27;une pièce protégée en changeant son étiquette,</span>
+<span id="L130" class="line"><a href="#L130">130</a>   ni renommer un appareil déjà nommé (il peut nommer un appareil sans nom). Avant de valider</span>
+<span id="L131" class="line"><a href="#L131">131</a>   un automatisme, l&#x27;éditeur montre pour chaque appareil renommé son nom d&#x27;origine et son</span>
+<span id="L132" class="line"><a href="#L132">132</a>   identifiant.</span>
+<span id="L133" class="line"><a href="#L133">133</a> </span>
+<span id="L134" class="line"><a href="#L134">134</a> ## Sessions humaines (`moli-api/src/session.rs`)</span>
+<span id="L135" class="line"><a href="#L135">135</a> </span>
+<span id="L136" class="line"><a href="#L136">136</a> La famille commande sans code depuis le dashboard (décision D0), hors des pièces protégées</span>
+<span id="L137" class="line"><a href="#L137">137</a> et des machines (resserré le 12 oct.). « Humain » au sens fort (valider un automatisme,</span>
+<span id="L138" class="line"><a href="#L138">138</a> libérer ce qu&#x27;un agent a demandé, commander une chambre, voir sa caméra) = un</span>
+<span id="L139" class="line"><a href="#L139">139</a> cookie de session obtenu avec le code **`MOLI_UI_PIN`** (ou `MOLI_UI_PIN_FILE` : de</span>
+<span id="L140" class="line"><a href="#L140">140</a> préférence un fichier tmpfs livré par un gestionnaire de secrets). Lié à l&#x27;appelant</span>
+<span id="L141" class="line"><a href="#L141">141</a> (adresse sur le réseau local, e-mail via Cloudflare Access), valable 30 jours, tous invalidés si le PIN change. Échecs comptés</span>
+<span id="L142" class="line"><a href="#L142">142</a> par appelant : verrouillage 15 min qui double jusqu&#x27;à 24 h. Sans PIN configuré, personne</span>
+<span id="L143" class="line"><a href="#L143">143</a> n&#x27;est humain (sûr par défaut), sauf l&#x27;installation d&#x27;une maison neuve (code d&#x27;installation dans</span>
+<span id="L144" class="line"><a href="#L144">144</a> les journaux, voir [installation.md](installation.md)). Détail : [api.md § 1.2 bis et 1.3](api.md).</span>
+<span id="L145" class="line"><a href="#L145">145</a> </span>
+<span id="L146" class="line"><a href="#L146">146</a> ## Le coffre des secrets (`moli-runtime/src/secrets.rs`)</span>
+<span id="L147" class="line"><a href="#L147">147</a> </span>
+<span id="L148" class="line"><a href="#L148">148</a> - `data/secrets.enc`, chiffré (ChaCha20-Poly1305 via `ring`), espace de noms par instance</span>
+<span id="L149" class="line"><a href="#L149">149</a>   (`hue/app_key`, `tuya/&lt;devid&gt;`, `assistant/api_key`, `automations/telegram_webhook`…).</span>
+<span id="L150" class="line"><a href="#L150">150</a> - Clé maître (64 chiffres hexadécimaux) : lue dans le fichier nommé par</span>
+<span id="L151" class="line"><a href="#L151">151</a>   `MOLI_MASTER_KEY_FILE` (de préférence un fichier tmpfs, monté en lecture seule dans le</span>
+<span id="L152" class="line"><a href="#L152">152</a>   conteneur), sinon dans `MOLI_MASTER_KEY`. Elle vit dans un gestionnaire de secrets, jamais</span>
+<span id="L153" class="line"><a href="#L153">153</a>   sur le disque de Moli (voir [exploitation.md](exploitation.md)). ⚠️ **Ne jamais la</span>
+<span id="L154" class="line"><a href="#L154">154</a>   régénérer** : le coffre deviendrait illisible.</span>
+<span id="L155" class="line"><a href="#L155">155</a> - Écriture : `… | docker exec -i moli-os /moli-os secrets set &lt;instance&gt; &lt;nom&gt;` : **toujours</span>
+<span id="L156" class="line"><a href="#L156">156</a>   par un tube**, jamais au clavier (refusé), jamais affiché. Le coffre relit le fichier avant</span>
+<span id="L157" class="line"><a href="#L157">157</a>   d&#x27;écrire (Moli peut tourner pendant l&#x27;écriture) ; la valeur est prise en compte au</span>
+<span id="L158" class="line"><a href="#L158">158</a>   redémarrage.</span>
+<span id="L159" class="line"><a href="#L159">159</a> - Le helper atomique partagé synchronise le fichier temporaire avant le renommage,</span>
+<span id="L160" class="line"><a href="#L160">160</a>   puis son répertoire. Toute erreur, y compris la synchronisation du répertoire</span>
+<span id="L161" class="line"><a href="#L161">161</a>   après renommage, est propagée : le coffre n&#x27;active pas la nouvelle valeur en mémoire.</span>
+<span id="L162" class="line"><a href="#L162">162</a>   Après une telle erreur, le fichier peut déjà contenir la nouvelle version ; le</span>
+<span id="L163" class="line"><a href="#L163">163</a>   succès de la sauvegarde n&#x27;est pas acquis et le pilote doit attendre une intervention.</span>
+<span id="L164" class="line"><a href="#L164">164</a> - Les secrets repris d&#x27;une installation Home Assistant passent de la même façon : par tube,</span>
+<span id="L165" class="line"><a href="#L165">165</a>   sans jamais apparaître.</span>
+<span id="L166" class="line"><a href="#L166">166</a> </span>
+<span id="L167" class="line"><a href="#L167">167</a> ## Images des caméras (`moli-runtime/src/media.rs`)</span>
+<span id="L168" class="line"><a href="#L168">168</a> </span>
+<span id="L169" class="line"><a href="#L169">169</a> Un pilote fournit une `SnapshotSource` par caméra (`ctx.provide_snapshots`). `hub.camera_image`</span>
+<span id="L170" class="line"><a href="#L170">170</a> l&#x27;appelle (20 s maxi) sans tenir de verrou. Une caméra d&#x27;une pièce protégée n&#x27;est montrée</span>
+<span id="L171" class="line"><a href="#L171">171</a> **qu&#x27;à une session humaine** ; l&#x27;outil MCP la refuse toujours ; l&#x27;assistant ne voit jamais</span>
+<span id="L172" class="line"><a href="#L172">172</a> d&#x27;images.</span>
+<span id="L173" class="line"><a href="#L173">173</a> </span>
+<span id="L174" class="line"><a href="#L174">174</a> ## Tests</span>
+<span id="L175" class="line"><a href="#L175">175</a> </span>
+<span id="L176" class="line"><a href="#L176">176</a> `crates/moli-runtime/tests/hub.rs` : pilote factice (prise), aller-retour de commande, panic</span>
+<span id="L177" class="line"><a href="#L177">177</a> capturé, étiquettes persistantes, cache d&#x27;état, garde (pièces, heures calmes, approbations).</span></pre></body></html>

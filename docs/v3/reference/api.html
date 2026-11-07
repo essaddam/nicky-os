@@ -1,0 +1,2064 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Surfaces externes : REST, SSE, MCP, CLI (modules/api/moli-api, apps/server/moli-os) · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="api.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#1-principes">1. Principes</a><a class="h3" href="#11-un-seul-routeur-un-seul-port">1.1 Un seul routeur, un seul port</a><a class="h3" href="#12-garde-host-anti-dns-rebinding">1.2 Garde Host (anti DNS-rebinding)</a><a class="h3" href="#12-bis-qui-appelle-modulesapimoli-apisrccallerrs-accessrs">1.2 bis Qui appelle (modules/api/moli-api/src/caller.rs, access.rs)</a><a class="h3" href="#13-origine-dune-action">1.3 Origine d&#x27;une action</a><a class="h3" href="#14-qui-la-garde-croit">1.4 Qui la garde croit</a><a class="h3" href="#15-ordres-retenus-et-approbation-humaine">1.5 Ordres retenus et approbation humaine</a><a class="h3" href="#16-journal">1.6 Journal</a><a class="h2" href="#2-rest">2. REST</a><a class="h3" href="#21-tableau-de-toutes-les-routes">2.1 Tableau de toutes les routes</a><a class="h3" href="#21-bis-le-plan-vivant-modulesapimoli-apisrcplanrs">2.1 bis Le plan vivant (modules/api/moli-api/src/plan.rs)</a><a class="h3" href="#21-ter-netatmo-météo">2.1 ter Netatmo météo</a><a class="h3" href="#22-formes-json-principales">2.2 Formes JSON principales</a><a class="h3" href="#22-bis-appuyer-sur-un-bouton-auto-h4">2.2 bis Appuyer sur un bouton (AUTO-H4)</a><a class="h3" href="#23-apisystem">2.3 /api/system</a><a class="h3" href="#24-exemples-curl">2.4 Exemples curl</a><a class="h2" href="#3-sse">3. SSE</a><a class="h3" href="#31-get-apievents">3.1 GET /api/events</a><a class="h3" href="#32-get-apiautomationslive">3.2 GET /api/automations/live</a><a class="h2" href="#4-mcp">4. MCP</a><a class="h3" href="#41-point-dentrée">4.1 Point d&#x27;entrée</a><a class="h3" href="#42-les-14-outils">4.2 Les 14 outils</a><a class="h3" href="#43-règles-de-history_sql">4.3 Règles de historysql</a><a class="h3" href="#44-exemple-curl">4.4 Exemple curl</a><a class="h2" href="#5-cli-moli-os">5. CLI moli-os</a><a class="h2" href="#6-codes-derreur">6. Codes d&#x27;erreur</a><a class="h2" href="#7-points-relevés-en-écrivant-cette-référence">7. Points relevés en écrivant cette référence</a><a class="h2" href="#appairage-android-tv">Appairage Android TV</a><a class="h2" href="#compteurs-auto-h2">Compteurs AUTO-H2</a><a class="h2" href="#invités-liés-à-une-réservation">Invités liés à une réservation</a><a class="h2" href="#commandes-de-minuteur-auto-h1">Commandes de minuteur (AUTO-H1)</a><a class="h2" href="#invitations-datées-et-vue-invitée">Invitations datées et vue invitée</a><a class="h3" href="#affectations-temporelles-auto-h3">Affectations temporelles AUTO-H3</a><a class="h3" href="#dépendances-exécutables-et-plannings">Dépendances exécutables et plannings</a><a class="h3" href="#scènes-détat-voulu">Scènes d’état voulu</a><a class="h2" href="#activation-explicite-google-cast">Activation explicite Google Cast</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="surfaces-externes--rest-sse-mcp-cli-modulesapimoli-api-appsservermoli-os">Surfaces externes : REST, SSE, MCP, CLI (<code>modules/api/moli-api</code>, <code>apps/server/moli-os</code>)</h1>
+<blockquote>
+<p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
+État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
+</blockquote>
+<p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
+<p>Référence de tout ce qu'un humain, un script ou un agent peut appeler de l'extérieur.
+Sources : <code>modules/api/moli-api/src/*.rs</code>, <code>engine/moli-core/src/event.rs</code>,
+<code>engine/moli-runtime/src/{hub.rs,guard.rs}</code>, <code>apps/server/moli-os/src/{main.rs,config.rs}</code>.
+Les autres composants sont décrits à côté : <a href="automatismes.html">automatismes.md</a>,
+<a href="moli.html">moli.md</a>, <a href="historique-energie.html">historique-energie.md</a>, <a href="dashboard.html">dashboard.md</a>.</p>
+<p>Conventions de ce document : tous les horodatages sont en <strong>millisecondes depuis l'epoch</strong>
+(UTC) ; un « point » s'écrit <code>&lt;device_id&gt;/&lt;clé&gt;</code> (ex. <code>z2m:0x00124b0000000001/state</code>) ; un
+<code>device_id</code> s'écrit <code>&lt;instance&gt;:&lt;id natif&gt;</code> (le <code>/</code> y est interdit, remplacé par <code>_</code>).</p>
+<hr/>
+<h2 id="1-principes">1. Principes</h2>
+<h3 id="11-un-seul-routeur-un-seul-port">1.1 Un seul routeur, un seul port</h3>
+<p><code>modules/api/moli-api/src/lib.rs</code> (<code>router()</code>) sert <strong>toutes</strong> les surfaces sur le même port
+(<code>[server] listen</code>, défaut <code>0.0.0.0:8790</code>) :</p>
+<table>
+<thead>
+<tr>
+<th>Préfixe</th>
+<th>Surface</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/api/*</code></td>
+<td>REST (JSON)</td>
+</tr>
+<tr>
+<td><code>/api/events</code>, <code>/api/automations/live</code></td>
+<td>flux SSE (server-sent events)</td>
+</tr>
+<tr>
+<td><code>/mcp</code></td>
+<td>Model Context Protocol, transport « streamable HTTP » (rmcp)</td>
+</tr>
+<tr>
+<td>tout le reste</td>
+<td>dashboard Svelte embarqué dans le binaire (<code>clients/web/dist</code>, repli SPA sur <code>index.html</code>) ; un chemin <code>/api/...</code> inconnu répond <code>404</code> sans corps</td>
+</tr>
+</tbody>
+</table>
+<p>Détails transverses :</p>
+<ul>
+<li>HTTP/1.1 uniquement (axum compilé avec la seule fonctionnalité <code>http1</code>), compression
+gzip/brotli sur les réponses.</li>
+<li>Pas d'en-têtes CORS. Les routes JSON exigent <code>content-type: application/json</code> (sinon
+<code>415</code>, rejet natif d'axum) : avec le cookie <code>SameSite=Strict</code>, c'est ce qui empêche une
+page web étrangère d'écrire dans la maison (CSRF).</li>
+<li>Taille de corps : <strong>256 Ko</strong> pour tout le JSON ; 4 Mo pour <code>/api/assistant/listen</code>
+(voix) et <code>/api/automations/import</code> (export HA). Au-delà : <code>413</code>.</li>
+<li>Bornes : un point fait au plus 256 caractères, un acteur déclaré 64 (au journal, sans
+caractère de contrôle), un texte de valeur 4 000 (<code>MAX_TEXT</code>) ; une commande hors bornes
+est refusée et journalisée sans son contenu.</li>
+<li><strong>Débit</strong> (<code>limit.rs</code>), par appelant et par tranche de 10 s, sur ce qui écrit seulement :
+<code>POST /api/command</code> et <code>PUT /api/labels/*</code> 30 (100 depuis le dashboard, un curseur envoie
+beaucoup de valeurs), <code>POST /api/approvals/*</code> 30, <code>POST /mcp</code> 120. Au-delà : <code>429</code>.</li>
+<li>Demandes d'autorisation : 50 en attente au plus ; une nouvelle demande pour le même point
+et la même origine remplace l'ancienne (la carte affichée est toujours la dernière).</li>
+<li>À l'arrêt (SIGTERM / Ctrl-C), les flux SSE se ferment : l'arrêt n'attend jamais un
+tableau de bord ouvert.</li>
+<li>Il n'y a <strong>pas d'authentification en lecture</strong> : tout client qui passe la garde <code>Host</code>
+lit l'état, le journal, l'historique, l'énergie. Seules certaines écritures exigent un
+humain (voir 1.3). Exception : le statut d'autorisation Netatmo exige aussi une session PIN
+(<code>GET /api/plugins/netatmo</code>, § 2.1 ter).</li>
+</ul>
+<h3 id="12-garde-host-anti-dns-rebinding">1.2 Garde <code>Host</code> (anti DNS-rebinding)</h3>
+<p><code>modules/api/moli-api/src/guard.rs</code>, middleware posé sur <strong>chaque</strong> route (REST, SSE, MCP,
+dashboard). Une page web peut faire envoyer des requêtes à ce serveur par un navigateur du
+réseau local, mais ne peut pas forger l'en-tête <code>Host</code>.</p>
+<ul>
+<li>Acceptés : <code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>, toute adresse IP écrite telle quelle (le
+rebinding DNS passe par un <strong>nom</strong> que l'attaquant contrôle, jamais par une IP), plus chaque
+entrée de <code>[server] allowed_hosts</code> dans <code>moli.toml</code>.</li>
+<li>Comparaison insensible à la casse, port retiré des deux côtés (<code>maison.lan:8790</code>,
+<code>[fe80::1]:8790</code> et <code>maison.lan</code> sont équivalents).</li>
+<li><code>Host</code> absent ou inconnu : <code>403</code> texte brut <code>host not allowed (add it to server.allowed_hosts)</code>.</li>
+<li>La validation d'hôte propre à rmcp est désactivée (<code>disable_allowed_hosts()</code>) : c'est
+cette garde unique qui protège aussi <code>/mcp</code>.</li>
+</ul>
+<p>Ce n'est pas une authentification : c'est une protection contre les sites tiers.</p>
+<h3 id="12-bis-qui-appelle-modulesapimoli-apisrccallerrs-accessrs">1.2 bis Qui appelle (<code>modules/api/moli-api/src/caller.rs</code>, <code>access.rs</code>)</h3>
+<p>Juste derrière la garde <code>Host</code>, le middleware <code>identify</code> établit <strong>une fois par requête</strong>
+qui est au bout du fil (<code>Caller</code>) :</p>
+<table>
+<thead>
+<tr>
+<th><code>via</code></th>
+<th>Quand</th>
+<th>Clé de session (<code>Caller::key</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>local</code></td>
+<td>client en boucle locale, <strong>sans</strong> en-tête Cloudflare</td>
+<td>l'adresse</td>
+</tr>
+<tr>
+<td><code>lan</code></td>
+<td>adresse privée, lien local ou ULA (IPv4 mappée ramenée en IPv4)</td>
+<td>l'adresse</td>
+</tr>
+<tr>
+<td><code>access</code></td>
+<td>requête venue par le tunnel (en-têtes <code>cf-ray</code> / <code>cf-connecting-ip</code> <strong>depuis la machine elle-même</strong>) <strong>et</strong> assertion <code>Cf-Access-Jwt-Assertion</code> valide : signature RS256 vérifiée contre les clés publiques de l'équipe (<code>https://&lt;team&gt;.cloudflareaccess.com/cdn-cgi/access/certs</code>, rafraîchies au plus une fois par minute, gardées si Cloudflare est injoignable), audience = l'application, émetteur = l'équipe, non expirée (60 s de tolérance), e-mail présent</td>
+<td><code>access:&lt;e-mail&gt;</code></td>
+</tr>
+<tr>
+<td><code>outside</code></td>
+<td>tout le reste : tunnel sans assertion valide, adresse publique, appareil du réseau qui imite Cloudflare. <strong>Refusé (403) sur toutes les routes.</strong></td>
+<td><code>cf:&lt;ip&gt;</code> ou l'adresse réelle</td>
+</tr>
+</tbody>
+</table>
+<p>Le tunnel se termine sur la machine elle-même : sans assertion valide, une requête venue
+par Cloudflare est une <strong>inconnue</strong>, jamais <code>local</code> ni <code>cli</code>. Sans <code>[server.access]</code>
+dans <code>moli.toml</code>, personne n'est reconnu par Cloudflare. Les en-têtes de Cloudflare ne
+comptent que venus de la machine elle-même (le tunnel) : un appareil du réseau local qui
+en ajoute est une inconnue, refusée, et sa clé reste son adresse réelle (il ne peut pas
+s'en choisir une pour échapper au blocage du PIN). Exemple : <code>maison.example.org</code>, une
+application Access dont la politique n'admet que les e-mails du foyer.</p>
+<h3 id="13-origine-dune-action">1.3 Origine d'une action</h3>
+<p>Chaque écriture porte une <code>Origin</code> (<code>engine/moli-core/src/event.rs</code>), décidée <strong>par le
+serveur</strong>, jamais déclarée librement :</p>
+<table>
+<thead>
+<tr>
+<th>Origine</th>
+<th>Attribuée quand</th>
+<th>Surface</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ui</code></td>
+<td>en-tête <code>x-moli-origin: ui</code> <strong>et</strong> une session humaine valide (cookie <code>moli_session</code> ouvert par PIN, même <code>Caller::key</code>, moins de 30 jours)</td>
+<td>dashboard</td>
+</tr>
+<tr>
+<td><code>household</code></td>
+<td>en-tête <code>x-moli-origin: ui</code> <strong>sans</strong> session, depuis le foyer (<code>lan</code>, <code>local</code>, <code>access</code>), si <code>[guard] dashboard = "trusted"</code> (défaut). N'importe quel programme du réseau peut l'envoyer : la garde le traite comme une personne <strong>sauf</strong> dans une pièce protégée, sur un point <code>Control</code> (machine) et pour sortir un appareil d'une pièce protégée, où l'ordre attend le code (202). Les heures calmes ne le retiennent pas</td>
+<td>dashboard sans code</td>
+</tr>
+<tr>
+<td><code>cli</code></td>
+<td>en-tête <code>x-moli-origin: cli</code> <strong>et</strong> <code>via = local</code> (jamais à travers le tunnel)</td>
+<td>scripts sur la machine</td>
+</tr>
+<tr>
+<td><code>api</code></td>
+<td>tout le reste en REST : pas d'en-tête, valeur inconnue, <code>ui</code> sans session, <code>cli</code> depuis le réseau, <code>mcp</code>…</td>
+<td>scripts, applications</td>
+</tr>
+<tr>
+<td><code>mcp</code></td>
+<td>tout appel d'outil MCP</td>
+<td>agents</td>
+</tr>
+<tr>
+<td><code>assistant</code></td>
+<td>ordres donnés par Moli pendant <code>POST /api/assistant</code>, <strong>quel que soit</strong> l'interlocuteur (acteur <code>Moli</code>)</td>
+<td>conversation du dashboard</td>
+</tr>
+<tr>
+<td><code>automation</code></td>
+<td>actions d'un automatisme dont un humain a validé cette version exacte (acteur = nom de l'automatisme)</td>
+<td>moteur d'automatismes</td>
+</tr>
+<tr>
+<td><code>system</code></td>
+<td>expiration d'un ordre retenu, opérations internes</td>
+<td>cœur</td>
+</tr>
+</tbody>
+</table>
+<p>La fonction <code>origin()</code> de <code>modules/api/moli-api/src/rest.rs</code> s'applique à
+<code>POST /api/command</code>, <code>POST /api/ambiance</code>, <code>PUT /api/labels/{id}</code>, à l'impression et au
+lancement d'un automatisme (acteur au journal, pour <code>ui</code> et <code>household</code> : <code>tableau de bord (&lt;e-mail ou adresse&gt;)</code>, établi par le serveur ; un <code>actor</code> envoyé par le client n'est
+gardé que pour les autres origines). <strong>Ce qui engage</strong> exige une session humaine (PIN),
+même depuis un dashboard de confiance : <code>POST /api/approvals/{id}</code> (libérer ce qu'un agent
+a demandé), valider / allumer / restaurer / supprimer un automatisme, l'image d'une caméra
+de pièce protégée, une pièce protégée ou une machine. Lancer un automatisme validé sans
+code n'est permis que si aucune de ses actions n'atteint une pièce protégée ou une
+machine. Décision D0 du 3 oct., resserrée le 12 oct. : la famille commande sans code hors
+des pièces protégées ; le PIN sert à valider, à autoriser, et pour les chambres. Sur le
+tableau de bord Maison, un ordre retenu ouvre la feuille du code ; une fois le code tapé
+(session de 30 jours sur ce navigateur), tout passe directement.</p>
+<p><strong>Navigateurs</strong> (<code>modules/api/moli-api/src/guard.rs</code>) : une écriture (<code>POST</code>, <code>PUT</code>, <code>DELETE</code>…)
+dont l'en-tête <code>Origin</code> désigne un autre hôte, ou que le navigateur marque <code>Sec-Fetch-Site: cross-site</code>/<code>same-site</code>, est refusée (403). Chaque réponse porte <code>X-Frame-Options: DENY</code>,
+<code>Content-Security-Policy: frame-ancestors 'none'</code>, <code>X-Content-Type-Options: nosniff</code> et,
+sous <code>/api/</code>, <code>Cache-Control: no-store</code> quand la route n'en dit pas d'autre.</p>
+<p><code>GET /api/session</code> renvoie <code>human</code>, <code>pin_configured</code>, <code>locked</code>, et aussi <code>trusted</code> (ce
+dashboard commande sans code), <code>via</code> et <code>who</code> (l'e-mail reconnu par Access).</p>
+<p><strong>Sessions humaines</strong> (<code>modules/api/moli-api/src/session.rs</code>) :</p>
+<ul>
+<li>Le code : celui choisi dans le tableau de bord (gardé chiffré, il l'emporte), sinon
+<code>MOLI_UI_PIN</code> ou <code>MOLI_UI_PIN_FILE</code>, jamais dans un fichier de config. Moins de 4 caractères :
+sessions humaines désactivées (personne n'est humain, les ordres retenus ne peuvent
+qu'expirer).</li>
+<li>Une maison <strong>qui n'a jamais eu de code</strong> (aucun choisi, rien dans l'environnement, aucune
+session jamais gardée), avec un coffre : un code d'installation à usage unique, valable une
+heure, écrit dans les journaux ; <code>POST /api/session/setup {code, pin}</code> choisit le code de la
+maison (6 chiffres au moins sans propriétaire Access, 4 sinon) et ouvre la session ; la
+maison en est avertie. Une maison qui a perdu son code ne se rouvre jamais ainsi.</li>
+<li>Changer le code (<code>PUT /api/session/pin {pin, current?}</code>) : le propriétaire Access librement ;
+dans une maison sans propriétaire, quiconque prouve le code actuel (mêmes verrous). La
+maison en est avertie, toutes les sessions se ferment.</li>
+<li>Cookie <code>moli_session</code> : <code>HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000</code> (30 jours),
+lié à la clé de l'appelant qui l'a ouvert : son adresse sur le réseau local, son e-mail
+à travers Access (l'adresse publique d'un téléphone change sans arrêt). Un cookie volé
+est inutile ailleurs.</li>
+<li>Seul le SHA-256 du jeton est conservé, dans le coffre chiffré (<code>core/ui_sessions</code>), avec
+une empreinte du PIN : changer le PIN ferme toutes les sessions. 20 sessions au plus
+(la plus ancienne est évincée).</li>
+<li>5 échecs depuis un même appelant : blocage 15 min, doublé à chaque récidive jusqu'à
+24 h. Le blocage est <strong>par appelant</strong> : un agent ne peut pas deviner le PIN.</li>
+<li>En plus, <strong>20 codes faux en une heure depuis le foyer</strong> (réseau de la maison, cette
+machine, Access) suspendent une heure la connexion par code du foyer, avec un avis (les
+commandes du foyer, elles, marchent toujours) : personne ne devine le code en changeant
+d'adresse. Internet (mots de passe, invitations, personnes connectées de là) a son propre
+budget de 20, avec son avis, et ne suspend jamais le code du foyer. Une session déjà
+ouverte n'est jamais touchée.</li>
+<li>Débits : <code>/api/session</code> 10 essais / 10 s par appelant ; Moli (<code>/api/assistant</code>) et les
+images de plan 20 / 10 s. Le budget large du tableau de bord (100 commandes / 10 s) ne
+vaut que pour le foyer, pas pour un simple en-tête.</li>
+</ul>
+<h3 id="14-qui-la-garde-croit">1.4 Qui la garde croit</h3>
+<p><code>engine/moli-runtime/src/guard.rs</code> (<code>GuardPolicy::check</code>). La politique vit dans
+<code>[guard]</code> de <code>moli.toml</code>, éditée par des humains seulement : aucune surface ne la modifie.</p>
+<table>
+<thead>
+<tr>
+<th>Origine</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ui</code>, <code>system</code>, <code>automation</code></td>
+<td>toujours obéi</td>
+</tr>
+<tr>
+<td><code>api</code>, <code>mcp</code>, <code>cli</code>, <code>assistant</code></td>
+<td><strong>retenu</strong> (approbation humaine) si l'une des règles ci-dessous s'applique, sinon exécuté</td>
+</tr>
+</tbody>
+</table>
+<p>Règles, dans l'ordre :</p>
+<ol>
+<li><strong>Pièce protégée</strong> (<code>protected_rooms</code>) : l'appareil, ou un membre s'il s'agit d'un
+groupe, est dans une pièce protégée. Toutes ses pièces comptent : l'étiquette de
+l'utilisateur <strong>et</strong> la pièce native (Hue…). Comparaison insensible à la casse, aux
+espaces multiples et aux accents (« chambre bebe » = « Chambre bébé »).
+Raison affichée : <code>pièce protégée (&lt;pièce&gt;)</code>.</li>
+<li><strong>Appareil sans pièce</strong> (<code>protect_unassigned = true</code>) : raison <code>appareil sans pièce connue</code>.</li>
+<li><strong>Heures calmes</strong> (<code>quiet_hours</code> : <code>from</code>, <code>to</code> en <code>HH:MM</code>, <code>timezone</code> IANA, <code>rooms</code>
+facultatif ; liste vide = toute la maison) : la fenêtre peut passer minuit, <code>from == to</code>
+= toute la journée, l'heure d'été est suivie. Raison <code>heures calmes (21:00 → 07:30)</code>.</li>
+</ol>
+<p>Règles annexes :</p>
+<ul>
+<li><strong>Étiquettes</strong> : une origine autre que <code>ui</code>/<code>system</code> ne peut pas changer la <strong>pièce</strong>
+d'un appareil situé dans une pièce protégée, sans pièce (si <code>protect_unassigned</code>), ou
+dans une pièce visée par des heures calmes ciblées (sinon un agent renommerait la pièce
+d'une lampe de chambre, puis la commanderait). <strong>Nom</strong> : un agent peut nommer un appareil
+qui n'en a pas encore (onboarding), jamais <strong>renommer</strong> un appareil déjà nommé (la phrase
+qu'un humain valide parle de ce nom). Refus : <code>403</code>. Nom et pièce sont nettoyés (pas de
+caractère de contrôle, espaces simples) et bornés à 60 caractères (<code>MAX_LABEL</code>).</li>
+<li><strong>Images</strong> : caméra dans une pièce protégée = image réservée à une session humaine
+(REST) et toujours refusée en MCP. Les heures calmes et <code>protect_unassigned</code> ne
+s'appliquent pas aux images (voir § 7).</li>
+<li><strong>Pièces protégées orphelines</strong> : une pièce protégée qui ne correspond à aucun appareil
+est signalée dans <code>guard.unmatched_protected_rooms</code> et dans les logs (protection qui ne
+s'applique plus, après un renommage côté Hue par exemple).</li>
+</ul>
+<h3 id="15-ordres-retenus-et-approbation-humaine">1.5 Ordres retenus et approbation humaine</h3>
+<p>Chemin d'une commande (<code>Hub::command</code>, <code>engine/moli-runtime/src/hub.rs</code>) :</p>
+<ol>
+<li>
+<p><strong>Validation d'abord</strong> : le point existe, il est inscriptible, la valeur respecte sa
+spécification (type, bornes, valeurs d'énumération ; les nombres sont normalisés en
+flottant). Une valeur invalide est refusée même dans une pièce protégée.</p>
+</li>
+<li>
+<p><strong>Garde</strong> : si la commande doit être retenue, une demande est créée :</p>
+<ul>
+<li><code>id</code> unique, jamais réutilisé d'un redémarrage à l'autre (≥ horodatage ms courant) ;</li>
+<li><code>expires</code> = +10 minutes ;</li>
+<li>nom de l'appareil, nom natif et pièces <strong>figés au moment de la demande</strong> (renommer
+l'appareil ensuite ne déguise pas ce que l'humain approuve) ;</li>
+<li>événement <code>approval_requested</code>, entrée de journal au résultat <code>pending</code>.</li>
+</ul>
+<p>Réponse REST : <strong><code>202 Accepted</code></strong> <code>{"ok": false, "pending": &lt;id&gt;, "reason": "..."}</code>.
+Réponse MCP : succès avec <code>status: "awaiting_human_approval"</code> (voir § 4).</p>
+</li>
+<li>
+<p><strong>Sinon</strong> : envoi au pilote propriétaire, attente de sa réponse (5 s), entrée de
+journal. Le pilote confirme l'<strong>envoi</strong> ; la confirmation d'état arrive par l'événement
+<code>state</code> suivant.</p>
+</li>
+</ol>
+<p>Décision humaine : <code>POST /api/approvals/{id}</code> avec <code>x-moli-origin: ui</code>, le cookie de
+session, et le corps <code>{"approve": true|false, "point": "&lt;point affiché sur la carte&gt;"}</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Contrôle</th>
+<th>Échec</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>origine <code>ui</code> (session valide, même IP)</td>
+<td><code>403</code> <code>only a human, from the dashboard, can decide</code></td>
+</tr>
+<tr>
+<td>la demande existe encore</td>
+<td><code>410</code> <code>unknown or already decided request</code></td>
+</tr>
+<tr>
+<td>le point envoyé est celui de la demande</td>
+<td><code>409</code> <code>this request is about another point than the one shown</code></td>
+</tr>
+<tr>
+<td>la demande n'a pas expiré</td>
+<td><code>410</code> <code>request expired</code></td>
+</tr>
+<tr>
+<td>(approuvée) l'ordre part maintenant</td>
+<td>erreurs de commande (<code>422</code>, <code>503</code>, <code>504</code>, <code>502</code>…), demande consommée quand même</td>
+</tr>
+</tbody>
+</table>
+<p>Puis événement <code>approval_resolved</code> et entrée de journal <code>approval</code> (origine <code>ui</code>, acteur
+<code>tableau de bord</code>). Toutes les 15 s, la maintenance expire les demandes échues
+(<code>decision: "expired"</code>, origine <code>system</code>). Les demandes en attente vivent <strong>en mémoire</strong> :
+un redémarrage les efface.</p>
+<h3 id="16-journal">1.6 Journal</h3>
+<p>Toute écriture est journalisée, réussie ou non (<code>JournalEntry</code>, <code>engine/moli-core/src/event.rs</code>) :
+<strong>qui</strong> (<code>origin</code> + <code>actor</code>), <strong>par quelle surface</strong> (<code>origin</code>), <strong>quoi</strong> (<code>action</code>),
+<strong>résultat</strong> (<code>outcome</code>), durée.</p>
+<table>
+<thead>
+<tr>
+<th>Champ</th>
+<th>Type</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>entier</td>
+<td>croissant, continu après redémarrage</td>
+</tr>
+<tr>
+<td><code>ts</code></td>
+<td>ms</td>
+<td>fin de l'opération</td>
+</tr>
+<tr>
+<td><code>origin</code></td>
+<td><code>ui</code> <code>api</code> <code>mcp</code> <code>cli</code> <code>system</code> <code>assistant</code> <code>automation</code></td>
+<td>surface</td>
+</tr>
+<tr>
+<td><code>actor</code></td>
+<td>texte, facultatif</td>
+<td>nom déclaré (corps REST <code>actor</code>, paramètre MCP <code>actor</code>, <code>Moli</code>, nom d'automatisme, <code>tableau de bord</code>)</td>
+</tr>
+<tr>
+<td><code>action</code></td>
+<td>objet, voir ci-dessous</td>
+<td>quoi</td>
+</tr>
+<tr>
+<td><code>outcome</code></td>
+<td><code>{"result":"ok"}</code>, <code>{"result":"err","error":"…"}</code>, <code>{"result":"pending","error":"en attente d'autorisation humaine #&lt;id&gt; : &lt;raison&gt;"}</code></td>
+<td>résultat</td>
+</tr>
+<tr>
+<td><code>duration_ms</code></td>
+<td>entier</td>
+<td>durée</td>
+</tr>
+<tr>
+<td><code>correlation</code></td>
+<td>texte, facultatif</td>
+<td>identité de la requête ou occurrence source, propagée aux actions du graphe</td>
+</tr>
+</tbody>
+</table>
+<p><code>action</code> (étiqueté par <code>kind</code>) :</p>
+<ul>
+<li><code>{"kind":"command","point":"…","value":…}</code></li>
+<li><code>{"kind":"occurrence","point":"…","occurrence":{"source":"&lt;hex32&gt;","sequence":1},"status":"published|replayed|ambiguous"}</code> : publication, réessai déjà transmis ou résultat non confirmé ; aucun rejeu implicite</li>
+<li><code>{"kind":"label","device":"…","label":{"name":"…","room":"…"}}</code> (label vide si refus)</li>
+<li><code>{"kind":"approval","request":&lt;id&gt;,"point":"…","value":…,"decision":"approved|denied|expired"}</code></li>
+</ul>
+<p>Stockage : <code>data/journal.jsonl</code> (ajout seul) + les 500 dernières entrées en mémoire.
+Lecture : <code>GET /api/journal</code>, outil MCP <code>get_journal</code>, événements SSE <code>journal</code>.</p>
+<hr/>
+<h2 id="2-rest">2. REST</h2>
+<p>Base : <code>http://&lt;hôte&gt;:8790</code>. Corps et réponses en JSON. Les erreurs émises par les
+handlers ont la forme <code>{"error": "&lt;message&gt;"}</code> ; les rejets d'extracteurs axum (JSON mal
+formé, champ manquant, requête invalide) répondent en <strong>texte brut</strong> (<code>400</code>, <code>415</code>,
+<code>422</code>).</p>
+<p>Légende « Accès » : <strong>libre</strong> = aucune condition au-delà de la garde <code>Host</code> ;
+<strong>humain</strong> = session humaine valide (cookie <code>moli_session</code> depuis la même IP).</p>
+<h3 id="21-tableau-de-toutes-les-routes">2.1 Tableau de toutes les routes</h3>
+<p><strong>État, appareils, système</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/health</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>{name:"moli-os", version, stats, guard, drivers}</code></td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/devices</code></td>
+<td>libre ; un invité : ses pièces seulement (§ 3.1)</td>
+<td>aucune</td>
+<td><code>Snapshot</code> : <code>{devices:[DeviceView], drivers:[DriverView], approvals:[ApprovalRequest], guard}</code></td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/devices/{id}</code></td>
+<td>libre ; un invité : ses pièces seulement</td>
+<td><code>id</code> = device_id</td>
+<td><code>DeviceView</code></td>
+<td><code>404</code> unknown device ; <code>403</code> invité, hors de ses pièces</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/devices/{id}/snapshot</code></td>
+<td>libre ; <strong>humain</strong> si la caméra est dans une pièce protégée</td>
+<td>aucune</td>
+<td>image brute, <code>content-type</code> de la caméra, <code>cache-control: no-store</code></td>
+<td><code>403</code> pièce protégée ; <code>404</code> appareil inconnu / pas une caméra ; <code>502</code> pas d'image en 20 s ou échec</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/home</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td>contenu de <code>data/home.json</code> (disposition du dashboard famille), <code>{}</code> si absent</td>
+<td><code>500</code> JSON invalide</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/system</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>{version, stats, drivers, bricks, surfaces, perf, coverage}</code> (carte du système, § 2.3)</td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/bench</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>data/bench.json</code> tel quel (comparaison avec Home Assistant, écrite par un script côté hôte, hors de ce dépôt)</td>
+<td><code>404</code> no comparison available yet</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Commandes, étiquettes, approbations, journal</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/plugins/netatmo</code></td>
+<td><strong>session PIN</strong></td>
+<td>aucune</td>
+<td><code>{instances:[{instance,status}]}</code> sans identifiant d'application ni jeton</td>
+<td><code>403</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/plugins/netatmo/{instance}/authorize</code></td>
+<td><strong>session PIN</strong>, origine configurée</td>
+<td><code>{}</code> (≤ 8 Kio)</td>
+<td><code>{url,expires_in:600}</code>, URL de consentement éphémère</td>
+<td><code>403</code>, <code>404</code>, <code>409</code>, <code>410</code>, <code>413</code>, <code>422</code>, <code>503</code></td>
+</tr>
+<tr>
+<td>GET, HEAD</td>
+<td><code>/api/plugins/netatmo/{instance}/callback</code></td>
+<td>retour public statique, garde <code>Host</code> conservée</td>
+<td>requête ≤ 8192 caractères, jamais reflétée</td>
+<td>HTML traduit, <code>no-store</code>, <code>no-referrer</code>, CSP stricte</td>
+<td><code>414</code>, <code>422</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/plugins/netatmo/{instance}/callback</code></td>
+<td><strong>même session PIN</strong> que l'autorisation, même origine</td>
+<td><code>{code,state}</code> (≤ 8 Kio)</td>
+<td><code>{connected:true}</code> après sauvegarde durable du couple de jetons</td>
+<td><code>403</code>, <code>404</code>, <code>409</code>, <code>410</code>, <code>413</code>, <code>422</code>, <code>429</code>, <code>502</code>, <code>503</code></td>
+</tr>
+<tr>
+<td>GET, HEAD</td>
+<td><code>/api/plugins/netatmo/callback.css</code>, <code>/api/plugins/netatmo/callback.js</code></td>
+<td>ressources publiques statiques, garde <code>Host</code> conservée</td>
+<td>aucune</td>
+<td>CSS / JS statiques, <code>no-store</code></td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/integrations/tuya-cloud</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>{instances:[{instance, configured}]}</code> (jamais les clés)</td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/integrations/tuya-cloud</code></td>
+<td><strong>humain</strong></td>
+<td><code>{access_id, access_secret, instance?}</code> (lettres et chiffres)</td>
+<td><code>{stored, instance}</code> ; le pilote redémarre avec elles en moins d'une minute</td>
+<td><code>403</code> ; <code>404</code> pas de pilote tuya ; <code>422</code> pas des clés Tuya ; <code>500</code> coffre</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/ambiances</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>[{id, name, icon, colors:["#rrggbb"], white (K), brightness (%), effect?}]</code> (<code>modules/lighting/moli-ambiance</code>)</td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/ambiance</code></td>
+<td>libre ; chaque ordre passe par la garde comme <code>/api/command</code></td>
+<td><code>{lights:[id…] (1 → 32, un groupe vaut ses membres), ambiance? | color? ("#rrggbb") | white? (1500 → 10000 K), actor?}</code></td>
+<td><code>{done:[id], held:[{device, point, approval, reason}], failed:[{device, error}], skipped:[id]}</code></td>
+<td><code>400</code> ; <code>404</code> ambiance inconnue</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/command</code></td>
+<td>libre ; origine via <code>x-moli-origin</code> (§ 1.3)</td>
+<td><code>{point, value, actor?, request_id?}</code> ; bouton : <code>value:null</code></td>
+<td><code>200 {ok:true}</code> ; <strong><code>202 {ok:false, pending:&lt;id&gt;, reason}</code></strong> si retenu</td>
+<td><code>404</code> point inconnu ; <code>403</code> lecture seule ; <code>422</code> valeur/identité invalide ; <code>409</code> identité conflictuelle/ancienne ou appui non confirmé ; <code>503</code> pilote/file/capacité ; <code>500</code> état d'occurrence illisible/non inscriptible ; <code>504</code> délai ; <code>502</code> pilote</td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/labels/{id}</code></td>
+<td>libre ; changer la pièce d'un appareil gardé exige <code>ui</code></td>
+<td><code>{name?, room?}</code> : absent = inchangé, <code>""</code> = effacé</td>
+<td><code>Label</code> <code>{name?, room?}</code></td>
+<td><code>404</code> unknown device ; <code>403</code> changement de pièce gardé ; <code>500</code> écriture de <code>labels.toml</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/journal</code></td>
+<td>libre</td>
+<td><code>?limit=</code> (défaut 100)</td>
+<td><code>[JournalEntry]</code>, plus récent d'abord (500 au plus en mémoire)</td>
+<td><code>400</code> requête invalide</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/approvals</code></td>
+<td>libre ; un invité : ses pièces seulement</td>
+<td>aucune</td>
+<td><code>[ApprovalRequest]</code>, plus ancien d'abord</td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/approvals/{id}</code></td>
+<td><strong>humain</strong> + <code>x-moli-origin: ui</code></td>
+<td><code>{approve: bool, point}</code></td>
+<td><code>{ok:true}</code></td>
+<td><code>403</code> ; <code>409</code> mauvais point ; <code>410</code> inconnue / expirée ; erreurs de commande si l'ordre approuvé échoue ; <code>400</code> id non numérique</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Session humaine</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/session</code></td>
+<td>libre</td>
+<td>cookie éventuel</td>
+<td><code>{human, pin_configured, locked}</code> (<code>locked</code> = cette IP est bloquée)</td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/session</code></td>
+<td>libre</td>
+<td><code>{pin}</code></td>
+<td><code>{human:true}</code> + <code>Set-Cookie: moli_session=…</code></td>
+<td><code>401</code> code incorrect ; <code>429</code> trop d'essais depuis cet appareil ; <code>503</code> aucun PIN configuré</td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/api/session</code></td>
+<td>libre</td>
+<td>cookie</td>
+<td><code>{human:false}</code> + cookie effacé (<code>Max-Age=0</code>)</td>
+<td>aucune</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Historique et énergie</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/history</code></td>
+<td>libre ; un invité : les points de ses pièces</td>
+<td><code>?point=</code> (obligatoire), <code>hours</code> (défaut 24, borné 1 min → 366 j), <code>points</code> (défaut 300, borné 10 → 2 000)</td>
+<td><code>Series</code> (§ 2.3)</td>
+<td><code>404</code> history is disabled ; <code>400</code> requête ; <code>403</code> invité, hors de ses pièces ; <code>500</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/history/retention</code></td>
+<td>foyer (pas les invités)</td>
+<td>—</td>
+<td><code>{filter, configured, last_validation, reduction}</code> : la politique configurée, la dernière réduction validée (quand, qui, points, lignes) et celle qui attend une personne (<code>rows</code>, <code>points</code>, <code>from</code>, <code>to</code>, <code>top</code>), comptée maintenant (<code>resume</code> signale une reprise après suspension, notamment après arrêt brutal) : ce plan est le seul qu'une validation applique</td>
+<td><code>404</code> history is disabled ; <code>500</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/history/retention/validate</code></td>
+<td><strong>session PIN</strong> (même tableau de confiance) ; refusé aux invités</td>
+<td><code>{at, fingerprint}</code> de la réduction affichée</td>
+<td><code>{ok, removed}</code> : le plan affiché est appliqué, rien de plus</td>
+<td><code>403</code> sans code ; <code>409</code> aucune réduction, décompte remplacé, plancher ou génération de suspension changés ; <code>410</code> décompte de plus de 15 min ; <code>404</code> history is disabled</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/energy</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>Summary</code> : puissance instantanée, aujourd'hui, hier, mois, projection, mois dernier, par compteur</td>
+<td><code>404</code> no [energy] meters configured ; <code>500</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/energy/series</code></td>
+<td>libre</td>
+<td><code>?step=hour|day|month</code> (obligatoire), <code>count</code> (défaut 24 / 30 / 12 ; borné 1 → 8 784 / 3 660 / 600)</td>
+<td><code>Report</code> <code>{step, from, to, currency, timezone, meters, buckets:[{start, meters:{&lt;id&gt;:{kwh, cost?}}}]}</code></td>
+<td><code>400</code> pas invalide ; <code>404</code> ; <code>500</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/weather/forecast</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td>Prévisions Open-Meteo (gardées 15 min) : <code>{timezone, utc_offset_seconds, hourly:{time, temperature_2m, weather_code, precipitation_probability, precipitation, cloud_cover, wind_speed_10m, is_day}, daily:{time, weather_code, temperature_2m_max/min, precipitation_sum, precipitation_probability_max, wind_speed_10m_max, sunrise, sunset}}</code> : 25 heures, 7 jours</td>
+<td><code>404</code> maison sans position ; <code>502</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/weather/map</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td>Carte météo, 400 × 300 km autour de la maison (centre arrondi au dixième de degré) : <code>{area:{south, west, north, east}, house:[x, y] (0..1), km:[400, 300], weather:{grid:[12, 9], hours, utc_offset_seconds, u, v, cloud, rain}, land:{z, x0, y0, x1, y1}|null}</code>. Vent (km/h, est/nord), nuages (%), pluie (mm) en tableaux plats <code>[heure × points + point]</code> sur 24 h (Open-Meteo, une requête, gardée 1 h) ; <code>land</code> = tuiles d'altitude à lire (null tant qu'elles ne sont pas là)</td>
+<td><code>404</code> maison sans position ; <code>502</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/weather/land/{z}/{x}/{y}.png</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td>Une tuile d'altitude (Terrain Tiles, Terrarium : altitude = R·256 + G + B/256 − 32768), seulement celles de la maison, demandées une fois et gardées dans <code>data/weather-land/</code></td>
+<td><code>404</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Assistant (Moli)</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/assistant</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>{ready, model, listen}</code> ; non configuré : <code>{ready:false, listen:false, configured:false}</code></td>
+<td>aucune</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/assistant</code></td>
+<td>libre ; Moli agit en origine <code>assistant</code></td>
+<td><code>Turn</code> : <code>{messages:[{role:"user"|"assistant", content}], surface?: "bubble"|"page"}</code>, dernier message = utilisateur</td>
+<td><code>Reply</code> : <code>{reply, cards:[…], actions:[{point, device, value, status:"done"|"held"|"failed", request?, reason?, error?}], model, usage:{prompt_tokens, completion_tokens, steps}}</code></td>
+<td><code>400</code> ; <code>429</code> occupé (2 tours simultanés, 60 tours / 10 min tous clients confondus) ; <code>502</code> fournisseur du modèle ; <code>503</code> non configuré / pas de clé</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/assistant/listen</code></td>
+<td>libre</td>
+<td>corps = audio brut, <code>content-type: audio/*</code>, ≥ 200 octets</td>
+<td><code>{text}</code> (transcription)</td>
+<td><code>400</code> pas de l'audio / trop court ; <code>429</code> ; <code>502</code> ; <code>503</code> voix désactivée</td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/assistant/recording</code></td>
+<td><strong>humain</strong></td>
+<td><code>{days}</code> (7 au plus, 0 = arrêt)</td>
+<td><code>{recording_until}</code> : ce qu'entendent les boîtiers est gardé jusque-là</td>
+<td><code>403</code> ; <code>503</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/assistant/recordings/{name}</code></td>
+<td><strong>humain</strong></td>
+<td>aucune</td>
+<td>le WAV d'un boîtier (gardé 7 jours)</td>
+<td><code>403</code> ; <code>404</code></td>
+</tr>
+</tbody>
+</table>
+<p>Limites de <code>Turn</code> : 14 derniers messages renvoyés au modèle, 2 000 caractères chacun,
+6 allers-retours modèle par tour, 8 cartes au plus (types <code>device</code>, <code>room</code>, <code>energy</code>,
+<code>weather</code>, <code>remote</code>, <code>cameras</code>, <code>history</code>). Détails : <a href="moli.html">moli.md</a>.</p>
+<p><strong>Automatismes</strong> (règles complètes : <a href="automatismes.html">automatismes.md</a>)</p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/automations</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>{automations:[Vue], abilities:{telegram, writer}}</code>, plus récemment modifié d'abord</td>
+<td><code>503</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations</code></td>
+<td>libre ; sans session = brouillon d'auteur <code>agent</code></td>
+<td><code>Automation</code> : <code>name</code>, <code>graph</code>, <code>mode?</code> ; <code>id</code> facultatif (donné par Moli depuis le nom)</td>
+<td><code>Vue</code> (jamais validé, jamais allumé)</td>
+<td><code>422</code> nom vide, &gt; 60 nœuds, &gt; 120 liens, &gt; 400 automatismes, JSON invalide ; <code>500</code> écriture ; <code>503</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/automations/{id}</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>Vue</code> + <code>runs</code> (20 dernières exécutions)</td>
+<td><code>404</code></td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/automations/{id}</code></td>
+<td>libre ; sans session, ne peut pas allumer</td>
+<td><code>Automation</code> (<code>id</code> du corps ignoré)</td>
+<td><code>Vue</code> ; un changement de logique fait perdre la validation</td>
+<td><code>404</code> ; <code>422</code> ; <code>500</code></td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/api/automations/{id}</code></td>
+<td><strong>humain</strong></td>
+<td>aucune</td>
+<td><code>{ok:true}</code></td>
+<td><code>403</code> ; <code>404</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/{id}/approve</code></td>
+<td><strong>humain</strong></td>
+<td><code>{fingerprint}</code> = empreinte de la version affichée</td>
+<td><code>Vue</code> (validée et allumée)</td>
+<td><code>403</code> ; <code>404</code> ; <strong><code>409</code></strong> empreinte différente (relire) ; <code>422</code> problèmes à corriger</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/{id}/enabled</code></td>
+<td>éteindre : libre ; allumer : <strong>humain</strong></td>
+<td><code>{on, fingerprint?}</code> (empreinte obligatoire pour <code>on:true</code>, qui équivaut à <code>approve</code>)</td>
+<td><code>Vue</code></td>
+<td><code>403</code> ; <code>404</code> ; <code>409</code> ; <code>422</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/{id}/restore</code></td>
+<td><strong>humain</strong></td>
+<td>aucune</td>
+<td><code>Vue</code> revenue à la dernière version validée</td>
+<td><code>403</code> ; <code>404</code> ; <code>422</code> pas de version validée</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/{id}/run</code></td>
+<td><strong>humain</strong>, ou le tableau de bord de la maison sans code (<code>household</code>, même règle qu'une commande : une routine validée se lance sans code si aucune de ses actions n'atteint une pièce protégée ou une machine)</td>
+<td><code>{fingerprint}</code></td>
+<td><code>Run</code> démarrée (<code>status:"running"</code>, <code>steps:[]</code>) ; suivi par <code>/api/automations/live</code></td>
+<td><code>403</code> ; <code>404</code> ; <code>409</code> ; <code>422</code> non validée / problèmes / pas de déclencheur</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/{id}/test</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td><code>Run</code> à blanc, terminée (<code>dry:true</code>) : conditions lues pour de vrai, aucune action, aucune attente</td>
+<td><code>404</code> ; <code>422</code> pas de déclencheur</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/check</code></td>
+<td>libre</td>
+<td><code>{graph}</code></td>
+<td><code>Check</code> : <code>{summary (phrase française), problems:[{node?, level:"error"|"warning", message}], protected:[pièces protégées touchées]}</code></td>
+<td><code>422</code> ; <code>503</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/draft</code></td>
+<td>libre</td>
+<td><code>{request, current?: Automation}</code> (<code>request</code> coupée à 2 000 caractères ; <code>current</code> borné comme à l'enregistrement)</td>
+<td><code>{name, mode, graph, check, note}</code> ; <strong>rien n'est enregistré</strong></td>
+<td><code>400</code> (dont <code>current</code> &gt; 60 nœuds ou &gt; 120 liens) ; <code>429</code> ; <code>502</code> ; <code>503</code> Moli non configuré</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/automations/import</code></td>
+<td><strong>humain</strong> (vérifié avant le corps)</td>
+<td><code>{automations:[{alias, description?, mode?, yaml, entities?, ha_id?}]}</code> (150 au plus)</td>
+<td><strong><code>202 {started:&lt;n&gt;}</code></strong> : traduction en tâche de fond, chaque traduction par le sas de Moli, brouillons d'auteur <code>import</code> dont la note cite l'automatisation HA (<code>ha_id</code>) à désactiver ; déjà importés (par nom enregistré ou SHA-256 du YAML) ignorés</td>
+<td><code>403</code> sans session ; <code>400</code> &gt; 150, ou existants + à traduire &gt; 400 ; <code>429</code> import déjà en cours ; <code>503</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/automations/runs</code></td>
+<td>libre</td>
+<td><code>?automation=&lt;id&gt;&amp;limit=</code> (défaut 50, max 500)</td>
+<td><code>[Run]</code>, plus récente d'abord</td>
+<td><code>503</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/automations/live</code></td>
+<td>libre</td>
+<td>aucune</td>
+<td>flux SSE (§ 3.2)</td>
+<td><code>503</code> (dont trop de flux ouverts, § 3.1)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Flux et MCP</strong></p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Chemin</th>
+<th>Accès</th>
+<th>Entrée</th>
+<th>Réponse</th>
+<th>Erreurs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/events</code></td>
+<td>libre ; un invité : ses pièces seulement</td>
+<td>aucune</td>
+<td>flux SSE : <code>snapshot</code> puis <code>event</code> (§ 3.1)</td>
+<td><code>503</code> trop de flux ouverts</td>
+</tr>
+<tr>
+<td>POST (GET, DELETE selon le client)</td>
+<td><code>/mcp</code></td>
+<td>libre ; origine <code>mcp</code></td>
+<td>JSON-RPC 2.0</td>
+<td>voir § 4</td>
+<td><code>403</code> hôte</td>
+</tr>
+</tbody>
+</table>
+<p><code>503</code> sur les routes d'automatismes = <code>automations are not running</code> ; en pratique
+<code>moli-os serve</code> démarre toujours le moteur.</p>
+<h3 id="21-bis-le-plan-vivant-modulesapimoli-apisrcplanrs">2.1 bis Le plan vivant (<code>modules/api/moli-api/src/plan.rs</code>)</h3>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Route</th>
+<th>Accès</th>
+<th>Détail</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/plan</code></td>
+<td>libre</td>
+<td><code>{ skin?, floors: [...] }</code>. Étage <strong>image</strong> : <code>{ id, name, image, devices: [{ id, x, y }] }</code>, coordonnées 0–1 sur l'image. Étage <strong>dessiné</strong> : `{ id, name, size: [l, h], elevation?, offset?: [x, y], height?, roof?: { ridge: "x"</td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/plan</code></td>
+<td><strong>session humaine</strong></td>
+<td>même forme ; 8 étages, 400 appareils, 400 murs/ouvertures/éléments, 100 pièces (3 à 64 points) par étage au plus ; tout dans l'étage (100 cm de marge), 100 m de côté au plus ; types connus (<code>skin</code> : plan, blueprint, nuit, aquarelle ; <code>kind</code> de pièce, d'ouverture, d'élément : listes de <code>plan.rs</code>) ; ids <code>[a-z0-9-]</code>, noms ≤ 60 ; image connue ; écriture atomique (nom temporaire unique) de <code>data/plan.json</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/clients/shared/mobile/register</code></td>
+<td><strong>le foyer</strong> (LAN, ou Cloudflare Access : la vue web de l'appli), jamais un invité</td>
+<td>appairage d'un téléphone (`{ name, platform: ios</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/phones/{id}/report</code></td>
+<td><strong>jeton du téléphone</strong> (<code>Authorization: Bearer</code>) ; seule route joignable sans réseau de la maison ni Access (<code>Via::Phone</code>, application Access « bypass » sur <code>/api/phones</code>)</td>
+<td><code>{ battery?, charging?, latitude?, longitude?, accuracy?, wifi?, app?, reason?, push_token? }</code> bornés → <code>{ home }</code> (la maison, apprise sur son Wi-Fi) ; 401 = jeton refusé, l'appli se réappaire ; 403 = sa personne n'est plus de la maison (retirée, séjour d'invité terminé), qui ne lui envoie plus de notification non plus. Retirer une personne oublie ses téléphones</td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/api/phones/{id}</code></td>
+<td><strong>session humaine</strong></td>
+<td>oublie un téléphone (perdu, vendu) : son jeton cesse de marcher</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/plan/images</code></td>
+<td><strong>session humaine</strong></td>
+<td>corps = l'image (PNG, JPEG, WebP, SVG ; 8 Mo au plus) ; réponse <code>{ image: "&lt;16 hex&gt;.&lt;ext&gt;" }</code> (nom tiré du contenu)</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/plan/images/{name}</code></td>
+<td>libre</td>
+<td>l'image, <code>immutable</code>, avec une CSP <code>sandbox</code> (un SVG ouvert seul ne peut rien exécuter)</td>
+</tr>
+</tbody>
+</table>
+<p>Notifier un téléphone : <code>POST /api/command</code> sur <code>telephones:&lt;id&gt;/push</code> (texte : une ligne de titre, puis le message), ou le canal « telephone » d'un automatisme. Envoi par le service push d'Expo (jeton de l'appli), qui relaie vers Apple ou Google.</p>
+<h3 id="21-ter-netatmo-météo">2.1 ter Netatmo météo</h3>
+<p>Les instances activées par le binaire fournissent leur passerelle au routeur. Le statut
+ne révèle que leurs identifiants Moli et l'un des états <code>needs_credentials</code>,
+<code>needs_authorization</code>, <code>authorizing</code>, <code>connected</code>, <code>unavailable</code>. La carte de connexion
+ne s'affiche que pour ces instances ; elle ne reçoit aucun secret d'application.</p>
+<p>Le POST d'autorisation construit l'URL du fournisseur fixe sans contacter Netatmo.
+Le navigateur vérifie fournisseur, chemin, périmètre <code>read_station</code> et retour exact
+sur son origine actuelle. Une autre origine, même admise dans <code>allowed_hosts</code>, est refusée.
+Une nouvelle tentative remplace la précédente. L'état aléatoire à usage unique expire
+après dix minutes et est lié au cookie PIN validé, pas uniquement à l'adresse du client.</p>
+<p>Le GET de retour est une exception publique explicite de <code>caller::public</code>, pour que le
+cookie <code>SameSite=Strict</code> conserve sa protection lors du retour externe. Il ne recherche
+pas l'instance et n'embarque aucune valeur de requête. Son script enlève les paramètres
+de l'adresse affichée, puis POSTe code et état de même origine. Le POST reste privé,
+limité à 8 Kio après preuve humaine ; le code fait au plus 2048 caractères ASCII visibles,
+l'état 64 chiffres hexadécimaux. Déconnexion, changement de PIN et expiration invalident
+le lien à la session. Aucun cookie ni contrôle intersite existant n'est affaibli.</p>
+<p>Les jetons ne figurent dans aucune réponse. Les erreurs sont des textes traduits sûrs,
+sans contenu fournisseur. La file de contrôle fait quatre entrées, attente vingt secondes ;
+<code>409</code> signale l'occupation et <code>429</code> impose <code>Retry-After</code> borné à 60–900 secondes.
+Le renouvellement ambigu ou le refus de stockage impose de reconnecter le service.
+Une réponse <code>{connected:true}</code> confirme la conservation durable de l'autorisation ;
+la fraîcheur des mesures est qualifiée séparément par le pilote.</p>
+<p>Contrat complet : <a href="../../../plugins/netatmo/openapi.yaml">OpenAPI Netatmo</a>.
+Installation et limites : <a href="../../../plugins/netatmo/README.md">paquet Netatmo</a>.</p>
+<h3 id="22-formes-json-principales">2.2 Formes JSON principales</h3>
+<p><strong><code>DeviceView</code></strong> (<code>GET /api/devices/{id}</code>, éléments de <code>Snapshot.devices</code>) : l'appareil
+« aplati » plus son état.</p>
+<table>
+<thead>
+<tr>
+<th>Champ</th>
+<th>Type</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>texte</td>
+<td><code>device_id</code>, stable, jamais dérivé d'un nom</td>
+</tr>
+<tr>
+<td><code>instance</code></td>
+<td>texte</td>
+<td>instance de pilote propriétaire</td>
+</tr>
+<tr>
+<td><code>native_name</code></td>
+<td>texte</td>
+<td>nom dans le système source (peut changer)</td>
+</tr>
+<tr>
+<td><code>manufacturer</code>, <code>model</code>, <code>description</code>, <code>native_room</code></td>
+<td>texte, facultatifs</td>
+<td></td>
+</tr>
+<tr>
+<td><code>members</code></td>
+<td><code>[device_id]</code>, facultatif</td>
+<td>pour un groupe : appareils atteints (la garde vérifie leurs pièces)</td>
+</tr>
+<tr>
+<td><code>points</code></td>
+<td><code>[PointSpec]</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>label</code></td>
+<td><code>{name?, room?}</code></td>
+<td>étiquettes de l'utilisateur (priment sur le natif)</td>
+</tr>
+<tr>
+<td><code>online</code></td>
+<td>booléen ou <code>null</code></td>
+<td><code>null</code> = disponibilité inconnue</td>
+</tr>
+<tr>
+<td><code>state</code></td>
+<td><code>{&lt;clé&gt;: {value, ts}}</code></td>
+<td>dernière valeur par point</td>
+</tr>
+<tr>
+<td><code>camera</code></td>
+<td><code>true</code>, présent seulement pour une caméra</td>
+<td>image via <code>/snapshot</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong><code>PointSpec</code></strong> : <code>{key, label, kind, access:{read, write}, unit?, semantic}</code>.</p>
+<ul>
+<li><code>kind</code> : <code>{"type":"binary"}</code>, <code>{"type":"numeric","min"?,"max"?,"step"?}</code>,
+<code>{"type":"enum","values":[…]}</code>, <code>{"type":"enum_code","catalogue":1,"version":1,"codes":[0,2]}</code>, <code>{"type":"text"}</code>.
+Pour <code>enum_code</code>, la valeur JSON est un entier de 0 à 255 présent dans <code>codes</code>.
+Son interprétation vient du catalogue versionné de la description initiale,
+jamais de sa position dans une liste ni d’une conversion de texte en nombre.</li>
+<li><code>unit</code> : symbole (<code>W</code>, <code>kWh</code>, <code>Wh</code>, <code>VA</code>, <code>V</code>, <code>mV</code>, <code>A</code>, <code>°C</code>, <code>%</code>, <code>lx</code>, <code>hPa</code>, <code>dB</code>,
+<code>ppm</code>, <code>s</code>, <code>min</code>, <code>h</code>, ou tout autre texte).</li>
+<li><code>semantic</code> : <code>on_off</code>, <code>brightness</code>, <code>color_temp</code>, <code>color</code>, <code>power</code>, <code>apparent_power</code>,
+<code>energy</code>, <code>voltage</code>, <code>current</code>, <code>temperature</code>, <code>humidity</code>, <code>pressure</code>, <code>illuminance</code>,
+<code>battery</code>, <code>battery_low</code>, <code>signal_strength</code>, <code>contact</code>, <code>occupancy</code>, <code>water_leak</code>,
+<code>smoke</code>, <code>tamper</code>, <code>config</code>, <code>other</code>.</li>
+<li><code>value</code> : scalaire JSON (<code>true</code>, <code>42</code>, <code>21.5</code>, <code>"auto"</code>, <code>null</code>). Binaire → booléen,
+numérique → nombre, énumération → texte exact.</li>
+</ul>
+<p><strong><code>DriverView</code></strong> : <code>{instance, kind, integration, status}</code> (<code>integration</code> : voir § 2.3) avec <code>status</code> = <code>{"state":"starting"}</code>,
+<code>{"state":"running"}</code>, <code>{"state":"backoff","error","retry_in_ms"}</code>,
+<code>{"state":"waiting","reason"}</code> (attend un geste humain, ex. bouton d'appairage),
+<code>{"state":"stopped"}</code>.</p>
+<p><strong><code>guard</code></strong> (<code>GuardStatus</code>) : <code>{protected_rooms:[…], unmatched_protected_rooms?:[…], protect_unassigned, quiet_hours?:{from, to, timezone, rooms, active}}</code>.</p>
+<p><strong><code>stats</code></strong> : <code>{uptime_ms, devices, points, drivers, drivers_running, rss_bytes}</code>
+(<code>rss_bytes</code> : Linux seulement, sinon <code>null</code>).</p>
+<p><strong><code>ApprovalRequest</code></strong> : <code>{id, ts, expires, point, value, origin, actor?, reason, device_name, native_name, rooms}</code>.</p>
+<p><strong><code>Series</code></strong> (<code>/api/history</code>) : <code>{point, from, to, total (changements dans la fenêtre), before:[ts, valeur]|null, first:[ts, valeur]|null, last:[ts, valeur]|null, raw:[[ts, valeur]…], buckets:[{ts, avg, min, max, count}], truncated}</code>. <code>raw</code> si les
+changements tiennent dans <code>points</code>, sinon <code>buckets</code> pour un point numérique (ou les
+changements les plus récents et <code>truncated:true</code> pour un point non numérique).</p>
+<p><strong><code>Summary</code></strong> (<code>/api/energy</code>) : <code>{currency, timezone, since?, period?, price_now?, period_point?, meters:[{id, name, role:"grid"|"total"|"circuit", point, power?, power_w?, power_ts?}], live?:{point, max, warn, unit?, value?, ts?}, today, yesterday, month, last_month, month_projection?, monthly_fee?, budget_point?}</code> ; chaque période =
+<code>{from, to, total:{kwh, cost?}, meters:{&lt;id&gt;:{kwh, cost?}}, unmeasured?}</code>.</p>
+<p><strong>Vue d'automatisme</strong> (réponses de <code>/api/automations*</code>) :</p>
+<table>
+<thead>
+<tr>
+<th>Champ</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>automation</code></td>
+<td>l'objet <code>Automation</code> : <code>{id, name, enabled, mode:"restart"|"single"|"queued", graph:{nodes, edges}, author:"human"|"assistant"|"agent"|"import", approved?, approved_version?, note?, created, updated}</code></td>
+</tr>
+<tr>
+<td><code>summary</code>, <code>problems</code>, <code>protected</code></td>
+<td>verdict du vérificateur (<code>Check</code>)</td>
+</tr>
+<tr>
+<td><code>approved</code></td>
+<td>la version actuelle est celle qu'un humain a validée</td>
+</tr>
+<tr>
+<td><code>live</code></td>
+<td><code>enabled</code> <strong>et</strong> <code>approved</code> : tournera au prochain déclenchement</td>
+</tr>
+<tr>
+<td><code>fingerprint</code></td>
+<td>SHA-256 (hex complet) du mode, des nœuds (id + étape) et des liens ; ni le nom ni la position sur le canevas n'en font partie</td>
+</tr>
+<tr>
+<td><code>can_restore</code></td>
+<td>une version validée existe et diffère de l'actuelle</td>
+</tr>
+<tr>
+<td><code>last_run</code></td>
+<td><code>{id, status, started, why, dry}</code> ou <code>null</code></td>
+</tr>
+</tbody>
+</table>
+<p>Nœuds du graphe (<code>type</code> + paramètres, <code>x</code>/<code>y</code> pour le canevas) : déclencheurs
+<code>when_occurrence</code> (<code>point</code>, <code>value?</code> : filtre facultatif, aucune valeur d'état pour un bouton), <code>when_state</code>
+(<code>point</code>, <code>to?</code>, <code>from?</code>, <code>for_s</code>), <code>when_threshold</code> (<code>point</code>, <code>above?</code>, <code>below?</code>,
+<code>for_s</code>), <code>at_time</code> (<code>at</code> « HH:MM », <code>days</code> 1 = lundi … 7), <code>at_sun</code> (<code>event</code>
+<code>rise|set</code>, <code>offset_min</code>, <code>days</code>), <code>every</code> (<code>minutes</code>), <code>on_start</code>, <code>manual</code> ; logique
+<code>if</code> (<code>rules</code>, <code>all</code>, ports <code>yes</code>/<code>no</code>) ; actions <code>set</code> (<code>point</code>, <code>value</code>), <code>toggle</code>
+(<code>point</code>), <code>wait</code> (<code>seconds</code>), <code>wait_for</code> (<code>rule</code>, <code>timeout_s</code>, ports <code>ok</code>/<code>timeout</code>),
+<code>notify</code> (<code>title?</code>, <code>message</code>, <code>channels</code> <code>maison|telegram</code>), <code>write</code> (<code>prompt</code>). Règles :
+<code>{kind:"state", point, op:"eq|ne|gt|ge|lt|le", value}</code>, <code>{kind:"time", after?, before?, days}</code>, <code>{kind:"sun", is:"day|night"}</code>. Liens : <code>{from, port (défaut "out"), to}</code>.</p>
+<p><strong><code>Run</code></strong> : <code>{id, automation, name, trigger, why, started, ended?, occurrence?, correlation?, status:"running"|"done"|"failed"|"cancelled", dry, steps:[{node, at, status:"done"|"failed"|"simulated"|"yes"|"no"|"timeout"|"waiting", detail?}]}</code>.</p>
+<h3 id="22-bis-appuyer-sur-un-bouton-auto-h4">2.2 bis Appuyer sur un bouton (AUTO-H4)</h3>
+<p>REST et MCP utilisent la commande existante, par exemple
+<code>{"point":"aides:depart/press","value":null,"request_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"}</code>.
+L'identité facultative est un espace client aléatoire de 32 hexadécimaux et un
+entier positif <code>u64</code> en texte. Une nouvelle intention incrémente la séquence ; un
+réessai conserve exactement la même identité et le même point. Un reçu publié
+répond <code>200</code> sans nouvelle occurrence. Une réservation dont la publication n'est
+pas confirmée répond <code>409</code> ; elle ne doit pas être remplacée automatiquement par
+une identité neuve. Une demande retenue répond <code>202</code> et attend l'humain habituel.
+Une réponse de publication ne confirme pas les effets physiques d'un graphe.</p>
+<p>CLI : <code>moli-os press aides:depart/press --request-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1</code>
+contacte l'API de l'instance locale configurée, sans lancer les pilotes ni
+revendiquer une origine humaine. La réponse JSON et les demandes retenues restent
+visibles. Le bouton de l'Atelier et la carte Maison envoient <code>null</code>, mettent les
+clics rapides en file et proposent de réessayer la même requête si la réponse manque.</p>
+<p>Fragment OpenAPI 3.1 de la commande (les règles d'accès des sections 1.2 à 1.5
+s'appliquent aussi à l'appui) :</p>
+<pre><code class="language-yaml">openapi: 3.1.0
+info: {title: Moli command, version: 1.0.0}
+paths:
+  /api/command:
+    post:
+      operationId: sendCommand
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [point, value]
+              properties:
+                point: {type: string, maxLength: 256}
+                value: {description: "Pour un bouton, uniquement null."}
+                actor: {type: [string, 'null']}
+                request_id:
+                  type: [string, 'null']
+                  maxLength: 53
+                  pattern: '^[0-9a-fA-F]{32}:[1-9][0-9]{0,19}$'
+                  description: "Bouton uniquement ; séquence positive au plus u64::MAX."
+      responses:
+        '200': {description: "Commande transmise ; un réessai publié n'émet rien de nouveau."}
+        '202': {description: "Retenue par la garde ; décision humaine nécessaire."}
+        '403': {description: "Accès ou écriture refusés."}
+        '404': {description: "Point inconnu."}
+        '409': {description: "Identité conflictuelle, trop ancienne ou résultat non confirmé."}
+        '422': {description: "Valeur, identité ou source invalide."}
+        '500': {description: "État métier illisible ou non inscriptible."}
+        '502': {description: "Erreur du pilote."}
+        '503': {description: "Pilote, file, compteur ou capacité indisponible."}
+        '504': {description: "Le pilote n'a pas répondu à temps ; ne pas créer une nouvelle identité."}
+</code></pre>
+<h3 id="23-apisystem">2.3 <code>/api/system</code></h3>
+<p>Description du système tel qu'il tourne (rien n'est écrit à la main) :</p>
+<ul>
+<li><code>drivers</code> : <code>[{instance, kind, integration, status, devices, points, offline, cameras}]</code> ;
+<code>integration</code> = le paquet du catalogue qu'il exécute (<code>plugins/&lt;id&gt;/</code>) : le <code>kind</code>
+d'un pilote natif, l'id du profil intégré, <code>profile</code> pour un profil fichier ;</li>
+<li><code>bricks</code> : <code>guard</code> (pièces protégées, heures calmes, demandes en attente), <code>history</code>
+(taille de <code>history.db</code>), <code>energy</code> (compteurs, kWh du jour, taille de <code>energy.db</code>),
+<code>automations</code> (<code>live</code>, <code>drafts</code>, <code>total</code>, <code>runs_24h</code>), <code>assistant</code> (statut de Moli),
+<code>cameras</code> ; chacune <code>{id, name, active, facts}</code> ;</li>
+<li><code>surfaces</code> : liste fixe (<code>maison</code>, <code>atelier</code>, <code>mcp</code>, <code>rest</code>) ;</li>
+<li><code>perf</code> : 20 dernières lignes de <code>data/perf.jsonl</code> ; <code>coverage</code> : couverture lue dans
+<code>bench.json</code> ou <code>null</code>.</li>
+</ul>
+<h3 id="24-exemples-curl">2.4 Exemples <code>curl</code></h3>
+<p>L'en-tête <code>Host</code> est celui de l'URL : utiliser un nom présent dans <code>allowed_hosts</code> (ou
+<code>localhost</code> sur la machine).</p>
+<p><strong>1. Lire toute la maison</strong></p>
+<pre><code class="language-sh">curl -s http://localhost:8790/api/devices | jq '.devices[] | {id, name: (.label.name // .native_name), online}'
+</code></pre>
+<p><strong>2. Donner un ordre (script, origine <code>api</code>)</strong></p>
+<pre><code class="language-sh">curl -s -X POST http://localhost:8790/api/command \
+  -H 'content-type: application/json' \
+  -d '{"point": "z2m:0x00124b0000000001/state", "value": true, "actor": "script-arrosage"}'
+# 200 {"ok":true}
+# 202 {"ok":false,"pending":1759500000123,"reason":"pièce protégée (Chambre des enfants)"}
+</code></pre>
+<p><strong>3. Approuver un ordre retenu (humain, depuis la machine qui a ouvert la session)</strong></p>
+<pre><code class="language-sh">read -rs PIN                                   # saisi sans écho, hors historique
+printf '{"pin":"%s"}' "$PIN" | curl -s -c /tmp/moli.cookies \
+  -H 'content-type: application/json' --data @- http://localhost:8790/api/session
+unset PIN
+curl -s -b /tmp/moli.cookies -X POST http://localhost:8790/api/approvals/1759500000123 \
+  -H 'x-moli-origin: ui' -H 'content-type: application/json' \
+  -d '{"approve": true, "point": "z2m:0x00124b0000000001/state"}'
+curl -s -b /tmp/moli.cookies -X DELETE http://localhost:8790/api/session; rm /tmp/moli.cookies
+</code></pre>
+<p><strong>4. Historique d'un point sur 48 h</strong></p>
+<pre><code class="language-sh">curl -s 'http://localhost:8790/api/history?point=z2m:0x00124b0000000002/temperature&amp;hours=48&amp;points=200' \
+  | jq '{total, last, n: (.raw | length), buckets: (.buckets | length)}'
+</code></pre>
+<p><strong>5. Suivre la maison en direct</strong></p>
+<pre><code class="language-sh">curl -sN http://localhost:8790/api/events
+# event: snapshot
+# data: {"devices":[…],"drivers":[…],"approvals":[],"guard":{…}}
+# event: event
+# data: {"type":"state","point":"z2m:0x00124b0000000001/state","value":true,"ts":1759500001234}
+</code></pre>
+<hr/>
+<h2 id="3-sse">3. SSE</h2>
+<h3 id="31-get-apievents">3.1 <code>GET /api/events</code></h3>
+<p><code>modules/api/moli-api/src/sse.rs</code>. Abonnement au bus <strong>avant</strong> la photo : rien ne tombe entre
+les deux.</p>
+<table>
+<thead>
+<tr>
+<th>Nom d'événement SSE</th>
+<th><code>data</code></th>
+<th>Quand</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>snapshot</code></td>
+<td><code>Snapshot</code> complet (comme <code>GET /api/devices</code>)</td>
+<td>à la connexion ; de nouveau si l'abonné a pris trop de retard (bus de 1 024 événements) : il reçoit une photo fraîche au lieu des événements perdus</td>
+</tr>
+<tr>
+<td><code>event</code></td>
+<td>un <code>Event</code> (ci-dessous)</td>
+<td>à chaque changement</td>
+</tr>
+<tr>
+<td><code>error</code></td>
+<td>aucun</td>
+<td>la photo n'a pas pu être sérialisée (ne devrait pas arriver)</td>
+</tr>
+</tbody>
+</table>
+<p>Commentaires keep-alive périodiques (valeur par défaut d'axum). Le flux se ferme à l'arrêt
+du serveur. Depuis un navigateur : <code>new EventSource('/api/events')</code> avec
+<code>addEventListener('snapshot' | 'event', …)</code>.</p>
+<p>Un <strong>invité</strong> ne suit que ses pièces : la photo ne garde que les appareils dont toutes les
+pièces sont les siennes (jamais un téléphone, une personne ni une présence) et les demandes
+qui les concernent ; les événements de ces appareils seulement, jamais <code>journal</code> ni
+<code>notice</code>. Un appareil qui entre dans ses pièces ou en sort lui vaut une photo fraîche.</p>
+<p>Flux comptés (celui-ci et <code>/api/automations/live</code> ensemble) : 8 ouverts au plus par
+appelant (<code>Caller::key</code>), 64 en tout ; au-delà, <code>503</code> avec un message. Un flux qui se ferme
+rend sa place.</p>
+<p><code>Event</code> est étiqueté par <code>type</code> (snake_case) :</p>
+<table>
+<thead>
+<tr>
+<th><code>type</code></th>
+<th>Champs</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>device_upserted</code></td>
+<td><code>device</code> : l'appareil (<code>id</code>, <code>instance</code>, <code>native_name</code>, <code>manufacturer?</code>, <code>model?</code>, <code>description?</code>, <code>native_room?</code>, <code>members?</code>, <code>points</code>)</td>
+<td>appareil publié ou redéfini par son pilote</td>
+</tr>
+<tr>
+<td><code>device_removed</code></td>
+<td><code>device</code> : device_id</td>
+<td>appareil retiré</td>
+</tr>
+<tr>
+<td><code>state</code></td>
+<td><code>point</code>, <code>value</code>, <code>ts</code></td>
+<td>nouvelle valeur ; aussi à la restauration du cache. Les anciens points à impulsion gardent cet événement pour compatibilité. Un point de type <code>button</code> n'en émet pas.</td>
+</tr>
+<tr>
+<td><code>occurrence</code></td>
+<td><code>occurrence:{id:{source,sequence},stream,position,point,value,ts,durable,correlation?}</code></td>
+<td>événement en direct, identité indépendante de <code>ts</code> ; jamais dans un instantané ou restauré depuis le cache. <code>durable</code> concerne l'identité/reçu, pas une garantie de livraison après panne.</td>
+</tr>
+<tr>
+<td><code>availability</code></td>
+<td><code>device</code>, <code>online</code> (booléen)</td>
+<td>joignable / injoignable</td>
+</tr>
+<tr>
+<td><code>driver_status</code></td>
+<td><code>instance</code>, <code>status</code> (<code>DriverStatus</code>, § 2.2)</td>
+<td>état d'un pilote</td>
+</tr>
+<tr>
+<td><code>label_changed</code></td>
+<td><code>device</code>, <code>label</code> <code>{name?, room?}</code></td>
+<td>étiquette modifiée (label complet après fusion)</td>
+</tr>
+<tr>
+<td><code>journal</code></td>
+<td><code>entry</code> : <code>JournalEntry</code> (§ 1.6)</td>
+<td>toute écriture journalisée</td>
+</tr>
+<tr>
+<td><code>approval_requested</code></td>
+<td><code>request</code> : <code>ApprovalRequest</code> (<code>id</code>, <code>ts</code>, <code>expires</code>, <code>point</code>, <code>value</code>, <code>origin</code>, <code>actor?</code>, <code>reason</code>, <code>device_name</code>, <code>native_name</code>, <code>rooms</code>, <code>request_id?</code>, <code>correlation?</code>)</td>
+<td>un ordre attend un humain ; deux appuis distincts gardent deux demandes, un réessai explicite garde sa demande</td>
+</tr>
+<tr>
+<td><code>approval_resolved</code></td>
+<td><code>id</code>, <code>decision</code> : <code>approved</code> | <code>denied</code> | <code>expired</code></td>
+<td>décision ou expiration</td>
+</tr>
+<tr>
+<td><code>notice</code></td>
+<td><code>notice</code> : <code>{title?, message, from?, ts}</code> (<code>from</code> = nom de l'automatisme)</td>
+<td>message pour la maison (nœud <code>notify</code>, canal <code>maison</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>Exemple :</p>
+<pre><code class="language-json">{"type":"approval_requested","request":{"id":1759500000123,"ts":1759500000122,"expires":1759500600122,"point":"hue:12/on","value":true,"origin":"mcp","actor":"claude-code","reason":"pièce protégée (Chambre des enfants)","device_name":"Veilleuse","native_name":"Hue go 1","rooms":["Chambre des enfants"]}}
+</code></pre>
+<h3 id="32-get-apiautomationslive">3.2 <code>GET /api/automations/live</code></h3>
+<p><code>modules/api/moli-api/src/automations.rs</code> (<code>live</code>). Aucune photo initiale : relire
+<code>GET /api/automations</code> à la connexion. Nom d'événement SSE : <code>live</code>. <code>data</code> étiqueté
+par <code>type</code> :</p>
+<table>
+<thead>
+<tr>
+<th><code>type</code></th>
+<th>Champs</th>
+<th>Sens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>run_started</code></td>
+<td><code>run</code> : <code>Run</code></td>
+<td>une exécution démarre (réelle ou à blanc)</td>
+</tr>
+<tr>
+<td><code>step</code></td>
+<td><code>run</code> (id), <code>automation</code> (id), <code>step</code> : <code>{node, at, status, detail?}</code></td>
+<td>une étape (l'éditeur allume le nœud)</td>
+</tr>
+<tr>
+<td><code>run_ended</code></td>
+<td><code>run</code> : <code>Run</code> complet</td>
+<td>fin (<code>done</code>, <code>failed</code>, <code>cancelled</code>)</td>
+</tr>
+<tr>
+<td><code>changed</code></td>
+<td><code>automation</code> (id)</td>
+<td>automatisme enregistré, validé, allumé/éteint, restauré ou supprimé : relire</td>
+</tr>
+</tbody>
+</table>
+<p>Canal de 256 messages ; un abonné en retard <strong>perd silencieusement</strong> les messages manqués
+(pas de resynchronisation, contrairement à <code>/api/events</code>).</p>
+<hr/>
+<h2 id="4-mcp">4. MCP</h2>
+<h3 id="41-point-dentrée">4.1 Point d'entrée</h3>
+<p><code>http://&lt;hôte&gt;:8790/mcp</code>, transport « streamable HTTP » (<code>rmcp</code> 3.5,
+<code>modules/api/moli-api/src/mcp.rs</code>) :</p>
+<ul>
+<li><code>StreamableHttpService</code> avec <code>LocalSessionManager</code> (sessions en mémoire),
+<code>json_response(true)</code> : les réponses arrivent en <code>application/json</code> plutôt qu'en flux ;
+<code>with_legacy_session_mode(false)</code> (sens exact à vérifier dans rmcp). Les tests
+(<code>modules/api/moli-api/tests/http.rs</code>) appellent <code>tools/list</code> et <code>tools/call</code> en POST isolés,
+sans <code>initialize</code> préalable ni en-tête de session : ça fonctionne.</li>
+<li>Le client envoie <code>content-type: application/json</code> et
+<code>accept: application/json, text/event-stream</code>.</li>
+<li>Garde <code>Host</code> comme partout, aucune authentification. Toute écriture a l'origine <code>mcp</code>
+et passe par la garde (§ 1.4).</li>
+<li>Nom du serveur : <code>moli-os</code>. Instructions envoyées au client, telles quelles :</li>
+</ul>
+<blockquote>
+<p>Moli OS controls a real home. Point ids look like <code>&lt;device_id&gt;/&lt;key&gt;</code>. Call
+list_devices first; only points marked writable accept send_command. Every write is
+journaled with your actor name. Prefer harmless points when testing and restore the
+previous value.</p>
+</blockquote>
+<p>Résultats : un succès est <strong>un bloc texte contenant du JSON compact</strong> ; un échec métier
+est un résultat <code>isError: true</code> avec un message texte (pas une erreur JSON-RPC). Seule
+exception : <code>camera_snapshot</code> renvoie un bloc image (base64 + type MIME).</p>
+<p>Brancher un client : <code>claude mcp add --transport http moli http://&lt;hôte&gt;:8790/mcp</code>
+(Claude Code), ou l'équivalent « serveur MCP HTTP » de tout autre agent.</p>
+<h3 id="42-les-14-outils">4.2 Les 14 outils</h3>
+<table>
+<thead>
+<tr>
+<th>Outil</th>
+<th>Paramètres</th>
+<th>Renvoie</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>system_status</code></td>
+<td>aucun</td>
+<td><code>{stats, drivers, guard, pending_approvals, comparison_with_home_assistant:{coverage, ha_memory_bytes, moli_memory_bytes, measured_at}|null}</code></td>
+<td>dit d'avance à l'agent où et quand il lui faudra un humain</td>
+</tr>
+<tr>
+<td><code>list_devices</code></td>
+<td><code>room?</code> (insensible à la casse ; pièce de l'étiquette, sinon native), <code>search?</code> (sous-chaîne de l'id, du nom natif, du nom d'étiquette ou du modèle)</td>
+<td><code>{count, devices:[{id, name, room, model, description, online, points:[{key, value, unit?, writable?}]}]}</code></td>
+<td><code>writable: true</code> seulement sur les points inscriptibles</td>
+</tr>
+<tr>
+<td><code>get_device</code></td>
+<td><code>device</code> (device_id)</td>
+<td><code>DeviceView</code> complet (spécifications, bornes, valeurs permises, état)</td>
+<td><code>unknown device</code></td>
+</tr>
+<tr>
+<td><code>camera_snapshot</code></td>
+<td><code>device</code></td>
+<td>bloc image (base64, type MIME de la caméra)</td>
+<td><strong>refusé</strong> pour une pièce protégée : <code>protected room « … »: images are for humans in the dashboard only</code> ; délai 20 s</td>
+</tr>
+<tr>
+<td><code>send_command</code></td>
+<td><code>point</code>, <code>value</code> (bouton : <code>null</code> ; sinon booléen, nombre ou texte d'énumération ; objet/tableau → texte JSON), <code>actor?</code>, <code>request_id?</code></td>
+<td><code>{ok:true, point}</code> ; retenu : <code>{ok:false, status:"awaiting_human_approval", request:&lt;id&gt;, reason, message:"Not executed. A human must approve this request from the Moli OS dashboard (it expires in 10 minutes). Do not retry; tell the user."}</code></td>
+<td>Une identité de requête n'est acceptée que pour un bouton. L'ordre retenu doit être relayé à l'humain. Un réessai de transport conserve exactement <code>request_id</code>.</td>
+</tr>
+<tr>
+<td><code>set_label</code></td>
+<td><code>device</code>, <code>name?</code>, <code>room?</code> (<code>""</code> efface), <code>actor?</code></td>
+<td><code>{ok:true, device, label}</code></td>
+<td>changer la pièce d'un appareil gardé est refusé (<code>seul un humain peut changer la pièce de cet appareil (…)</code>)</td>
+</tr>
+<tr>
+<td><code>get_journal</code></td>
+<td><code>limit?</code> (défaut 20)</td>
+<td><code>[JournalEntry]</code>, plus récent d'abord</td>
+<td></td>
+</tr>
+<tr>
+<td><code>history</code></td>
+<td><code>point</code>, <code>hours?</code> (défaut 24, borné 1 min → 366 j)</td>
+<td><code>{point, from, to, changes, value_before_window, stats:{min, max, avg}|null, first, last, series (≤ 60 points, brut ou seaux), truncated}</code></td>
+<td>moyenne pondérée (seaux pesés par leur nombre d'échantillons, valeur d'avant la fenêtre incluse) ; <code>history is disabled on this instance</code></td>
+</tr>
+<tr>
+<td><code>energy</code></td>
+<td><code>step?</code> (<code>hour</code>/<code>day</code>/<code>month</code>), <code>count?</code> (défaut 24 / 30 / 12)</td>
+<td>sans <code>step</code> : <code>Summary</code> ; avec : <code>Report</code></td>
+<td>jours et mois en heure locale ; <code>no energy meters are configured on this instance</code></td>
+</tr>
+<tr>
+<td><code>history_sql</code></td>
+<td><code>sql</code> : <strong>une</strong> requête SQLite en lecture seule</td>
+<td><code>{columns, rows, truncated}</code></td>
+<td>voir 4.3</td>
+</tr>
+<tr>
+<td><code>list_automations</code></td>
+<td>aucun</td>
+<td><code>{automations:[{id, name, summary, enabled, approved, live, author}]}</code></td>
+<td><code>live</code> = allumé <strong>et</strong> validé par une personne</td>
+</tr>
+<tr>
+<td><code>get_automation</code></td>
+<td><code>id</code></td>
+<td><code>{automation, check, runs (5 dernières, étape par étape)}</code></td>
+<td><code>unknown automation</code></td>
+</tr>
+<tr>
+<td><code>save_automation_draft</code></td>
+<td><code>automation</code> : objet comme <code>get_automation</code> le renvoie (<code>name</code>, <code>mode</code>, <code>graph</code> ; <code>id</code> pour retravailler un existant ; <code>id</code> et <code>enabled</code> complétés par défaut)</td>
+<td><code>{id, status:"draft: a person must approve it in the dashboard", check}</code></td>
+<td>toujours un <strong>brouillon</strong> d'auteur <code>agent</code> ; modifier la logique d'un automatisme validé lui fait perdre sa validation ; ne peut pas allumer</td>
+</tr>
+<tr>
+<td><code>test_automation</code></td>
+<td><code>id</code></td>
+<td><code>Run</code> à blanc (chemin suivi, étape par étape)</td>
+<td>conditions lues pour de vrai, rien n'agit, rien n'attend</td>
+</tr>
+</tbody>
+</table>
+<p>Il n'existe volontairement <strong>aucun</strong> outil MCP pour approuver un ordre, valider, allumer,
+lancer pour de vrai, restaurer ou supprimer un automatisme : c'est réservé à l'humain du
+dashboard.</p>
+<h3 id="43-règles-de-history_sql">4.3 Règles de <code>history_sql</code></h3>
+<p>Vue interrogeable : <code>history(point TEXT, ts INTEGER /* ms */, kind TEXT /* b i f t z */, num REAL /* booléen 0/1, entier, flottant */, txt TEXT)</code>.</p>
+<ul>
+<li>Connexion SQLite dédiée, ouverte en <strong>lecture seule</strong> + <code>PRAGMA query_only</code>.</li>
+<li>Une seule instruction ; elle doit être en lecture seule (<code>stmt.readonly()</code>), sinon
+<code>only a single read-only statement is accepted</code>.</li>
+<li>Un « authorizer » refuse <code>ATTACH</code>, <code>DETACH</code>, <code>PRAGMA</code>, transactions et savepoints.</li>
+<li>Budget : 2 s par requête (<code>query took longer than 2s</code>), 200 lignes, environ 1 Mo de
+réponse (<code>truncated: true</code> au-delà), 64 Kio maximum pour toute chaîne ou blob construit.</li>
+<li>Les blobs sont rendus <code>"&lt;N bytes&gt;"</code>.</li>
+</ul>
+<p>Exemple de la description de l'outil : <code>SELECT COUNT(*) FROM history WHERE point LIKE '%/contact' AND num = 0 AND ts &gt; strftime('%s','now','-7 days') * 1000</code>.</p>
+<h3 id="44-exemple-curl">4.4 Exemple <code>curl</code></h3>
+<pre><code class="language-sh">curl -s http://localhost:8790/mcp \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_command","arguments":{"point":"z2m:0x00124b0000000001/state","value":true,"actor":"mon-agent"}}}'
+</code></pre>
+<hr/>
+<h2 id="5-cli-moli-os">5. CLI <code>moli-os</code></h2>
+<p>Définition : <code>apps/server/moli-os/src/main.rs</code> (clap ; les sous-commandes s'écrivent en
+kebab-case).</p>
+<pre><code>moli-os [-c|--config &lt;fichier&gt;] [COMMANDE]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Option / variable</th>
+<th>Rôle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>-c</code>, <code>--config</code> (env <code>MOLI_CONFIG</code>, défaut <code>moli.toml</code>)</td>
+<td>fichier de configuration, global à toutes les sous-commandes</td>
+</tr>
+<tr>
+<td><code>--version</code>, <code>--help</code></td>
+<td>standard clap</td>
+</tr>
+<tr>
+<td><code>MOLI_MASTER_KEY_FILE</code> (préféré : fichier tmpfs) ou <code>MOLI_MASTER_KEY</code></td>
+<td>clé maître du coffre <code>data/secrets.enc</code> (64 chiffres hexadécimaux)</td>
+</tr>
+<tr>
+<td><code>MOLI_UI_PIN_FILE</code> ou <code>MOLI_UI_PIN</code></td>
+<td>PIN du dashboard (≥ 4 caractères)</td>
+</tr>
+<tr>
+<td><code>RUST_LOG</code></td>
+<td>filtre de logs (défaut <code>info,rumqttc=warn,rmcp=warn</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>La configuration est chargée et validée pour toutes les commandes <strong>sauf</strong> <code>profile</code> :
+<code>moli.toml</code> doit exister et être valide même pour <code>secrets</code> ou <code>energy import</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Commande</th>
+<th>Arguments</th>
+<th>Effet</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><em>(aucune)</em> ou <code>serve</code></td>
+<td>aucun</td>
+<td>lance le hub, les pilotes, l'historique, l'énergie, les automatismes, Moli et toutes les surfaces</td>
+</tr>
+<tr>
+<td><code>check-config</code></td>
+<td>aucun</td>
+<td>valide la configuration et chaque pilote, affiche <code>configuration OK (N driver(s))</code></td>
+</tr>
+<tr>
+<td><code>secrets set &lt;instance&gt; &lt;name&gt;</code></td>
+<td>instance de pilote (ou <code>assistant</code>, <code>automations</code>), nom du secret</td>
+<td>lit la valeur sur <strong>l'entrée standard</strong>, refuse un terminal interactif et une valeur vide, chiffre dans <code>data/secrets.enc</code>, n'affiche que la longueur</td>
+</tr>
+<tr>
+<td><code>secrets forget &lt;instance&gt; &lt;name&gt;</code></td>
+<td>idem</td>
+<td>supprime le secret, affiche <code>forgotten</code> ou <code>not found</code> ; redémarrer ensuite</td>
+</tr>
+<tr>
+<td><code>profile check &lt;profile&gt;</code></td>
+<td>fichier de profil ou id intégré</td>
+<td>valide un profil déclaratif et affiche variables, requêtes et points (la porte que tout profil écrit par un agent doit passer) ; sans configuration</td>
+</tr>
+<tr>
+<td><code>profile list</code></td>
+<td>aucun</td>
+<td>liste les profils intégrés ; sans configuration</td>
+</tr>
+<tr>
+<td><code>energy import</code></td>
+<td>aucun</td>
+<td>importe un historique horaire depuis l'entrée standard (lignes JSON <code>{"meter", "hour" (ms, début d'heure UTC), "kwh"}</code>) ; seules les heures antérieures à l'enregistrement de Moli sont prises ; rejouable, possible pendant que <code>serve</code> tourne ; exige <code>[energy]</code></td>
+</tr>
+<tr>
+<td><code>tuya import</code></td>
+<td><code>--instance &lt;id&gt;</code> (défaut <code>tuya</code>), <code>--devices-file &lt;chemin&gt;</code> (défaut <code>data/tuya.json</code>)</td>
+<td>lit l'export JSON de <code>plugins/home-assistant/tools/tuya-export.py</code> sur l'entrée standard (refuse un terminal) : clés locales dans le coffre chiffré, le reste dans le fichier d'appareils ; redémarrer ensuite</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Les secrets passent toujours par un tube, jamais par la ligne de commande ni le
+clavier</strong> (sinon ils restent à l'écran, dans l'historique du shell ou la liste des
+processus). Secrets nommés connus : <code>assistant/api_key</code> (clé du modèle de Moli),
+<code>automations/telegram_webhook</code> (canal Telegram), <code>core/ui_sessions</code> (interne, ne pas
+toucher). Les identifiants de pilote <code>core</code>, <code>assistant</code> et <code>automations</code> sont réservés.</p>
+<p>Exemples :</p>
+<pre><code class="language-sh"># Clé de l'assistant : saisie sans écho, puis passée par un tube
+read -rs V; printf %s "$V" | moli-os secrets set assistant api_key; unset V
+
+# Oublier la clé d'application d'un pont Hue remplacé (secrets du pilote Hue :
+# app_key, client_key, cert_sha256), puis redémarrer
+moli-os secrets forget hue app_key
+
+# Valider la configuration d'une autre instance
+moli-os -c /data/moli.toml check-config
+
+# Vérifier un profil (fichier ou id intégré) avant de l'utiliser
+moli-os profile check plugins/daikin-brp069/profile.toml
+moli-os profile list
+
+# Vérifier tout le catalogue (manifestes, profils, fixtures rejouées)
+moli-os catalogue check plugins
+
+# Importer l'historique d'énergie de Home Assistant
+# (usage du script : ha-energy-export.py &lt;meter id&gt;=&lt;statistic id&gt; ...)
+python3 plugins/home-assistant/tools/ha-energy-export.py &lt;compteur&gt;=&lt;statistique HA&gt; &gt; rows.jsonl
+moli-os energy import &lt; rows.jsonl
+
+# Importer les appareils Tuya (clés locales comprises, jamais affichées) :
+# l'export tourne dans le conteneur Home Assistant, l'import dans celui de moli-os
+docker exec -i homeassistant python3 - &lt; plugins/home-assistant/tools/tuya-export.py \
+  | docker exec -i moli-os /moli-os tuya import
+</code></pre>
+<p>Le mode d'emploi exact de chaque script est dans son en-tête : <code>ha-energy-export.py</code> lit
+la base de Home Assistant en lecture seule, <code>tuya-export.py</code> passe par le compte Tuya déjà
+lié à Home Assistant.</p>
+<hr/>
+<h2 id="6-codes-derreur">6. Codes d'erreur</h2>
+<table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Sens dans Moli OS</th>
+<th>Où</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>200</code></td>
+<td>succès</td>
+<td>partout</td>
+</tr>
+<tr>
+<td><code>202</code></td>
+<td>accepté mais <strong>pas exécuté</strong> : ordre retenu par la garde (<code>pending</code>), ou import d'automatismes lancé en tâche de fond</td>
+<td><code>/api/command</code>, <code>/api/automations/import</code></td>
+</tr>
+<tr>
+<td><code>400</code></td>
+<td>requête mal formée : JSON syntaxiquement invalide, paramètre de requête manquant ou invalide (<code>point</code>, <code>step</code>…), id d'approbation non numérique, demande refusée par Moli (dernier message non utilisateur, audio absent ou trop court, demande vide, plus de 150 imports), plage d'énergie invalide</td>
+<td>rejets axum, <code>/api/assistant*</code>, <code>/api/automations/draft</code> et <code>/import</code>, <code>/api/energy/series</code></td>
+</tr>
+<tr>
+<td><code>401</code></td>
+<td>PIN incorrect</td>
+<td><code>POST /api/session</code></td>
+</tr>
+<tr>
+<td><code>403</code></td>
+<td>refusé : hôte non autorisé (garde <code>Host</code>, texte brut) ; point en lecture seule ; décision d'approbation sans origine <code>ui</code> ; changement de pièce gardé ; image d'une pièce protégée sans session ; action d'automatisme réservée à une personne</td>
+<td>partout</td>
+</tr>
+<tr>
+<td><code>404</code></td>
+<td>inconnu : appareil, point, caméra, automatisme ; brique non activée (historique désactivé, pas de <code>[energy]</code>, pas de <code>bench.json</code>) ; chemin <code>/api/...</code> inexistant</td>
+<td></td>
+</tr>
+<tr>
+<td><code>405</code></td>
+<td>méthode non prise en charge sur un chemin existant (axum)</td>
+<td></td>
+</tr>
+<tr>
+<td><code>409</code></td>
+<td>conflit : <strong>empreinte d'automatisme différente</strong> de la version actuelle (quelqu'un l'a modifiée depuis : relire), ou point d'une décision d'approbation différent de celui de la demande</td>
+<td><code>/api/automations/{id}/approve</code>, <code>/enabled</code>, <code>/run</code>, <code>/api/approvals/{id}</code></td>
+</tr>
+<tr>
+<td><code>410</code></td>
+<td>demande d'approbation inconnue, déjà décidée ou expirée</td>
+<td><code>/api/approvals/{id}</code></td>
+</tr>
+<tr>
+<td><code>413</code></td>
+<td>corps au-delà de la limite par défaut d'axum (2 Mo) (à vérifier)</td>
+<td><code>/api/assistant/listen</code> surtout</td>
+</tr>
+<tr>
+<td><code>415</code></td>
+<td><code>content-type: application/json</code> manquant sur une route JSON</td>
+<td>rejet axum</td>
+</tr>
+<tr>
+<td><code>422</code></td>
+<td>contenu invalide : valeur hors spécification d'un point (type, bornes, énumération), JSON bien formé mais de mauvaise forme (champ manquant…), automatisme invalide (nom vide, trop de nœuds ou de liens, problèmes à corriger, pas de version validée, pas de déclencheur)</td>
+<td><code>/api/command</code>, <code>/api/automations*</code>, rejets axum</td>
+</tr>
+<tr>
+<td><code>429</code></td>
+<td>trop de requêtes : PIN bloqué pour cette IP, Moli occupé (2 tours simultanés, 60 tours / 10 min), import déjà en cours</td>
+<td><code>/api/session</code>, <code>/api/assistant*</code>, <code>/api/automations/draft</code> et <code>/import</code></td>
+</tr>
+<tr>
+<td><code>500</code></td>
+<td>erreur interne : écriture des étiquettes ou des automatismes, base d'historique ou d'énergie, <code>home.json</code> illisible</td>
+<td></td>
+</tr>
+<tr>
+<td><code>502</code></td>
+<td>amont en échec : erreur rapportée par le pilote, caméra sans image (échec ou 20 s), fournisseur du modèle de Moli</td>
+<td><code>/api/command</code>, <code>/api/approvals/{id}</code>, <code>/snapshot</code>, <code>/api/assistant*</code></td>
+</tr>
+<tr>
+<td><code>503</code></td>
+<td>indisponible : pilote absent ou arrêté, file de commandes du pilote pleine (64), Moli non configuré (pas de <code>[assistant]</code>, pas de clé, voix désactivée), automatismes arrêtés, aucun PIN configuré</td>
+<td></td>
+</tr>
+<tr>
+<td><code>504</code></td>
+<td>le pilote n'a pas répondu dans les 5 s</td>
+<td><code>/api/command</code>, <code>/api/approvals/{id}</code></td>
+</tr>
+</tbody>
+</table>
+<p>Côté MCP, ces cas ne sont pas des codes HTTP : l'appel répond <code>200</code> et l'outil renvoie un
+résultat <code>isError: true</code> avec le message (ordre retenu = succès avec
+<code>awaiting_human_approval</code>).</p>
+<hr/>
+<h2 id="7-points-relevés-en-écrivant-cette-référence">7. Points relevés en écrivant cette référence</h2>
+<p>Corrigés le 3 octobre (même jour) :</p>
+<ul>
+<li>le commentaire de module de <code>automations.rs</code> disait qu'enregistrer validait (faux) ;</li>
+<li><code>POST /api/automations/{id}/run</code> sur un automatisme validé mais <strong>éteint</strong> répondait
+« running » sans rien lancer : refusé désormais (<code>422</code>, « switch it on first ») ;</li>
+<li>avec <code>protect_unassigned = true</code>, l'image d'une caméra <strong>sans pièce</strong> était servie aux
+agents : <code>Hub::protected_room</code> la protège maintenant comme la garde le fait pour les
+commandes ;</li>
+<li>les ids <code>check</code>, <code>draft</code>, <code>import</code>, <code>runs</code>, <code>live</code> sont réservés (un automatisme nommé
+« Live » reçoit <code>live-2</code>) ;</li>
+<li><code>POST /api/automations</code> n'exige plus de champ <code>id</code> ;</li>
+<li>l'aide de <code>moli-os secrets set</code> ne demande plus d'arrêter Moli (il faut seulement
+redémarrer <strong>après</strong>) ;</li>
+<li><code>AGENTS.md</code> renvoie à cette doc pour la liste des outils MCP.</li>
+</ul>
+<p>Restent ouverts (non urgents) :</p>
+<ul>
+<li><code>/api/automations/live</code> perd silencieusement les messages en retard (pas de
+resynchronisation) ;</li>
+<li><code>GET /api/assistant</code> : <code>configured</code> n'apparaît que lorsqu'il vaut <code>false</code> ;</li>
+<li>l'origine <code>cli</code> repose sur l'IP de boucle locale et les sessions sont liées à l'IP :
+derrière un proxy inverse local, tous les clients deviendraient <code>127.0.0.1</code> (<code>cli</code>
+revendicable par tous, blocage PIN partagé). Sans effet sur la garde (<code>cli</code> n'y est pas
+de confiance) et sans objet avec le déploiement actuel en <code>--network host</code> ;</li>
+<li>lectures et coûts ouverts sans session, par conception (réseau local + garde <code>Host</code>) :
+état, journal, historique, énergie, images des pièces non protégées, et les routes qui
+consomment le modèle de Moli (<code>/api/assistant</code>, <code>/draft</code>, <code>/import</code>), bornées par les
+limites de débit. À revoir avant toute exposition hors du réseau local ;</li>
+<li>le commentaire de <code>modules/api/moli-api/src/lib.rs</code> ne liste ni <code>/api/system</code>, ni
+<code>/api/home</code>, <code>/api/bench</code>, <code>/api/history</code>, <code>/api/devices/{id}/snapshot</code> ; la plupart des
+handlers de <code>rest.rs</code> et <code>automations.rs</code> n'ont pas de commentaire de documentation.</li>
+</ul>
+<h2 id="appairage-android-tv">Appairage Android TV</h2>
+<p>Le contrat versionné est dans
+<a href="../../../plugins/androidtv/openapi.json"><code>plugins/androidtv/openapi.json</code></a>.
+Les seules passerelles accessibles appartiennent aux instances <code>androidtv</code>
+activées. Le constructeur et GET ne lancent aucun échange d’appairage.</p>
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Fonction</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /api/plugins/androidtv/{instance}/pairing</code></td>
+<td>État public : phase, génération, échéance Unix en ms, code d’erreur et message traduit ; aucune identité ni saisie.</td>
+</tr>
+<tr>
+<td><code>POST …/pairing</code>, corps <code>{}</code></td>
+<td>Geste humain : préparer l’identité et demander le code sur la télévision ; 202. Tentative active ou identité déjà enregistrée : 409.</td>
+</tr>
+<tr>
+<td><code>PUT …/pairing</code>, corps <code>{generation, code}</code></td>
+<td>Soumettre les six caractères hexadécimaux. 200 après accusé de la télévision et enregistrement durable au coffre.</td>
+</tr>
+<tr>
+<td><code>DELETE …/pairing</code>, corps <code>{generation}</code></td>
+<td>Annuler la tentative active ; 204. Une identité durable n’est jamais effacée par cette route.</td>
+</tr>
+</tbody>
+</table>
+<p>Les écritures exigent une session humaine PIN et refusent invités et démos.
+Les gardes Host, origine et foyer restent communes au routeur. Le corps JSON
+est limité à 1024 octets ; les champs inconnus sont refusés, sans réafficher
+leur valeur. Instance absente ou désactivée : 404 ; tentative périmée ou
+occupée : 409 ; code invalide ou refus : 422 ; erreur de protocole/connexion :
+502 ; coffre ou pilote indisponible : 503 ; délai dépassé : 504. Les erreurs
+portent un message traduit contrôlé, jamais le code entré ou une erreur TLS
+brute. L’audit structuré identifie l’acteur, l’instance, l’opération, son identifiant
+de corrélation et le résultat sans sérialiser le corps, les certificats, la clé ou la preuve.</p>
+<p>Une annulation acceptée invalide la génération et ferme la session possédée.
+Après le début de l’enregistrement atomique, la passerelle refuse l’annulation
+avec 409 : elle n’annonce jamais une annulation suivie d’un enregistrement
+caché. Échec de persistance : aucune nouvelle identité utilisable et ancienne
+entrée durable conservée. Le code de télévision et le PIN Moli sont distincts.</p>
+<p>Les contenus passent par <code>POST /api/command</code> et le point texte
+<code>&lt;instance&gt;:tv/play_media</code>, donc par la garde habituelle. La valeur est le
+JSON <code>{service,kind,target}</code> du contrat <code>moli-media-target</code> : 4096 octets au
+maximum, cible de 2048 octets. Aucun lancement direct depuis ces routes
+HTTP d’appairage. Une transmission réussie ne confirme pas le programme en
+lecture ; seules les observations reçues alimentent les métadonnées.</p>
+<h2 id="compteurs-auto-h2">Compteurs AUTO-H2</h2>
+<p>Le <a href="compteurs.html">contrat des compteurs</a> détaille les valeurs, commandes, identités,
+limites et garanties de reprise. Le schéma <a href="../preuves/documents/api/counter-command.openapi.yaml">OpenAPI des commandes</a>
+complète <code>POST /api/command</code> : <code>value</code> en lecture seule, <code>increment</code> et <code>reset</code> à <code>null</code>,
+<code>request_id</code> conservé lors d’un retry. MCP <code>command</code> porte les mêmes champs.</p>
+<h2 id="invités-liés-à-une-réservation">Invités liés à une réservation</h2>
+<p>La création et modification humaines des personnes acceptent le champ optionnel
+<code>reservation: { "instance": "sejours", "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }</code>.
+À la création, le champ absent signifie sans liaison. À la modification, un champ absent
+préserve la liaison existante ; seul <code>null</code> la retire explicitement. Une liaison
+valide ferme l’accès hors de sa fenêtre, si la source est hors ligne/annulée/expirée,
+y compris pour une session et un SSE déjà ouverts. Les commandes gardent le contrôle
+jusqu’à leur émission. Les comptes membre/propriétaire ne conservent pas cette liaison.
+Voir le <a href="reservations.html">contrat des réservations</a>, notamment la fraîcheur et les limites.</p>
+<h2 id="commandes-de-minuteur-auto-h1">Commandes de minuteur (AUTO-H1)</h2>
+<p>Le transport <code>/api/command</code> et l'outil MCP <code>command</code> acceptent <code>start</code> (secondes
+entières de 1 à 604800) et <code>cancel</code> (null), avec le <code>request_id</code> commun. Le démarrage
+capture les activations validées à cet instant ; les retries ne réarment pas le minuteur.
+<code>state</code>, <code>remaining</code>, <code>generation</code>, <code>deadline</code> sont en lecture seule et <code>finished</code> est
+une occurrence interne, jamais une commande client. Une retenue 202 n'est pas un succès
+d'exécution. Schémas et erreurs : <a href="../preuves/documents/api/timer-command.openapi.yaml">OpenAPI</a> ;
+persistance et reprise : <a href="minuteurs.html">minuteurs</a>.</p>
+<h2 id="invitations-datées-et-vue-invitée">Invitations datées et vue invitée</h2>
+<p>Un propriétaire (ou le code de la maison tant qu'aucun propriétaire n'existe) gère
+les personnes. Les limites de compte sont indépendantes d'une éventuelle réservation.
+Toutes les dates sont des millisecondes Unix UTC ; le compte invité est actif dans
+<code>[starts, expires)</code> (une borne absente laisse ce côté ouvert). <code>starts &lt; expires</code>
+est exigé quand les deux sont renseignés. Le serveur refuse les dates non représentables.
+Un membre/propriétaire ne conserve ni ces bornes ni les restrictions de réservation.</p>
+<table>
+<thead>
+<tr>
+<th>Méthode</th>
+<th>Route</th>
+<th>Entrée / résultat</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/api/people</code></td>
+<td>Propriétaire : personnes avec <code>starts</code>, <code>expires</code>, <code>reservation</code>, <code>has_password</code> ; jamais de mot de passe ni de code d'invitation. Invité : sa propre référence seulement, pas les allées et venues du foyer.</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/people</code></td>
+<td>Corps humain : <code>name</code>, <code>role</code>, <code>rooms?</code>, <code>starts?</code>, <code>expires?</code>, <code>reservation?</code> ; <code>201</code>, ou <code>422</code> si invalide.</td>
+</tr>
+<tr>
+<td>PUT</td>
+<td><code>/api/people/{id}</code></td>
+<td>Même corps ; pour <code>starts</code>, <code>expires</code>, <code>reservation</code>, champ absent = conserver, <code>null</code> = retirer explicitement. Une période invalide ne modifie pas la personne.</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/people/{id}/invite</code></td>
+<td>Propriétaire : nouveau code existant à usage unique et son expiration (sept jours). Remplace l'invitation précédente.</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/invitation</code></td>
+<td><code>{code, password}</code> : choisit le mot de passe et ouvre le cookie personnel ; <code>401</code> avant <code>starts</code>, après <code>expires</code>, code consommé/invalide. Un refus avant le début ne consomme pas l'invitation.</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/api/session</code></td>
+<td><code>{login, password}</code> : <code>401</code> si le compte n'est pas encore ou plus actif ; le code PIN du foyer reste un mécanisme distinct.</td>
+</tr>
+</tbody>
+</table>
+<p>Le lien <code>https://moli.example.org/#invite=ABCDEFGH</code> porte seulement le code existant.
+Son QR est calculé localement dans le navigateur (module chargé à la demande, aucun
+service tiers). Le fragment n'entre pas dans la requête HTTP et est retiré de l'entrée
+d'historique avant l'affichage du formulaire. Aucun code n'est ajouté à <code>people.json</code>,
+au stockage web ou aux journaux ; seul le HMAC existant persiste. Le lien reste une
+invitation secrète à remettre par le propriétaire ; Moli ne l'envoie à personne.
+L'adresse est celle de l'origine courante : elle doit être joignable par son destinataire.
+Une invitation créée plus de sept jours avant le début doit être renouvelée si elle expire.</p>
+<p>Le rachat réserve l'usage sous le verrou d'écriture du livre et sauvegarde le retrait
+du code avant toute mutation asynchrone du mot de passe. Le concurrent est refusé
+avant de modifier le coffre ou les sessions. Un échec après cette admission ne
+réactive pas le code : le propriétaire renouvelle l'invitation. Un refus avant le
+début ou un mot de passe invalide ne consomme rien.</p>
+<p>Le formulaire Personnes affiche les dates dans le fuseau du navigateur. Une édition
+sans changement préserve la milliseconde initiale, même pendant le repli d'heure ; une
+nouvelle heure locale ambiguë ou inexistante est refusée. La fin est exclusive.</p>
+<p>Les bornes sont recontrôlées sur chaque requête, pendant le SSE et avant l'émission d'un
+ordre déjà pris par un pilote ou retenu en approbation. Un compte hors période perd donc
+aussi l'accès par ses cookies existants. Les limites existantes suffisent : dix sessions
+actives au plus par personne, durée de trente jours, toujours interrompue par la période
+du compte et, si liée, celle de la réservation. Aucun quota cumulatif de visites ajouté.</p>
+<p>La vue web invitée ne propose que les pièces autorisées, le mot de passe personnel et
+la déconnexion, y compris si le fragment demande l'Atelier ou une autre page du foyer.
+<code>GET /api/home</code> renvoie <code>{}</code>, <code>GET /api/plan</code> un plan vide, les images du plan sont
+refusées. Les appareils/états/commandes restent filtrés côté serveur. La serrure garde
+la politique existante : un mot de passe d'invité n'est pas le PIN humain. Une ouverture
+demandée attend <code>202</code> ; l'invité ne peut pas l'approuver lui-même. La validation humaine
+recontrôle ses droits avant toute émission. Aucun appareil réel n'a servi aux tests.</p>
+<h3 id="affectations-temporelles-auto-h3">Affectations temporelles AUTO-H3</h3>
+<p><code>command</code> (REST/MCP) accepte les chaînes des points <code>temporal</code> : date <code>YYYY-MM-DD</code>,
+heure <code>HH:MM:SS</code>, date-heure avec fuseau déclaré dans <code>kind.spec.timezone</code>. La valeur
+canonique d'un instant est UTC avec suffixe Z ; les heures locales sautées ou
+ambiguës sans choix sont refusées (422). Succès après durabilité, garde et journal
+communs. CLI : <code>moli-os temporal &lt;appareil&gt; &lt;valeur&gt;</code>. Formats, refus et limites :
+<a href="dates-heures.html">contrat</a>, <a href="../preuves/documents/api/temporal-command.openapi.yaml">OpenAPI</a>.</p>
+<h3 id="dépendances-exécutables-et-plannings">Dépendances exécutables et plannings</h3>
+<p><code>/api/dependencies</code> liste les définitions configurées ;
+<code>/api/dependencies/schedule/{device}</code> lit les deux versions (GET) ou prépare un brouillon
+(PUT avec <code>expected</code>, <code>definition</code>). <code>/preview</code> renvoie l’aperçu des versions et graphes
+concernés ; <code>/approve</code> le publie seulement avec une session PIN vérifiée. UI sans PIN,
+MCP et CLI ne peuvent pas valider. Éditions et validations périmées renvoient 409.
+Voir <a href="plannings.html">le contrat</a> et <a href="../preuves/documents/api/dependencies.openapi.yaml">OpenAPI</a> pour les
+schémas, erreurs, bornes et garanties de persistance. MCP : <code>list_dependencies</code>,
+<code>get_dependency</code>, <code>save_dependency_draft</code>. CLI : <code>moli-os dependency list|get|preview|draft</code>.</p>
+<p>Pour les points calculés AUTO-K1, les mêmes routes prennent <code>kind=computed</code> et une
+définition <code>aggregate</code>. L’aperçu ajoute <code>related</code> (sources courantes liées et calculs
+affectés), vérifié à nouveau avant publication. La confirmation est bornée à 512 Kio.
+Les événements <code>state</code> peuvent porter <code>source_ts</code> : <code>ts</code> date la publication, tandis
+que <code>source_ts</code> conserve l’âge de la donnée dérivée ; son absence garde le protocole
+habituel. Voir <a href="calculs.html">calculs.md</a> et le schéma OpenAPI commun.</p>
+<h3 id="scènes-détat-voulu">Scènes d’état voulu</h3>
+<p><code>GET /api/scenes/{id}/preview</code> lit le courant validé et sa portée réelle ;
+<code>POST /api/scenes/{id}/run</code> accepte cet aperçu exact (202, aucune autorité dans le
+corps). <code>GET /api/scene-runs/{id}</code> expose les résultats par cible ;
+<code>POST /api/scene-runs/{id}/cancel</code> révoque ce qui n’est pas émis. Les résultats
+sont éphémères, sans rejeu après redémarrage. L’origine du client est conservée
+et chaque commande passe par la garde ; acquittement et confirmation sont distincts.</p>
+<p>Publication : les routes communes <code>/api/dependencies/scene/{id}</code> manipulent
+brouillon, CAS, aperçu des graphes/portée et validation humaine PIN. La publication
+d’un aperçu est bornée à 512 Kio ; les autres corps JSON restent bornés à 256 Kio.
+MCP : <code>preview_scene</code>, <code>run_scene</code>, <code>get_scene_run</code>, <code>cancel_scene_run</code> ;
+<code>get_dependency</code> et <code>save_dependency_draft</code> acceptent <code>kind</code> (<code>schedule</code> par défaut,
+<code>scene</code> ajouté), sans faculté de publier. CLI : <code>dependency … --kind scene</code> et
+<code>scene preview|run|status|cancel</code>, uniquement vers le serveur lancé.</p>
+<p><a href="scenes.html">Contrats et limites</a> ; <a href="../preuves/documents/api/scenes.openapi.yaml">OpenAPI des scènes</a>
+et <a href="../preuves/documents/api/dependencies.openapi.yaml">définitions communes</a>. Aucun accès invité
+ni mutation de démonstration sur ces opérations.</p>
+<h2 id="activation-explicite-google-cast">Activation explicite Google Cast</h2>
+<p>Contrat : <a href="../../../plugins/cast/openapi.json"><code>plugins/cast/openapi.json</code></a>.
+Seules les instances <code>cast</code> activées dans la configuration ont une passerelle.</p>
+<table>
+<thead>
+<tr>
+<th>Route</th>
+<th>Effet</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /api/plugins/cast/{instance}</code></td>
+<td>Phase, génération, candidats et erreur traduite ; aucun scan, pin ou identifiant de coffre.</td>
+</tr>
+<tr>
+<td><code>POST /api/plugins/cast/{instance}/discovery</code></td>
+<td>Corps <code>{}</code> ; recherche bornée de candidats, aucune activation.</td>
+</tr>
+<tr>
+<td><code>PUT /api/plugins/cast/{instance}/activation</code></td>
+<td><code>{generation,candidate,exclusive:true}</code> ; cible issue de la génération exacte, confirmation de propriété et persistance préalable.</td>
+</tr>
+<tr>
+<td><code>DELETE /api/plugins/cast/{instance}/activation</code></td>
+<td><code>{generation}</code> ; retrait et invalidation immédiats, succès après persistance.</td>
+</tr>
+</tbody>
+</table>
+<p>Lecture réservée au foyer, invités refusés ; mutations liées à la session PIN
+humaine, démo refusée. Corps JSON fermés de 1 Kio. Aucun hôte, URL, pin ou
+certificat n’est accepté comme cible par HTTP. Une ancienne génération donne
+409, une cible invalide 422, un conflit de propriété 409 et un coffre
+indisponible 503. Les mutations sont auditées avec instance, acteur, opération
+et résultat, sans contenu sensible.</p>
+<p>AUTO-K3 : <code>GET /api/durations/{id}</code> expose le dernier bilan durable en millisecondes
+(acquis, connu, inconnu, fenêtre, entrée et checkpoint). Définitions <code>duration</code> sous
+<code>kind=computed</code>, même validation humaine. MCP <code>get_duration</code> et CLI <code>dependency duration</code>.
+Voir <a href="durees.html">durées</a> et <a href="../preuves/documents/api/dependencies.openapi.yaml">OpenAPI</a>.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="api.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

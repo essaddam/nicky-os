@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Pannes du pont entre deux instances autonomes sur le Mac · Documentation V3</title><link rel="stylesheet" href="../../../../../assets/lecture.css"><script defer src="../../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="ha-multimaison-pont-local-protocole.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../../README.html">Accueil</a><a href="../../../../../synthese.html">État et cible</a><a href="../../../../../architecture/README.html">Architecture</a><a href="../../../../../domaines/README.html">Domaines</a><a href="../../../../../decisions/README.html">Décisions</a><a href="../../../../../tests/README.html">Tests et preuves</a><a href="../../../../../reference/README.html">Référence</a><a href="../../../../../exploitation/README.html">Exploitation</a><a href="../../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#dispositif">Dispositif</a><a class="h2" href="#critères-annoncés-avant-exécution">Critères annoncés avant exécution</a><a class="h2" href="#mesures-et-limites">Mesures et limites</a><a class="h2" href="#reproduction">Reproduction</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="pannes-du-pont-entre-deux-instances-autonomes-sur-le-mac">Pannes du pont entre deux instances autonomes sur le Mac</h1>
+<p>L’utilisateur a précisé le périmètre : simuler la perte du pont entre deux
+instances sur le Mac. Ce test ne nécessite aucun accès VPN ni déploiement
+sur les hôtes Home Assistant.</p>
+<h2 id="dispositif">Dispositif</h2>
+<p>Deux processus Rust exécutent <code>--site-bench</code>, chacun avec son courtier MQTT,
+son primaire et son autorité locale pour sa propre maison, et une copie
+passive de l’autre. Les structures des deux exports HA passent par la
+projection et l’anonymisation existantes. Les seuls changements produits
+pendant le test sont synthétiques. Aucun pilote physique n’est chargé.</p>
+<p>Les deux instances utilisent <code>127.0.0.1</code> avec des ports distincts :
+<code>mqtt_port</code> est l’entrée de réplication de l’instance, <code>peer_mqtt_port</code> la
+destination du pont. L’option explicite <code>loopback_fixture</code> exige exclusivement des adresses
+loopback. Chaque primaire produit ses propres changements toutes les2s ; le
+contrôleur Python n’envoie aucun changement d’état. Les contrôles de statut
+et de panne sont séparés de la liaison MQTT interrompue.</p>
+<h2 id="critères-annoncés-avant-exécution">Critères annoncés avant exécution</h2>
+<table>
+<thead>
+<tr>
+<th>Cas</th>
+<th style="text-align:right">Durée visée</th>
+<th>Critères spécifiques</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Fermeture des deux ponts TCP</td>
+<td style="text-align:right">8s</td>
+<td>Anciennes connexions fermées, copies figées, reprise par deltas après reconnexion</td>
+</tr>
+<tr>
+<td>Silence bref des deux ponts</td>
+<td style="text-align:right">3s</td>
+<td>Aucun octet transmis après stabilisation ; reprise sans changement de génération ni nouvelle connexion</td>
+</tr>
+<tr>
+<td>Arrêt du seul flux de réplication B→A</td>
+<td style="text-align:right">8s</td>
+<td>Copie de B chez A figée ; copie de A chez B continue ; deux primaires actifs</td>
+</tr>
+<tr>
+<td>Silence prolongé des deux ponts</td>
+<td style="text-align:right">120s</td>
+<td>Retard supérieur au seuil de16deltas ; reprise par instantané et convergence</td>
+</tr>
+</tbody>
+</table>
+<p>Pendant chaque cas : baux locaux valides, rôles propres actifs et rôles
+étrangers passifs, époque1, progression des rangs et du nombre d’effets
+factices, zéro commande physique. La file reste sous256deltas/1Mio, le nombre
+de connexions entrantes de pair sous16. Le mécanisme de suspension n’ajoute
+pas de tampon applicatif ; les files MQTT, instantanés et buffers du noyau
+ont leur propre coût.</p>
+<p>La convergence se mesure sans geler les primaires : lire la source, la copie
+distante, puis la source à nouveau ; les trois rangs et empreintes doivent
+être identiques. La reprise doit satisfaire ce critère pour les deux maisons
+dans une échéance annoncée de30s après rétablissement. Les durées mesurées
+sont locales, en debug, et ne constituent pas des RTO intersites.</p>
+<h2 id="mesures-et-limites">Mesures et limites</h2>
+<p>Le rapport conserve les états avant, pendant et après, les compteurs de
+connexion et de reprise, ainsi que les allocations vivantes. La RSS et le
+temps CPU sont relevés par PID avec <code>ps</code> sur macOS ; le pourcentage CPU est
+rapporté à un cœur. Le contrôleur est mesuré séparément. La RSS ne s’ajoute
+pas aux allocations vivantes et une somme de RSS ne mesure pas des pages
+physiques uniques. Les maximums RSS sont des maximums échantillonnés.</p>
+<p>Les effets vérifient l’admission déterministe, pas une action d’appareil.
+L’égalité finale prouve la convergence de l’état ; elle ne prouve pas la
+livraison de chaque état intermédiaire. La campagne n’exécute aucune
+promotion étrangère et ne qualifie pas un consensus distribué, une panne
+électrique, la perte du Mac entier ni les appareils réels.</p>
+<p>Chaque instance a une durée de vie bornée ; le contrôleur arrête et récolte
+ses deux enfants, y compris après un échec. Les services1414 et1416 en cours
+ne sont pas reconfigurés par cette commande.</p>
+<h2 id="reproduction">Reproduction</h2>
+<pre><code class="language-sh">python3 tools/ha-multihome-poc/run-link-faults.py
+</code></pre>
+<p><code>--skip-check</code> réutilise les contrôles du binaire courant ; il ne les remplace
+pas. <code>--fixture</code> remplace les deux exports par une petite fixture synthétique.
+<code>--quick</code> raccourcit le cas long et ne qualifie pas une interruption de120s.</p>
+<p>Résultats : <code>ha-multimaison-pont-local.json</code> ; rapport HTML et reçu de preuves
+distincts des campagnes locales et interhôtes antérieures.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="ha-multimaison-pont-local-protocole.md">Source Markdown</a> · <a href="../../../../../README.html">Accueil</a></footer></main></div></body></html>

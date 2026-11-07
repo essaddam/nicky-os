@@ -1,0 +1,636 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/nettoyage-banc/src/numeros.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="numeros.rs">Code brut</a></p><h1>tools/nettoyage-banc/src/numeros.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>7e424c224b0c1098594a8f32119a26149f228cdddec7b623ae28e77ac2c84479</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Le numéro d&#x27;un point ou d&#x27;un appareil, et le registre qui le donne.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! Un numéro est une **place** (bits 0 à 23 : la fiche dans les colonnes, comme dans la mémoire v2)</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! plus la **génération** de cette place (bits 24 à 30). Le bit de poids fort reste réservé aux</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! marques de cause (mémoire v2 § 8.4). Une place libérée par un lot sert de nouveau, à la</span>
+<span id="L6" class="line"><a href="#L6">6</a> //! génération suivante ; le numéro entier, lui, n&#x27;est jamais redonné. C&#x27;est la forme des</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! identifiants d&#x27;entité des moteurs de jeu (EnTT : 20 bits d&#x27;entité et 12 de version dans un</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! `u32` ; Bevy : un index et une génération).</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! Le cycle d&#x27;une place : en service → absent (l&#x27;intégration ne la donne plus, tout est gardé) →</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! retiré (un humain l&#x27;a décidé ; plus lue ni commandée) → libre (un lot : nom effacé, génération</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! suivante) → de nouveau en service, sous un autre nom. Une place à sa dernière génération est</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! condamnée par le lot qui la libère.</span>
+<span id="L14" class="line"><a href="#L14">14</a> </span>
+<span id="L15" class="line"><a href="#L15">15</a> use std::hash::BuildHasher;</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> /// Place (bits 0 à 23) et génération (bits 24 à 30) ; le bit 31 reste aux marques de cause.</span>
+<span id="L18" class="line"><a href="#L18">18</a> #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]</span>
+<span id="L19" class="line"><a href="#L19">19</a> pub struct Numero(pub u32);</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> pub const BITS_PLACE: u32 = 24;</span>
+<span id="L22" class="line"><a href="#L22">22</a> pub const MASQUE_PLACE: u32 = (1 &lt;&lt; BITS_PLACE) - 1;</span>
+<span id="L23" class="line"><a href="#L23">23</a> /// La dernière génération : une place qui la porte est condamnée par le lot qui la libère.</span>
+<span id="L24" class="line"><a href="#L24">24</a> pub const GEN_MAX: u8 = 0x7F;</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> impl Numero {</span>
+<span id="L27" class="line"><a href="#L27">27</a>     pub fn new(place: u32, generation: u8) -&gt; Self {</span>
+<span id="L28" class="line"><a href="#L28">28</a>         debug_assert!(place &lt;= MASQUE_PLACE &amp;&amp; generation &lt;= GEN_MAX);</span>
+<span id="L29" class="line"><a href="#L29">29</a>         Self(place | (u32::from(generation) &lt;&lt; BITS_PLACE))</span>
+<span id="L30" class="line"><a href="#L30">30</a>     }</span>
+<span id="L31" class="line"><a href="#L31">31</a>     pub fn place(self) -&gt; usize {</span>
+<span id="L32" class="line"><a href="#L32">32</a>         (self.0 &amp; MASQUE_PLACE) as usize</span>
+<span id="L33" class="line"><a href="#L33">33</a>     }</span>
+<span id="L34" class="line"><a href="#L34">34</a>     pub fn generation(self) -&gt; u8 {</span>
+<span id="L35" class="line"><a href="#L35">35</a>         ((self.0 &gt;&gt; BITS_PLACE) &amp; u32::from(GEN_MAX)) as u8</span>
+<span id="L36" class="line"><a href="#L36">36</a>     }</span>
+<span id="L37" class="line"><a href="#L37">37</a> }</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> pub mod statut {</span>
+<span id="L40" class="line"><a href="#L40">40</a>     /// Déclaré, suivi, lu et commandé.</span>
+<span id="L41" class="line"><a href="#L41">41</a>     pub const EN_SERVICE: u8 = 0;</span>
+<span id="L42" class="line"><a href="#L42">42</a>     /// L&#x27;intégration ne le donne plus (catalogue relu, pont redémarré) : tout est gardé, il peut revenir.</span>
+<span id="L43" class="line"><a href="#L43">43</a>     pub const ABSENT: u8 = 1;</span>
+<span id="L44" class="line"><a href="#L44">44</a>     /// Retiré par un humain : plus lu, plus commandé ; son nom reste jusqu&#x27;au lot.</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub const RETIRE: u8 = 2;</span>
+<span id="L46" class="line"><a href="#L46">46</a>     /// Libérée par un lot : sans nom, prête à servir, à la génération suivante.</span>
+<span id="L47" class="line"><a href="#L47">47</a>     pub const LIBRE: u8 = 3;</span>
+<span id="L48" class="line"><a href="#L48">48</a>     /// Génération épuisée : la place ne sert plus jamais.</span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub const CONDAMNE: u8 = 4;</span>
+<span id="L50" class="line"><a href="#L50">50</a> }</span>
+<span id="L51" class="line"><a href="#L51">51</a> use statut::{ABSENT, CONDAMNE, EN_SERVICE, LIBRE, RETIRE};</span>
+<span id="L52" class="line"><a href="#L52">52</a> </span>
+<span id="L53" class="line"><a href="#L53">53</a> /// Une place retirée qui attend un lot, et depuis quand (heure murale, ms).</span>
+<span id="L54" class="line"><a href="#L54">54</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L55" class="line"><a href="#L55">55</a> pub struct Retrait {</span>
+<span id="L56" class="line"><a href="#L56">56</a>     pub place: u32,</span>
+<span id="L57" class="line"><a href="#L57">57</a>     pub depuis_ms: u64,</span>
+<span id="L58" class="line"><a href="#L58">58</a> }</span>
+<span id="L59" class="line"><a href="#L59">59</a> </span>
+<span id="L60" class="line"><a href="#L60">60</a> /// Le registre : qui occupe chaque place, à quelle génération, et les places libres. Les noms sont</span>
+<span id="L61" class="line"><a href="#L61">61</a> /// rangés bout à bout dans un tiroir ; la table de hachage ne garde que des places.</span>
+<span id="L62" class="line"><a href="#L62">62</a> #[derive(Clone)]</span>
+<span id="L63" class="line"><a href="#L63">63</a> pub struct Registre {</span>
+<span id="L64" class="line"><a href="#L64">64</a>     pub generation: Vec&lt;u8&gt;,</span>
+<span id="L65" class="line"><a href="#L65">65</a>     pub statut: Vec&lt;u8&gt;,</span>
+<span id="L66" class="line"><a href="#L66">66</a>     debut: Vec&lt;u32&gt;,</span>
+<span id="L67" class="line"><a href="#L67">67</a>     long: Vec&lt;u16&gt;,</span>
+<span id="L68" class="line"><a href="#L68">68</a>     texte: String,</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// Octets du tiroir qui n&#x27;appartiennent plus à personne (noms effacés ou déplacés).</span>
+<span id="L70" class="line"><a href="#L70">70</a>     mort: usize,</span>
+<span id="L71" class="line"><a href="#L71">71</a>     table: hashbrown::HashTable&lt;u32&gt;,</span>
+<span id="L72" class="line"><a href="#L72">72</a>     hacheur: std::hash::RandomState,</span>
+<span id="L73" class="line"><a href="#L73">73</a>     /// Les places libres, en plages (début, longueur) triées, jamais voisines.</span>
+<span id="L74" class="line"><a href="#L74">74</a>     pub libres: Vec&lt;(u32, u32)&gt;,</span>
+<span id="L75" class="line"><a href="#L75">75</a>     pub retraits: Vec&lt;Retrait&gt;,</span>
+<span id="L76" class="line"><a href="#L76">76</a> }</span>
+<span id="L77" class="line"><a href="#L77">77</a> </span>
+<span id="L78" class="line"><a href="#L78">78</a> impl Default for Registre {</span>
+<span id="L79" class="line"><a href="#L79">79</a>     fn default() -&gt; Self {</span>
+<span id="L80" class="line"><a href="#L80">80</a>         Self {</span>
+<span id="L81" class="line"><a href="#L81">81</a>             generation: Vec::new(),</span>
+<span id="L82" class="line"><a href="#L82">82</a>             statut: Vec::new(),</span>
+<span id="L83" class="line"><a href="#L83">83</a>             debut: Vec::new(),</span>
+<span id="L84" class="line"><a href="#L84">84</a>             long: Vec::new(),</span>
+<span id="L85" class="line"><a href="#L85">85</a>             texte: String::new(),</span>
+<span id="L86" class="line"><a href="#L86">86</a>             mort: 0,</span>
+<span id="L87" class="line"><a href="#L87">87</a>             table: hashbrown::HashTable::new(),</span>
+<span id="L88" class="line"><a href="#L88">88</a>             hacheur: std::hash::RandomState::new(),</span>
+<span id="L89" class="line"><a href="#L89">89</a>             libres: Vec::new(),</span>
+<span id="L90" class="line"><a href="#L90">90</a>             retraits: Vec::new(),</span>
+<span id="L91" class="line"><a href="#L91">91</a>         }</span>
+<span id="L92" class="line"><a href="#L92">92</a>     }</span>
+<span id="L93" class="line"><a href="#L93">93</a> }</span>
+<span id="L94" class="line"><a href="#L94">94</a> </span>
+<span id="L95" class="line"><a href="#L95">95</a> impl Registre {</span>
+<span id="L96" class="line"><a href="#L96">96</a>     /// Nombre de places, libres comprises.</span>
+<span id="L97" class="line"><a href="#L97">97</a>     pub fn len(&amp;self) -&gt; usize {</span>
+<span id="L98" class="line"><a href="#L98">98</a>         self.generation.len()</span>
+<span id="L99" class="line"><a href="#L99">99</a>     }</span>
+<span id="L100" class="line"><a href="#L100">100</a> </span>
+<span id="L101" class="line"><a href="#L101">101</a>     fn nom_place(&amp;self, p: usize) -&gt; &amp;str {</span>
+<span id="L102" class="line"><a href="#L102">102</a>         if self.long[p] == 0 {</span>
+<span id="L103" class="line"><a href="#L103">103</a>             return &quot;&quot;;</span>
+<span id="L104" class="line"><a href="#L104">104</a>         }</span>
+<span id="L105" class="line"><a href="#L105">105</a>         let d = self.debut[p] as usize;</span>
+<span id="L106" class="line"><a href="#L106">106</a>         &amp;self.texte[d..d + self.long[p] as usize]</span>
+<span id="L107" class="line"><a href="#L107">107</a>     }</span>
+<span id="L108" class="line"><a href="#L108">108</a> </span>
+<span id="L109" class="line"><a href="#L109">109</a>     /// Le numéro actuel d&#x27;une place.</span>
+<span id="L110" class="line"><a href="#L110">110</a>     pub fn numero_de(&amp;self, p: usize) -&gt; Numero {</span>
+<span id="L111" class="line"><a href="#L111">111</a>         Numero::new(p as u32, self.generation[p])</span>
+<span id="L112" class="line"><a href="#L112">112</a>     }</span>
+<span id="L113" class="line"><a href="#L113">113</a> </span>
+<span id="L114" class="line"><a href="#L114">114</a>     /// Le numéro d&#x27;un nom connu (en service, absent ou retiré).</span>
+<span id="L115" class="line"><a href="#L115">115</a>     pub fn numero(&amp;self, nom: &amp;str) -&gt; Option&lt;Numero&gt; {</span>
+<span id="L116" class="line"><a href="#L116">116</a>         let h = self.hacheur.hash_one(nom);</span>
+<span id="L117" class="line"><a href="#L117">117</a>         self.table.find(h, |&amp;p| self.nom_place(p as usize) == nom).map(|&amp;p| self.numero_de(p as usize))</span>
+<span id="L118" class="line"><a href="#L118">118</a>     }</span>
+<span id="L119" class="line"><a href="#L119">119</a> </span>
+<span id="L120" class="line"><a href="#L120">120</a>     /// Le nom d&#x27;un numéro tant qu&#x27;il désigne encore sa place ; `None` dès qu&#x27;un lot l&#x27;a libérée.</span>
+<span id="L121" class="line"><a href="#L121">121</a>     pub fn nom(&amp;self, n: Numero) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L122" class="line"><a href="#L122">122</a>         let p = n.place();</span>
+<span id="L123" class="line"><a href="#L123">123</a>         (p &lt; self.len() &amp;&amp; self.generation[p] == n.generation() &amp;&amp; self.statut[p] &lt;= RETIRE).then(|| self.nom_place(p))</span>
+<span id="L124" class="line"><a href="#L124">124</a>     }</span>
+<span id="L125" class="line"><a href="#L125">125</a> </span>
+<span id="L126" class="line"><a href="#L126">126</a>     /// Lu et commandé : en service ou absent, à sa génération. Toute autre référence est inerte.</span>
+<span id="L127" class="line"><a href="#L127">127</a>     pub fn vivant(&amp;self, n: Numero) -&gt; bool {</span>
+<span id="L128" class="line"><a href="#L128">128</a>         let p = n.place();</span>
+<span id="L129" class="line"><a href="#L129">129</a>         p &lt; self.len() &amp;&amp; self.generation[p] == n.generation() &amp;&amp; self.statut[p] &lt;= ABSENT</span>
+<span id="L130" class="line"><a href="#L130">130</a>     }</span>
+<span id="L131" class="line"><a href="#L131">131</a> </span>
+<span id="L132" class="line"><a href="#L132">132</a>     /// Places qui portent un nom (en service, absentes, retirées).</span>
+<span id="L133" class="line"><a href="#L133">133</a>     pub fn nommes(&amp;self) -&gt; usize {</span>
+<span id="L134" class="line"><a href="#L134">134</a>         self.statut.iter().filter(|&amp;&amp;s| s &lt;= RETIRE).count()</span>
+<span id="L135" class="line"><a href="#L135">135</a>     }</span>
+<span id="L136" class="line"><a href="#L136">136</a> </span>
+<span id="L137" class="line"><a href="#L137">137</a>     /// Où ranger `k` places qui se suivent : la première plage libre assez longue ; sinon la plage du</span>
+<span id="L138" class="line"><a href="#L138">138</a>     /// bout, prolongée ; sinon au bout.</span>
+<span id="L139" class="line"><a href="#L139">139</a>     pub fn choisir(&amp;self, k: u32) -&gt; u32 {</span>
+<span id="L140" class="line"><a href="#L140">140</a>         if let Some(&amp;(d, _)) = self.libres.iter().find(|&amp;&amp;(_, l)| l &gt;= k) {</span>
+<span id="L141" class="line"><a href="#L141">141</a>             return d;</span>
+<span id="L142" class="line"><a href="#L142">142</a>         }</span>
+<span id="L143" class="line"><a href="#L143">143</a>         match self.libres.last() {</span>
+<span id="L144" class="line"><a href="#L144">144</a>             Some(&amp;(d, l)) if (d + l) as usize == self.len() =&gt; d,</span>
+<span id="L145" class="line"><a href="#L145">145</a>             _ =&gt; self.len() as u32,</span>
+<span id="L146" class="line"><a href="#L146">146</a>         }</span>
+<span id="L147" class="line"><a href="#L147">147</a>     }</span>
+<span id="L148" class="line"><a href="#L148">148</a> </span>
+<span id="L149" class="line"><a href="#L149">149</a>     /// Le numéro que portera la place `p` si on la donne maintenant.</span>
+<span id="L150" class="line"><a href="#L150">150</a>     pub fn a_donner(&amp;self, p: u32) -&gt; Numero {</span>
+<span id="L151" class="line"><a href="#L151">151</a>         Numero::new(p, self.generation.get(p as usize).copied().unwrap_or(0))</span>
+<span id="L152" class="line"><a href="#L152">152</a>     }</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a>     /// Donne la place `n` à `nom`. L&#x27;actif l&#x27;appelle après `choisir` ; une copie, en appliquant `meta/`.</span>
+<span id="L155" class="line"><a href="#L155">155</a>     /// Une place qui n&#x27;est pas libre à cette génération est refusée : deux mémoires ont divergé.</span>
+<span id="L156" class="line"><a href="#L156">156</a>     pub fn affecter(&amp;mut self, n: Numero, nom: &amp;str) -&gt; Result&lt;(), &amp;&#x27;static str&gt; {</span>
+<span id="L157" class="line"><a href="#L157">157</a>         let p = n.place();</span>
+<span id="L158" class="line"><a href="#L158">158</a>         if p &gt; self.len() {</span>
+<span id="L159" class="line"><a href="#L159">159</a>             return Err(&quot;place au-delà du bout&quot;);</span>
+<span id="L160" class="line"><a href="#L160">160</a>         }</span>
+<span id="L161" class="line"><a href="#L161">161</a>         if nom.is_empty() || nom.len() &gt; usize::from(u16::MAX) {</span>
+<span id="L162" class="line"><a href="#L162">162</a>             return Err(&quot;nom vide ou trop long&quot;);</span>
+<span id="L163" class="line"><a href="#L163">163</a>         }</span>
+<span id="L164" class="line"><a href="#L164">164</a>         if self.numero(nom).is_some() {</span>
+<span id="L165" class="line"><a href="#L165">165</a>             return Err(&quot;nom déjà connu&quot;);</span>
+<span id="L166" class="line"><a href="#L166">166</a>         }</span>
+<span id="L167" class="line"><a href="#L167">167</a>         if p == self.len() {</span>
+<span id="L168" class="line"><a href="#L168">168</a>             if n.generation() != 0 {</span>
+<span id="L169" class="line"><a href="#L169">169</a>                 return Err(&quot;place neuve à une génération non nulle&quot;);</span>
+<span id="L170" class="line"><a href="#L170">170</a>             }</span>
+<span id="L171" class="line"><a href="#L171">171</a>             self.generation.push(0);</span>
+<span id="L172" class="line"><a href="#L172">172</a>             self.statut.push(LIBRE);</span>
+<span id="L173" class="line"><a href="#L173">173</a>             self.debut.push(0);</span>
+<span id="L174" class="line"><a href="#L174">174</a>             self.long.push(0);</span>
+<span id="L175" class="line"><a href="#L175">175</a>         } else {</span>
+<span id="L176" class="line"><a href="#L176">176</a>             if self.statut[p] != LIBRE || self.generation[p] != n.generation() {</span>
+<span id="L177" class="line"><a href="#L177">177</a>                 return Err(&quot;place occupée, ou d&#x27;une autre génération&quot;);</span>
+<span id="L178" class="line"><a href="#L178">178</a>             }</span>
+<span id="L179" class="line"><a href="#L179">179</a>             self.oter_libre(p as u32);</span>
+<span id="L180" class="line"><a href="#L180">180</a>         }</span>
+<span id="L181" class="line"><a href="#L181">181</a>         self.debut[p] = self.texte.len() as u32;</span>
+<span id="L182" class="line"><a href="#L182">182</a>         self.long[p] = nom.len() as u16;</span>
+<span id="L183" class="line"><a href="#L183">183</a>         self.texte.push_str(nom);</span>
+<span id="L184" class="line"><a href="#L184">184</a>         self.statut[p] = EN_SERVICE;</span>
+<span id="L185" class="line"><a href="#L185">185</a>         let h = self.hacheur.hash_one(nom);</span>
+<span id="L186" class="line"><a href="#L186">186</a>         let (texte, debut, long, hacheur) = (&amp;self.texte, &amp;self.debut, &amp;self.long, &amp;self.hacheur);</span>
+<span id="L187" class="line"><a href="#L187">187</a>         self.table.insert_unique(h, p as u32, |&amp;q| {</span>
+<span id="L188" class="line"><a href="#L188">188</a>             let d = debut[q as usize] as usize;</span>
+<span id="L189" class="line"><a href="#L189">189</a>             hacheur.hash_one(&amp;texte[d..d + long[q as usize] as usize])</span>
+<span id="L190" class="line"><a href="#L190">190</a>         });</span>
+<span id="L191" class="line"><a href="#L191">191</a>         Ok(())</span>
+<span id="L192" class="line"><a href="#L192">192</a>     }</span>
+<span id="L193" class="line"><a href="#L193">193</a> </span>
+<span id="L194" class="line"><a href="#L194">194</a>     /// L&#x27;intégration ne le donne plus : tout est gardé.</span>
+<span id="L195" class="line"><a href="#L195">195</a>     pub fn absent(&amp;mut self, n: Numero) {</span>
+<span id="L196" class="line"><a href="#L196">196</a>         if self.vivant(n) {</span>
+<span id="L197" class="line"><a href="#L197">197</a>             self.statut[n.place()] = ABSENT;</span>
+<span id="L198" class="line"><a href="#L198">198</a>         }</span>
+<span id="L199" class="line"><a href="#L199">199</a>     }</span>
+<span id="L200" class="line"><a href="#L200">200</a> </span>
+<span id="L201" class="line"><a href="#L201">201</a>     /// Il revient (absent, ou retiré mais pas encore libéré) : même place, même numéro.</span>
+<span id="L202" class="line"><a href="#L202">202</a>     pub fn revenu(&amp;mut self, n: Numero) {</span>
+<span id="L203" class="line"><a href="#L203">203</a>         let p = n.place();</span>
+<span id="L204" class="line"><a href="#L204">204</a>         if self.nom(n).is_some() &amp;&amp; self.statut[p] != EN_SERVICE {</span>
+<span id="L205" class="line"><a href="#L205">205</a>             if self.statut[p] == RETIRE {</span>
+<span id="L206" class="line"><a href="#L206">206</a>                 self.retraits.retain(|r| r.place as usize != p);</span>
+<span id="L207" class="line"><a href="#L207">207</a>             }</span>
+<span id="L208" class="line"><a href="#L208">208</a>             self.statut[p] = EN_SERVICE;</span>
+<span id="L209" class="line"><a href="#L209">209</a>         }</span>
+<span id="L210" class="line"><a href="#L210">210</a>     }</span>
+<span id="L211" class="line"><a href="#L211">211</a> </span>
+<span id="L212" class="line"><a href="#L212">212</a>     /// Un humain le retire : plus lu, plus commandé ; la place attend un lot.</span>
+<span id="L213" class="line"><a href="#L213">213</a>     pub fn retirer(&amp;mut self, n: Numero, depuis_ms: u64) {</span>
+<span id="L214" class="line"><a href="#L214">214</a>         if self.vivant(n) {</span>
+<span id="L215" class="line"><a href="#L215">215</a>             self.statut[n.place()] = RETIRE;</span>
+<span id="L216" class="line"><a href="#L216">216</a>             self.retraits.push(Retrait { place: n.place() as u32, depuis_ms });</span>
+<span id="L217" class="line"><a href="#L217">217</a>         }</span>
+<span id="L218" class="line"><a href="#L218">218</a>     }</span>
+<span id="L219" class="line"><a href="#L219">219</a> </span>
+<span id="L220" class="line"><a href="#L220">220</a>     /// Les places qu&#x27;un lot peut libérer : retirées depuis au moins `grace_ms`.</span>
+<span id="L221" class="line"><a href="#L221">221</a>     pub fn liberables(&amp;self, maintenant_ms: u64, grace_ms: u64) -&gt; Vec&lt;u32&gt; {</span>
+<span id="L222" class="line"><a href="#L222">222</a>         self.retraits</span>
+<span id="L223" class="line"><a href="#L223">223</a>             .iter()</span>
+<span id="L224" class="line"><a href="#L224">224</a>             .filter(|r| r.depuis_ms.saturating_add(grace_ms) &lt;= maintenant_ms)</span>
+<span id="L225" class="line"><a href="#L225">225</a>             .map(|r| r.place)</span>
+<span id="L226" class="line"><a href="#L226">226</a>             .collect()</span>
+<span id="L227" class="line"><a href="#L227">227</a>     }</span>
+<span id="L228" class="line"><a href="#L228">228</a> </span>
+<span id="L229" class="line"><a href="#L229">229</a>     /// Le lot : libère ces places d&#x27;un coup. Chacune perd son nom et passe à la génération suivante ;</span>
+<span id="L230" class="line"><a href="#L230">230</a>     /// une place à sa dernière génération est condamnée. Rejoué tel quel par chaque copie.</span>
+<span id="L231" class="line"><a href="#L231">231</a>     pub fn liberer(&amp;mut self, places: &amp;[u32]) {</span>
+<span id="L232" class="line"><a href="#L232">232</a>         let mut neuves = Vec::with_capacity(places.len());</span>
+<span id="L233" class="line"><a href="#L233">233</a>         for &amp;p in places {</span>
+<span id="L234" class="line"><a href="#L234">234</a>             let i = p as usize;</span>
+<span id="L235" class="line"><a href="#L235">235</a>             if self.statut[i] != RETIRE {</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 continue;</span>
+<span id="L237" class="line"><a href="#L237">237</a>             }</span>
+<span id="L238" class="line"><a href="#L238">238</a>             let h = self.hacheur.hash_one(self.nom_place(i));</span>
+<span id="L239" class="line"><a href="#L239">239</a>             if let Ok(e) = self.table.find_entry(h, |&amp;q| q == p) {</span>
+<span id="L240" class="line"><a href="#L240">240</a>                 e.remove();</span>
+<span id="L241" class="line"><a href="#L241">241</a>             }</span>
+<span id="L242" class="line"><a href="#L242">242</a>             self.mort += usize::from(self.long[i]);</span>
+<span id="L243" class="line"><a href="#L243">243</a>             self.long[i] = 0;</span>
+<span id="L244" class="line"><a href="#L244">244</a>             if self.generation[i] == GEN_MAX {</span>
+<span id="L245" class="line"><a href="#L245">245</a>                 self.statut[i] = CONDAMNE;</span>
+<span id="L246" class="line"><a href="#L246">246</a>             } else {</span>
+<span id="L247" class="line"><a href="#L247">247</a>                 self.generation[i] += 1;</span>
+<span id="L248" class="line"><a href="#L248">248</a>                 self.statut[i] = LIBRE;</span>
+<span id="L249" class="line"><a href="#L249">249</a>                 neuves.push(p);</span>
+<span id="L250" class="line"><a href="#L250">250</a>             }</span>
+<span id="L251" class="line"><a href="#L251">251</a>         }</span>
+<span id="L252" class="line"><a href="#L252">252</a>         let st = &amp;self.statut;</span>
+<span id="L253" class="line"><a href="#L253">253</a>         self.retraits.retain(|r| st[r.place as usize] == RETIRE);</span>
+<span id="L254" class="line"><a href="#L254">254</a>         neuves.sort_unstable();</span>
+<span id="L255" class="line"><a href="#L255">255</a>         self.fondre(&amp;neuves);</span>
+<span id="L256" class="line"><a href="#L256">256</a>         self.tasser_noms_si_besoin();</span>
+<span id="L257" class="line"><a href="#L257">257</a>     }</span>
+<span id="L258" class="line"><a href="#L258">258</a> </span>
+<span id="L259" class="line"><a href="#L259">259</a>     /// Le déménagement : chaque nom passe d&#x27;une place à une place libre plus basse (à sa génération) ;</span>
+<span id="L260" class="line"><a href="#L260">260</a>     /// la place quittée est libérée comme par un lot. Rejoué tel quel par chaque copie.</span>
+<span id="L261" class="line"><a href="#L261">261</a>     pub fn deplacer(&amp;mut self, mouvements: &amp;[(Numero, Numero)]) -&gt; Result&lt;(), &amp;&#x27;static str&gt; {</span>
+<span id="L262" class="line"><a href="#L262">262</a>         for &amp;(de, vers) in mouvements {</span>
+<span id="L263" class="line"><a href="#L263">263</a>             let (a, b) = (de.place(), vers.place());</span>
+<span id="L264" class="line"><a href="#L264">264</a>             if self.nom(de).is_none() {</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 return Err(&quot;déménagement d&#x27;une place sans nom&quot;);</span>
+<span id="L266" class="line"><a href="#L266">266</a>             }</span>
+<span id="L267" class="line"><a href="#L267">267</a>             if b &gt;= self.len() || self.statut[b] != LIBRE || self.generation[b] != vers.generation() {</span>
+<span id="L268" class="line"><a href="#L268">268</a>                 return Err(&quot;déménagement vers une place qui n&#x27;est pas libre&quot;);</span>
+<span id="L269" class="line"><a href="#L269">269</a>             }</span>
+<span id="L270" class="line"><a href="#L270">270</a>             let h = self.hacheur.hash_one(self.nom_place(a));</span>
+<span id="L271" class="line"><a href="#L271">271</a>             if let Some(q) = self.table.find_mut(h, |&amp;q| q as usize == a) {</span>
+<span id="L272" class="line"><a href="#L272">272</a>                 *q = b as u32;</span>
+<span id="L273" class="line"><a href="#L273">273</a>             }</span>
+<span id="L274" class="line"><a href="#L274">274</a>             self.debut[b] = self.debut[a];</span>
+<span id="L275" class="line"><a href="#L275">275</a>             self.long[b] = self.long[a];</span>
+<span id="L276" class="line"><a href="#L276">276</a>             self.statut[b] = self.statut[a];</span>
+<span id="L277" class="line"><a href="#L277">277</a>             if self.statut[a] == RETIRE {</span>
+<span id="L278" class="line"><a href="#L278">278</a>                 if let Some(r) = self.retraits.iter_mut().find(|r| r.place as usize == a) {</span>
+<span id="L279" class="line"><a href="#L279">279</a>                     r.place = b as u32;</span>
+<span id="L280" class="line"><a href="#L280">280</a>                 }</span>
+<span id="L281" class="line"><a href="#L281">281</a>             }</span>
+<span id="L282" class="line"><a href="#L282">282</a>             self.long[a] = 0;</span>
+<span id="L283" class="line"><a href="#L283">283</a>             if self.generation[a] == GEN_MAX {</span>
+<span id="L284" class="line"><a href="#L284">284</a>                 self.statut[a] = CONDAMNE;</span>
+<span id="L285" class="line"><a href="#L285">285</a>             } else {</span>
+<span id="L286" class="line"><a href="#L286">286</a>                 self.generation[a] += 1;</span>
+<span id="L287" class="line"><a href="#L287">287</a>                 self.statut[a] = LIBRE;</span>
+<span id="L288" class="line"><a href="#L288">288</a>             }</span>
+<span id="L289" class="line"><a href="#L289">289</a>         }</span>
+<span id="L290" class="line"><a href="#L290">290</a>         self.libres.clear();</span>
+<span id="L291" class="line"><a href="#L291">291</a>         for p in 0..self.len() {</span>
+<span id="L292" class="line"><a href="#L292">292</a>             if self.statut[p] == LIBRE {</span>
+<span id="L293" class="line"><a href="#L293">293</a>                 match self.libres.last_mut() {</span>
+<span id="L294" class="line"><a href="#L294">294</a>                     Some((d, l)) if (*d + *l) as usize == p =&gt; *l += 1,</span>
+<span id="L295" class="line"><a href="#L295">295</a>                     _ =&gt; self.libres.push((p as u32, 1)),</span>
+<span id="L296" class="line"><a href="#L296">296</a>                 }</span>
+<span id="L297" class="line"><a href="#L297">297</a>             }</span>
+<span id="L298" class="line"><a href="#L298">298</a>         }</span>
+<span id="L299" class="line"><a href="#L299">299</a>         Ok(())</span>
+<span id="L300" class="line"><a href="#L300">300</a>     }</span>
+<span id="L301" class="line"><a href="#L301">301</a> </span>
+<span id="L302" class="line"><a href="#L302">302</a>     /// Le bout utile : au-delà, toutes les places sont libres ; les colonnes s&#x27;y arrêtent.</span>
+<span id="L303" class="line"><a href="#L303">303</a>     pub fn fin_utile(&amp;self) -&gt; usize {</span>
+<span id="L304" class="line"><a href="#L304">304</a>         match self.libres.last() {</span>
+<span id="L305" class="line"><a href="#L305">305</a>             Some(&amp;(d, l)) if (d + l) as usize == self.len() =&gt; d as usize,</span>
+<span id="L306" class="line"><a href="#L306">306</a>             _ =&gt; self.len(),</span>
+<span id="L307" class="line"><a href="#L307">307</a>         }</span>
+<span id="L308" class="line"><a href="#L308">308</a>     }</span>
+<span id="L309" class="line"><a href="#L309">309</a> </span>
+<span id="L310" class="line"><a href="#L310">310</a>     /// Fusionne des places libres (triées) dans les plages, en recollant les voisines.</span>
+<span id="L311" class="line"><a href="#L311">311</a>     fn fondre(&amp;mut self, places: &amp;[u32]) {</span>
+<span id="L312" class="line"><a href="#L312">312</a>         let mut plages: Vec&lt;(u32, u32)&gt; = Vec::new();</span>
+<span id="L313" class="line"><a href="#L313">313</a>         for &amp;p in places {</span>
+<span id="L314" class="line"><a href="#L314">314</a>             match plages.last_mut() {</span>
+<span id="L315" class="line"><a href="#L315">315</a>                 Some((d, l)) if *d + *l == p =&gt; *l += 1,</span>
+<span id="L316" class="line"><a href="#L316">316</a>                 _ =&gt; plages.push((p, 1)),</span>
+<span id="L317" class="line"><a href="#L317">317</a>             }</span>
+<span id="L318" class="line"><a href="#L318">318</a>         }</span>
+<span id="L319" class="line"><a href="#L319">319</a>         let mut tout: Vec&lt;(u32, u32)&gt; = Vec::with_capacity(self.libres.len() + plages.len());</span>
+<span id="L320" class="line"><a href="#L320">320</a>         let (mut a, mut b) = (self.libres.iter().copied().peekable(), plages.into_iter().peekable());</span>
+<span id="L321" class="line"><a href="#L321">321</a>         loop {</span>
+<span id="L322" class="line"><a href="#L322">322</a>             let x = match (a.peek(), b.peek()) {</span>
+<span id="L323" class="line"><a href="#L323">323</a>                 (Some(x), Some(y)) =&gt; {</span>
+<span id="L324" class="line"><a href="#L324">324</a>                     if x.0 &lt; y.0 {</span>
+<span id="L325" class="line"><a href="#L325">325</a>                         a.next()</span>
+<span id="L326" class="line"><a href="#L326">326</a>                     } else {</span>
+<span id="L327" class="line"><a href="#L327">327</a>                         b.next()</span>
+<span id="L328" class="line"><a href="#L328">328</a>                     }</span>
+<span id="L329" class="line"><a href="#L329">329</a>                 }</span>
+<span id="L330" class="line"><a href="#L330">330</a>                 (Some(_), None) =&gt; a.next(),</span>
+<span id="L331" class="line"><a href="#L331">331</a>                 (None, Some(_)) =&gt; b.next(),</span>
+<span id="L332" class="line"><a href="#L332">332</a>                 (None, None) =&gt; break,</span>
+<span id="L333" class="line"><a href="#L333">333</a>             };</span>
+<span id="L334" class="line"><a href="#L334">334</a>             let x = x.expect(&quot;une plage&quot;);</span>
+<span id="L335" class="line"><a href="#L335">335</a>             match tout.last_mut() {</span>
+<span id="L336" class="line"><a href="#L336">336</a>                 Some((d, l)) if *d + *l == x.0 =&gt; *l += x.1,</span>
+<span id="L337" class="line"><a href="#L337">337</a>                 _ =&gt; tout.push(x),</span>
+<span id="L338" class="line"><a href="#L338">338</a>             }</span>
+<span id="L339" class="line"><a href="#L339">339</a>         }</span>
+<span id="L340" class="line"><a href="#L340">340</a>         self.libres = tout;</span>
+<span id="L341" class="line"><a href="#L341">341</a>     }</span>
+<span id="L342" class="line"><a href="#L342">342</a> </span>
+<span id="L343" class="line"><a href="#L343">343</a>     /// Retire la place `p` de sa plage libre.</span>
+<span id="L344" class="line"><a href="#L344">344</a>     fn oter_libre(&amp;mut self, p: u32) {</span>
+<span id="L345" class="line"><a href="#L345">345</a>         let i = self.libres.partition_point(|&amp;(d, _)| d &lt;= p) - 1;</span>
+<span id="L346" class="line"><a href="#L346">346</a>         let (d, l) = self.libres[i];</span>
+<span id="L347" class="line"><a href="#L347">347</a>         debug_assert!(d &lt;= p &amp;&amp; p &lt; d + l);</span>
+<span id="L348" class="line"><a href="#L348">348</a>         let (avant, apres) = (p - d, d + l - p - 1);</span>
+<span id="L349" class="line"><a href="#L349">349</a>         match (avant &gt; 0, apres &gt; 0) {</span>
+<span id="L350" class="line"><a href="#L350">350</a>             (true, true) =&gt; {</span>
+<span id="L351" class="line"><a href="#L351">351</a>                 self.libres[i].1 = avant;</span>
+<span id="L352" class="line"><a href="#L352">352</a>                 self.libres.insert(i + 1, (p + 1, apres));</span>
+<span id="L353" class="line"><a href="#L353">353</a>             }</span>
+<span id="L354" class="line"><a href="#L354">354</a>             (true, false) =&gt; self.libres[i].1 = avant,</span>
+<span id="L355" class="line"><a href="#L355">355</a>             (false, true) =&gt; self.libres[i] = (p + 1, apres),</span>
+<span id="L356" class="line"><a href="#L356">356</a>             (false, false) =&gt; {</span>
+<span id="L357" class="line"><a href="#L357">357</a>                 self.libres.remove(i);</span>
+<span id="L358" class="line"><a href="#L358">358</a>             }</span>
+<span id="L359" class="line"><a href="#L359">359</a>         }</span>
+<span id="L360" class="line"><a href="#L360">360</a>     }</span>
+<span id="L361" class="line"><a href="#L361">361</a> </span>
+<span id="L362" class="line"><a href="#L362">362</a>     /// Les noms effacés laissent des trous dans le tiroir : passé la moitié, on le récrit.</span>
+<span id="L363" class="line"><a href="#L363">363</a>     fn tasser_noms_si_besoin(&amp;mut self) {</span>
+<span id="L364" class="line"><a href="#L364">364</a>         if self.mort &lt;= 4_096 || 2 * self.mort &lt;= self.texte.len() {</span>
+<span id="L365" class="line"><a href="#L365">365</a>             return;</span>
+<span id="L366" class="line"><a href="#L366">366</a>         }</span>
+<span id="L367" class="line"><a href="#L367">367</a>         let mut texte = String::with_capacity(self.texte.len() - self.mort);</span>
+<span id="L368" class="line"><a href="#L368">368</a>         for p in 0..self.len() {</span>
+<span id="L369" class="line"><a href="#L369">369</a>             if self.long[p] &gt; 0 {</span>
+<span id="L370" class="line"><a href="#L370">370</a>                 let d = self.debut[p] as usize;</span>
+<span id="L371" class="line"><a href="#L371">371</a>                 let nom = &amp;self.texte[d..d + self.long[p] as usize];</span>
+<span id="L372" class="line"><a href="#L372">372</a>                 self.debut[p] = texte.len() as u32;</span>
+<span id="L373" class="line"><a href="#L373">373</a>                 texte.push_str(nom);</span>
+<span id="L374" class="line"><a href="#L374">374</a>             } else {</span>
+<span id="L375" class="line"><a href="#L375">375</a>                 self.debut[p] = 0;</span>
+<span id="L376" class="line"><a href="#L376">376</a>             }</span>
+<span id="L377" class="line"><a href="#L377">377</a>         }</span>
+<span id="L378" class="line"><a href="#L378">378</a>         self.texte = texte;</span>
+<span id="L379" class="line"><a href="#L379">379</a>         self.mort = 0;</span>
+<span id="L380" class="line"><a href="#L380">380</a>     }</span>
+<span id="L381" class="line"><a href="#L381">381</a> </span>
+<span id="L382" class="line"><a href="#L382">382</a>     /// Octets occupés (capacités), table comprise.</span>
+<span id="L383" class="line"><a href="#L383">383</a>     pub fn octets(&amp;self) -&gt; usize {</span>
+<span id="L384" class="line"><a href="#L384">384</a>         self.generation.capacity()</span>
+<span id="L385" class="line"><a href="#L385">385</a>             + self.statut.capacity()</span>
+<span id="L386" class="line"><a href="#L386">386</a>             + 4 * self.debut.capacity()</span>
+<span id="L387" class="line"><a href="#L387">387</a>             + 2 * self.long.capacity()</span>
+<span id="L388" class="line"><a href="#L388">388</a>             + self.texte.capacity()</span>
+<span id="L389" class="line"><a href="#L389">389</a>             + 5 * self.table.capacity()</span>
+<span id="L390" class="line"><a href="#L390">390</a>             + 8 * self.libres.capacity()</span>
+<span id="L391" class="line"><a href="#L391">391</a>             + 16 * self.retraits.capacity()</span>
+<span id="L392" class="line"><a href="#L392">392</a>     }</span>
+<span id="L393" class="line"><a href="#L393">393</a> </span>
+<span id="L394" class="line"><a href="#L394">394</a>     /// Octets des noms encore gardés : ce qu&#x27;un instantané emporte.</span>
+<span id="L395" class="line"><a href="#L395">395</a>     pub fn octets_noms(&amp;self) -&gt; usize {</span>
+<span id="L396" class="line"><a href="#L396">396</a>         self.texte.len() - self.mort</span>
+<span id="L397" class="line"><a href="#L397">397</a>     }</span>
+<span id="L398" class="line"><a href="#L398">398</a> </span>
+<span id="L399" class="line"><a href="#L399">399</a>     /// La section « annuaire » de l&#x27;état complet et de l&#x27;instantané : places, générations, statuts,</span>
+<span id="L400" class="line"><a href="#L400">400</a>     /// noms, plages libres, retraits.</span>
+<span id="L401" class="line"><a href="#L401">401</a>     pub fn ranger(&amp;self, b: &amp;mut Vec&lt;u8&gt;) {</span>
+<span id="L402" class="line"><a href="#L402">402</a>         put32(b, self.len() as u32);</span>
+<span id="L403" class="line"><a href="#L403">403</a>         b.extend_from_slice(&amp;self.generation);</span>
+<span id="L404" class="line"><a href="#L404">404</a>         b.extend_from_slice(&amp;self.statut);</span>
+<span id="L405" class="line"><a href="#L405">405</a>         for p in 0..self.len() {</span>
+<span id="L406" class="line"><a href="#L406">406</a>             let nom = self.nom_place(p).as_bytes();</span>
+<span id="L407" class="line"><a href="#L407">407</a>             put16(b, nom.len() as u16);</span>
+<span id="L408" class="line"><a href="#L408">408</a>             b.extend_from_slice(nom);</span>
+<span id="L409" class="line"><a href="#L409">409</a>         }</span>
+<span id="L410" class="line"><a href="#L410">410</a>         put32(b, self.libres.len() as u32);</span>
+<span id="L411" class="line"><a href="#L411">411</a>         for &amp;(d, l) in &amp;self.libres {</span>
+<span id="L412" class="line"><a href="#L412">412</a>             put32(b, d);</span>
+<span id="L413" class="line"><a href="#L413">413</a>             put32(b, l);</span>
+<span id="L414" class="line"><a href="#L414">414</a>         }</span>
+<span id="L415" class="line"><a href="#L415">415</a>         put32(b, self.retraits.len() as u32);</span>
+<span id="L416" class="line"><a href="#L416">416</a>         for r in &amp;self.retraits {</span>
+<span id="L417" class="line"><a href="#L417">417</a>             put32(b, r.place);</span>
+<span id="L418" class="line"><a href="#L418">418</a>             put64(b, r.depuis_ms);</span>
+<span id="L419" class="line"><a href="#L419">419</a>         }</span>
+<span id="L420" class="line"><a href="#L420">420</a>     }</span>
+<span id="L421" class="line"><a href="#L421">421</a> </span>
+<span id="L422" class="line"><a href="#L422">422</a>     pub fn relire(b: &amp;mut &amp;[u8]) -&gt; Option&lt;Registre&gt; {</span>
+<span id="L423" class="line"><a href="#L423">423</a>         let n = get32(b)? as usize;</span>
+<span id="L424" class="line"><a href="#L424">424</a>         let mut r = Registre { generation: take(b, n)?.to_vec(), statut: take(b, n)?.to_vec(), ..Registre::default() };</span>
+<span id="L425" class="line"><a href="#L425">425</a>         r.debut.reserve(n);</span>
+<span id="L426" class="line"><a href="#L426">426</a>         r.long.reserve(n);</span>
+<span id="L427" class="line"><a href="#L427">427</a>         for p in 0..n {</span>
+<span id="L428" class="line"><a href="#L428">428</a>             let l = get16(b)?;</span>
+<span id="L429" class="line"><a href="#L429">429</a>             let nom = std::str::from_utf8(take(b, usize::from(l))?).ok()?;</span>
+<span id="L430" class="line"><a href="#L430">430</a>             r.debut.push(r.texte.len() as u32);</span>
+<span id="L431" class="line"><a href="#L431">431</a>             r.long.push(l);</span>
+<span id="L432" class="line"><a href="#L432">432</a>             r.texte.push_str(nom);</span>
+<span id="L433" class="line"><a href="#L433">433</a>             if l &gt; 0 {</span>
+<span id="L434" class="line"><a href="#L434">434</a>                 let h = r.hacheur.hash_one(nom);</span>
+<span id="L435" class="line"><a href="#L435">435</a>                 let (texte, debut, long, hacheur) = (&amp;r.texte, &amp;r.debut, &amp;r.long, &amp;r.hacheur);</span>
+<span id="L436" class="line"><a href="#L436">436</a>                 r.table.insert_unique(h, p as u32, |&amp;q| {</span>
+<span id="L437" class="line"><a href="#L437">437</a>                     let d = debut[q as usize] as usize;</span>
+<span id="L438" class="line"><a href="#L438">438</a>                     hacheur.hash_one(&amp;texte[d..d + long[q as usize] as usize])</span>
+<span id="L439" class="line"><a href="#L439">439</a>                 });</span>
+<span id="L440" class="line"><a href="#L440">440</a>             }</span>
+<span id="L441" class="line"><a href="#L441">441</a>         }</span>
+<span id="L442" class="line"><a href="#L442">442</a>         for _ in 0..get32(b)? {</span>
+<span id="L443" class="line"><a href="#L443">443</a>             r.libres.push((get32(b)?, get32(b)?));</span>
+<span id="L444" class="line"><a href="#L444">444</a>         }</span>
+<span id="L445" class="line"><a href="#L445">445</a>         for _ in 0..get32(b)? {</span>
+<span id="L446" class="line"><a href="#L446">446</a>             r.retraits.push(Retrait { place: get32(b)?, depuis_ms: get64(b)? });</span>
+<span id="L447" class="line"><a href="#L447">447</a>         }</span>
+<span id="L448" class="line"><a href="#L448">448</a>         Some(r)</span>
+<span id="L449" class="line"><a href="#L449">449</a>     }</span>
+<span id="L450" class="line"><a href="#L450">450</a> </span>
+<span id="L451" class="line"><a href="#L451">451</a>     /// L&#x27;empreinte exacte (places, générations, statuts, noms, plages, retraits).</span>
+<span id="L452" class="line"><a href="#L452">452</a>     pub fn empreinte(&amp;self, h: &amp;mut Fnv) {</span>
+<span id="L453" class="line"><a href="#L453">453</a>         h.u64(self.len() as u64);</span>
+<span id="L454" class="line"><a href="#L454">454</a>         h.octets(&amp;self.generation);</span>
+<span id="L455" class="line"><a href="#L455">455</a>         h.octets(&amp;self.statut);</span>
+<span id="L456" class="line"><a href="#L456">456</a>         for p in 0..self.len() {</span>
+<span id="L457" class="line"><a href="#L457">457</a>             h.u64(u64::from(self.long[p]));</span>
+<span id="L458" class="line"><a href="#L458">458</a>             h.octets(self.nom_place(p).as_bytes());</span>
+<span id="L459" class="line"><a href="#L459">459</a>         }</span>
+<span id="L460" class="line"><a href="#L460">460</a>         for &amp;(d, l) in &amp;self.libres {</span>
+<span id="L461" class="line"><a href="#L461">461</a>             h.u64(u64::from(d) &lt;&lt; 32 | u64::from(l));</span>
+<span id="L462" class="line"><a href="#L462">462</a>         }</span>
+<span id="L463" class="line"><a href="#L463">463</a>         for r in &amp;self.retraits {</span>
+<span id="L464" class="line"><a href="#L464">464</a>             h.u64(u64::from(r.place));</span>
+<span id="L465" class="line"><a href="#L465">465</a>             h.u64(r.depuis_ms);</span>
+<span id="L466" class="line"><a href="#L466">466</a>         }</span>
+<span id="L467" class="line"><a href="#L467">467</a>     }</span>
+<span id="L468" class="line"><a href="#L468">468</a> }</span>
+<span id="L469" class="line"><a href="#L469">469</a> </span>
+<span id="L470" class="line"><a href="#L470">470</a> // --- Octets, et une empreinte qui ne dépend que du contenu --------------------------------------</span>
+<span id="L471" class="line"><a href="#L471">471</a> </span>
+<span id="L472" class="line"><a href="#L472">472</a> pub fn put16(b: &amp;mut Vec&lt;u8&gt;, x: u16) {</span>
+<span id="L473" class="line"><a href="#L473">473</a>     b.extend_from_slice(&amp;x.to_le_bytes());</span>
+<span id="L474" class="line"><a href="#L474">474</a> }</span>
+<span id="L475" class="line"><a href="#L475">475</a> pub fn put32(b: &amp;mut Vec&lt;u8&gt;, x: u32) {</span>
+<span id="L476" class="line"><a href="#L476">476</a>     b.extend_from_slice(&amp;x.to_le_bytes());</span>
+<span id="L477" class="line"><a href="#L477">477</a> }</span>
+<span id="L478" class="line"><a href="#L478">478</a> pub fn put64(b: &amp;mut Vec&lt;u8&gt;, x: u64) {</span>
+<span id="L479" class="line"><a href="#L479">479</a>     b.extend_from_slice(&amp;x.to_le_bytes());</span>
+<span id="L480" class="line"><a href="#L480">480</a> }</span>
+<span id="L481" class="line"><a href="#L481">481</a> pub fn take&lt;&#x27;a&gt;(b: &amp;mut &amp;&#x27;a [u8], n: usize) -&gt; Option&lt;&amp;&#x27;a [u8]&gt; {</span>
+<span id="L482" class="line"><a href="#L482">482</a>     if b.len() &lt; n {</span>
+<span id="L483" class="line"><a href="#L483">483</a>         return None;</span>
+<span id="L484" class="line"><a href="#L484">484</a>     }</span>
+<span id="L485" class="line"><a href="#L485">485</a>     let (t, r) = b.split_at(n);</span>
+<span id="L486" class="line"><a href="#L486">486</a>     *b = r;</span>
+<span id="L487" class="line"><a href="#L487">487</a>     Some(t)</span>
+<span id="L488" class="line"><a href="#L488">488</a> }</span>
+<span id="L489" class="line"><a href="#L489">489</a> pub fn get16(b: &amp;mut &amp;[u8]) -&gt; Option&lt;u16&gt; {</span>
+<span id="L490" class="line"><a href="#L490">490</a>     Some(u16::from_le_bytes(take(b, 2)?.try_into().ok()?))</span>
+<span id="L491" class="line"><a href="#L491">491</a> }</span>
+<span id="L492" class="line"><a href="#L492">492</a> pub fn get32(b: &amp;mut &amp;[u8]) -&gt; Option&lt;u32&gt; {</span>
+<span id="L493" class="line"><a href="#L493">493</a>     Some(u32::from_le_bytes(take(b, 4)?.try_into().ok()?))</span>
+<span id="L494" class="line"><a href="#L494">494</a> }</span>
+<span id="L495" class="line"><a href="#L495">495</a> pub fn get64(b: &amp;mut &amp;[u8]) -&gt; Option&lt;u64&gt; {</span>
+<span id="L496" class="line"><a href="#L496">496</a>     Some(u64::from_le_bytes(take(b, 8)?.try_into().ok()?))</span>
+<span id="L497" class="line"><a href="#L497">497</a> }</span>
+<span id="L498" class="line"><a href="#L498">498</a> </span>
+<span id="L499" class="line"><a href="#L499">499</a> /// FNV-1a sur 64 bits : assez pour comparer deux mémoires dans un test.</span>
+<span id="L500" class="line"><a href="#L500">500</a> pub struct Fnv(pub u64);</span>
+<span id="L501" class="line"><a href="#L501">501</a> </span>
+<span id="L502" class="line"><a href="#L502">502</a> impl Default for Fnv {</span>
+<span id="L503" class="line"><a href="#L503">503</a>     fn default() -&gt; Self {</span>
+<span id="L504" class="line"><a href="#L504">504</a>         Self(0xcbf2_9ce4_8422_2325)</span>
+<span id="L505" class="line"><a href="#L505">505</a>     }</span>
+<span id="L506" class="line"><a href="#L506">506</a> }</span>
+<span id="L507" class="line"><a href="#L507">507</a> </span>
+<span id="L508" class="line"><a href="#L508">508</a> impl Fnv {</span>
+<span id="L509" class="line"><a href="#L509">509</a>     pub fn octets(&amp;mut self, b: &amp;[u8]) {</span>
+<span id="L510" class="line"><a href="#L510">510</a>         for &amp;x in b {</span>
+<span id="L511" class="line"><a href="#L511">511</a>             self.0 ^= u64::from(x);</span>
+<span id="L512" class="line"><a href="#L512">512</a>             self.0 = self.0.wrapping_mul(0x0100_0000_01b3);</span>
+<span id="L513" class="line"><a href="#L513">513</a>         }</span>
+<span id="L514" class="line"><a href="#L514">514</a>     }</span>
+<span id="L515" class="line"><a href="#L515">515</a>     pub fn u64(&amp;mut self, x: u64) {</span>
+<span id="L516" class="line"><a href="#L516">516</a>         self.octets(&amp;x.to_le_bytes());</span>
+<span id="L517" class="line"><a href="#L517">517</a>     }</span>
+<span id="L518" class="line"><a href="#L518">518</a> }</span>
+<span id="L519" class="line"><a href="#L519">519</a> </span>
+<span id="L520" class="line"><a href="#L520">520</a> #[cfg(test)]</span>
+<span id="L521" class="line"><a href="#L521">521</a> mod tests {</span>
+<span id="L522" class="line"><a href="#L522">522</a>     use super::*;</span>
+<span id="L523" class="line"><a href="#L523">523</a> </span>
+<span id="L524" class="line"><a href="#L524">524</a>     fn trois() -&gt; Registre {</span>
+<span id="L525" class="line"><a href="#L525">525</a>         let mut r = Registre::default();</span>
+<span id="L526" class="line"><a href="#L526">526</a>         for nom in [&quot;a/x&quot;, &quot;b/x&quot;, &quot;c/x&quot;] {</span>
+<span id="L527" class="line"><a href="#L527">527</a>             let n = r.a_donner(r.choisir(1));</span>
+<span id="L528" class="line"><a href="#L528">528</a>             r.affecter(n, nom).unwrap();</span>
+<span id="L529" class="line"><a href="#L529">529</a>         }</span>
+<span id="L530" class="line"><a href="#L530">530</a>         r</span>
+<span id="L531" class="line"><a href="#L531">531</a>     }</span>
+<span id="L532" class="line"><a href="#L532">532</a> </span>
+<span id="L533" class="line"><a href="#L533">533</a>     #[test]</span>
+<span id="L534" class="line"><a href="#L534">534</a>     fn une_place_liberee_sert_a_la_generation_suivante() {</span>
+<span id="L535" class="line"><a href="#L535">535</a>         let mut r = trois();</span>
+<span id="L536" class="line"><a href="#L536">536</a>         let b = r.numero(&quot;b/x&quot;).unwrap();</span>
+<span id="L537" class="line"><a href="#L537">537</a>         r.retirer(b, 0);</span>
+<span id="L538" class="line"><a href="#L538">538</a>         assert_eq!(r.liberables(1_000, 2_000), Vec::&lt;u32&gt;::new(), &quot;le délai de grâce n&#x27;est pas passé&quot;);</span>
+<span id="L539" class="line"><a href="#L539">539</a>         r.liberer(&amp;r.liberables(5_000, 2_000));</span>
+<span id="L540" class="line"><a href="#L540">540</a>         assert_eq!(r.numero(&quot;b/x&quot;), None);</span>
+<span id="L541" class="line"><a href="#L541">541</a>         assert_eq!(r.nom(b), None, &quot;l&#x27;ancien numéro ne désigne plus rien&quot;);</span>
+<span id="L542" class="line"><a href="#L542">542</a>         let p = r.choisir(1);</span>
+<span id="L543" class="line"><a href="#L543">543</a>         assert_eq!(p as usize, b.place(), &quot;la place libre sert d&#x27;abord&quot;);</span>
+<span id="L544" class="line"><a href="#L544">544</a>         let d = r.a_donner(p);</span>
+<span id="L545" class="line"><a href="#L545">545</a>         assert_eq!(d.generation(), 1);</span>
+<span id="L546" class="line"><a href="#L546">546</a>         assert_ne!(d, b, &quot;le numéro entier n&#x27;est jamais redonné&quot;);</span>
+<span id="L547" class="line"><a href="#L547">547</a>         r.affecter(d, &quot;d/x&quot;).unwrap();</span>
+<span id="L548" class="line"><a href="#L548">548</a>         assert_eq!(r.nom(b), None);</span>
+<span id="L549" class="line"><a href="#L549">549</a>         assert_eq!(r.nom(d), Some(&quot;d/x&quot;));</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a> </span>
+<span id="L552" class="line"><a href="#L552">552</a>     #[test]</span>
+<span id="L553" class="line"><a href="#L553">553</a>     fn une_generation_epuisee_condamne_la_place() {</span>
+<span id="L554" class="line"><a href="#L554">554</a>         let mut r = Registre::default();</span>
+<span id="L555" class="line"><a href="#L555">555</a>         let mut vus = std::collections::HashSet::new();</span>
+<span id="L556" class="line"><a href="#L556">556</a>         for k in 0..200u32 {</span>
+<span id="L557" class="line"><a href="#L557">557</a>             let p = r.choisir(1);</span>
+<span id="L558" class="line"><a href="#L558">558</a>             let n = r.a_donner(p);</span>
+<span id="L559" class="line"><a href="#L559">559</a>             assert!(vus.insert(n), &quot;numéro redonné&quot;);</span>
+<span id="L560" class="line"><a href="#L560">560</a>             r.affecter(n, &amp;format!(&quot;n{k}/x&quot;)).unwrap();</span>
+<span id="L561" class="line"><a href="#L561">561</a>             r.retirer(n, 0);</span>
+<span id="L562" class="line"><a href="#L562">562</a>             r.liberer(&amp;[n.place() as u32]);</span>
+<span id="L563" class="line"><a href="#L563">563</a>         }</span>
+<span id="L564" class="line"><a href="#L564">564</a>         assert_eq!(r.statut[0], statut::CONDAMNE);</span>
+<span id="L565" class="line"><a href="#L565">565</a>         assert!(r.len() &gt; 1, &quot;après 128 générations, la place 0 ne sert plus&quot;);</span>
+<span id="L566" class="line"><a href="#L566">566</a>     }</span>
+<span id="L567" class="line"><a href="#L567">567</a> </span>
+<span id="L568" class="line"><a href="#L568">568</a>     #[test]</span>
+<span id="L569" class="line"><a href="#L569">569</a>     fn une_copie_refuse_une_place_qui_n_est_pas_libre() {</span>
+<span id="L570" class="line"><a href="#L570">570</a>         let mut r = trois();</span>
+<span id="L571" class="line"><a href="#L571">571</a>         let a = r.numero(&quot;a/x&quot;).unwrap();</span>
+<span id="L572" class="line"><a href="#L572">572</a>         assert!(r.affecter(a, &quot;z/x&quot;).is_err(), &quot;place occupée&quot;);</span>
+<span id="L573" class="line"><a href="#L573">573</a>         r.retirer(a, 0);</span>
+<span id="L574" class="line"><a href="#L574">574</a>         r.liberer(&amp;[a.place() as u32]);</span>
+<span id="L575" class="line"><a href="#L575">575</a>         assert!(r.affecter(a, &quot;z/x&quot;).is_err(), &quot;ancienne génération&quot;);</span>
+<span id="L576" class="line"><a href="#L576">576</a>         assert!(r.affecter(r.a_donner(a.place() as u32), &quot;z/x&quot;).is_ok());</span>
+<span id="L577" class="line"><a href="#L577">577</a>     }</span>
+<span id="L578" class="line"><a href="#L578">578</a> </span>
+<span id="L579" class="line"><a href="#L579">579</a>     #[test]</span>
+<span id="L580" class="line"><a href="#L580">580</a>     fn les_plages_se_recollent_et_le_bout_se_rogne() {</span>
+<span id="L581" class="line"><a href="#L581">581</a>         let mut r = Registre::default();</span>
+<span id="L582" class="line"><a href="#L582">582</a>         for k in 0..10u32 {</span>
+<span id="L583" class="line"><a href="#L583">583</a>             r.affecter(r.a_donner(r.choisir(1)), &amp;format!(&quot;p{k}&quot;)).unwrap();</span>
+<span id="L584" class="line"><a href="#L584">584</a>         }</span>
+<span id="L585" class="line"><a href="#L585">585</a>         for k in [3u32, 4, 8, 9] {</span>
+<span id="L586" class="line"><a href="#L586">586</a>             r.retirer(r.numero_de(k as usize), 0);</span>
+<span id="L587" class="line"><a href="#L587">587</a>         }</span>
+<span id="L588" class="line"><a href="#L588">588</a>         r.liberer(&amp;r.liberables(0, 0));</span>
+<span id="L589" class="line"><a href="#L589">589</a>         assert_eq!(r.libres, vec![(3, 2), (8, 2)]);</span>
+<span id="L590" class="line"><a href="#L590">590</a>         assert_eq!(r.fin_utile(), 8);</span>
+<span id="L591" class="line"><a href="#L591">591</a>         assert_eq!(r.choisir(3), 8, &quot;la plage du bout se prolonge&quot;);</span>
+<span id="L592" class="line"><a href="#L592">592</a>         assert_eq!(r.choisir(2), 3);</span>
+<span id="L593" class="line"><a href="#L593">593</a>     }</span>
+<span id="L594" class="line"><a href="#L594">594</a> </span>
+<span id="L595" class="line"><a href="#L595">595</a>     #[test]</span>
+<span id="L596" class="line"><a href="#L596">596</a>     fn le_tiroir_des_noms_se_tasse_sans_rien_perdre() {</span>
+<span id="L597" class="line"><a href="#L597">597</a>         let mut r = Registre::default();</span>
+<span id="L598" class="line"><a href="#L598">598</a>         for k in 0..400u32 {</span>
+<span id="L599" class="line"><a href="#L599">599</a>             r.affecter(r.a_donner(r.choisir(1)), &amp;format!(&quot;appareil-{k:04}/temperature&quot;)).unwrap();</span>
+<span id="L600" class="line"><a href="#L600">600</a>         }</span>
+<span id="L601" class="line"><a href="#L601">601</a>         let avant = r.texte.len();</span>
+<span id="L602" class="line"><a href="#L602">602</a>         for k in (0..400u32).filter(|k| k % 4 != 0) {</span>
+<span id="L603" class="line"><a href="#L603">603</a>             r.retirer(r.numero_de(k as usize), 0);</span>
+<span id="L604" class="line"><a href="#L604">604</a>         }</span>
+<span id="L605" class="line"><a href="#L605">605</a>         r.liberer(&amp;r.liberables(0, 0));</span>
+<span id="L606" class="line"><a href="#L606">606</a>         assert!(r.texte.len() &lt; avant / 2, &quot;le tiroir a été récrit&quot;);</span>
+<span id="L607" class="line"><a href="#L607">607</a>         for k in 0..400u32 {</span>
+<span id="L608" class="line"><a href="#L608">608</a>             let nom = format!(&quot;appareil-{k:04}/temperature&quot;);</span>
+<span id="L609" class="line"><a href="#L609">609</a>             assert_eq!(r.numero(&amp;nom).is_some(), k % 4 == 0, &quot;{nom}&quot;);</span>
+<span id="L610" class="line"><a href="#L610">610</a>         }</span>
+<span id="L611" class="line"><a href="#L611">611</a>         let mut b = Vec::new();</span>
+<span id="L612" class="line"><a href="#L612">612</a>         r.ranger(&amp;mut b);</span>
+<span id="L613" class="line"><a href="#L613">613</a>         let s = Registre::relire(&amp;mut b.as_slice()).unwrap();</span>
+<span id="L614" class="line"><a href="#L614">614</a>         assert_eq!(s.numero(&quot;appareil-0396/temperature&quot;), r.numero(&quot;appareil-0396/temperature&quot;));</span>
+<span id="L615" class="line"><a href="#L615">615</a>         let n = r.a_donner(r.choisir(1));</span>
+<span id="L616" class="line"><a href="#L616">616</a>         r.affecter(n, &quot;neuf/temperature&quot;).unwrap();</span>
+<span id="L617" class="line"><a href="#L617">617</a>         assert_eq!(r.nom(n), Some(&quot;neuf/temperature&quot;));</span>
+<span id="L618" class="line"><a href="#L618">618</a>     }</span>
+<span id="L619" class="line"><a href="#L619">619</a> </span>
+<span id="L620" class="line"><a href="#L620">620</a>     #[test]</span>
+<span id="L621" class="line"><a href="#L621">621</a>     fn l_annuaire_relu_est_identique() {</span>
+<span id="L622" class="line"><a href="#L622">622</a>         let mut r = trois();</span>
+<span id="L623" class="line"><a href="#L623">623</a>         r.retirer(r.numero(&quot;a/x&quot;).unwrap(), 7);</span>
+<span id="L624" class="line"><a href="#L624">624</a>         r.retirer(r.numero(&quot;c/x&quot;).unwrap(), 9);</span>
+<span id="L625" class="line"><a href="#L625">625</a>         r.liberer(&amp;[0]);</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let mut b = Vec::new();</span>
+<span id="L627" class="line"><a href="#L627">627</a>         r.ranger(&amp;mut b);</span>
+<span id="L628" class="line"><a href="#L628">628</a>         let s = Registre::relire(&amp;mut b.as_slice()).unwrap();</span>
+<span id="L629" class="line"><a href="#L629">629</a>         let (mut h1, mut h2) = (Fnv::default(), Fnv::default());</span>
+<span id="L630" class="line"><a href="#L630">630</a>         r.empreinte(&amp;mut h1);</span>
+<span id="L631" class="line"><a href="#L631">631</a>         s.empreinte(&amp;mut h2);</span>
+<span id="L632" class="line"><a href="#L632">632</a>         assert_eq!(h1.0, h2.0);</span>
+<span id="L633" class="line"><a href="#L633">633</a>         assert_eq!(s.numero(&quot;b/x&quot;), r.numero(&quot;b/x&quot;));</span>
+<span id="L634" class="line"><a href="#L634">634</a>         assert_eq!(s.numero(&quot;a/x&quot;), None);</span>
+<span id="L635" class="line"><a href="#L635">635</a>     }</span>
+<span id="L636" class="line"><a href="#L636">636</a> }</span></pre></body></html>

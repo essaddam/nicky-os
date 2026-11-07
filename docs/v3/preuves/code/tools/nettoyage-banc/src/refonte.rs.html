@@ -1,0 +1,647 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : tools/nettoyage-banc/src/refonte.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="refonte.rs">Code brut</a></p><h1>tools/nettoyage-banc/src/refonte.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>6494c4f237b0ffb69dae589031765e5488eb4dd6fea03efb26e3f8695b21643e</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! La refonte, rejouée minute par minute sur trois jours, dans une maison ×1 (496 appareils, 2 264</span>
+<span id="L2" class="line"><a href="#L2">2</a> //! points) qui vit (20 nouvelles par minute) et 56 automatismes :</span>
+<span id="L3" class="line"><a href="#L3">3</a> //!</span>
+<span id="L4" class="line"><a href="#L4">4</a> //! - J1 09:30 : des exécutions partent pour 20 h vers des appareils qui seront retirés ;</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! - J1 09:55 : des attentes « pendant 10 min » s&#x27;arment sur des appareils qui vont être retirés ou</span>
+<span id="L6" class="line"><a href="#L6">6</a> //!   devenir absents ;</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! - J1 10:00 : 5 appareils deviennent absents (pont redémarré) ; la refonte retire 150 appareils,</span>
+<span id="L8" class="line"><a href="#L8">8</a> //!   dont 75 remplacés par un successeur (succession : définitions récrites par les noms) ;</span>
+<span id="L9" class="line"><a href="#L9">9</a> //! - J1 10:20 : les absents reviennent ; J1 11:00 : les successeurs déclenchent ;</span>
+<span id="L10" class="line"><a href="#L10">10</a> //! - J1 23:00 : un client se déconnecte en gardant son cache de noms ;</span>
+<span id="L11" class="line"><a href="#L11">11</a> //! - J2 11:00 : un retrait tardif ; J2 12:00 : le lot (délai de grâce 24 h) ;</span>
+<span id="L12" class="line"><a href="#L12">12</a> //! - J2 13:00 : 80 appareils neufs reprennent les places libérées ; J2 13:30 : le client revient ;</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! - J3 01:00 : fin de refonte, le déménagement, avec une exécution et une attente en cours.</span>
+<span id="L14" class="line"><a href="#L14">14</a> //!</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! L&#x27;actif publie chaque sortie critique dans l&#x27;ordre du rang `s`. Une copie les applique toutes ;</span>
+<span id="L16" class="line"><a href="#L16">16</a> //! une autre manque la fenêtre du lot (J2 11:00 à 14:00) et reprend par l&#x27;état complet.</span>
+<span id="L17" class="line"><a href="#L17">17</a> </span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::collections::{HashMap, HashSet};</span>
+<span id="L19" class="line"><a href="#L19">19</a> use std::time::Instant;</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> use crate::maison::{self, Classe, Nature};</span>
+<span id="L22" class="line"><a href="#L22">22</a> use crate::memoire::{Demenagement, Lot, Memoire, Sortie};</span>
+<span id="L23" class="line"><a href="#L23">23</a> use crate::moteur::{Automatisme, Client, Moteur, compiler};</span>
+<span id="L24" class="line"><a href="#L24">24</a> use crate::numeros::{Numero, statut};</span>
+<span id="L25" class="line"><a href="#L25">25</a> use crate::outils::{Alea, Temps, resultat};</span>
+<span id="L26" class="line"><a href="#L26">26</a> use crate::valeurs::qualite;</span>
+<span id="L27" class="line"><a href="#L27">27</a> </span>
+<span id="L28" class="line"><a href="#L28">28</a> pub const MINUTE: u64 = 60_000;</span>
+<span id="L29" class="line"><a href="#L29">29</a> pub const HEURE: u64 = 60 * MINUTE;</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub const JOUR: u64 = 24 * HEURE;</span>
+<span id="L31" class="line"><a href="#L31">31</a> /// Le 1er novembre 2026, minuit UTC.</span>
+<span id="L32" class="line"><a href="#L32">32</a> pub const T0: u64 = 1_793_491_200_000;</span>
+<span id="L33" class="line"><a href="#L33">33</a> const RAPPORTS_PAR_MINUTE: usize = 20;</span>
+<span id="L34" class="line"><a href="#L34">34</a> </span>
+<span id="L35" class="line"><a href="#L35">35</a> pub fn temps(mur_ms: u64) -&gt; Temps {</span>
+<span id="L36" class="line"><a href="#L36">36</a>     Temps { mono: ((mur_ms - T0) / 1_000) as u32, mur_ms }</span>
+<span id="L37" class="line"><a href="#L37">37</a> }</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> /// L&#x27;actif : sa mémoire, son moteur, les définitions par les noms, le flux de ses sorties critiques,</span>
+<span id="L40" class="line"><a href="#L40">40</a> /// et les contrôles faits au fil de l&#x27;eau.</span>
+<span id="L41" class="line"><a href="#L41">41</a> #[derive(Default)]</span>
+<span id="L42" class="line"><a href="#L42">42</a> pub struct Actif {</span>
+<span id="L43" class="line"><a href="#L43">43</a>     pub m: Memoire,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     pub moteur: Moteur,</span>
+<span id="L45" class="line"><a href="#L45">45</a>     pub defs: Vec&lt;Automatisme&gt;,</span>
+<span id="L46" class="line"><a href="#L46">46</a>     pub flux: Vec&lt;Sortie&gt;,</span>
+<span id="L47" class="line"><a href="#L47">47</a>     /// Tous les numéros de point jamais donnés : aucun ne doit l&#x27;être deux fois.</span>
+<span id="L48" class="line"><a href="#L48">48</a>     pub emis: HashSet&lt;u32&gt;,</span>
+<span id="L49" class="line"><a href="#L49">49</a>     pub doublons: u32,</span>
+<span id="L50" class="line"><a href="#L50">50</a>     pub client: Client,</span>
+<span id="L51" class="line"><a href="#L51">51</a>     pub client_connecte: bool,</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub client_erreurs: u32,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub ordres_vers_inerte: u32,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub ordres_mauvais_nom: u32,</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> impl Actif {</span>
+<span id="L58" class="line"><a href="#L58">58</a>     fn publier(&amp;mut self, so: Sortie) {</span>
+<span id="L59" class="line"><a href="#L59">59</a>         self.m.appliquer(&amp;so).expect(&quot;l&#x27;actif applique ce qu&#x27;il publie&quot;);</span>
+<span id="L60" class="line"><a href="#L60">60</a>         if let Sortie::Valeur { n, .. } = &amp;so {</span>
+<span id="L61" class="line"><a href="#L61">61</a>             if self.client_connecte {</span>
+<span id="L62" class="line"><a href="#L62">62</a>                 self.verifier_client(*n);</span>
+<span id="L63" class="line"><a href="#L63">63</a>             }</span>
+<span id="L64" class="line"><a href="#L64">64</a>         }</span>
+<span id="L65" class="line"><a href="#L65">65</a>         self.flux.push(so);</span>
+<span id="L66" class="line"><a href="#L66">66</a>     }</span>
+<span id="L67" class="line"><a href="#L67">67</a> </span>
+<span id="L68" class="line"><a href="#L68">68</a>     /// Le client range la nouvelle sous le nom de son cache (ou de `meta/`) ; le vrai nom est celui du</span>
+<span id="L69" class="line"><a href="#L69">69</a>     /// registre à cet instant.</span>
+<span id="L70" class="line"><a href="#L70">70</a>     fn verifier_client(&amp;mut self, n: Numero) {</span>
+<span id="L71" class="line"><a href="#L71">71</a>         let m = &amp;self.m;</span>
+<span id="L72" class="line"><a href="#L72">72</a>         let vrai = m.points.nom(n).map(str::to_owned);</span>
+<span id="L73" class="line"><a href="#L73">73</a>         let vu = self.client.nom(n, |k| m.points.nom(k).map(str::to_owned));</span>
+<span id="L74" class="line"><a href="#L74">74</a>         if vrai.as_deref() != Some(vu.as_str()) {</span>
+<span id="L75" class="line"><a href="#L75">75</a>             self.client_erreurs += 1;</span>
+<span id="L76" class="line"><a href="#L76">76</a>         }</span>
+<span id="L77" class="line"><a href="#L77">77</a>     }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a>     pub fn declarer(&amp;mut self, nom: &amp;str, cles: &amp;[(&amp;str, Nature)], classe: Classe) -&gt; (Numero, Vec&lt;Numero&gt;) {</span>
+<span id="L80" class="line"><a href="#L80">80</a>         let d = self.m.preparer(nom, cles, classe);</span>
+<span id="L81" class="line"><a href="#L81">81</a>         for (n, _, _) in &amp;d.points {</span>
+<span id="L82" class="line"><a href="#L82">82</a>             if !self.emis.insert(n.0) {</span>
+<span id="L83" class="line"><a href="#L83">83</a>                 self.doublons += 1;</span>
+<span id="L84" class="line"><a href="#L84">84</a>             }</span>
+<span id="L85" class="line"><a href="#L85">85</a>         }</span>
+<span id="L86" class="line"><a href="#L86">86</a>         let r = (d.appareil, d.points.iter().map(|p| p.0).collect());</span>
+<span id="L87" class="line"><a href="#L87">87</a>         self.publier(Sortie::Declaration(d));</span>
+<span id="L88" class="line"><a href="#L88">88</a>         r</span>
+<span id="L89" class="line"><a href="#L89">89</a>     }</span>
+<span id="L90" class="line"><a href="#L90">90</a> </span>
+<span id="L91" class="line"><a href="#L91">91</a>     /// Une nouvelle d&#x27;un point en service ; le moteur voit le changement.</span>
+<span id="L92" class="line"><a href="#L92">92</a>     pub fn rapport(&amp;mut self, n: Numero, v: i64, t: Temps) {</span>
+<span id="L93" class="line"><a href="#L93">93</a>         if !self.m.points.vivant(n) || self.m.points.statut[n.place()] != statut::EN_SERVICE {</span>
+<span id="L94" class="line"><a href="#L94">94</a>             return;</span>
+<span id="L95" class="line"><a href="#L95">95</a>         }</span>
+<span id="L96" class="line"><a href="#L96">96</a>         let avant = self.m.vifs[n.place()].valeur;</span>
+<span id="L97" class="line"><a href="#L97">97</a>         self.publier(Sortie::Valeur { n, v, t });</span>
+<span id="L98" class="line"><a href="#L98">98</a>         if avant != v {</span>
+<span id="L99" class="line"><a href="#L99">99</a>             self.moteur.changement(&amp;self.m, n, v, t);</span>
+<span id="L100" class="line"><a href="#L100">100</a>         }</span>
+<span id="L101" class="line"><a href="#L101">101</a>     }</span>
+<span id="L102" class="line"><a href="#L102">102</a> </span>
+<span id="L103" class="line"><a href="#L103">103</a>     pub fn statut(&amp;mut self, a: Numero, s: u8, t: Temps) {</span>
+<span id="L104" class="line"><a href="#L104">104</a>         self.publier(Sortie::Statut { a, statut: s, t_ms: t.mur_ms });</span>
+<span id="L105" class="line"><a href="#L105">105</a>         self.moteur.retrait(&amp;self.m);</span>
+<span id="L106" class="line"><a href="#L106">106</a>     }</span>
+<span id="L107" class="line"><a href="#L107">107</a> </span>
+<span id="L108" class="line"><a href="#L108">108</a>     pub fn recompiler(&amp;mut self) {</span>
+<span id="L109" class="line"><a href="#L109">109</a>         self.moteur.prog = compiler(&amp;self.defs, &amp;self.m);</span>
+<span id="L110" class="line"><a href="#L110">110</a>     }</span>
+<span id="L111" class="line"><a href="#L111">111</a> </span>
+<span id="L112" class="line"><a href="#L112">112</a>     pub fn lot(&amp;mut self, t: Temps, grace_ms: u64) -&gt; Lot {</span>
+<span id="L113" class="line"><a href="#L113">113</a>         let l = self.m.choisir_lot(t.mur_ms, grace_ms);</span>
+<span id="L114" class="line"><a href="#L114">114</a>         if !l.est_vide() {</span>
+<span id="L115" class="line"><a href="#L115">115</a>             self.publier(Sortie::Lot(l.clone()));</span>
+<span id="L116" class="line"><a href="#L116">116</a>             self.recompiler();</span>
+<span id="L117" class="line"><a href="#L117">117</a>         }</span>
+<span id="L118" class="line"><a href="#L118">118</a>         l</span>
+<span id="L119" class="line"><a href="#L119">119</a>     }</span>
+<span id="L120" class="line"><a href="#L120">120</a> </span>
+<span id="L121" class="line"><a href="#L121">121</a>     pub fn demenager(&amp;mut self) -&gt; Demenagement {</span>
+<span id="L122" class="line"><a href="#L122">122</a>         let dm = self.m.demenager();</span>
+<span id="L123" class="line"><a href="#L123">123</a>         self.publier(Sortie::Demenagement(dm.clone()));</span>
+<span id="L124" class="line"><a href="#L124">124</a>         self.moteur.renumeroter(&amp;dm);</span>
+<span id="L125" class="line"><a href="#L125">125</a>         self.recompiler();</span>
+<span id="L126" class="line"><a href="#L126">126</a>         dm</span>
+<span id="L127" class="line"><a href="#L127">127</a>     }</span>
+<span id="L128" class="line"><a href="#L128">128</a> </span>
+<span id="L129" class="line"><a href="#L129">129</a>     pub fn tic(&amp;mut self, t: Temps) {</span>
+<span id="L130" class="line"><a href="#L130">130</a>         let avant = self.moteur.ordres.len();</span>
+<span id="L131" class="line"><a href="#L131">131</a>         self.moteur.tic(&amp;self.m, t);</span>
+<span id="L132" class="line"><a href="#L132">132</a>         for o in &amp;self.moteur.ordres[avant..] {</span>
+<span id="L133" class="line"><a href="#L133">133</a>             if !self.m.points.vivant(o.cible) {</span>
+<span id="L134" class="line"><a href="#L134">134</a>                 self.ordres_vers_inerte += 1;</span>
+<span id="L135" class="line"><a href="#L135">135</a>             }</span>
+<span id="L136" class="line"><a href="#L136">136</a>             if o.nom != self.defs[o.auto as usize].cible {</span>
+<span id="L137" class="line"><a href="#L137">137</a>                 self.ordres_mauvais_nom += 1;</span>
+<span id="L138" class="line"><a href="#L138">138</a>             }</span>
+<span id="L139" class="line"><a href="#L139">139</a>         }</span>
+<span id="L140" class="line"><a href="#L140">140</a>     }</span>
+<span id="L141" class="line"><a href="#L141">141</a> }</span>
+<span id="L142" class="line"><a href="#L142">142</a> </span>
+<span id="L143" class="line"><a href="#L143">143</a> /// Ce que la refonte a donné, lu par les tests et par le banc.</span>
+<span id="L144" class="line"><a href="#L144">144</a> #[derive(Debug, Default)]</span>
+<span id="L145" class="line"><a href="#L145">145</a> pub struct Bilan {</span>
+<span id="L146" class="line"><a href="#L146">146</a>     pub sorties: usize,</span>
+<span id="L147" class="line"><a href="#L147">147</a>     pub empreinte_actif: u64,</span>
+<span id="L148" class="line"><a href="#L148">148</a>     pub empreinte_copie: u64,</span>
+<span id="L149" class="line"><a href="#L149">149</a>     pub empreinte_copie_reprise: u64,</span>
+<span id="L150" class="line"><a href="#L150">150</a>     pub copie_erreurs: u32,</span>
+<span id="L151" class="line"><a href="#L151">151</a>     pub ordres: usize,</span>
+<span id="L152" class="line"><a href="#L152">152</a>     pub ordres_vers_inerte: u32,</span>
+<span id="L153" class="line"><a href="#L153">153</a>     pub ordres_mauvais_nom: u32,</span>
+<span id="L154" class="line"><a href="#L154">154</a>     pub sans_cible: u32,</span>
+<span id="L155" class="line"><a href="#L155">155</a>     pub attentes_parties_absent_retire: u32,</span>
+<span id="L156" class="line"><a href="#L156">156</a>     pub a_revoir: Vec&lt;u32&gt;,</span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub a_revoir_attendu: Vec&lt;u32&gt;,</span>
+<span id="L158" class="line"><a href="#L158">158</a>     pub succession_autos: u32,</span>
+<span id="L159" class="line"><a href="#L159">159</a>     pub succession_ordres: u32,</span>
+<span id="L160" class="line"><a href="#L160">160</a>     pub absents_memes_numeros: bool,</span>
+<span id="L161" class="line"><a href="#L161">161</a>     pub lot_points: usize,</span>
+<span id="L162" class="line"><a href="#L162">162</a>     pub lot_appareils: usize,</span>
+<span id="L163" class="line"><a href="#L163">163</a>     pub lot_octets: usize,</span>
+<span id="L164" class="line"><a href="#L164">164</a>     pub lot_us: f64,</span>
+<span id="L165" class="line"><a href="#L165">165</a>     pub noms_oublies: bool,</span>
+<span id="L166" class="line"><a href="#L166">166</a>     pub tardif_garde: bool,</span>
+<span id="L167" class="line"><a href="#L167">167</a>     pub neufs_points: usize,</span>
+<span id="L168" class="line"><a href="#L168">168</a>     pub neufs_dans_les_places_liberees: usize,</span>
+<span id="L169" class="line"><a href="#L169">169</a>     pub neufs_generation_1: usize,</span>
+<span id="L170" class="line"><a href="#L170">170</a>     pub neufs_valeur_heritee: usize,</span>
+<span id="L171" class="line"><a href="#L171">171</a>     pub doublons: u32,</span>
+<span id="L172" class="line"><a href="#L172">172</a>     pub client_erreurs: u32,</span>
+<span id="L173" class="line"><a href="#L173">173</a>     pub client_demandes_meta: u32,</span>
+<span id="L174" class="line"><a href="#L174">174</a>     pub causes_mauvais_nom: u32,</span>
+<span id="L175" class="line"><a href="#L175">175</a>     pub causes_retirees: u32,</span>
+<span id="L176" class="line"><a href="#L176">176</a>     pub dm_mouvements: usize,</span>
+<span id="L177" class="line"><a href="#L177">177</a>     pub dm_octets: usize,</span>
+<span id="L178" class="line"><a href="#L178">178</a>     pub dm_us: f64,</span>
+<span id="L179" class="line"><a href="#L179">179</a>     pub noms_avant_demenagement: u64,</span>
+<span id="L180" class="line"><a href="#L180">180</a>     pub noms_apres_demenagement: u64,</span>
+<span id="L181" class="line"><a href="#L181">181</a>     pub colonnes_avant: usize,</span>
+<span id="L182" class="line"><a href="#L182">182</a>     pub colonnes_apres: usize,</span>
+<span id="L183" class="line"><a href="#L183">183</a>     pub nommes_apres: usize,</span>
+<span id="L184" class="line"><a href="#L184">184</a>     pub dm_ordre_suivi: bool,</span>
+<span id="L185" class="line"><a href="#L185">185</a>     pub dm_attente_suivie: bool,</span>
+<span id="L186" class="line"><a href="#L186">186</a> }</span>
+<span id="L187" class="line"><a href="#L187">187</a> </span>
+<span id="L188" class="line"><a href="#L188">188</a> struct Jeu {</span>
+<span id="L189" class="line"><a href="#L189">189</a>     act: Actif,</span>
+<span id="L190" class="line"><a href="#L190">190</a>     t_ms: u64,</span>
+<span id="L191" class="line"><a href="#L191">191</a>     alea: Alea,</span>
+<span id="L192" class="line"><a href="#L192">192</a>     vivants: Vec&lt;(Numero, u8)&gt;,</span>
+<span id="L193" class="line"><a href="#L193">193</a>     /// Les automatismes dont le déclencheur ne bouge que quand le scénario le dit.</span>
+<span id="L194" class="line"><a href="#L194">194</a>     calmes: Vec&lt;u32&gt;,</span>
+<span id="L195" class="line"><a href="#L195">195</a> }</span>
+<span id="L196" class="line"><a href="#L196">196</a> </span>
+<span id="L197" class="line"><a href="#L197">197</a> impl Jeu {</span>
+<span id="L198" class="line"><a href="#L198">198</a>     /// Les points qui rapportent : en service, sauf les déclencheurs calmes.</span>
+<span id="L199" class="line"><a href="#L199">199</a>     fn rafraichir(&amp;mut self) {</span>
+<span id="L200" class="line"><a href="#L200">200</a>         let m = &amp;self.act.m;</span>
+<span id="L201" class="line"><a href="#L201">201</a>         let calmes: Vec&lt;&amp;str&gt; = self.calmes.iter().map(|&amp;k| self.act.defs[k as usize].declencheur.as_str()).collect();</span>
+<span id="L202" class="line"><a href="#L202">202</a>         self.vivants = (0..m.points.len())</span>
+<span id="L203" class="line"><a href="#L203">203</a>             .filter(|&amp;p| m.points.statut[p] == statut::EN_SERVICE)</span>
+<span id="L204" class="line"><a href="#L204">204</a>             .map(|p| m.points.numero_de(p))</span>
+<span id="L205" class="line"><a href="#L205">205</a>             .filter(|&amp;n| !calmes.contains(&amp;m.points.nom(n).unwrap_or(&quot;&quot;)))</span>
+<span id="L206" class="line"><a href="#L206">206</a>             .map(|n| (n, m.defs[n.place()].nature))</span>
+<span id="L207" class="line"><a href="#L207">207</a>             .collect();</span>
+<span id="L208" class="line"><a href="#L208">208</a>     }</span>
+<span id="L209" class="line"><a href="#L209">209</a> </span>
+<span id="L210" class="line"><a href="#L210">210</a>     /// La maison vit jusqu&#x27;à `fin` : chaque minute, des nouvelles au hasard, puis le réveil du moteur.</span>
+<span id="L211" class="line"><a href="#L211">211</a>     fn avancer(&amp;mut self, fin: u64) {</span>
+<span id="L212" class="line"><a href="#L212">212</a>         while self.t_ms &lt; fin {</span>
+<span id="L213" class="line"><a href="#L213">213</a>             self.t_ms += MINUTE;</span>
+<span id="L214" class="line"><a href="#L214">214</a>             let t = temps(self.t_ms);</span>
+<span id="L215" class="line"><a href="#L215">215</a>             for _ in 0..RAPPORTS_PAR_MINUTE {</span>
+<span id="L216" class="line"><a href="#L216">216</a>                 let (n, nature) = self.vivants[self.alea.sous(self.vivants.len())];</span>
+<span id="L217" class="line"><a href="#L217">217</a>                 let v = match nature {</span>
+<span id="L218" class="line"><a href="#L218">218</a>                     x if x == Nature::Binaire as u8 =&gt; self.alea.sous(2) as i64,</span>
+<span id="L219" class="line"><a href="#L219">219</a>                     x if x == Nature::Mesure as u8 =&gt; 1_800 + self.alea.sous(700) as i64,</span>
+<span id="L220" class="line"><a href="#L220">220</a>                     _ =&gt; self.alea.sous(3) as i64,</span>
+<span id="L221" class="line"><a href="#L221">221</a>                 };</span>
+<span id="L222" class="line"><a href="#L222">222</a>                 self.act.rapport(n, v, t);</span>
+<span id="L223" class="line"><a href="#L223">223</a>             }</span>
+<span id="L224" class="line"><a href="#L224">224</a>             self.act.tic(t);</span>
+<span id="L225" class="line"><a href="#L225">225</a>         }</span>
+<span id="L226" class="line"><a href="#L226">226</a>     }</span>
+<span id="L227" class="line"><a href="#L227">227</a> </span>
+<span id="L228" class="line"><a href="#L228">228</a>     fn maintenant(&amp;self) -&gt; Temps {</span>
+<span id="L229" class="line"><a href="#L229">229</a>         temps(self.t_ms)</span>
+<span id="L230" class="line"><a href="#L230">230</a>     }</span>
+<span id="L231" class="line"><a href="#L231">231</a> </span>
+<span id="L232" class="line"><a href="#L232">232</a>     /// Fait passer un point à 0 puis à 1 : son déclencheur part (ou arme son attente).</span>
+<span id="L233" class="line"><a href="#L233">233</a>     fn declencher(&amp;mut self, nom: &amp;str) {</span>
+<span id="L234" class="line"><a href="#L234">234</a>         let n = self.act.m.points.numero(nom).expect(&quot;point connu&quot;);</span>
+<span id="L235" class="line"><a href="#L235">235</a>         let t = self.maintenant();</span>
+<span id="L236" class="line"><a href="#L236">236</a>         self.act.rapport(n, 0, t);</span>
+<span id="L237" class="line"><a href="#L237">237</a>         self.act.rapport(n, 1, t);</span>
+<span id="L238" class="line"><a href="#L238">238</a>     }</span>
+<span id="L239" class="line"><a href="#L239">239</a> }</span>
+<span id="L240" class="line"><a href="#L240">240</a> </span>
+<span id="L241" class="line"><a href="#L241">241</a> fn melanger(v: &amp;mut [usize], a: &amp;mut Alea) {</span>
+<span id="L242" class="line"><a href="#L242">242</a>     for i in (1..v.len()).rev() {</span>
+<span id="L243" class="line"><a href="#L243">243</a>         v.swap(i, a.sous(i + 1));</span>
+<span id="L244" class="line"><a href="#L244">244</a>     }</span>
+<span id="L245" class="line"><a href="#L245">245</a> }</span>
+<span id="L246" class="line"><a href="#L246">246</a> </span>
+<span id="L247" class="line"><a href="#L247">247</a> pub fn jouer() -&gt; Bilan {</span>
+<span id="L248" class="line"><a href="#L248">248</a>     let maison = maison::generer(1);</span>
+<span id="L249" class="line"><a href="#L249">249</a>     let mut b = Bilan::default();</span>
+<span id="L250" class="line"><a href="#L250">250</a>     let mut j = Jeu { act: Actif::default(), t_ms: T0, alea: Alea::new(11), vivants: Vec::new(), calmes: Vec::new() };</span>
+<span id="L251" class="line"><a href="#L251">251</a>     let cles_de = |d: usize| -&gt; Vec&lt;(&amp;str, Nature)&gt; {</span>
+<span id="L252" class="line"><a href="#L252">252</a>         let a = &amp;maison.appareils[d];</span>
+<span id="L253" class="line"><a href="#L253">253</a>         maison.points[a.premier as usize..(a.premier + a.nb) as usize]</span>
+<span id="L254" class="line"><a href="#L254">254</a>             .iter()</span>
+<span id="L255" class="line"><a href="#L255">255</a>             .map(|p| (p.nom.split_once(&#x27;/&#x27;).expect(&quot;appareil/clé&quot;).1, p.nature))</span>
+<span id="L256" class="line"><a href="#L256">256</a>             .collect()</span>
+<span id="L257" class="line"><a href="#L257">257</a>     };</span>
+<span id="L258" class="line"><a href="#L258">258</a>     let num: Vec&lt;(Numero, Vec&lt;Numero&gt;)&gt; =</span>
+<span id="L259" class="line"><a href="#L259">259</a>         (0..maison.appareils.len()).map(|d| j.act.declarer(&amp;maison.appareils[d].nom, &amp;cles_de(d), maison.appareils[d].classe)).collect();</span>
+<span id="L260" class="line"><a href="#L260">260</a> </span>
+<span id="L261" class="line"><a href="#L261">261</a>     // Qui sera remplacé (S), retiré (R), absent un moment (G), retiré tard (L) ; le reste est stable.</span>
+<span id="L262" class="line"><a href="#L262">262</a>     let mut ordre: Vec&lt;usize&gt; = (0..maison.appareils.len()).collect();</span>
+<span id="L263" class="line"><a href="#L263">263</a>     melanger(&amp;mut ordre, &amp;mut Alea::new(0x4E45_5454));</span>
+<span id="L264" class="line"><a href="#L264">264</a>     let (s, r, g, tardif) = (ordre[..75].to_vec(), ordre[75..150].to_vec(), ordre[150..155].to_vec(), ordre[155]);</span>
+<span id="L265" class="line"><a href="#L265">265</a>     let mut stables = ordre[156..].to_vec();</span>
+<span id="L266" class="line"><a href="#L266">266</a>     stables.sort_unstable();</span>
+<span id="L267" class="line"><a href="#L267">267</a>     let binaire = |d: usize| -&gt; Option&lt;String&gt; {</span>
+<span id="L268" class="line"><a href="#L268">268</a>         let a = &amp;maison.appareils[d];</span>
+<span id="L269" class="line"><a href="#L269">269</a>         maison.points[a.premier as usize..(a.premier + a.nb) as usize].iter().find(|p| p.nature == Nature::Binaire).map(|p| p.nom.clone())</span>
+<span id="L270" class="line"><a href="#L270">270</a>     };</span>
+<span id="L271" class="line"><a href="#L271">271</a>     let premier = |d: usize| maison.points[maison.appareils[d].premier as usize].nom.clone();</span>
+<span id="L272" class="line"><a href="#L272">272</a>     let avec_binaire = |v: &amp;[usize]| v.iter().copied().filter(|&amp;d| binaire(d).is_some()).collect::&lt;Vec&lt;_&gt;&gt;();</span>
+<span id="L273" class="line"><a href="#L273">273</a>     let (sb, rb, gb) = (avec_binaire(&amp;s), avec_binaire(&amp;r), avec_binaire(&amp;g));</span>
+<span id="L274" class="line"><a href="#L274">274</a>     let stb = avec_binaire(&amp;stables);</span>
+<span id="L275" class="line"><a href="#L275">275</a> </span>
+<span id="L276" class="line"><a href="#L276">276</a>     let mut defs = Vec::new();</span>
+<span id="L277" class="line"><a href="#L277">277</a>     let groupe = |defs: &amp;mut Vec&lt;Automatisme&gt;, declencheur: String, cible: String, pendant_s: u32, attendre_s: u32| {</span>
+<span id="L278" class="line"><a href="#L278">278</a>         defs.push(Automatisme { declencheur, vers: 1, pendant_s, attendre_s, cible, ordre: 1 });</span>
+<span id="L279" class="line"><a href="#L279">279</a>         defs.len() as u32 - 1</span>
+<span id="L280" class="line"><a href="#L280">280</a>     };</span>
+<span id="L281" class="line"><a href="#L281">281</a>     // A : déclencheur sur un appareil remplacé, cible stable.</span>
+<span id="L282" class="line"><a href="#L282">282</a>     let a_autos: Vec&lt;u32&gt; = (0..15).map(|k| groupe(&amp;mut defs, binaire(sb[k]).unwrap(), premier(stables[k]), 0, 0)).collect();</span>
+<span id="L283" class="line"><a href="#L283">283</a>     // B : déclencheur stable, cible remplacée.</span>
+<span id="L284" class="line"><a href="#L284">284</a>     let b_autos: Vec&lt;u32&gt; = (0..10).map(|k| groupe(&amp;mut defs, binaire(stb[k]).unwrap(), premier(s[k]), 0, 60)).collect();</span>
+<span id="L285" class="line"><a href="#L285">285</a>     // C : déclencheur stable, cible retirée, attendre 20 h : des exécutions vivent à travers le retrait.</span>
+<span id="L286" class="line"><a href="#L286">286</a>     let c_autos: Vec&lt;u32&gt; = (0..10).map(|k| groupe(&amp;mut defs, binaire(stb[10 + k]).unwrap(), premier(r[k]), 0, 20 * 3_600)).collect();</span>
+<span id="L287" class="line"><a href="#L287">287</a>     // D : déclencheur sur un appareil retiré, pendant 10 min.</span>
+<span id="L288" class="line"><a href="#L288">288</a>     let d_autos: Vec&lt;u32&gt; = (0..6).map(|k| groupe(&amp;mut defs, binaire(rb[k]).unwrap(), premier(stables[20 + k]), 600, 0)).collect();</span>
+<span id="L289" class="line"><a href="#L289">289</a>     // G : déclencheur sur un appareil qui sera absent, pendant 10 min.</span>
+<span id="L290" class="line"><a href="#L290">290</a>     let g_autos: Vec&lt;u32&gt; = (0..gb.len().min(3)).map(|k| groupe(&amp;mut defs, binaire(gb[k]).unwrap(), premier(stables[30 + k]), 600, 0)).collect();</span>
+<span id="L291" class="line"><a href="#L291">291</a>     // E : témoins stables.</span>
+<span id="L292" class="line"><a href="#L292">292</a>     for k in 0..10 {</span>
+<span id="L293" class="line"><a href="#L293">293</a>         groupe(&amp;mut defs, binaire(stb[20 + k]).unwrap(), premier(stables[40 + k]), (k as u32 % 2) * 600, [0, 60, 3_600, 3 * 3_600][k % 4]);</span>
+<span id="L294" class="line"><a href="#L294">294</a>     }</span>
+<span id="L295" class="line"><a href="#L295">295</a>     // F : pour la fin de refonte, une exécution de 3 h et une attente de 10 min sur des appareils</span>
+<span id="L296" class="line"><a href="#L296">296</a>     // remplacés : leurs successeurs, déclarés au bout, déménageront.</span>
+<span id="L297" class="line"><a href="#L297">297</a>     let f_exec = groupe(&amp;mut defs, binaire(stb[30]).unwrap(), premier(s[20]), 0, 3 * 3_600);</span>
+<span id="L298" class="line"><a href="#L298">298</a>     let f_attente = groupe(&amp;mut defs, binaire(sb[15]).unwrap(), premier(stables[60]), 600, 0);</span>
+<span id="L299" class="line"><a href="#L299">299</a>     j.calmes = vec![f_exec, f_attente];</span>
+<span id="L300" class="line"><a href="#L300">300</a>     j.act.defs = defs;</span>
+<span id="L301" class="line"><a href="#L301">301</a>     j.act.recompiler();</span>
+<span id="L302" class="line"><a href="#L302">302</a>     assert!(j.act.moteur.prog.a_revoir.is_empty(), &quot;tout se compile au départ&quot;);</span>
+<span id="L303" class="line"><a href="#L303">303</a>     j.act.client_connecte = true;</span>
+<span id="L304" class="line"><a href="#L304">304</a>     j.rafraichir();</span>
+<span id="L305" class="line"><a href="#L305">305</a> </span>
+<span id="L306" class="line"><a href="#L306">306</a>     // Jour 0 : la maison vit.</span>
+<span id="L307" class="line"><a href="#L307">307</a>     j.avancer(T0 + JOUR + 9 * HEURE + 30 * MINUTE);</span>
+<span id="L308" class="line"><a href="#L308">308</a>     // J1 09:30 : les C partent pour 20 h.</span>
+<span id="L309" class="line"><a href="#L309">309</a>     for &amp;k in &amp;c_autos {</span>
+<span id="L310" class="line"><a href="#L310">310</a>         let d = j.act.defs[k as usize].declencheur.clone();</span>
+<span id="L311" class="line"><a href="#L311">311</a>         j.declencher(&amp;d);</span>
+<span id="L312" class="line"><a href="#L312">312</a>     }</span>
+<span id="L313" class="line"><a href="#L313">313</a>     j.avancer(T0 + JOUR + 9 * HEURE + 55 * MINUTE);</span>
+<span id="L314" class="line"><a href="#L314">314</a>     // J1 09:55 : les attentes D et G s&#x27;arment (échéance 10:05).</span>
+<span id="L315" class="line"><a href="#L315">315</a>     for &amp;k in d_autos.iter().chain(&amp;g_autos) {</span>
+<span id="L316" class="line"><a href="#L316">316</a>         let d = j.act.defs[k as usize].declencheur.clone();</span>
+<span id="L317" class="line"><a href="#L317">317</a>         j.declencher(&amp;d);</span>
+<span id="L318" class="line"><a href="#L318">318</a>     }</span>
+<span id="L319" class="line"><a href="#L319">319</a>     j.avancer(T0 + JOUR + 10 * HEURE);</span>
+<span id="L320" class="line"><a href="#L320">320</a> </span>
+<span id="L321" class="line"><a href="#L321">321</a>     // J1 10:00 : absents, puis la refonte.</span>
+<span id="L322" class="line"><a href="#L322">322</a>     let t = j.maintenant();</span>
+<span id="L323" class="line"><a href="#L323">323</a>     let mut avant_g: Vec&lt;(String, Option&lt;Numero&gt;)&gt; = Vec::new();</span>
+<span id="L324" class="line"><a href="#L324">324</a>     for &amp;d in &amp;g {</span>
+<span id="L325" class="line"><a href="#L325">325</a>         for (c, _) in cles_de(d) {</span>
+<span id="L326" class="line"><a href="#L326">326</a>             let nom = format!(&quot;{}/{c}&quot;, maison.appareils[d].nom);</span>
+<span id="L327" class="line"><a href="#L327">327</a>             let n = j.act.m.points.numero(&amp;nom);</span>
+<span id="L328" class="line"><a href="#L328">328</a>             avant_g.push((nom, n));</span>
+<span id="L329" class="line"><a href="#L329">329</a>         }</span>
+<span id="L330" class="line"><a href="#L330">330</a>     }</span>
+<span id="L331" class="line"><a href="#L331">331</a>     for &amp;d in &amp;g {</span>
+<span id="L332" class="line"><a href="#L332">332</a>         j.act.statut(num[d].0, statut::ABSENT, t);</span>
+<span id="L333" class="line"><a href="#L333">333</a>     }</span>
+<span id="L334" class="line"><a href="#L334">334</a>     let mut renommer: HashMap&lt;String, String&gt; = HashMap::new();</span>
+<span id="L335" class="line"><a href="#L335">335</a>     for &amp;d in &amp;s {</span>
+<span id="L336" class="line"><a href="#L336">336</a>         let nom = format!(&quot;{}~2&quot;, maison.appareils[d].nom);</span>
+<span id="L337" class="line"><a href="#L337">337</a>         j.act.declarer(&amp;nom, &amp;cles_de(d), maison.appareils[d].classe);</span>
+<span id="L338" class="line"><a href="#L338">338</a>         for (c, _) in cles_de(d) {</span>
+<span id="L339" class="line"><a href="#L339">339</a>             renommer.insert(format!(&quot;{}/{c}&quot;, maison.appareils[d].nom), format!(&quot;{nom}/{c}&quot;));</span>
+<span id="L340" class="line"><a href="#L340">340</a>         }</span>
+<span id="L341" class="line"><a href="#L341">341</a>     }</span>
+<span id="L342" class="line"><a href="#L342">342</a>     for a in &amp;mut j.act.defs {</span>
+<span id="L343" class="line"><a href="#L343">343</a>         if let Some(x) = renommer.get(&amp;a.declencheur) {</span>
+<span id="L344" class="line"><a href="#L344">344</a>             a.declencheur = x.clone();</span>
+<span id="L345" class="line"><a href="#L345">345</a>         }</span>
+<span id="L346" class="line"><a href="#L346">346</a>         if let Some(x) = renommer.get(&amp;a.cible) {</span>
+<span id="L347" class="line"><a href="#L347">347</a>             a.cible = x.clone();</span>
+<span id="L348" class="line"><a href="#L348">348</a>         }</span>
+<span id="L349" class="line"><a href="#L349">349</a>     }</span>
+<span id="L350" class="line"><a href="#L350">350</a>     for &amp;d in s.iter().chain(&amp;r) {</span>
+<span id="L351" class="line"><a href="#L351">351</a>         j.act.statut(num[d].0, statut::RETIRE, t);</span>
+<span id="L352" class="line"><a href="#L352">352</a>     }</span>
+<span id="L353" class="line"><a href="#L353">353</a>     j.act.recompiler();</span>
+<span id="L354" class="line"><a href="#L354">354</a>     b.a_revoir = j.act.moteur.prog.a_revoir.clone();</span>
+<span id="L355" class="line"><a href="#L355">355</a>     b.a_revoir_attendu = c_autos.iter().chain(&amp;d_autos).copied().collect();</span>
+<span id="L356" class="line"><a href="#L356">356</a>     b.a_revoir_attendu.sort_unstable();</span>
+<span id="L357" class="line"><a href="#L357">357</a>     j.rafraichir();</span>
+<span id="L358" class="line"><a href="#L358">358</a>     let lancees_avant = j.act.moteur.lancees.len();</span>
+<span id="L359" class="line"><a href="#L359">359</a>     j.avancer(T0 + JOUR + 10 * HEURE + 20 * MINUTE);</span>
+<span id="L360" class="line"><a href="#L360">360</a>     b.attentes_parties_absent_retire =</span>
+<span id="L361" class="line"><a href="#L361">361</a>         j.act.moteur.lancees[lancees_avant..].iter().filter(|(_, a, _, _)| d_autos.contains(a) || g_autos.contains(a)).count() as u32;</span>
+<span id="L362" class="line"><a href="#L362">362</a> </span>
+<span id="L363" class="line"><a href="#L363">363</a>     // J1 10:20 : les absents reviennent, avec les mêmes numéros.</span>
+<span id="L364" class="line"><a href="#L364">364</a>     let t = j.maintenant();</span>
+<span id="L365" class="line"><a href="#L365">365</a>     for &amp;d in &amp;g {</span>
+<span id="L366" class="line"><a href="#L366">366</a>         j.act.statut(num[d].0, statut::EN_SERVICE, t);</span>
+<span id="L367" class="line"><a href="#L367">367</a>     }</span>
+<span id="L368" class="line"><a href="#L368">368</a>     j.act.recompiler();</span>
+<span id="L369" class="line"><a href="#L369">369</a>     b.absents_memes_numeros = avant_g.iter().all(|(nom, n)| n.is_some() &amp;&amp; j.act.m.points.numero(nom) == *n &amp;&amp; j.act.m.points.vivant(n.unwrap()));</span>
+<span id="L370" class="line"><a href="#L370">370</a>     j.rafraichir();</span>
+<span id="L371" class="line"><a href="#L371">371</a> </span>
+<span id="L372" class="line"><a href="#L372">372</a>     // J1 11:00 : les successeurs déclenchent (A) ; les B commandent leurs successeurs.</span>
+<span id="L373" class="line"><a href="#L373">373</a>     j.avancer(T0 + JOUR + 11 * HEURE);</span>
+<span id="L374" class="line"><a href="#L374">374</a>     let ordres_avant = j.act.moteur.ordres.len();</span>
+<span id="L375" class="line"><a href="#L375">375</a>     for &amp;k in a_autos.iter().chain(&amp;b_autos) {</span>
+<span id="L376" class="line"><a href="#L376">376</a>         let d = j.act.defs[k as usize].declencheur.clone();</span>
+<span id="L377" class="line"><a href="#L377">377</a>         j.declencher(&amp;d);</span>
+<span id="L378" class="line"><a href="#L378">378</a>     }</span>
+<span id="L379" class="line"><a href="#L379">379</a>     j.avancer(T0 + JOUR + 23 * HEURE);</span>
+<span id="L380" class="line"><a href="#L380">380</a>     let succ: HashSet&lt;u32&gt; = j.act.moteur.ordres[ordres_avant..]</span>
+<span id="L381" class="line"><a href="#L381">381</a>         .iter()</span>
+<span id="L382" class="line"><a href="#L382">382</a>         .filter(|o| o.nom == j.act.defs[o.auto as usize].cible)</span>
+<span id="L383" class="line"><a href="#L383">383</a>         .map(|o| o.auto)</span>
+<span id="L384" class="line"><a href="#L384">384</a>         .collect();</span>
+<span id="L385" class="line"><a href="#L385">385</a>     b.succession_autos = (a_autos.len() + b_autos.len()) as u32;</span>
+<span id="L386" class="line"><a href="#L386">386</a>     b.succession_ordres = a_autos.iter().chain(&amp;b_autos).filter(|k| succ.contains(k)).count() as u32;</span>
+<span id="L387" class="line"><a href="#L387">387</a> </span>
+<span id="L388" class="line"><a href="#L388">388</a>     // J1 23:00 : le client se déconnecte et garde son cache.</span>
+<span id="L389" class="line"><a href="#L389">389</a>     j.act.client_connecte = false;</span>
+<span id="L390" class="line"><a href="#L390">390</a>     j.avancer(T0 + 2 * JOUR + 11 * HEURE);</span>
+<span id="L391" class="line"><a href="#L391">391</a>     let rang_coupure = j.act.flux.len();</span>
+<span id="L392" class="line"><a href="#L392">392</a> </span>
+<span id="L393" class="line"><a href="#L393">393</a>     // J2 11:00 : un retrait tardif.</span>
+<span id="L394" class="line"><a href="#L394">394</a>     let t = j.maintenant();</span>
+<span id="L395" class="line"><a href="#L395">395</a>     j.act.statut(num[tardif].0, statut::RETIRE, t);</span>
+<span id="L396" class="line"><a href="#L396">396</a>     j.act.recompiler();</span>
+<span id="L397" class="line"><a href="#L397">397</a>     j.rafraichir();</span>
+<span id="L398" class="line"><a href="#L398">398</a>     j.avancer(T0 + 2 * JOUR + 12 * HEURE);</span>
+<span id="L399" class="line"><a href="#L399">399</a> </span>
+<span id="L400" class="line"><a href="#L400">400</a>     // J2 12:00 : le lot, délai de grâce 24 h.</span>
+<span id="L401" class="line"><a href="#L401">401</a>     let t = j.maintenant();</span>
+<span id="L402" class="line"><a href="#L402">402</a>     let liberees_attendues: HashSet&lt;u32&gt; =</span>
+<span id="L403" class="line"><a href="#L403">403</a>         s.iter().chain(&amp;r).flat_map(|&amp;d| num[d].1.iter().map(|n| n.place() as u32)).collect();</span>
+<span id="L404" class="line"><a href="#L404">404</a>     let debut = Instant::now();</span>
+<span id="L405" class="line"><a href="#L405">405</a>     let lot = j.act.lot(t, JOUR);</span>
+<span id="L406" class="line"><a href="#L406">406</a>     b.lot_us = debut.elapsed().as_secs_f64() * 1e6;</span>
+<span id="L407" class="line"><a href="#L407">407</a>     b.lot_points = lot.points.len();</span>
+<span id="L408" class="line"><a href="#L408">408</a>     b.lot_appareils = lot.appareils.len();</span>
+<span id="L409" class="line"><a href="#L409">409</a>     b.lot_octets = lot.octets();</span>
+<span id="L410" class="line"><a href="#L410">410</a>     b.noms_oublies = s.iter().chain(&amp;r).all(|&amp;d| cles_de(d).iter().all(|(c, _)| j.act.m.points.numero(&amp;format!(&quot;{}/{c}&quot;, maison.appareils[d].nom)).is_none()));</span>
+<span id="L411" class="line"><a href="#L411">411</a>     b.tardif_garde = num[tardif].1.iter().all(|n| j.act.m.points.statut[n.place()] == statut::RETIRE)</span>
+<span id="L412" class="line"><a href="#L412">412</a>         &amp;&amp; j.act.m.appareils.statut[num[tardif].0.place()] == statut::RETIRE;</span>
+<span id="L413" class="line"><a href="#L413">413</a>     j.rafraichir();</span>
+<span id="L414" class="line"><a href="#L414">414</a>     j.avancer(T0 + 2 * JOUR + 13 * HEURE);</span>
+<span id="L415" class="line"><a href="#L415">415</a> </span>
+<span id="L416" class="line"><a href="#L416">416</a>     // J2 13:00 : 80 appareils neufs, aux formes d&#x27;appareils stables.</span>
+<span id="L417" class="line"><a href="#L417">417</a>     for k in 0..80 {</span>
+<span id="L418" class="line"><a href="#L418">418</a>         let modele = stables[(k * 7) % stables.len()];</span>
+<span id="L419" class="line"><a href="#L419">419</a>         let (_, pts) = j.act.declarer(&amp;format!(&quot;neuf:{k:03}&quot;), &amp;cles_de(modele), maison.appareils[modele].classe);</span>
+<span id="L420" class="line"><a href="#L420">420</a>         b.neufs_points += pts.len();</span>
+<span id="L421" class="line"><a href="#L421">421</a>         b.neufs_dans_les_places_liberees += pts.iter().filter(|n| liberees_attendues.contains(&amp;(n.place() as u32))).count();</span>
+<span id="L422" class="line"><a href="#L422">422</a>         b.neufs_generation_1 += pts.iter().filter(|n| n.generation() == 1).count();</span>
+<span id="L423" class="line"><a href="#L423">423</a>         // Avant sa première nouvelle, un appareil neuf ne sait rien : jamais la valeur de l&#x27;ancien occupant.</span>
+<span id="L424" class="line"><a href="#L424">424</a>         b.neufs_valeur_heritee += pts</span>
+<span id="L425" class="line"><a href="#L425">425</a>             .iter()</span>
+<span id="L426" class="line"><a href="#L426">426</a>             .filter(|&amp;&amp;n| {</span>
+<span id="L427" class="line"><a href="#L427">427</a>                 let v = j.act.m.vifs[n.place()];</span>
+<span id="L428" class="line"><a href="#L428">428</a>                 v.change_ms != 0 || v.valeur != 0 || j.act.m.lire(n).is_none_or(|(_, q)| q != qualite::INCERTAINE)</span>
+<span id="L429" class="line"><a href="#L429">429</a>             })</span>
+<span id="L430" class="line"><a href="#L430">430</a>             .count();</span>
+<span id="L431" class="line"><a href="#L431">431</a>     }</span>
+<span id="L432" class="line"><a href="#L432">432</a>     j.rafraichir();</span>
+<span id="L433" class="line"><a href="#L433">433</a>     j.avancer(T0 + 2 * JOUR + 13 * HEURE + 30 * MINUTE);</span>
+<span id="L434" class="line"><a href="#L434">434</a> </span>
+<span id="L435" class="line"><a href="#L435">435</a>     // J2 13:30 : le client revient avec son cache ; il reçoit les valeurs gardées de chaque point.</span>
+<span id="L436" class="line"><a href="#L436">436</a>     j.act.client_connecte = true;</span>
+<span id="L437" class="line"><a href="#L437">437</a>     for (n, _) in j.vivants.clone() {</span>
+<span id="L438" class="line"><a href="#L438">438</a>         j.act.verifier_client(n);</span>
+<span id="L439" class="line"><a href="#L439">439</a>     }</span>
+<span id="L440" class="line"><a href="#L440">440</a>     j.avancer(T0 + 2 * JOUR + 14 * HEURE);</span>
+<span id="L441" class="line"><a href="#L441">441</a>     let etat_reprise = j.act.m.ranger();</span>
+<span id="L442" class="line"><a href="#L442">442</a>     let rang_reprise = j.act.flux.len();</span>
+<span id="L443" class="line"><a href="#L443">443</a> </span>
+<span id="L444" class="line"><a href="#L444">444</a>     // J3 00:30 et 00:55 : une exécution de 3 h et une attente de 10 min, vers des appareils qui déménageront.</span>
+<span id="L445" class="line"><a href="#L445">445</a>     j.avancer(T0 + 3 * JOUR + 30 * MINUTE);</span>
+<span id="L446" class="line"><a href="#L446">446</a>     let d = j.act.defs[f_exec as usize].declencheur.clone();</span>
+<span id="L447" class="line"><a href="#L447">447</a>     j.declencher(&amp;d);</span>
+<span id="L448" class="line"><a href="#L448">448</a>     j.avancer(T0 + 3 * JOUR + 55 * MINUTE);</span>
+<span id="L449" class="line"><a href="#L449">449</a>     let d = j.act.defs[f_attente as usize].declencheur.clone();</span>
+<span id="L450" class="line"><a href="#L450">450</a>     j.declencher(&amp;d);</span>
+<span id="L451" class="line"><a href="#L451">451</a>     j.avancer(T0 + 3 * JOUR + HEURE);</span>
+<span id="L452" class="line"><a href="#L452">452</a> </span>
+<span id="L453" class="line"><a href="#L453">453</a>     // J3 01:00 : fin de refonte, le déménagement.</span>
+<span id="L454" class="line"><a href="#L454">454</a>     b.colonnes_avant = j.act.m.vifs.len();</span>
+<span id="L455" class="line"><a href="#L455">455</a>     b.noms_avant_demenagement = j.act.m.empreinte_noms();</span>
+<span id="L456" class="line"><a href="#L456">456</a>     let debut = Instant::now();</span>
+<span id="L457" class="line"><a href="#L457">457</a>     let dm = j.act.demenager();</span>
+<span id="L458" class="line"><a href="#L458">458</a>     b.dm_us = debut.elapsed().as_secs_f64() * 1e6;</span>
+<span id="L459" class="line"><a href="#L459">459</a>     b.noms_apres_demenagement = j.act.m.empreinte_noms();</span>
+<span id="L460" class="line"><a href="#L460">460</a>     b.dm_mouvements = dm.points.len() + dm.appareils.len();</span>
+<span id="L461" class="line"><a href="#L461">461</a>     b.dm_octets = dm.octets();</span>
+<span id="L462" class="line"><a href="#L462">462</a>     b.colonnes_apres = j.act.m.vifs.len();</span>
+<span id="L463" class="line"><a href="#L463">463</a>     b.nommes_apres = j.act.m.points.nommes();</span>
+<span id="L464" class="line"><a href="#L464">464</a>     j.rafraichir();</span>
+<span id="L465" class="line"><a href="#L465">465</a>     let lancees_avant = j.act.moteur.lancees.len();</span>
+<span id="L466" class="line"><a href="#L466">466</a>     j.avancer(T0 + 3 * JOUR + 4 * HEURE);</span>
+<span id="L467" class="line"><a href="#L467">467</a>     // L&#x27;attente armée à 00:55 part à 01:05 ; l&#x27;exécution partie à 00:30 commande à 03:30.</span>
+<span id="L468" class="line"><a href="#L468">468</a>     b.dm_attente_suivie =</span>
+<span id="L469" class="line"><a href="#L469">469</a>         j.act.moteur.lancees[lancees_avant..].iter().any(|(_, a, _, t)| *a == f_attente &amp;&amp; *t == T0 + 3 * JOUR + HEURE + 5 * MINUTE);</span>
+<span id="L470" class="line"><a href="#L470">470</a>     b.dm_ordre_suivi = j.act.moteur.ordres.iter().any(|o| {</span>
+<span id="L471" class="line"><a href="#L471">471</a>         o.auto == f_exec &amp;&amp; o.t_ms == T0 + 3 * JOUR + 3 * HEURE + 30 * MINUTE &amp;&amp; o.nom == j.act.defs[f_exec as usize].cible</span>
+<span id="L472" class="line"><a href="#L472">472</a>     });</span>
+<span id="L473" class="line"><a href="#L473">473</a> </span>
+<span id="L474" class="line"><a href="#L474">474</a>     // Les causes des exécutions finies, relues maintenant comme l&#x27;écran les montre.</span>
+<span id="L475" class="line"><a href="#L475">475</a>     for &amp;(id, cause) in &amp;j.act.moteur.finies {</span>
+<span id="L476" class="line"><a href="#L476">476</a>         match j.act.m.points.nom(cause) {</span>
+<span id="L477" class="line"><a href="#L477">477</a>             None =&gt; b.causes_retirees += 1,</span>
+<span id="L478" class="line"><a href="#L478">478</a>             Some(nom) if nom != j.act.moteur.lancees[id as usize].2 =&gt; b.causes_mauvais_nom += 1,</span>
+<span id="L479" class="line"><a href="#L479">479</a>             Some(_) =&gt; {}</span>
+<span id="L480" class="line"><a href="#L480">480</a>         }</span>
+<span id="L481" class="line"><a href="#L481">481</a>     }</span>
+<span id="L482" class="line"><a href="#L482">482</a> </span>
+<span id="L483" class="line"><a href="#L483">483</a>     // Les copies : l&#x27;une applique tout, dans l&#x27;ordre ; l&#x27;autre manque la fenêtre du lot et reprend</span>
+<span id="L484" class="line"><a href="#L484">484</a>     // par l&#x27;état complet.</span>
+<span id="L485" class="line"><a href="#L485">485</a>     let mut copie = Memoire::default();</span>
+<span id="L486" class="line"><a href="#L486">486</a>     for so in &amp;j.act.flux {</span>
+<span id="L487" class="line"><a href="#L487">487</a>         if copie.appliquer(so).is_err() {</span>
+<span id="L488" class="line"><a href="#L488">488</a>             b.copie_erreurs += 1;</span>
+<span id="L489" class="line"><a href="#L489">489</a>         }</span>
+<span id="L490" class="line"><a href="#L490">490</a>     }</span>
+<span id="L491" class="line"><a href="#L491">491</a>     let mut reprise = Memoire::default();</span>
+<span id="L492" class="line"><a href="#L492">492</a>     for so in &amp;j.act.flux[..rang_coupure] {</span>
+<span id="L493" class="line"><a href="#L493">493</a>         if reprise.appliquer(so).is_err() {</span>
+<span id="L494" class="line"><a href="#L494">494</a>             b.copie_erreurs += 1;</span>
+<span id="L495" class="line"><a href="#L495">495</a>         }</span>
+<span id="L496" class="line"><a href="#L496">496</a>     }</span>
+<span id="L497" class="line"><a href="#L497">497</a>     let mut reprise = Memoire::relire(&amp;etat_reprise).expect(&quot;état complet lisible&quot;);</span>
+<span id="L498" class="line"><a href="#L498">498</a>     for so in &amp;j.act.flux[rang_reprise..] {</span>
+<span id="L499" class="line"><a href="#L499">499</a>         if reprise.appliquer(so).is_err() {</span>
+<span id="L500" class="line"><a href="#L500">500</a>             b.copie_erreurs += 1;</span>
+<span id="L501" class="line"><a href="#L501">501</a>         }</span>
+<span id="L502" class="line"><a href="#L502">502</a>     }</span>
+<span id="L503" class="line"><a href="#L503">503</a>     b.sorties = j.act.flux.len();</span>
+<span id="L504" class="line"><a href="#L504">504</a>     b.empreinte_actif = j.act.m.empreinte();</span>
+<span id="L505" class="line"><a href="#L505">505</a>     b.empreinte_copie = copie.empreinte();</span>
+<span id="L506" class="line"><a href="#L506">506</a>     b.empreinte_copie_reprise = reprise.empreinte();</span>
+<span id="L507" class="line"><a href="#L507">507</a>     b.ordres = j.act.moteur.ordres.len();</span>
+<span id="L508" class="line"><a href="#L508">508</a>     b.ordres_vers_inerte = j.act.ordres_vers_inerte;</span>
+<span id="L509" class="line"><a href="#L509">509</a>     b.ordres_mauvais_nom = j.act.ordres_mauvais_nom;</span>
+<span id="L510" class="line"><a href="#L510">510</a>     b.sans_cible = j.act.moteur.sans_cible;</span>
+<span id="L511" class="line"><a href="#L511">511</a>     b.doublons = j.act.doublons;</span>
+<span id="L512" class="line"><a href="#L512">512</a>     b.client_erreurs = j.act.client_erreurs;</span>
+<span id="L513" class="line"><a href="#L513">513</a>     b.client_demandes_meta = j.act.client.demandes_meta;</span>
+<span id="L514" class="line"><a href="#L514">514</a>     b</span>
+<span id="L515" class="line"><a href="#L515">515</a> }</span>
+<span id="L516" class="line"><a href="#L516">516</a> </span>
+<span id="L517" class="line"><a href="#L517">517</a> /// La refonte, en chiffres : `RESULTAT|refonte|1|…`.</span>
+<span id="L518" class="line"><a href="#L518">518</a> pub fn banc() {</span>
+<span id="L519" class="line"><a href="#L519">519</a>     let b = jouer();</span>
+<span id="L520" class="line"><a href="#L520">520</a>     let sec = &quot;refonte&quot;;</span>
+<span id="L521" class="line"><a href="#L521">521</a>     for (cle, v, u) in [</span>
+<span id="L522" class="line"><a href="#L522">522</a>         (&quot;sorties&quot;, b.sorties as f64, &quot;&quot;),</span>
+<span id="L523" class="line"><a href="#L523">523</a>         (&quot;ordres&quot;, b.ordres as f64, &quot;&quot;),</span>
+<span id="L524" class="line"><a href="#L524">524</a>         (&quot;ordres_vers_un_numero_inerte&quot;, f64::from(b.ordres_vers_inerte), &quot;&quot;),</span>
+<span id="L525" class="line"><a href="#L525">525</a>         (&quot;executions_arrivees_sans_cible&quot;, f64::from(b.sans_cible), &quot;&quot;),</span>
+<span id="L526" class="line"><a href="#L526">526</a>         (&quot;attentes_parties_sur_absent_ou_retire&quot;, f64::from(b.attentes_parties_absent_retire), &quot;&quot;),</span>
+<span id="L527" class="line"><a href="#L527">527</a>         (&quot;automatismes_a_revoir&quot;, b.a_revoir.len() as f64, &quot;&quot;),</span>
+<span id="L528" class="line"><a href="#L528">528</a>         (&quot;succession_automatismes_qui_commandent&quot;, f64::from(b.succession_ordres), &quot;&quot;),</span>
+<span id="L529" class="line"><a href="#L529">529</a>         (&quot;succession_automatismes&quot;, f64::from(b.succession_autos), &quot;&quot;),</span>
+<span id="L530" class="line"><a href="#L530">530</a>         (&quot;lot_points&quot;, b.lot_points as f64, &quot;&quot;),</span>
+<span id="L531" class="line"><a href="#L531">531</a>         (&quot;lot_appareils&quot;, b.lot_appareils as f64, &quot;&quot;),</span>
+<span id="L532" class="line"><a href="#L532">532</a>         (&quot;lot_message&quot;, b.lot_octets as f64, &quot;o&quot;),</span>
+<span id="L533" class="line"><a href="#L533">533</a>         (&quot;lot_duree&quot;, b.lot_us, &quot;µs&quot;),</span>
+<span id="L534" class="line"><a href="#L534">534</a>         (&quot;neufs_points&quot;, b.neufs_points as f64, &quot;&quot;),</span>
+<span id="L535" class="line"><a href="#L535">535</a>         (&quot;neufs_dans_les_places_liberees&quot;, b.neufs_dans_les_places_liberees as f64, &quot;&quot;),</span>
+<span id="L536" class="line"><a href="#L536">536</a>         (&quot;neufs_avec_la_valeur_de_l_ancien&quot;, b.neufs_valeur_heritee as f64, &quot;&quot;),</span>
+<span id="L537" class="line"><a href="#L537">537</a>         (&quot;numeros_redonnes&quot;, f64::from(b.doublons), &quot;&quot;),</span>
+<span id="L538" class="line"><a href="#L538">538</a>         (&quot;client_erreurs&quot;, f64::from(b.client_erreurs), &quot;&quot;),</span>
+<span id="L539" class="line"><a href="#L539">539</a>         (&quot;client_demandes_meta&quot;, f64::from(b.client_demandes_meta), &quot;&quot;),</span>
+<span id="L540" class="line"><a href="#L540">540</a>         (&quot;causes_au_nom_d_un_autre&quot;, f64::from(b.causes_mauvais_nom), &quot;&quot;),</span>
+<span id="L541" class="line"><a href="#L541">541</a>         (&quot;causes_d_un_appareil_libere&quot;, f64::from(b.causes_retirees), &quot;&quot;),</span>
+<span id="L542" class="line"><a href="#L542">542</a>         (&quot;demenagement_mouvements&quot;, b.dm_mouvements as f64, &quot;&quot;),</span>
+<span id="L543" class="line"><a href="#L543">543</a>         (&quot;demenagement_message&quot;, b.dm_octets as f64, &quot;o&quot;),</span>
+<span id="L544" class="line"><a href="#L544">544</a>         (&quot;demenagement_duree&quot;, b.dm_us, &quot;µs&quot;),</span>
+<span id="L545" class="line"><a href="#L545">545</a>         (&quot;colonnes_avant_demenagement&quot;, b.colonnes_avant as f64, &quot;places&quot;),</span>
+<span id="L546" class="line"><a href="#L546">546</a>         (&quot;colonnes_apres_demenagement&quot;, b.colonnes_apres as f64, &quot;places&quot;),</span>
+<span id="L547" class="line"><a href="#L547">547</a>         (&quot;copies_conformes&quot;, f64::from(u8::from(b.empreinte_copie == b.empreinte_actif &amp;&amp; b.empreinte_copie_reprise == b.empreinte_actif)), &quot;&quot;),</span>
+<span id="L548" class="line"><a href="#L548">548</a>     ] {</span>
+<span id="L549" class="line"><a href="#L549">549</a>         resultat(sec, 1, cle, v, u);</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a> }</span>
+<span id="L552" class="line"><a href="#L552">552</a> </span>
+<span id="L553" class="line"><a href="#L553">553</a> #[cfg(test)]</span>
+<span id="L554" class="line"><a href="#L554">554</a> mod tests {</span>
+<span id="L555" class="line"><a href="#L555">555</a>     use super::*;</span>
+<span id="L556" class="line"><a href="#L556">556</a>     use std::sync::OnceLock;</span>
+<span id="L557" class="line"><a href="#L557">557</a> </span>
+<span id="L558" class="line"><a href="#L558">558</a>     fn bilan() -&gt; &amp;&#x27;static Bilan {</span>
+<span id="L559" class="line"><a href="#L559">559</a>         static B: OnceLock&lt;Bilan&gt; = OnceLock::new();</span>
+<span id="L560" class="line"><a href="#L560">560</a>         B.get_or_init(jouer)</span>
+<span id="L561" class="line"><a href="#L561">561</a>     }</span>
+<span id="L562" class="line"><a href="#L562">562</a> </span>
+<span id="L563" class="line"><a href="#L563">563</a>     #[test]</span>
+<span id="L564" class="line"><a href="#L564">564</a>     fn les_copies_restent_conformes() {</span>
+<span id="L565" class="line"><a href="#L565">565</a>         let b = bilan();</span>
+<span id="L566" class="line"><a href="#L566">566</a>         assert_eq!(b.copie_erreurs, 0);</span>
+<span id="L567" class="line"><a href="#L567">567</a>         assert_eq!(b.empreinte_copie, b.empreinte_actif, &quot;la copie qui applique tout, dans l&#x27;ordre&quot;);</span>
+<span id="L568" class="line"><a href="#L568">568</a>         assert_eq!(b.empreinte_copie_reprise, b.empreinte_actif, &quot;la copie qui a manqué le lot, reprise par l&#x27;état complet&quot;);</span>
+<span id="L569" class="line"><a href="#L569">569</a>     }</span>
+<span id="L570" class="line"><a href="#L570">570</a> </span>
+<span id="L571" class="line"><a href="#L571">571</a>     #[test]</span>
+<span id="L572" class="line"><a href="#L572">572</a>     fn aucun_ordre_ne_part_vers_un_appareil_retire() {</span>
+<span id="L573" class="line"><a href="#L573">573</a>         let b = bilan();</span>
+<span id="L574" class="line"><a href="#L574">574</a>         assert!(b.ordres &gt; 100, &quot;la maison a vécu&quot;);</span>
+<span id="L575" class="line"><a href="#L575">575</a>         assert!(b.sans_cible &gt; 0, &quot;des exécutions sont arrivées au bout après le retrait de leur cible&quot;);</span>
+<span id="L576" class="line"><a href="#L576">576</a>         assert_eq!(b.ordres_vers_inerte, 0);</span>
+<span id="L577" class="line"><a href="#L577">577</a>         assert_eq!(b.ordres_mauvais_nom, 0);</span>
+<span id="L578" class="line"><a href="#L578">578</a>     }</span>
+<span id="L579" class="line"><a href="#L579">579</a> </span>
+<span id="L580" class="line"><a href="#L580">580</a>     #[test]</span>
+<span id="L581" class="line"><a href="#L581">581</a>     fn une_attente_ne_part_pas_sur_un_appareil_absent_ou_retire() {</span>
+<span id="L582" class="line"><a href="#L582">582</a>         assert_eq!(bilan().attentes_parties_absent_retire, 0);</span>
+<span id="L583" class="line"><a href="#L583">583</a>     }</span>
+<span id="L584" class="line"><a href="#L584">584</a> </span>
+<span id="L585" class="line"><a href="#L585">585</a>     #[test]</span>
+<span id="L586" class="line"><a href="#L586">586</a>     fn les_automatismes_d_un_appareil_retire_sont_a_revoir() {</span>
+<span id="L587" class="line"><a href="#L587">587</a>         let b = bilan();</span>
+<span id="L588" class="line"><a href="#L588">588</a>         assert_eq!(b.a_revoir, b.a_revoir_attendu);</span>
+<span id="L589" class="line"><a href="#L589">589</a>     }</span>
+<span id="L590" class="line"><a href="#L590">590</a> </span>
+<span id="L591" class="line"><a href="#L591">591</a>     #[test]</span>
+<span id="L592" class="line"><a href="#L592">592</a>     fn la_succession_reprend_les_automatismes() {</span>
+<span id="L593" class="line"><a href="#L593">593</a>         let b = bilan();</span>
+<span id="L594" class="line"><a href="#L594">594</a>         assert_eq!(b.succession_ordres, b.succession_autos);</span>
+<span id="L595" class="line"><a href="#L595">595</a>     }</span>
+<span id="L596" class="line"><a href="#L596">596</a> </span>
+<span id="L597" class="line"><a href="#L597">597</a>     #[test]</span>
+<span id="L598" class="line"><a href="#L598">598</a>     fn un_appareil_absent_revient_avec_ses_numeros() {</span>
+<span id="L599" class="line"><a href="#L599">599</a>         assert!(bilan().absents_memes_numeros);</span>
+<span id="L600" class="line"><a href="#L600">600</a>     }</span>
+<span id="L601" class="line"><a href="#L601">601</a> </span>
+<span id="L602" class="line"><a href="#L602">602</a>     #[test]</span>
+<span id="L603" class="line"><a href="#L603">603</a>     fn le_lot_respecte_le_delai_de_grace_et_oublie_les_noms() {</span>
+<span id="L604" class="line"><a href="#L604">604</a>         let b = bilan();</span>
+<span id="L605" class="line"><a href="#L605">605</a>         assert_eq!(b.lot_appareils, 150);</span>
+<span id="L606" class="line"><a href="#L606">606</a>         assert!(b.noms_oublies);</span>
+<span id="L607" class="line"><a href="#L607">607</a>         assert!(b.tardif_garde, &quot;retiré une heure avant le lot : gardé&quot;);</span>
+<span id="L608" class="line"><a href="#L608">608</a>     }</span>
+<span id="L609" class="line"><a href="#L609">609</a> </span>
+<span id="L610" class="line"><a href="#L610">610</a>     #[test]</span>
+<span id="L611" class="line"><a href="#L611">611</a>     fn les_places_liberees_servent_a_la_generation_suivante() {</span>
+<span id="L612" class="line"><a href="#L612">612</a>         let b = bilan();</span>
+<span id="L613" class="line"><a href="#L613">613</a>         assert!(b.neufs_points &gt; 300);</span>
+<span id="L614" class="line"><a href="#L614">614</a>         assert_eq!(b.neufs_dans_les_places_liberees, b.neufs_points);</span>
+<span id="L615" class="line"><a href="#L615">615</a>         assert_eq!(b.neufs_generation_1, b.neufs_points);</span>
+<span id="L616" class="line"><a href="#L616">616</a>         assert_eq!(b.doublons, 0, &quot;aucun numéro entier donné deux fois&quot;);</span>
+<span id="L617" class="line"><a href="#L617">617</a>     }</span>
+<span id="L618" class="line"><a href="#L618">618</a> </span>
+<span id="L619" class="line"><a href="#L619">619</a>     #[test]</span>
+<span id="L620" class="line"><a href="#L620">620</a>     fn un_appareil_neuf_ne_lit_jamais_la_valeur_de_l_ancien_occupant() {</span>
+<span id="L621" class="line"><a href="#L621">621</a>         assert_eq!(bilan().neufs_valeur_heritee, 0);</span>
+<span id="L622" class="line"><a href="#L622">622</a>     }</span>
+<span id="L623" class="line"><a href="#L623">623</a> </span>
+<span id="L624" class="line"><a href="#L624">624</a>     #[test]</span>
+<span id="L625" class="line"><a href="#L625">625</a>     fn le_client_en_cache_ne_confond_jamais_deux_appareils() {</span>
+<span id="L626" class="line"><a href="#L626">626</a>         let b = bilan();</span>
+<span id="L627" class="line"><a href="#L627">627</a>         assert_eq!(b.client_erreurs, 0);</span>
+<span id="L628" class="line"><a href="#L628">628</a>         assert!(b.client_demandes_meta &gt; 0);</span>
+<span id="L629" class="line"><a href="#L629">629</a>     }</span>
+<span id="L630" class="line"><a href="#L630">630</a> </span>
+<span id="L631" class="line"><a href="#L631">631</a>     #[test]</span>
+<span id="L632" class="line"><a href="#L632">632</a>     fn la_cause_d_une_execution_ne_prend_jamais_un_autre_nom() {</span>
+<span id="L633" class="line"><a href="#L633">633</a>         let b = bilan();</span>
+<span id="L634" class="line"><a href="#L634">634</a>         assert_eq!(b.causes_mauvais_nom, 0);</span>
+<span id="L635" class="line"><a href="#L635">635</a>         assert!(b.causes_retirees &gt; 0, &quot;des causes d&#x27;appareils libérés : l&#x27;écran dit « appareil retiré »&quot;);</span>
+<span id="L636" class="line"><a href="#L636">636</a>     }</span>
+<span id="L637" class="line"><a href="#L637">637</a> </span>
+<span id="L638" class="line"><a href="#L638">638</a>     #[test]</span>
+<span id="L639" class="line"><a href="#L639">639</a>     fn le_demenagement_garde_tout_par_les_noms() {</span>
+<span id="L640" class="line"><a href="#L640">640</a>         let b = bilan();</span>
+<span id="L641" class="line"><a href="#L641">641</a>         assert_eq!(b.noms_avant_demenagement, b.noms_apres_demenagement);</span>
+<span id="L642" class="line"><a href="#L642">642</a>         assert!(b.colonnes_apres &lt; b.colonnes_avant);</span>
+<span id="L643" class="line"><a href="#L643">643</a>         assert_eq!(b.colonnes_apres, b.nommes_apres, &quot;plus aucun trou&quot;);</span>
+<span id="L644" class="line"><a href="#L644">644</a>         assert!(b.dm_ordre_suivi, &quot;l&#x27;exécution en cours commande le bon appareil après le déménagement&quot;);</span>
+<span id="L645" class="line"><a href="#L645">645</a>         assert!(b.dm_attente_suivie, &quot;l&#x27;attente en cours part après le déménagement&quot;);</span>
+<span id="L646" class="line"><a href="#L646">646</a>     }</span>
+<span id="L647" class="line"><a href="#L647">647</a> }</span></pre></body></html>

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Charge synthétique de vingt maisons — protocole · Documentation V3</title><link rel="stylesheet" href="../../../../../assets/lecture.css"><script defer src="../../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="charge-protocole.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../../README.html">Accueil</a><a href="../../../../../synthese.html">État et cible</a><a href="../../../../../architecture/README.html">Architecture</a><a href="../../../../../domaines/README.html">Domaines</a><a href="../../../../../decisions/README.html">Décisions</a><a href="../../../../../tests/README.html">Tests et preuves</a><a href="../../../../../reference/README.html">Référence</a><a href="../../../../../exploitation/README.html">Exploitation</a><a href="../../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#plan-dexécution">Plan d&#x27;exécution</a><a class="h2" href="#critères-et-limites">Critères et limites</a><a class="h2" href="#complément--instantanés-sous-budget-de-1-gio">Complément : instantanés sous budget de 1 Gio</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="charge-synthétique-de-vingt-maisons--protocole">Charge synthétique de vingt maisons — protocole</h1>
+<p>Objectif demandé : rejouer dix copies de chacune des deux installations HA,
+avec des variations, et observer mémoire, CPU, délais et faux workflows.</p>
+<p>Le générateur lit les exports privés existants et remplace les identités et
+textes par des données synthétiques en RAM. Ses processus et mesures restent
+distincts du système testé. Aucun secret n'est nécessaire. Le worker testé
+emploie les vrais House::run, Hub, broker POC et moteur moli-automation ; il
+ne possède aucun pilote physique et n'accepte que des connexions loopback.</p>
+<h2 id="plan-dexécution">Plan d'exécution</h2>
+<ol>
+<li>Créer et vérifier les fixtures : mêmes comptes de registres, sémantiques,
+unités et catalogues ; identités uniques entre copies. Les états absents du
+registre restent comptés comme tels, sans inventer d'entité.</li>
+<li>Transporter les états par de vrais sockets TCP MQTT locaux ; conserver les
+limites du broker existant. Comparer un broker partagé avec des brokers
+isolés par maison. Aucun plafond de production n'est relevé pour réussir.</li>
+<li>Ajouter par maison trois entrées synthétiques pour les workflows : température,
+ouverture, mode texte. Elles passent elles aussi par MQTT puis la projection.
+Deux graphes par maison utilisent le vrai moteur : seuil + condition + attente
+<ul>
+<li>sortie simulée, et ouverture + notification locale. Aucun envoi externe.</li>
+</ul>
+</li>
+<li>Séparer démarrage, échauffement, activité mesurée et vidage des workflows.
+Mesurer RSS, allocations demandées, CPU rapporté à un cœur, messages,
+retained, erreurs, graphes terminés et compteurs attendus/obtenus.</li>
+<li>Comparer deux maisons, vingt maisons, stockage RAM/disque et débit amplifié.
+Publier résultats agrégés et limites, y compris les échecs, dans le dossier V6.</li>
+</ol>
+<h2 id="critères-et-limites">Critères et limites</h2>
+<ul>
+<li>Aucun socket dirigé vers un appareil, HA ou broker réel ; le 1414 courant reste actif.</li>
+<li>Zéro commande physique ; aucune sortie simulée ne possède de route réseau.</li>
+<li>Les identités et valeurs privées ne sortent pas dans les fichiers de résultats.</li>
+<li>Une limite de retained ou une déconnexion est un résultat de charge, pas un succès.</li>
+<li>Les comptes de workflows doivent être rapprochés des vagues réellement émises.</li>
+<li>L'export historique n'est pas une capture exhaustive du trafic réel : la cadence
+et les variations sont fixées et documentées. Le générateur doit suivre la cadence.</li>
+<li>CPU debug sur le poste de développement, mémoire RSS et instrumentations locales
+ne qualifient pas un budget release sur la machine cible.</li>
+<li>La condition de mode texte ne démontre pas le support de conditions EnumCode.</li>
+</ul>
+<p>Fichiers : <code>load_fixture.rs</code> (données), <code>load_wire.rs</code> (source MQTT),
+<code>load_workflows.rs</code> (graphes et sorties simulées), <code>load_test.rs</code> (campagne).</p>
+<h2 id="complément--instantanés-sous-budget-de-1-gio">Complément : instantanés sous budget de 1 Gio</h2>
+<p>La demande suivante donne 1 Gio de budget au POC de charge. Sur macOS sans
+Docker installé, <code>snapshot-load.py</code> surveille le RSS du worker toutes les
+0,5 seconde et arrête son groupe en cas de franchissement. Cette garde
+échantillonnée n'est pas un plafond cgroup strict et ne préalloue pas 1 Gio.</p>
+<p>Deux captures natives sont réalisées avec MallocStackLogging lite et leaks,
+puis analysées hors ligne par heap, vmmap et malloc_history. Les graphes et
+sorties brutes restent dans un répertoire privé hors dépôt. Le reçu public
+et les agrégats ne contiennent ni adresses de blocs, ni PID, ni chemins privés.</p>
+<p>L'inspection perturbe l'exécution : le passage profilé ne remplace pas les
+mesures CPU ni les validations fonctionnelles non instrumentées. Une
+détection leaks doit être rapprochée de l'ownership Rust et de la libération
+des connexions avant d'être qualifiée comme une fuite.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="charge-protocole.md">Source Markdown</a> · <a href="../../../../../README.html">Accueil</a></footer></main></div></body></html>

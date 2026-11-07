@@ -1,0 +1,309 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-runtime/src/counters.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="counters.rs">Code brut</a></p><h1>crates/moli-runtime/src/counters.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>0b3347b39da3c4fe09e57e646ea0f1ac9d3de61ed4de7ddb6c17617c0c7841db</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! One business-state owner for every helper counter in a hub.</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> use std::collections::BTreeMap;</span>
+<span id="L4" class="line"><a href="#L4">4</a> use std::path::PathBuf;</span>
+<span id="L5" class="line"><a href="#L5">5</a> </span>
+<span id="L6" class="line"><a href="#L6">6</a> use moli_core::{CounterOperation, CounterSpec, DeviceId, MAX_COUNTER_VALUE, PointId, RequestId};</span>
+<span id="L7" class="line"><a href="#L7">7</a> use serde::{Deserialize, Serialize};</span>
+<span id="L8" class="line"><a href="#L8">8</a> </span>
+<span id="L9" class="line"><a href="#L9">9</a> use crate::StateFile;</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> const MAX_COUNTERS: usize = 128;</span>
+<span id="L12" class="line"><a href="#L12">12</a> const MAX_CLIENTS: usize = 64;</span>
+<span id="L13" class="line"><a href="#L13">13</a> const WINDOW: u64 = 32;</span>
+<span id="L14" class="line"><a href="#L14">14</a> const MAX_BYTES: usize = 1024 * 1024;</span>
+<span id="L15" class="line"><a href="#L15">15</a> </span>
+<span id="L16" class="line"><a href="#L16">16</a> #[derive(Clone, Copy, Debug, PartialEq, Eq)]</span>
+<span id="L17" class="line"><a href="#L17">17</a> pub enum CounterError {</span>
+<span id="L18" class="line"><a href="#L18">18</a>     Value,</span>
+<span id="L19" class="line"><a href="#L19">19</a>     ReadOnly,</span>
+<span id="L20" class="line"><a href="#L20">20</a>     Definition,</span>
+<span id="L21" class="line"><a href="#L21">21</a>     Bounds,</span>
+<span id="L22" class="line"><a href="#L22">22</a>     Overflow,</span>
+<span id="L23" class="line"><a href="#L23">23</a>     CorruptState,</span>
+<span id="L24" class="line"><a href="#L24">24</a>     Storage,</span>
+<span id="L25" class="line"><a href="#L25">25</a>     Uncertain,</span>
+<span id="L26" class="line"><a href="#L26">26</a>     Conflict,</span>
+<span id="L27" class="line"><a href="#L27">27</a>     Stale,</span>
+<span id="L28" class="line"><a href="#L28">28</a>     Capacity,</span>
+<span id="L29" class="line"><a href="#L29">29</a>     Abandoned,</span>
+<span id="L30" class="line"><a href="#L30">30</a> }</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> impl std::fmt::Display for CounterError {</span>
+<span id="L33" class="line"><a href="#L33">33</a>     fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;&#x27;_&gt;) -&gt; std::fmt::Result {</span>
+<span id="L34" class="line"><a href="#L34">34</a>         use moli_i18n::tr;</span>
+<span id="L35" class="line"><a href="#L35">35</a>         f.write_str(&amp;match self {</span>
+<span id="L36" class="line"><a href="#L36">36</a>             Self::Value =&gt; tr!(&quot;serveur.compteur.valeur&quot;),</span>
+<span id="L37" class="line"><a href="#L37">37</a>             Self::ReadOnly =&gt; tr!(&quot;serveur.compteur.lecture_seule&quot;),</span>
+<span id="L38" class="line"><a href="#L38">38</a>             Self::Definition =&gt; tr!(&quot;serveur.compteur.definition&quot;),</span>
+<span id="L39" class="line"><a href="#L39">39</a>             Self::Bounds =&gt; tr!(&quot;serveur.compteur.bornes&quot;),</span>
+<span id="L40" class="line"><a href="#L40">40</a>             Self::Overflow =&gt; tr!(&quot;serveur.compteur.debordement&quot;),</span>
+<span id="L41" class="line"><a href="#L41">41</a>             Self::CorruptState =&gt; tr!(&quot;serveur.compteur.corrompu&quot;),</span>
+<span id="L42" class="line"><a href="#L42">42</a>             Self::Storage =&gt; tr!(&quot;serveur.compteur.persistance&quot;),</span>
+<span id="L43" class="line"><a href="#L43">43</a>             Self::Uncertain =&gt; tr!(&quot;serveur.compteur.incertain&quot;),</span>
+<span id="L44" class="line"><a href="#L44">44</a>             Self::Conflict =&gt; tr!(&quot;serveur.compteur.conflit&quot;),</span>
+<span id="L45" class="line"><a href="#L45">45</a>             Self::Stale =&gt; tr!(&quot;serveur.compteur.ancien&quot;),</span>
+<span id="L46" class="line"><a href="#L46">46</a>             Self::Capacity =&gt; tr!(&quot;serveur.compteur.capacite&quot;),</span>
+<span id="L47" class="line"><a href="#L47">47</a>             Self::Abandoned =&gt; tr!(&quot;serveur.compteur.abandonne&quot;),</span>
+<span id="L48" class="line"><a href="#L48">48</a>         })</span>
+<span id="L49" class="line"><a href="#L49">49</a>     }</span>
+<span id="L50" class="line"><a href="#L50">50</a> }</span>
+<span id="L51" class="line"><a href="#L51">51</a> </span>
+<span id="L52" class="line"><a href="#L52">52</a> impl std::error::Error for CounterError {}</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> #[derive(Clone, Copy, Debug, Serialize, Deserialize)]</span>
+<span id="L55" class="line"><a href="#L55">55</a> #[serde(rename_all = &quot;snake_case&quot;)]</span>
+<span id="L56" class="line"><a href="#L56">56</a> enum Outcome {</span>
+<span id="L57" class="line"><a href="#L57">57</a>     Applied,</span>
+<span id="L58" class="line"><a href="#L58">58</a>     Bounds,</span>
+<span id="L59" class="line"><a href="#L59">59</a>     Overflow,</span>
+<span id="L60" class="line"><a href="#L60">60</a> }</span>
+<span id="L61" class="line"><a href="#L61">61</a> </span>
+<span id="L62" class="line"><a href="#L62">62</a> impl Outcome {</span>
+<span id="L63" class="line"><a href="#L63">63</a>     fn result(self) -&gt; Result&lt;(), CounterError&gt; {</span>
+<span id="L64" class="line"><a href="#L64">64</a>         match self {</span>
+<span id="L65" class="line"><a href="#L65">65</a>             Self::Applied =&gt; Ok(()),</span>
+<span id="L66" class="line"><a href="#L66">66</a>             Self::Bounds =&gt; Err(CounterError::Bounds),</span>
+<span id="L67" class="line"><a href="#L67">67</a>             Self::Overflow =&gt; Err(CounterError::Overflow),</span>
+<span id="L68" class="line"><a href="#L68">68</a>         }</span>
+<span id="L69" class="line"><a href="#L69">69</a>     }</span>
+<span id="L70" class="line"><a href="#L70">70</a> }</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> #[derive(Clone, Debug, Serialize, Deserialize)]</span>
+<span id="L73" class="line"><a href="#L73">73</a> #[serde(deny_unknown_fields)]</span>
+<span id="L74" class="line"><a href="#L74">74</a> struct Receipt {</span>
+<span id="L75" class="line"><a href="#L75">75</a>     point: PointId,</span>
+<span id="L76" class="line"><a href="#L76">76</a>     outcome: Outcome,</span>
+<span id="L77" class="line"><a href="#L77">77</a> }</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> #[derive(Clone, Debug, Default, Serialize, Deserialize)]</span>
+<span id="L80" class="line"><a href="#L80">80</a> #[serde(deny_unknown_fields)]</span>
+<span id="L81" class="line"><a href="#L81">81</a> struct Client {</span>
+<span id="L82" class="line"><a href="#L82">82</a>     highest: u64,</span>
+<span id="L83" class="line"><a href="#L83">83</a>     requests: BTreeMap&lt;u64, Receipt&gt;,</span>
+<span id="L84" class="line"><a href="#L84">84</a> }</span>
+<span id="L85" class="line"><a href="#L85">85</a> </span>
+<span id="L86" class="line"><a href="#L86">86</a> #[derive(Clone, Debug, Serialize, Deserialize)]</span>
+<span id="L87" class="line"><a href="#L87">87</a> #[serde(deny_unknown_fields)]</span>
+<span id="L88" class="line"><a href="#L88">88</a> struct State {</span>
+<span id="L89" class="line"><a href="#L89">89</a>     version: u32,</span>
+<span id="L90" class="line"><a href="#L90">90</a>     values: BTreeMap&lt;DeviceId, i64&gt;,</span>
+<span id="L91" class="line"><a href="#L91">91</a>     clients: BTreeMap&lt;String, Client&gt;,</span>
+<span id="L92" class="line"><a href="#L92">92</a> }</span>
+<span id="L93" class="line"><a href="#L93">93</a> </span>
+<span id="L94" class="line"><a href="#L94">94</a> pub(crate) fn valid_device(device: &amp;DeviceId) -&gt; bool {</span>
+<span id="L95" class="line"><a href="#L95">95</a>     device.as_str().len() &lt;= 240</span>
+<span id="L96" class="line"><a href="#L96">96</a>         &amp;&amp; device</span>
+<span id="L97" class="line"><a href="#L97">97</a>             .as_str()</span>
+<span id="L98" class="line"><a href="#L98">98</a>             .split_once(&#x27;:&#x27;)</span>
+<span id="L99" class="line"><a href="#L99">99</a>             .is_some_and(|(instance, native)| {</span>
+<span id="L100" class="line"><a href="#L100">100</a>                 !instance.is_empty() &amp;&amp; !native.is_empty() &amp;&amp; !native.contains(&#x27;:&#x27;)</span>
+<span id="L101" class="line"><a href="#L101">101</a>             })</span>
+<span id="L102" class="line"><a href="#L102">102</a>         &amp;&amp; !device.as_str().contains(&#x27;/&#x27;)</span>
+<span id="L103" class="line"><a href="#L103">103</a>         &amp;&amp; !device.as_str().chars().any(char::is_control)</span>
+<span id="L104" class="line"><a href="#L104">104</a> }</span>
+<span id="L105" class="line"><a href="#L105">105</a> </span>
+<span id="L106" class="line"><a href="#L106">106</a> impl State {</span>
+<span id="L107" class="line"><a href="#L107">107</a>     fn empty() -&gt; Self {</span>
+<span id="L108" class="line"><a href="#L108">108</a>         Self {</span>
+<span id="L109" class="line"><a href="#L109">109</a>             version: 1,</span>
+<span id="L110" class="line"><a href="#L110">110</a>             values: BTreeMap::new(),</span>
+<span id="L111" class="line"><a href="#L111">111</a>             clients: BTreeMap::new(),</span>
+<span id="L112" class="line"><a href="#L112">112</a>         }</span>
+<span id="L113" class="line"><a href="#L113">113</a>     }</span>
+<span id="L114" class="line"><a href="#L114">114</a> </span>
+<span id="L115" class="line"><a href="#L115">115</a>     fn valid(&amp;self) -&gt; bool {</span>
+<span id="L116" class="line"><a href="#L116">116</a>         self.version == 1</span>
+<span id="L117" class="line"><a href="#L117">117</a>             &amp;&amp; self.values.len() &lt;= MAX_COUNTERS</span>
+<span id="L118" class="line"><a href="#L118">118</a>             &amp;&amp; self.clients.len() &lt;= MAX_CLIENTS</span>
+<span id="L119" class="line"><a href="#L119">119</a>             &amp;&amp; self.values.iter().all(|(id, value)| {</span>
+<span id="L120" class="line"><a href="#L120">120</a>                 valid_device(id) &amp;&amp; (-MAX_COUNTER_VALUE..=MAX_COUNTER_VALUE).contains(value)</span>
+<span id="L121" class="line"><a href="#L121">121</a>             })</span>
+<span id="L122" class="line"><a href="#L122">122</a>             &amp;&amp; self.clients.iter().all(|(client, window)| {</span>
+<span id="L123" class="line"><a href="#L123">123</a>                 format!(&quot;{client}:1&quot;)</span>
+<span id="L124" class="line"><a href="#L124">124</a>                     .parse::&lt;RequestId&gt;()</span>
+<span id="L125" class="line"><a href="#L125">125</a>                     .is_ok_and(|id| id.client() == client)</span>
+<span id="L126" class="line"><a href="#L126">126</a>                     &amp;&amp; window.highest &gt; 0</span>
+<span id="L127" class="line"><a href="#L127">127</a>                     &amp;&amp; window.requests.contains_key(&amp;window.highest)</span>
+<span id="L128" class="line"><a href="#L128">128</a>                     &amp;&amp; window.requests.len() &lt;= usize::try_from(WINDOW).unwrap_or(32)</span>
+<span id="L129" class="line"><a href="#L129">129</a>                     &amp;&amp; window.requests.iter().all(|(sequence, receipt)| {</span>
+<span id="L130" class="line"><a href="#L130">130</a>                         *sequence &gt; window.highest.saturating_sub(WINDOW)</span>
+<span id="L131" class="line"><a href="#L131">131</a>                             &amp;&amp; *sequence &lt;= window.highest</span>
+<span id="L132" class="line"><a href="#L132">132</a>                             &amp;&amp; receipt.point.split().is_some_and(|(device, key)| {</span>
+<span id="L133" class="line"><a href="#L133">133</a>                                 self.values.contains_key(&amp;device)</span>
+<span id="L134" class="line"><a href="#L134">134</a>                                     &amp;&amp; matches!(key, &quot;increment&quot; | &quot;reset&quot;)</span>
+<span id="L135" class="line"><a href="#L135">135</a>                             })</span>
+<span id="L136" class="line"><a href="#L136">136</a>                     })</span>
+<span id="L137" class="line"><a href="#L137">137</a>             })</span>
+<span id="L138" class="line"><a href="#L138">138</a>     }</span>
+<span id="L139" class="line"><a href="#L139">139</a> }</span>
+<span id="L140" class="line"><a href="#L140">140</a> </span>
+<span id="L141" class="line"><a href="#L141">141</a> #[derive(Debug)]</span>
+<span id="L142" class="line"><a href="#L142">142</a> pub(crate) struct Counters {</span>
+<span id="L143" class="line"><a href="#L143">143</a>     pub(super) file: StateFile,</span>
+<span id="L144" class="line"><a href="#L144">144</a>     state: Option&lt;State&gt;,</span>
+<span id="L145" class="line"><a href="#L145">145</a>     definitions: BTreeMap&lt;DeviceId, CounterSpec&gt;,</span>
+<span id="L146" class="line"><a href="#L146">146</a>     fenced: bool,</span>
+<span id="L147" class="line"><a href="#L147">147</a> }</span>
+<span id="L148" class="line"><a href="#L148">148</a> </span>
+<span id="L149" class="line"><a href="#L149">149</a> pub(crate) struct Commit {</span>
+<span id="L150" class="line"><a href="#L150">150</a>     pub change: Option&lt;i64&gt;,</span>
+<span id="L151" class="line"><a href="#L151">151</a>     pub result: Result&lt;(), CounterError&gt;,</span>
+<span id="L152" class="line"><a href="#L152">152</a> }</span>
+<span id="L153" class="line"><a href="#L153">153</a> </span>
+<span id="L154" class="line"><a href="#L154">154</a> impl Counters {</span>
+<span id="L155" class="line"><a href="#L155">155</a>     pub(crate) fn new(path: Option&lt;PathBuf&gt;) -&gt; Self {</span>
+<span id="L156" class="line"><a href="#L156">156</a>         Self {</span>
+<span id="L157" class="line"><a href="#L157">157</a>             file: StateFile::new(path, MAX_BYTES),</span>
+<span id="L158" class="line"><a href="#L158">158</a>             state: None,</span>
+<span id="L159" class="line"><a href="#L159">159</a>             definitions: BTreeMap::new(),</span>
+<span id="L160" class="line"><a href="#L160">160</a>             fenced: false,</span>
+<span id="L161" class="line"><a href="#L161">161</a>         }</span>
+<span id="L162" class="line"><a href="#L162">162</a>     }</span>
+<span id="L163" class="line"><a href="#L163">163</a> </span>
+<span id="L164" class="line"><a href="#L164">164</a>     async fn ready(&amp;mut self) -&gt; Result&lt;(), CounterError&gt; {</span>
+<span id="L165" class="line"><a href="#L165">165</a>         if self.fenced {</span>
+<span id="L166" class="line"><a href="#L166">166</a>             return Err(CounterError::Uncertain);</span>
+<span id="L167" class="line"><a href="#L167">167</a>         }</span>
+<span id="L168" class="line"><a href="#L168">168</a>         if self.state.is_none() {</span>
+<span id="L169" class="line"><a href="#L169">169</a>             let state: State = self</span>
+<span id="L170" class="line"><a href="#L170">170</a>                 .file</span>
+<span id="L171" class="line"><a href="#L171">171</a>                 .load()</span>
+<span id="L172" class="line"><a href="#L172">172</a>                 .await</span>
+<span id="L173" class="line"><a href="#L173">173</a>                 .map_err(|error| {</span>
+<span id="L174" class="line"><a href="#L174">174</a>                     tracing::warn!(%error, &quot;counter business state could not be loaded&quot;);</span>
+<span id="L175" class="line"><a href="#L175">175</a>                     CounterError::CorruptState</span>
+<span id="L176" class="line"><a href="#L176">176</a>                 })?</span>
+<span id="L177" class="line"><a href="#L177">177</a>                 .unwrap_or_else(State::empty);</span>
+<span id="L178" class="line"><a href="#L178">178</a>             if !state.valid() {</span>
+<span id="L179" class="line"><a href="#L179">179</a>                 return Err(CounterError::CorruptState);</span>
+<span id="L180" class="line"><a href="#L180">180</a>             }</span>
+<span id="L181" class="line"><a href="#L181">181</a>             self.state = Some(state);</span>
+<span id="L182" class="line"><a href="#L182">182</a>         }</span>
+<span id="L183" class="line"><a href="#L183">183</a>         Ok(())</span>
+<span id="L184" class="line"><a href="#L184">184</a>     }</span>
+<span id="L185" class="line"><a href="#L185">185</a> </span>
+<span id="L186" class="line"><a href="#L186">186</a>     async fn persist(&amp;mut self, state: State) -&gt; Result&lt;(), CounterError&gt; {</span>
+<span id="L187" class="line"><a href="#L187">187</a>         match self.file.write(&amp;state).await {</span>
+<span id="L188" class="line"><a href="#L188">188</a>             Ok(()) =&gt; {</span>
+<span id="L189" class="line"><a href="#L189">189</a>                 self.state = Some(state);</span>
+<span id="L190" class="line"><a href="#L190">190</a>                 Ok(())</span>
+<span id="L191" class="line"><a href="#L191">191</a>             }</span>
+<span id="L192" class="line"><a href="#L192">192</a>             Err(error) =&gt; {</span>
+<span id="L193" class="line"><a href="#L193">193</a>                 if error.commit_unknown {</span>
+<span id="L194" class="line"><a href="#L194">194</a>                     self.fenced = true;</span>
+<span id="L195" class="line"><a href="#L195">195</a>                 }</span>
+<span id="L196" class="line"><a href="#L196">196</a>                 tracing::warn!(%error, commit_unknown = error.commit_unknown, &quot;counter business state was not acknowledged&quot;);</span>
+<span id="L197" class="line"><a href="#L197">197</a>                 Err(if error.commit_unknown {</span>
+<span id="L198" class="line"><a href="#L198">198</a>                     CounterError::Uncertain</span>
+<span id="L199" class="line"><a href="#L199">199</a>                 } else {</span>
+<span id="L200" class="line"><a href="#L200">200</a>                     CounterError::Storage</span>
+<span id="L201" class="line"><a href="#L201">201</a>                 })</span>
+<span id="L202" class="line"><a href="#L202">202</a>             }</span>
+<span id="L203" class="line"><a href="#L203">203</a>         }</span>
+<span id="L204" class="line"><a href="#L204">204</a>     }</span>
+<span id="L205" class="line"><a href="#L205">205</a> </span>
+<span id="L206" class="line"><a href="#L206">206</a>     pub(crate) async fn initialize(</span>
+<span id="L207" class="line"><a href="#L207">207</a>         &amp;mut self,</span>
+<span id="L208" class="line"><a href="#L208">208</a>         device: &amp;DeviceId,</span>
+<span id="L209" class="line"><a href="#L209">209</a>         spec: CounterSpec,</span>
+<span id="L210" class="line"><a href="#L210">210</a>     ) -&gt; Result&lt;i64, CounterError&gt; {</span>
+<span id="L211" class="line"><a href="#L211">211</a>         if !valid_device(device) || !spec.is_valid() {</span>
+<span id="L212" class="line"><a href="#L212">212</a>             return Err(CounterError::Definition);</span>
+<span id="L213" class="line"><a href="#L213">213</a>         }</span>
+<span id="L214" class="line"><a href="#L214">214</a>         self.ready().await?;</span>
+<span id="L215" class="line"><a href="#L215">215</a>         let mut state = self.state.clone().ok_or(CounterError::CorruptState)?;</span>
+<span id="L216" class="line"><a href="#L216">216</a>         let value = if let Some(value) = state.values.get(device) {</span>
+<span id="L217" class="line"><a href="#L217">217</a>             if !spec.contains(*value) {</span>
+<span id="L218" class="line"><a href="#L218">218</a>                 return Err(CounterError::Definition);</span>
+<span id="L219" class="line"><a href="#L219">219</a>             }</span>
+<span id="L220" class="line"><a href="#L220">220</a>             *value</span>
+<span id="L221" class="line"><a href="#L221">221</a>         } else {</span>
+<span id="L222" class="line"><a href="#L222">222</a>             if state.values.len() &gt;= MAX_COUNTERS {</span>
+<span id="L223" class="line"><a href="#L223">223</a>                 return Err(CounterError::Capacity);</span>
+<span id="L224" class="line"><a href="#L224">224</a>             }</span>
+<span id="L225" class="line"><a href="#L225">225</a>             state.values.insert(device.clone(), spec.initial);</span>
+<span id="L226" class="line"><a href="#L226">226</a>             self.persist(state).await?;</span>
+<span id="L227" class="line"><a href="#L227">227</a>             spec.initial</span>
+<span id="L228" class="line"><a href="#L228">228</a>         };</span>
+<span id="L229" class="line"><a href="#L229">229</a>         self.definitions.insert(device.clone(), spec);</span>
+<span id="L230" class="line"><a href="#L230">230</a>         Ok(value)</span>
+<span id="L231" class="line"><a href="#L231">231</a>     }</span>
+<span id="L232" class="line"><a href="#L232">232</a> </span>
+<span id="L233" class="line"><a href="#L233">233</a>     pub(crate) async fn execute(</span>
+<span id="L234" class="line"><a href="#L234">234</a>         &amp;mut self,</span>
+<span id="L235" class="line"><a href="#L235">235</a>         device: &amp;DeviceId,</span>
+<span id="L236" class="line"><a href="#L236">236</a>         spec: CounterSpec,</span>
+<span id="L237" class="line"><a href="#L237">237</a>         operation: CounterOperation,</span>
+<span id="L238" class="line"><a href="#L238">238</a>         request: Option&lt;&amp;RequestId&gt;,</span>
+<span id="L239" class="line"><a href="#L239">239</a>         abandoned: impl Fn() -&gt; bool,</span>
+<span id="L240" class="line"><a href="#L240">240</a>     ) -&gt; Result&lt;Commit, CounterError&gt; {</span>
+<span id="L241" class="line"><a href="#L241">241</a>         self.ready().await?;</span>
+<span id="L242" class="line"><a href="#L242">242</a>         if abandoned() {</span>
+<span id="L243" class="line"><a href="#L243">243</a>             return Err(CounterError::Abandoned);</span>
+<span id="L244" class="line"><a href="#L244">244</a>         }</span>
+<span id="L245" class="line"><a href="#L245">245</a>         if self.definitions.get(device) != Some(&amp;spec) {</span>
+<span id="L246" class="line"><a href="#L246">246</a>             return Err(CounterError::Definition);</span>
+<span id="L247" class="line"><a href="#L247">247</a>         }</span>
+<span id="L248" class="line"><a href="#L248">248</a>         let mut state = self.state.clone().ok_or(CounterError::CorruptState)?;</span>
+<span id="L249" class="line"><a href="#L249">249</a>         let key = match operation {</span>
+<span id="L250" class="line"><a href="#L250">250</a>             CounterOperation::Increment =&gt; &quot;increment&quot;,</span>
+<span id="L251" class="line"><a href="#L251">251</a>             CounterOperation::Reset =&gt; &quot;reset&quot;,</span>
+<span id="L252" class="line"><a href="#L252">252</a>         };</span>
+<span id="L253" class="line"><a href="#L253">253</a>         let point = PointId::new(device, key);</span>
+<span id="L254" class="line"><a href="#L254">254</a>         if let Some(request) = request {</span>
+<span id="L255" class="line"><a href="#L255">255</a>             if let Some(client) = state.clients.get(request.client()) {</span>
+<span id="L256" class="line"><a href="#L256">256</a>                 if let Some(receipt) = client.requests.get(&amp;request.sequence()) {</span>
+<span id="L257" class="line"><a href="#L257">257</a>                     if receipt.point != point {</span>
+<span id="L258" class="line"><a href="#L258">258</a>                         return Err(CounterError::Conflict);</span>
+<span id="L259" class="line"><a href="#L259">259</a>                     }</span>
+<span id="L260" class="line"><a href="#L260">260</a>                     return Ok(Commit {</span>
+<span id="L261" class="line"><a href="#L261">261</a>                         change: None,</span>
+<span id="L262" class="line"><a href="#L262">262</a>                         result: receipt.outcome.result(),</span>
+<span id="L263" class="line"><a href="#L263">263</a>                     });</span>
+<span id="L264" class="line"><a href="#L264">264</a>                 }</span>
+<span id="L265" class="line"><a href="#L265">265</a>                 if request.sequence() &lt;= client.highest.saturating_sub(WINDOW) {</span>
+<span id="L266" class="line"><a href="#L266">266</a>                     return Err(CounterError::Stale);</span>
+<span id="L267" class="line"><a href="#L267">267</a>                 }</span>
+<span id="L268" class="line"><a href="#L268">268</a>             } else if state.clients.len() &gt;= MAX_CLIENTS {</span>
+<span id="L269" class="line"><a href="#L269">269</a>                 return Err(CounterError::Capacity);</span>
+<span id="L270" class="line"><a href="#L270">270</a>             }</span>
+<span id="L271" class="line"><a href="#L271">271</a>         }</span>
+<span id="L272" class="line"><a href="#L272">272</a>         let current = *state.values.get(device).ok_or(CounterError::Definition)?;</span>
+<span id="L273" class="line"><a href="#L273">273</a>         let next = match operation {</span>
+<span id="L274" class="line"><a href="#L274">274</a>             CounterOperation::Increment =&gt; current.checked_add(spec.step),</span>
+<span id="L275" class="line"><a href="#L275">275</a>             CounterOperation::Reset =&gt; Some(spec.initial),</span>
+<span id="L276" class="line"><a href="#L276">276</a>         };</span>
+<span id="L277" class="line"><a href="#L277">277</a>         let (change, outcome) = match next {</span>
+<span id="L278" class="line"><a href="#L278">278</a>             Some(value) if spec.contains(value) =&gt; (Some(value), Outcome::Applied),</span>
+<span id="L279" class="line"><a href="#L279">279</a>             Some(_) =&gt; (None, Outcome::Bounds),</span>
+<span id="L280" class="line"><a href="#L280">280</a>             None =&gt; (None, Outcome::Overflow),</span>
+<span id="L281" class="line"><a href="#L281">281</a>         };</span>
+<span id="L282" class="line"><a href="#L282">282</a>         if let Some(value) = change {</span>
+<span id="L283" class="line"><a href="#L283">283</a>             state.values.insert(device.clone(), value);</span>
+<span id="L284" class="line"><a href="#L284">284</a>         }</span>
+<span id="L285" class="line"><a href="#L285">285</a>         if let Some(request) = request {</span>
+<span id="L286" class="line"><a href="#L286">286</a>             let client = state.clients.entry(request.client().into()).or_default();</span>
+<span id="L287" class="line"><a href="#L287">287</a>             client.highest = client.highest.max(request.sequence());</span>
+<span id="L288" class="line"><a href="#L288">288</a>             client</span>
+<span id="L289" class="line"><a href="#L289">289</a>                 .requests</span>
+<span id="L290" class="line"><a href="#L290">290</a>                 .retain(|sequence, _| *sequence &gt; client.highest.saturating_sub(WINDOW));</span>
+<span id="L291" class="line"><a href="#L291">291</a>             client</span>
+<span id="L292" class="line"><a href="#L292">292</a>                 .requests</span>
+<span id="L293" class="line"><a href="#L293">293</a>                 .insert(request.sequence(), Receipt { point, outcome });</span>
+<span id="L294" class="line"><a href="#L294">294</a>         }</span>
+<span id="L295" class="line"><a href="#L295">295</a>         // The commit follows to completion independently of the HTTP waiter or driver.</span>
+<span id="L296" class="line"><a href="#L296">296</a>         if abandoned() {</span>
+<span id="L297" class="line"><a href="#L297">297</a>             return Err(CounterError::Abandoned);</span>
+<span id="L298" class="line"><a href="#L298">298</a>         }</span>
+<span id="L299" class="line"><a href="#L299">299</a>         self.persist(state).await?;</span>
+<span id="L300" class="line"><a href="#L300">300</a>         Ok(Commit {</span>
+<span id="L301" class="line"><a href="#L301">301</a>             change,</span>
+<span id="L302" class="line"><a href="#L302">302</a>             result: outcome.result(),</span>
+<span id="L303" class="line"><a href="#L303">303</a>         })</span>
+<span id="L304" class="line"><a href="#L304">304</a>     }</span>
+<span id="L305" class="line"><a href="#L305">305</a> }</span>
+<span id="L306" class="line"><a href="#L306">306</a> </span>
+<span id="L307" class="line"><a href="#L307">307</a> #[cfg(test)]</span>
+<span id="L308" class="line"><a href="#L308">308</a> #[path = &quot;counter_store_tests.rs&quot;]</span>
+<span id="L309" class="line"><a href="#L309">309</a> mod tests;</span></pre></body></html>

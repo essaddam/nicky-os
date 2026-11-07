@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Cast générique — plan d’implémentation · Documentation V3</title><link rel="stylesheet" href="../../../../assets/lecture.css"><script defer src="../../../../assets/lecture.js"></script></head>
+<body data-home="../../../../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../../../../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="2026-10-21-cast.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../../../../README.html">Accueil</a><a href="../../../../synthese.html">État et cible</a><a href="../../../../architecture/README.html">Architecture</a><a href="../../../../domaines/README.html">Domaines</a><a href="../../../../decisions/README.html">Décisions</a><a href="../../../../tests/README.html">Tests et preuves</a><a href="../../../../reference/README.html">Référence</a><a href="../../../../exploitation/README.html">Exploitation</a><a href="../../../../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#contraintes-globales">Contraintes globales</a><a class="h2" href="#relecture-prioritaire">Relecture prioritaire</a><a class="h2" href="#tâche-1--configuration-et-découverte">Tâche 1 — Configuration et découverte</a><a class="h2" href="#tâche-2--contrôles-récepteur-suivis">Tâche 2 — Contrôles récepteur suivis</a><a class="h2" href="#tâche-3--activation-coffre-et-pilote">Tâche 3 — Activation, coffre et pilote</a><a class="h2" href="#tâche-4--surfaces-et-catalogue">Tâche 4 — Surfaces et catalogue</a><a class="h2" href="#résultats-de-validation">Résultats de validation</a><a class="h2" href="#correction-après-revue--révocation-http">Correction après revue — révocation HTTP</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="cast-générique--plan-dimplémentation">Cast générique — plan d’implémentation</h1>
+<blockquote>
+<p>Exécution dans cette console : superpowers:executing-plans, sans nouvel agent.</p>
+</blockquote>
+<p><strong>But :</strong> observer et piloter les récepteurs Cast explicitement validés.
+<strong>Architecture :</strong> adaptateur moli-cast sur moli-androidtv, passerelle API partagée.
+<strong>Technologies :</strong> Rust/Tokio, protobuf Cast, DNS borné, Svelte 5.
+<strong>Spécification :</strong> <a href="../specs/2026-10-21-cast-design.md.html">conception</a>.</p>
+<h2 id="contraintes-globales">Contraintes globales</h2>
+<p>Activation explicite, aucune publication avant validation ; FIFO 4 ; échéance
+absolue du hub ; découverte privée trois secondes/256 paquets/64 candidats ;
+JSON API 1 Kio ; coffre et pins ; contrats Philips/Android inchangés. Tests natifs
+Rust 1.99.1/-j2, ciblés et Clippy workspace avant revue, complet à la fusion.</p>
+<h2 id="relecture-prioritaire">Relecture prioritaire</h2>
+<ul>
+<li>Candidat retiré ou remplacé pendant validation : ancienne génération refusée.</li>
+<li>Deux alias du même appareil, ou propriété TV/MA déclarée : aucune double publication.</li>
+<li>Révocation ou reconnexion avant premier poll : aucune ancienne commande ne part.</li>
+<li>Réponse perdue après émission : résultat incertain et journal conservé, aucun rejeu.</li>
+<li>Adresse/source mDNS mensongère : aucun contact tiers, aucun candidat activable.</li>
+</ul>
+<h2 id="tâche-1--configuration-et-découverte">Tâche 1 — Configuration et découverte</h2>
+<p>Fichiers moli-cast/src/{config,discovery,discovery_tests}.rs.
+Interfaces Config::check, Candidate, parse_packet, discover. Écrire les contrats
+privé/sous-réseau, records DNS/ID/port, compression, limites et construction sans
+réseau ; constater le rouge, implémenter, obtenir le vert.</p>
+<ul>
+<li>[x] Contrats rouges puis verts et fixtures synthétiques.</li>
+</ul>
+<h2 id="tâche-2--contrôles-récepteur-suivis">Tâche 2 — Contrôles récepteur suivis</h2>
+<p>Fichiers moli-androidtv/src/cast{,_tracked,_receiver_tests}.rs.
+Interface additive ReceiverOrder/ReceiverVolume et tracked_receiver_stream ; les
+Order/Event et fonctions legacy restent compatibles. Contrats volume/sourdine,
+requestId/source/namespace, abandon/délai et refus, puis implémentation minimale.</p>
+<ul>
+<li>[x] Rouge, vert, régressions Cast/Philips/Android.</li>
+</ul>
+<h2 id="tâche-3--activation-coffre-et-pilote">Tâche 3 — Activation, coffre et pilote</h2>
+<p>Fichiers moli-cast/src/{gateway,ownership,driver,transport,model}.rs et tests.
+Gateway state/discover/approve/revoke, NativeDriver hors réseau, transport injectable.
+Contrats zéro réseau/publication avant validation, génération, propriété unique,
+persistance avant pin/ordres, FIFO, perte/reconnexion, abandon après émission.</p>
+<ul>
+<li>[x] Contrats rouge/vert du vrai hub et de la passerelle.</li>
+</ul>
+<h2 id="tâche-4--surfaces-et-catalogue">Tâche 4 — Surfaces et catalogue</h2>
+<p>API moli-api/src/cast.rs, options/gateways/fabriques moli-os, carte Système,
+locales fr/en, integrations/cast et documentation OpenAPI/onboarding. Contrats HTTP
+sans PIN/démo/invité, corps invalide/surdimensionné, sélection périmée, révocation.</p>
+<ul>
+<li>[x] Tests HTTP rouges puis verts ; UI validation explicite sans publication implicite.</li>
+<li>[x] Fmt, Clippy workspace, tests ciblés, web/build/i18n et fuites.</li>
+<li>[ ] Commit fixe et soumission Database ; aucun complet avant son tour de fusion.</li>
+</ul>
+<h2 id="résultats-de-validation">Résultats de validation</h2>
+<ul>
+<li>Découverte : rouge 2 PASS/3 FAIL, puis cinq contrats verts.</li>
+<li>Volume récepteur : rouge 41 PASS/3 FAIL dans la bibliothèque, puis vert.</li>
+<li>Activation/propriété : rouge 6 PASS/4 FAIL, puis vert ; pilote vrai hub :
+rouge 10 PASS/4 FAIL, puis vert. Pin TLS : rouge 14 PASS/2 FAIL, puis vert.</li>
+<li>Routes HTTP : rouge 1 PASS/2 FAIL, puis trois contrats verts.</li>
+<li>Fabrique : rouge sur le kind absent, puis configuration/construction/gateways
+et réservation préalable du TV au vert.</li>
+<li>Passage final : 255 tests Rust ciblés, zéro échec, aucun exclu (45 bibliothèque,
+31 Android TV, 123 API dont 43 HTTP, 21 Cast, 30 binaire, 5 Philips).
+Deux jobs Cargo et deux threads de tests ; les invitations HTTP avaient
+dépassé leur délai sous la concurrence par défaut, sans modification de leur
+délai ni du client HTTP partagé. Les 43 passent avec cette borne.</li>
+<li>Fmt et Clippy workspace/all-targets/-D warnings ; 56 tests web, build,
+3 506 clés fr/en et contrôle de fuites générique verts. Les avertissements
+Svelte préexistants hors Cast restent visibles au build.</li>
+<li>Parcours navigateur sur données fictives : découverte sans publication,
+consentement, PIN simulé, ancienne génération refusée, validation de la
+nouvelle sélection, pause via hub et désactivation ; captures ordinateur et
+mobile 390 px sans débordement. Aucun appareil réel contacté.</li>
+<li>Contrôle complet réservé au tour de fusion après approbation Database.</li>
+</ul>
+<h2 id="correction-après-revue--révocation-http">Correction après revue — révocation HTTP</h2>
+<p>La revue a relevé un succès DELETE en 204 sans corps, incompatible avec la
+View JSON attendue par la carte et l’OpenAPI. Les mutations Cast retournent
+désormais uniformément 200 avec la View publique confirmée.</p>
+<p>Régression HTTP sur le vrai routeur, acteur et coffre temporaire : le test
+échoue avant correction (204 au lieu de 200), puis vérifie idle, candidats
+vides, nouvelle génération, GET identique et nouvelle découverte possible.
+Ce test ne valide aucune cible et ne contacte donc aucun appareil. Le contrat
+de passerelle injectée couvre séparément activation durable, révocation,
+nouvelle découverte, ancienne génération refusée et nouvelle activation.</p>
+<p>Validation du delta : 146 tests API/Cast verts, dont 44 HTTP et 22 Cast,
+avec Rust 1.99.1, deux jobs Cargo et deux threads de test. Fmt et Clippy
+workspace/all-targets/-D warnings verts ; aucun test exclu.</p>
+<p>Le rejeu navigateur supplémentaire de ce delta est interrompu : ego-browser
+ne répond pas après les tests natifs. Aucun nouveau résultat navigateur n’est
+revendiqué. Le parcours initial sur fixtures reste une preuve distincte ; le
+contrat HTTP réel ci-dessus couvre désormais le statut et le corps qui manquaient.
+Les fichiers temporaires de preview sont retirés.</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="2026-10-21-cast.md">Source Markdown</a> · <a href="../../../../README.html">Accueil</a></footer></main></div></body></html>

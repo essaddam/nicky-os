@@ -1,0 +1,102 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : docs/superpowers/plans/2026-10-20-reservations-ics.md</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="2026-10-20-reservations-ics.md">Code brut</a></p><h1>docs/superpowers/plans/2026-10-20-reservations-ics.md</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>ecfae1c8ae22c9755d0155a532ab810b22cd077771cd46f532fcee1a4fbca09c</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> # Réservations ICS — plan d’implémentation</span>
+<span id="L2" class="line"><a href="#L2">2</a> </span>
+<span id="L3" class="line"><a href="#L3">3</a> **Objectif :** un calendrier choisi par l’humain, ses occurrences et des fenêtres invitées</span>
+<span id="L4" class="line"><a href="#L4">4</a> vérifiées à chaque accès, sans liaison directe avec une serrure.</span>
+<span id="L5" class="line"><a href="#L5">5</a> **Architecture :** domaine pur borné, pilote en lecture seule, instantané éphémère du hub</span>
+<span id="L6" class="line"><a href="#L6">6</a> et politique invitée facultative. Réutiliser Jiff, le coffre, moli-net et la garde.</span>
+<span id="L7" class="line"><a href="#L7">7</a> **Pile :** Rust 1.99.1 en deux jobs pour les contrôles natifs, MSRV du dépôt conservée, Tokio/Jiff/Serde.</span>
+<span id="L8" class="line"><a href="#L8">8</a> **Spécification :** [contrat ICS](../specs/2026-10-20-reservations-ics-design.md).</span>
+<span id="L9" class="line"><a href="#L9">9</a> Exécution dans cette console ; revue finale indépendante avant intégration.</span>
+<span id="L10" class="line"><a href="#L10">10</a> </span>
+<span id="L11" class="line"><a href="#L11">11</a> ## Contraintes globales</span>
+<span id="L12" class="line"><a href="#L12">12</a> </span>
+<span id="L13" class="line"><a href="#L13">13</a> - Aucun calendrier réel, URL choisie par un agent, commande physique ou push.</span>
+<span id="L14" class="line"><a href="#L14">14</a> - Corps 1 Mio, ligne 4096 octets, 512 événements, UID 512 octets, 4096 occurrences,</span>
+<span id="L15" class="line"><a href="#L15">15</a>   3660 pas d’expansion. Refus intégral en cas d’entrée temporelle inconnue ou trop grande.</span>
+<span id="L16" class="line"><a href="#L16">16</a> - Accès `[début, fin)`, refus hors ligne/expiré ; pas d’événement de rattrapage au démarrage.</span>
+<span id="L17" class="line"><a href="#L17">17</a> - Textes visibles fr/en, fixtures fictives, aucun titre ou participant publié.</span>
+<span id="L18" class="line"><a href="#L18">18</a> </span>
+<span id="L19" class="line"><a href="#L19">19</a> ## Points de revue</span>
+<span id="L20" class="line"><a href="#L20">20</a> </span>
+<span id="L21" class="line"><a href="#L21">21</a> L’heure locale n’existe pas ou existe deux fois ; une exception annule une seule instance ;</span>
+<span id="L22" class="line"><a href="#L22">22</a> un calendrier malformé remplace un calendrier valide ; une session invitée survit à la fin</span>
+<span id="L23" class="line"><a href="#L23">23</a> de sa fenêtre ; un arrêt couvre entièrement une réservation. Chaque cas reçoit un test.</span>
+<span id="L24" class="line"><a href="#L24">24</a> </span>
+<span id="L25" class="line"><a href="#L25">25</a> ## 1. Parseur et fenêtres purs</span>
+<span id="L26" class="line"><a href="#L26">26</a> </span>
+<span id="L27" class="line"><a href="#L27">27</a> Fichiers : `crates/moli-reservations/{Cargo.toml,src/lib.rs,src/calendar.rs,src/recurrence.rs}`,</span>
+<span id="L28" class="line"><a href="#L28">28</a> `crates/moli-reservations/tests/calendar.rs` et fixtures du paquet.</span>
+<span id="L29" class="line"><a href="#L29">29</a> Interface : `parse(&amp;str, &amp;str, Timestamp) -&gt; Result&lt;Vec&lt;Reservation&gt;, CalendarError&gt;` ;</span>
+<span id="L30" class="line"><a href="#L30">30</a> `Reservation { id, start, end }`, `allows(Timestamp) -&gt; bool`.</span>
+<span id="L31" class="line"><a href="#L31">31</a> </span>
+<span id="L32" class="line"><a href="#L32">32</a> - [x] Écrire et exécuter le rouge UTC/TZID/DATE et bornes exactes.</span>
+<span id="L33" class="line"><a href="#L33">33</a> - [x] Implémenter dépliage/validation des composants et dates Jiff, faire passer ces tests.</span>
+<span id="L34" class="line"><a href="#L34">34</a> - [x] Ajouter le rouge puis le vert DAILY/WEEKLY/COUNT/UNTIL/EXDATE/RDATE et annulations.</span>
+<span id="L35" class="line"><a href="#L35">35</a> - [x] Tester limites, doublons/versions, exceptions, heures locales impossibles et ambiguës.</span>
+<span id="L36" class="line"><a href="#L36">36</a> </span>
+<span id="L37" class="line"><a href="#L37">37</a> ## 2. Instantanés et reprise</span>
+<span id="L38" class="line"><a href="#L38">38</a> </span>
+<span id="L39" class="line"><a href="#L39">39</a> Fichiers : `crates/moli-core/src/access_window.rs`, `crates/moli-runtime/src/reservations.rs`,</span>
+<span id="L40" class="line"><a href="#L40">40</a> `driver.rs` et `hub.rs` ; `crates/moli-reservations/src/{timeline.rs,runtime.rs}`.</span>
+<span id="L41" class="line"><a href="#L41">41</a> Interfaces : fenêtre validée, remplacement atomique par instance et lecture refusant</span>
+<span id="L42" class="line"><a href="#L42">42</a> un pilote hors ligne ou une échéance dépassée ; transitions sans rejeu initial.</span>
+<span id="L43" class="line"><a href="#L43">43</a> </span>
+<span id="L44" class="line"><a href="#L44">44</a> - [x] Tests avant/au début/à la fin, expiration et suppression/remplacement du pilote.</span>
+<span id="L45" class="line"><a href="#L45">45</a> - [x] Tests purs premier calcul, arrêt couvrant toute la fenêtre, recul d’horloge et réconciliation.</span>
+<span id="L46" class="line"><a href="#L46">46</a> - [x] Révocation des droits dans le vrai hub et les sessions.</span>
+<span id="L47" class="line"><a href="#L47">47</a> - [x] Tests du vrai hub pour statuts/restarts et du registre avec instants contrôlés.</span>
+<span id="L48" class="line"><a href="#L48">48</a> </span>
+<span id="L49" class="line"><a href="#L49">49</a> ## 3. Client, paquet et binaire</span>
+<span id="L50" class="line"><a href="#L50">50</a> </span>
+<span id="L51" class="line"><a href="#L51">51</a> Fichiers : `crates/moli-reservations/src/{lib.rs,client.rs,runtime.rs}`, `Cargo.toml`,</span>
+<span id="L52" class="line"><a href="#L52">52</a> `crates/moli-os/{Cargo.toml,src/main.rs}`, `integrations/reservations/` et locales.</span>
+<span id="L53" class="line"><a href="#L53">53</a> </span>
+<span id="L54" class="line"><a href="#L54">54</a> - [x] Tests transport local simulé : corps trop grand, délai, redirection, secret absent,</span>
+<span id="L55" class="line"><a href="#L55">55</a>   aucune fuite de l’URL dans les erreurs ; aucun contact d’URL hors du banc de test.</span>
+<span id="L56" class="line"><a href="#L56">56</a> - [x] Lire uniquement `url` au coffre ; publier les cinq prochaines réservations et cycle.</span>
+<span id="L57" class="line"><a href="#L57">57</a> - [x] Ajouter registre, manifeste, onboarding, fixtures et documentation de configuration.</span>
+<span id="L58" class="line"><a href="#L58">58</a> </span>
+<span id="L59" class="line"><a href="#L59">59</a> ## 4. Politique invitée</span>
+<span id="L60" class="line"><a href="#L60">60</a> </span>
+<span id="L61" class="line"><a href="#L61">61</a> Fichiers : `crates/moli-api/src/people.rs`, tests HTTP et documentation d’API ; éditeur des</span>
+<span id="L62" class="line"><a href="#L62">62</a> personnes si nécessaire pour une liaison humaine utilisable, avec traductions fr/en.</span>
+<span id="L63" class="line"><a href="#L63">63</a> </span>
+<span id="L64" class="line"><a href="#L64">64</a> - [x] Tests HTTP d’une session existante avant la fenêtre, active, hors ligne et annulée ;</span>
+<span id="L65" class="line"><a href="#L65">65</a>   flux encore ouvert et commande suspendue au transport au moment de la fermeture.</span>
+<span id="L66" class="line"><a href="#L66">66</a> - [x] Ajouter la liaison facultative à une réservation ; préserver l’expiration existante,</span>
+<span id="L67" class="line"><a href="#L67">67</a>   les pièces autorisées et la garde lock. Aucun droit créé depuis le seul calendrier.</span>
+<span id="L68" class="line"><a href="#L68">68</a> - [x] Vérifier les invités sans liaison et les comptes propriétaire/membre.</span>
+<span id="L69" class="line"><a href="#L69">69</a> </span>
+<span id="L70" class="line"><a href="#L70">70</a> ## 5. Livraison</span>
+<span id="L71" class="line"><a href="#L71">71</a> </span>
+<span id="L72" class="line"><a href="#L72">72</a> - [x] Tests ciblés natifs, format, Clippy, catalogue, fuites, web/i18n si modifié.</span>
+<span id="L73" class="line"><a href="#L73">73</a> - [x] Préparer le commit du ticket et le dossier de revue avec commandes et résumé PASS/FAIL.</span>
+<span id="L74" class="line"><a href="#L74">74</a> - [ ] Revue indépendante approuvée.</span>
+<span id="L75" class="line"><a href="#L75">75</a> - [ ] Après approbation : rebase, contrôle complet dans la file, fusion locale sans push.</span>
+<span id="L76" class="line"><a href="#L76">76</a> </span>
+<span id="L77" class="line"><a href="#L77">77</a> ## Validation de soumission</span>
+<span id="L78" class="line"><a href="#L78">78</a> </span>
+<span id="L79" class="line"><a href="#L79">79</a> - 231 tests Rust uniques couverts sur les sept crates concernées, en natif Rust 1.99.1,</span>
+<span id="L80" class="line"><a href="#L80">80</a>   `-j 2` et un thread de test ; dont 37 dans `moli-reservations`.</span>
+<span id="L81" class="line"><a href="#L81">81</a> - La première passe conserve deux échecs ConnectionReset des clients HTTP préexistants</span>
+<span id="L82" class="line"><a href="#L82">82</a>   (demo et invité). Les deux mêmes binaires ont ensuite repassé leurs suites complètes</span>
+<span id="L83" class="line"><a href="#L83">83</a>   (1 et 19 tests), sans exclusion. Les contrôles nouveaux de session/SSE/transport passent.</span>
+<span id="L84" class="line"><a href="#L84">84</a> - Format et Clippy workspace/all-targets avec `-D warnings` verts ; 31 tests web, build et</span>
+<span id="L85" class="line"><a href="#L85">85</a>   contrôle i18n 3003 clés verts. Catalogue 33 paquets, six avertissements antérieurs ;</span>
+<span id="L86" class="line"><a href="#L86">86</a>   contrôle de fuites générique propre, sans liste privée disponible.</span>
+<span id="L87" class="line"><a href="#L87">87</a> - Le contrôle complet du workspace est réservé au créneau de fusion après approbation,</span>
+<span id="L88" class="line"><a href="#L88">88</a>   conformément à la règle propriétaire ; aucun push, calendrier réel ou appareil utilisé.</span>
+<span id="L89" class="line"><a href="#L89">89</a> </span>
+<span id="L90" class="line"><a href="#L90">90</a> ## Correction de revue ICS-R1-001</span>
+<span id="L91" class="line"><a href="#L91">91</a> </span>
+<span id="L92" class="line"><a href="#L92">92</a> Le droit vivant du parent accompagne les enfants du luminaire et la reprise différée</span>
+<span id="L93" class="line"><a href="#L93">93</a> après alimentation, borné aux membres déclarés. La portée du parent reste évaluée : une</span>
+<span id="L94" class="line"><a href="#L94">94</a> ampoule physique sans pièce ne reçoit pas de nouveau droit indépendant. L’origine interne</span>
+<span id="L95" class="line"><a href="#L95">95</a> System et le suivi/journal d’un ordre déjà émis restent conservés.</span>
+<span id="L96" class="line"><a href="#L96">96</a> </span>
+<span id="L97" class="line"><a href="#L97">97</a> Sept tests du vrai Hub/Fixtures : quatre garanties étaient rouges (calendrier révoqué,</span>
+<span id="L98" class="line"><a href="#L98">98</a> ampoule/relais à fin de fenêtre, continuation différée), trois témoins verts ; sept verts</span>
+<span id="L99" class="line"><a href="#L99">99</a> après correction. Un test runtime vérifie la portée des membres et le droit après réponse.</span>
+<span id="L100" class="line"><a href="#L100">100</a> 84 tests runtime/luminaires/Nuki verts, Clippy workspace/all-targets et format verts,</span>
+<span id="L101" class="line"><a href="#L101">101</a> fuites génériques propres. Tokio io-util est explicitement déclaré par le runtime pour</span>
+<span id="L102" class="line"><a href="#L102">102</a> sa compilation isolée. Les contrôles web et domaine précédemment relus ne sont pas rejoués.</span></pre></body></html>

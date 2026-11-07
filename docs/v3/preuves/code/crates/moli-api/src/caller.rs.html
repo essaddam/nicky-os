@@ -1,0 +1,551 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preuve : crates/moli-api/src/caller.rs</title><link rel="stylesheet" href="../../../../../assets/lecture.css"></head><body class="code-view"><p><a href="../../../../../tests/README.html">Tests et preuves</a> · <a href="caller.rs">Code brut</a></p><h1>crates/moli-api/src/caller.rs</h1><p>Instantané au commit <code>46465bf64b4cb7cb97f6379b701c57531f60412c</code>. Les numéros cités par les études anciennes sont des repères historiques ; ils peuvent avoir changé. SHA-256 : <code>698553d7257f6b6a2854ec41c7923e02911905704cdb57517e472167e7934c67</code>.</p><pre><span id="L1" class="line"><a href="#L1">1</a> //! Who is calling, established once per request before any handler.</span>
+<span id="L2" class="line"><a href="#L2">2</a> //!</span>
+<span id="L3" class="line"><a href="#L3">3</a> //! - the home network or this very machine: the household (and, for this</span>
+<span id="L4" class="line"><a href="#L4">4</a> //!   machine only, the CLI);</span>
+<span id="L5" class="line"><a href="#L5">5</a> //! - through Cloudflare (the tunnel) with a valid Access assertion: the</span>
+<span id="L6" class="line"><a href="#L6">6</a> //!   person Access let in, by e-mail;</span>
+<span id="L7" class="line"><a href="#L7">7</a> //! - anything else (Internet without proof, public address): a stranger;</span>
+<span id="L8" class="line"><a href="#L8">8</a> //! - except on a demo house (`[server] demo = true`, a house without real</span>
+<span id="L9" class="line"><a href="#L9">9</a> //!   devices): there, a stranger is a visitor, let in like the household,</span>
+<span id="L10" class="line"><a href="#L10">10</a> //!   but nothing that would change the house for the next visitors (its</span>
+<span id="L11" class="line"><a href="#L11">11</a> //!   code, names, plan, assistant key) is open to anyone.</span>
+<span id="L12" class="line"><a href="#L12">12</a> //!</span>
+<span id="L13" class="line"><a href="#L13">13</a> //! Human sessions (PIN) and failure counters are bound to [`Caller::key`]:</span>
+<span id="L14" class="line"><a href="#L14">14</a> //! the address on the home network, the e-mail through Access (a phone&#x27;s</span>
+<span id="L15" class="line"><a href="#L15">15</a> //! public address changes all the time).</span>
+<span id="L16" class="line"><a href="#L16">16</a> </span>
+<span id="L17" class="line"><a href="#L17">17</a> use std::net::{IpAddr, SocketAddr};</span>
+<span id="L18" class="line"><a href="#L18">18</a> use std::sync::Arc;</span>
+<span id="L19" class="line"><a href="#L19">19</a> </span>
+<span id="L20" class="line"><a href="#L20">20</a> use axum::extract::{ConnectInfo, FromRequestParts, Request, State};</span>
+<span id="L21" class="line"><a href="#L21">21</a> use axum::http::request::Parts;</span>
+<span id="L22" class="line"><a href="#L22">22</a> use axum::http::{HeaderMap, Method, StatusCode};</span>
+<span id="L23" class="line"><a href="#L23">23</a> use axum::middleware::Next;</span>
+<span id="L24" class="line"><a href="#L24">24</a> use axum::response::{IntoResponse, Response};</span>
+<span id="L25" class="line"><a href="#L25">25</a> </span>
+<span id="L26" class="line"><a href="#L26">26</a> use crate::access::Verifier;</span>
+<span id="L27" class="line"><a href="#L27">27</a> use crate::people::{People, PersonRef};</span>
+<span id="L28" class="line"><a href="#L28">28</a> </span>
+<span id="L29" class="line"><a href="#L29">29</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L30" class="line"><a href="#L30">30</a> pub(crate) enum Via {</span>
+<span id="L31" class="line"><a href="#L31">31</a>     /// This very machine (a script, the CLI).</span>
+<span id="L32" class="line"><a href="#L32">32</a>     Loopback,</span>
+<span id="L33" class="line"><a href="#L33">33</a>     /// A device on the home network.</span>
+<span id="L34" class="line"><a href="#L34">34</a>     Lan,</span>
+<span id="L35" class="line"><a href="#L35">35</a>     /// From the Internet, a person Cloudflare Access let in.</span>
+<span id="L36" class="line"><a href="#L36">36</a>     Access { email: String },</span>
+<span id="L37" class="line"><a href="#L37">37</a>     /// From the Internet without valid proof, or a public address.</span>
+<span id="L38" class="line"><a href="#L38">38</a>     Outside,</span>
+<span id="L39" class="line"><a href="#L39">39</a>     /// The Moli app on a phone, reporting with its own token: it reaches</span>
+<span id="L40" class="line"><a href="#L40">40</a>     /// one route only (its reports), where the token is checked.</span>
+<span id="L41" class="line"><a href="#L41">41</a>     Phone,</span>
+<span id="L42" class="line"><a href="#L42">42</a>     /// Someone trying a demo house: anyone, anywhere.</span>
+<span id="L43" class="line"><a href="#L43">43</a>     Visitor,</span>
+<span id="L44" class="line"><a href="#L44">44</a>     /// From the Internet, a person signed in with their password.</span>
+<span id="L45" class="line"><a href="#L45">45</a>     Person,</span>
+<span id="L46" class="line"><a href="#L46">46</a> }</span>
+<span id="L47" class="line"><a href="#L47">47</a> </span>
+<span id="L48" class="line"><a href="#L48">48</a> /// What [`identify`] needs: the Access verifier, and whether this house is</span>
+<span id="L49" class="line"><a href="#L49">49</a> /// a demo.</span>
+<span id="L50" class="line"><a href="#L50">50</a> #[derive(Clone)]</span>
+<span id="L51" class="line"><a href="#L51">51</a> pub(crate) struct Gate {</span>
+<span id="L52" class="line"><a href="#L52">52</a>     pub(crate) access: Option&lt;Arc&lt;Verifier&gt;&gt;,</span>
+<span id="L53" class="line"><a href="#L53">53</a>     pub(crate) demo: bool,</span>
+<span id="L54" class="line"><a href="#L54">54</a>     pub(crate) people: Arc&lt;People&gt;,</span>
+<span id="L55" class="line"><a href="#L55">55</a> }</span>
+<span id="L56" class="line"><a href="#L56">56</a> </span>
+<span id="L57" class="line"><a href="#L57">57</a> /// What a guest may reach: the dashboard, what it reads of its rooms (the</span>
+<span id="L58" class="line"><a href="#L58">58</a> /// routes keep only those: devices, their history, the live stream, the</span>
+<span id="L59" class="line"><a href="#L59">59</a> /// orders held for them), itself among the people, the house&#x27;s layout,</span>
+<span id="L60" class="line"><a href="#L60">60</a> /// plan and sky; command in its rooms (checked by the routes), sign in or</span>
+<span id="L61" class="line"><a href="#L61">61</a> /// out, its own password. Nothing else of the house: no camera, no journal,</span>
+<span id="L62" class="line"><a href="#L62">62</a> /// no setting, nobody&#x27;s whereabouts, no phone of its own (the house&#x27;s</span>
+<span id="L63" class="line"><a href="#L63">63</a> /// notifications are the household&#x27;s).</span>
+<span id="L64" class="line"><a href="#L64">64</a> fn guest_allowed(method: &amp;Method, path: &amp;str) -&gt; bool {</span>
+<span id="L65" class="line"><a href="#L65">65</a>     if method == Method::GET || method == Method::HEAD {</span>
+<span id="L66" class="line"><a href="#L66">66</a>         let api = path.starts_with(&quot;/api/&quot;) || path == &quot;/api&quot; || path.starts_with(&quot;/mcp&quot;);</span>
+<span id="L67" class="line"><a href="#L67">67</a>         return !api</span>
+<span id="L68" class="line"><a href="#L68">68</a>             || matches!(</span>
+<span id="L69" class="line"><a href="#L69">69</a>                 path,</span>
+<span id="L70" class="line"><a href="#L70">70</a>                 &quot;/api/session&quot;</span>
+<span id="L71" class="line"><a href="#L71">71</a>                     | &quot;/api/health&quot;</span>
+<span id="L72" class="line"><a href="#L72">72</a>                     | &quot;/api/home&quot;</span>
+<span id="L73" class="line"><a href="#L73">73</a>                     | &quot;/api/ambiances&quot;</span>
+<span id="L74" class="line"><a href="#L74">74</a>                     | &quot;/api/devices&quot;</span>
+<span id="L75" class="line"><a href="#L75">75</a>                     | &quot;/api/history&quot;</span>
+<span id="L76" class="line"><a href="#L76">76</a>                     | &quot;/api/approvals&quot;</span>
+<span id="L77" class="line"><a href="#L77">77</a>                     | &quot;/api/events&quot;</span>
+<span id="L78" class="line"><a href="#L78">78</a>                     | &quot;/api/people&quot;</span>
+<span id="L79" class="line"><a href="#L79">79</a>                     | &quot;/api/plan&quot;</span>
+<span id="L80" class="line"><a href="#L80">80</a>             )</span>
+<span id="L81" class="line"><a href="#L81">81</a>             || (path.starts_with(&quot;/api/devices/&quot;) &amp;&amp; !path.ends_with(&quot;/snapshot&quot;))</span>
+<span id="L82" class="line"><a href="#L82">82</a>             || path.starts_with(&quot;/api/weather/&quot;);</span>
+<span id="L83" class="line"><a href="#L83">83</a>     }</span>
+<span id="L84" class="line"><a href="#L84">84</a>     matches!(path, &quot;/api/command&quot; | &quot;/api/ambiance&quot; | &quot;/api/session&quot;)</span>
+<span id="L85" class="line"><a href="#L85">85</a>         || (path.starts_with(&quot;/api/people/&quot;) &amp;&amp; path.ends_with(&quot;/password&quot;))</span>
+<span id="L86" class="line"><a href="#L86">86</a> }</span>
+<span id="L87" class="line"><a href="#L87">87</a> </span>
+<span id="L88" class="line"><a href="#L88">88</a> /// What a stranger may reach: the dashboard&#x27;s files (its sign-in page) and</span>
+<span id="L89" class="line"><a href="#L89">89</a> /// signing in. Nothing that reads or changes the house.</span>
+<span id="L90" class="line"><a href="#L90">90</a> fn public(method: &amp;Method, path: &amp;str) -&gt; bool {</span>
+<span id="L91" class="line"><a href="#L91">91</a>     let api = path.starts_with(&quot;/api/&quot;) || path == &quot;/api&quot; || path.starts_with(&quot;/mcp&quot;);</span>
+<span id="L92" class="line"><a href="#L92">92</a>     (!api &amp;&amp; (method == Method::GET || method == Method::HEAD))</span>
+<span id="L93" class="line"><a href="#L93">93</a>         || crate::netatmo::public_return(method, path)</span>
+<span id="L94" class="line"><a href="#L94">94</a>         || path == &quot;/api/session&quot;</span>
+<span id="L95" class="line"><a href="#L95">95</a>         || (path == &quot;/api/invitation&quot; &amp;&amp; method == Method::POST)</span>
+<span id="L96" class="line"><a href="#L96">96</a> }</span>
+<span id="L97" class="line"><a href="#L97">97</a> </span>
+<span id="L98" class="line"><a href="#L98">98</a> /// What a visitor may not change in a demo house: everything but playing</span>
+<span id="L99" class="line"><a href="#L99">99</a> /// with it (orders, looks, the published code, approving what was held,</span>
+<span id="L100" class="line"><a href="#L100">100</a> /// trying or running its routines, agents over MCP, whose lasting tools</span>
+<span id="L101" class="line"><a href="#L101">101</a> /// refuse there). Anything else would change the house for every visitor</span>
+<span id="L102" class="line"><a href="#L102">102</a> /// after them (its code, the names, the plan, the routines, the people). A</span>
+<span id="L103" class="line"><a href="#L103">103</a> /// demo comes back as it was at its next start anyway.</span>
+<span id="L104" class="line"><a href="#L104">104</a> fn demo_locked(method: &amp;Method, path: &amp;str) -&gt; bool {</span>
+<span id="L105" class="line"><a href="#L105">105</a>     if *method == Method::GET || *method == Method::HEAD {</span>
+<span id="L106" class="line"><a href="#L106">106</a>         return false;</span>
+<span id="L107" class="line"><a href="#L107">107</a>     }</span>
+<span id="L108" class="line"><a href="#L108">108</a>     let one = |prefix: &amp;str, suffix: &amp;str| {</span>
+<span id="L109" class="line"><a href="#L109">109</a>         path.strip_prefix(prefix)</span>
+<span id="L110" class="line"><a href="#L110">110</a>             .and_then(|rest| rest.strip_suffix(suffix))</span>
+<span id="L111" class="line"><a href="#L111">111</a>             .is_some_and(|id| !id.is_empty() &amp;&amp; !id.contains(&#x27;/&#x27;))</span>
+<span id="L112" class="line"><a href="#L112">112</a>     };</span>
+<span id="L113" class="line"><a href="#L113">113</a>     let plays = matches!(</span>
+<span id="L114" class="line"><a href="#L114">114</a>         path,</span>
+<span id="L115" class="line"><a href="#L115">115</a>         &quot;/api/command&quot; | &quot;/api/ambiance&quot; | &quot;/api/session&quot; | &quot;/api/automations/check&quot; | &quot;/mcp&quot;</span>
+<span id="L116" class="line"><a href="#L116">116</a>     ) || one(&quot;/api/approvals/&quot;, &quot;&quot;)</span>
+<span id="L117" class="line"><a href="#L117">117</a>         || one(&quot;/api/automations/&quot;, &quot;/test&quot;)</span>
+<span id="L118" class="line"><a href="#L118">118</a>         || one(&quot;/api/automations/&quot;, &quot;/run&quot;);</span>
+<span id="L119" class="line"><a href="#L119">119</a>     !plays</span>
+<span id="L120" class="line"><a href="#L120">120</a> }</span>
+<span id="L121" class="line"><a href="#L121">121</a> </span>
+<span id="L122" class="line"><a href="#L122">122</a> #[derive(Clone, Debug, PartialEq, Eq)]</span>
+<span id="L123" class="line"><a href="#L123">123</a> pub(crate) struct Caller {</span>
+<span id="L124" class="line"><a href="#L124">124</a>     pub(crate) via: Via,</span>
+<span id="L125" class="line"><a href="#L125">125</a>     /// What sessions and failure counters are bound to.</span>
+<span id="L126" class="line"><a href="#L126">126</a>     pub(crate) key: String,</span>
+<span id="L127" class="line"><a href="#L127">127</a>     /// The person, when Moli knows who it is (Access e-mail, password).</span>
+<span id="L128" class="line"><a href="#L128">128</a>     pub(crate) person: Option&lt;PersonRef&gt;,</span>
+<span id="L129" class="line"><a href="#L129">129</a> }</span>
+<span id="L130" class="line"><a href="#L130">130</a> </span>
+<span id="L131" class="line"><a href="#L131">131</a> impl Caller {</span>
+<span id="L132" class="line"><a href="#L132">132</a>     /// The household: home network, this machine, or a person Access let in.</span>
+<span id="L133" class="line"><a href="#L133">133</a>     pub(crate) fn is_household(&amp;self) -&gt; bool {</span>
+<span id="L134" class="line"><a href="#L134">134</a>         matches!(</span>
+<span id="L135" class="line"><a href="#L135">135</a>             self.via,</span>
+<span id="L136" class="line"><a href="#L136">136</a>             Via::Lan | Via::Loopback | Via::Access { .. } | Via::Visitor | Via::Person</span>
+<span id="L137" class="line"><a href="#L137">137</a>         )</span>
+<span id="L138" class="line"><a href="#L138">138</a>     }</span>
+<span id="L139" class="line"><a href="#L139">139</a> </span>
+<span id="L140" class="line"><a href="#L140">140</a>     /// This very machine, not through the tunnel (which also ends here).</span>
+<span id="L141" class="line"><a href="#L141">141</a>     pub(crate) fn is_local_machine(&amp;self) -&gt; bool {</span>
+<span id="L142" class="line"><a href="#L142">142</a>         self.via == Via::Loopback</span>
+<span id="L143" class="line"><a href="#L143">143</a>     }</span>
+<span id="L144" class="line"><a href="#L144">144</a> </span>
+<span id="L145" class="line"><a href="#L145">145</a>     /// For the journal: who clicked.</span>
+<span id="L146" class="line"><a href="#L146">146</a>     pub(crate) fn describe(&amp;self) -&gt; String {</span>
+<span id="L147" class="line"><a href="#L147">147</a>         if let Some(p) = &amp;self.person {</span>
+<span id="L148" class="line"><a href="#L148">148</a>             return format!(&quot;tableau de bord ({})&quot;, p.name);</span>
+<span id="L149" class="line"><a href="#L149">149</a>         }</span>
+<span id="L150" class="line"><a href="#L150">150</a>         match &amp;self.via {</span>
+<span id="L151" class="line"><a href="#L151">151</a>             Via::Access { email } =&gt; format!(&quot;tableau de bord ({email})&quot;),</span>
+<span id="L152" class="line"><a href="#L152">152</a>             Via::Visitor =&gt; &quot;tableau de bord (visiteur de la démo)&quot;.to_owned(),</span>
+<span id="L153" class="line"><a href="#L153">153</a>             _ =&gt; format!(&quot;tableau de bord ({})&quot;, self.key),</span>
+<span id="L154" class="line"><a href="#L154">154</a>         }</span>
+<span id="L155" class="line"><a href="#L155">155</a>     }</span>
+<span id="L156" class="line"><a href="#L156">156</a> </span>
+<span id="L157" class="line"><a href="#L157">157</a>     pub(crate) fn via_name(&amp;self) -&gt; &amp;&#x27;static str {</span>
+<span id="L158" class="line"><a href="#L158">158</a>         match self.via {</span>
+<span id="L159" class="line"><a href="#L159">159</a>             Via::Loopback =&gt; &quot;local&quot;,</span>
+<span id="L160" class="line"><a href="#L160">160</a>             Via::Lan =&gt; &quot;lan&quot;,</span>
+<span id="L161" class="line"><a href="#L161">161</a>             Via::Access { .. } =&gt; &quot;access&quot;,</span>
+<span id="L162" class="line"><a href="#L162">162</a>             Via::Outside =&gt; &quot;outside&quot;,</span>
+<span id="L163" class="line"><a href="#L163">163</a>             Via::Phone =&gt; &quot;phone&quot;,</span>
+<span id="L164" class="line"><a href="#L164">164</a>             Via::Visitor =&gt; &quot;visitor&quot;,</span>
+<span id="L165" class="line"><a href="#L165">165</a>             Via::Person =&gt; &quot;person&quot;,</span>
+<span id="L166" class="line"><a href="#L166">166</a>         }</span>
+<span id="L167" class="line"><a href="#L167">167</a>     }</span>
+<span id="L168" class="line"><a href="#L168">168</a> }</span>
+<span id="L169" class="line"><a href="#L169">169</a> </span>
+<span id="L170" class="line"><a href="#L170">170</a> /// Requests from Cloudflare carry these. They mean something only when the</span>
+<span id="L171" class="line"><a href="#L171">171</a> /// request comes out of the tunnel, i.e. from this very machine; a device of</span>
+<span id="L172" class="line"><a href="#L172">172</a> /// the network that adds them makes itself a stranger (and is refused).</span>
+<span id="L173" class="line"><a href="#L173">173</a> fn through_cloudflare(headers: &amp;HeaderMap) -&gt; bool {</span>
+<span id="L174" class="line"><a href="#L174">174</a>     headers.contains_key(&quot;cf-ray&quot;) || headers.contains_key(&quot;cf-connecting-ip&quot;)</span>
+<span id="L175" class="line"><a href="#L175">175</a> }</span>
+<span id="L176" class="line"><a href="#L176">176</a> </span>
+<span id="L177" class="line"><a href="#L177">177</a> /// A proxy on this very machine (a reverse proxy, `tailscale serve`) would</span>
+<span id="L178" class="line"><a href="#L178">178</a> /// make everyone look local, hence trusted: a request that says it was</span>
+<span id="L179" class="line"><a href="#L179">179</a> /// relayed is a stranger&#x27;s.</span>
+<span id="L180" class="line"><a href="#L180">180</a> fn relayed(headers: &amp;HeaderMap) -&gt; bool {</span>
+<span id="L181" class="line"><a href="#L181">181</a>     [</span>
+<span id="L182" class="line"><a href="#L182">182</a>         &quot;forwarded&quot;,</span>
+<span id="L183" class="line"><a href="#L183">183</a>         &quot;x-forwarded-for&quot;,</span>
+<span id="L184" class="line"><a href="#L184">184</a>         &quot;x-real-ip&quot;,</span>
+<span id="L185" class="line"><a href="#L185">185</a>         &quot;tailscale-user-login&quot;,</span>
+<span id="L186" class="line"><a href="#L186">186</a>     ]</span>
+<span id="L187" class="line"><a href="#L187">187</a>     .iter()</span>
+<span id="L188" class="line"><a href="#L188">188</a>     .any(|h| headers.contains_key(*h))</span>
+<span id="L189" class="line"><a href="#L189">189</a> }</span>
+<span id="L190" class="line"><a href="#L190">190</a> </span>
+<span id="L191" class="line"><a href="#L191">191</a> fn header&lt;&#x27;a&gt;(headers: &amp;&#x27;a HeaderMap, name: &amp;str) -&gt; Option&lt;&amp;&#x27;a str&gt; {</span>
+<span id="L192" class="line"><a href="#L192">192</a>     headers</span>
+<span id="L193" class="line"><a href="#L193">193</a>         .get(name)</span>
+<span id="L194" class="line"><a href="#L194">194</a>         .and_then(|v| v.to_str().ok())</span>
+<span id="L195" class="line"><a href="#L195">195</a>         .map(str::trim)</span>
+<span id="L196" class="line"><a href="#L196">196</a> }</span>
+<span id="L197" class="line"><a href="#L197">197</a> </span>
+<span id="L198" class="line"><a href="#L198">198</a> /// Private, link-local or unique-local: the home network. (`ip` is</span>
+<span id="L199" class="line"><a href="#L199">199</a> /// canonical: an IPv4-mapped address arrives as IPv4.)</span>
+<span id="L200" class="line"><a href="#L200">200</a> fn is_home(ip: IpAddr) -&gt; bool {</span>
+<span id="L201" class="line"><a href="#L201">201</a>     match ip {</span>
+<span id="L202" class="line"><a href="#L202">202</a>         IpAddr::V4(v4) =&gt; v4.is_private() || v4.is_link_local(),</span>
+<span id="L203" class="line"><a href="#L203">203</a>         IpAddr::V6(v6) =&gt; {</span>
+<span id="L204" class="line"><a href="#L204">204</a>             let first = v6.segments()[0];</span>
+<span id="L205" class="line"><a href="#L205">205</a>             (first &amp; 0xfe00) == 0xfc00 || (first &amp; 0xffc0) == 0xfe80</span>
+<span id="L206" class="line"><a href="#L206">206</a>         }</span>
+<span id="L207" class="line"><a href="#L207">207</a>     }</span>
+<span id="L208" class="line"><a href="#L208">208</a> }</span>
+<span id="L209" class="line"><a href="#L209">209</a> </span>
+<span id="L210" class="line"><a href="#L210">210</a> /// `access`: the e-mail of a verified Access assertion, if any.</span>
+<span id="L211" class="line"><a href="#L211">211</a> pub(crate) fn classify(peer: IpAddr, headers: &amp;HeaderMap, access: Option&lt;String&gt;) -&gt; Caller {</span>
+<span id="L212" class="line"><a href="#L212">212</a>     // `::ffff:192.168.0.20` is the home network too.</span>
+<span id="L213" class="line"><a href="#L213">213</a>     let mapped = peer.to_canonical();</span>
+<span id="L214" class="line"><a href="#L214">214</a>     if through_cloudflare(headers) {</span>
+<span id="L215" class="line"><a href="#L215">215</a>         // The tunnel ends on this very machine: only from there are</span>
+<span id="L216" class="line"><a href="#L216">216</a>         // Cloudflare&#x27;s headers Cloudflare&#x27;s. Keys never come from a header</span>
+<span id="L217" class="line"><a href="#L217">217</a>         // a client could choose, except through the tunnel.</span>
+<span id="L218" class="line"><a href="#L218">218</a>         return match (mapped.is_loopback(), access) {</span>
+<span id="L219" class="line"><a href="#L219">219</a>             (true, Some(email)) =&gt; Caller {</span>
+<span id="L220" class="line"><a href="#L220">220</a>                 key: format!(&quot;access:{email}&quot;),</span>
+<span id="L221" class="line"><a href="#L221">221</a>                 via: Via::Access { email },</span>
+<span id="L222" class="line"><a href="#L222">222</a>                 person: None,</span>
+<span id="L223" class="line"><a href="#L223">223</a>             },</span>
+<span id="L224" class="line"><a href="#L224">224</a>             (true, None) =&gt; Caller {</span>
+<span id="L225" class="line"><a href="#L225">225</a>                 key: format!(</span>
+<span id="L226" class="line"><a href="#L226">226</a>                     &quot;cf:{}&quot;,</span>
+<span id="L227" class="line"><a href="#L227">227</a>                     header(headers, &quot;cf-connecting-ip&quot;)</span>
+<span id="L228" class="line"><a href="#L228">228</a>                         .and_then(|ip| ip.parse::&lt;IpAddr&gt;().ok())</span>
+<span id="L229" class="line"><a href="#L229">229</a>                         .map_or_else(|| &quot;?&quot;.to_owned(), |ip| ip.to_string())</span>
+<span id="L230" class="line"><a href="#L230">230</a>                 ),</span>
+<span id="L231" class="line"><a href="#L231">231</a>                 via: Via::Outside,</span>
+<span id="L232" class="line"><a href="#L232">232</a>                 person: None,</span>
+<span id="L233" class="line"><a href="#L233">233</a>             },</span>
+<span id="L234" class="line"><a href="#L234">234</a>             (false, _) =&gt; Caller {</span>
+<span id="L235" class="line"><a href="#L235">235</a>                 key: mapped.to_string(),</span>
+<span id="L236" class="line"><a href="#L236">236</a>                 via: Via::Outside,</span>
+<span id="L237" class="line"><a href="#L237">237</a>                 person: None,</span>
+<span id="L238" class="line"><a href="#L238">238</a>             },</span>
+<span id="L239" class="line"><a href="#L239">239</a>         };</span>
+<span id="L240" class="line"><a href="#L240">240</a>     }</span>
+<span id="L241" class="line"><a href="#L241">241</a>     let via = if mapped.is_loopback() &amp;&amp; relayed(headers) {</span>
+<span id="L242" class="line"><a href="#L242">242</a>         Via::Outside</span>
+<span id="L243" class="line"><a href="#L243">243</a>     } else if mapped.is_loopback() {</span>
+<span id="L244" class="line"><a href="#L244">244</a>         Via::Loopback</span>
+<span id="L245" class="line"><a href="#L245">245</a>     } else if is_home(mapped) {</span>
+<span id="L246" class="line"><a href="#L246">246</a>         Via::Lan</span>
+<span id="L247" class="line"><a href="#L247">247</a>     } else {</span>
+<span id="L248" class="line"><a href="#L248">248</a>         Via::Outside</span>
+<span id="L249" class="line"><a href="#L249">249</a>     };</span>
+<span id="L250" class="line"><a href="#L250">250</a>     Caller {</span>
+<span id="L251" class="line"><a href="#L251">251</a>         via,</span>
+<span id="L252" class="line"><a href="#L252">252</a>         key: mapped.to_string(),</span>
+<span id="L253" class="line"><a href="#L253">253</a>         person: None,</span>
+<span id="L254" class="line"><a href="#L254">254</a>     }</span>
+<span id="L255" class="line"><a href="#L255">255</a> }</span>
+<span id="L256" class="line"><a href="#L256">256</a> </span>
+<span id="L257" class="line"><a href="#L257">257</a> /// `/api/phones/&lt;id&gt;/report` → the phone&#x27;s id.</span>
+<span id="L258" class="line"><a href="#L258">258</a> fn phone_report(path: &amp;str) -&gt; Option&lt;&amp;str&gt; {</span>
+<span id="L259" class="line"><a href="#L259">259</a>     let id = path.strip_prefix(&quot;/api/phones/&quot;)?.strip_suffix(&quot;/report&quot;)?;</span>
+<span id="L260" class="line"><a href="#L260">260</a>     (!id.is_empty() &amp;&amp; id.len() &lt;= 16 &amp;&amp; id.bytes().all(|b| b.is_ascii_alphanumeric()))</span>
+<span id="L261" class="line"><a href="#L261">261</a>         .then_some(id)</span>
+<span id="L262" class="line"><a href="#L262">262</a> }</span>
+<span id="L263" class="line"><a href="#L263">263</a> </span>
+<span id="L264" class="line"><a href="#L264">264</a> /// Middleware: identifies the caller and leaves it in the request.</span>
+<span id="L265" class="line"><a href="#L265">265</a> pub(crate) async fn identify(</span>
+<span id="L266" class="line"><a href="#L266">266</a>     State(gate): State&lt;Gate&gt;,</span>
+<span id="L267" class="line"><a href="#L267">267</a>     mut request: Request,</span>
+<span id="L268" class="line"><a href="#L268">268</a>     next: Next,</span>
+<span id="L269" class="line"><a href="#L269">269</a> ) -&gt; Response {</span>
+<span id="L270" class="line"><a href="#L270">270</a>     let peer = request</span>
+<span id="L271" class="line"><a href="#L271">271</a>         .extensions()</span>
+<span id="L272" class="line"><a href="#L272">272</a>         .get::&lt;ConnectInfo&lt;SocketAddr&gt;&gt;()</span>
+<span id="L273" class="line"><a href="#L273">273</a>         .map_or(IpAddr::from([0, 0, 0, 0]), |c| c.0.ip());</span>
+<span id="L274" class="line"><a href="#L274">274</a>     let headers = request.headers();</span>
+<span id="L275" class="line"><a href="#L275">275</a>     let from_tunnel = through_cloudflare(headers) &amp;&amp; peer.to_canonical().is_loopback();</span>
+<span id="L276" class="line"><a href="#L276">276</a>     let email = match (&amp;gate.access, from_tunnel) {</span>
+<span id="L277" class="line"><a href="#L277">277</a>         (Some(verifier), true) =&gt; match header(headers, &quot;cf-access-jwt-assertion&quot;) {</span>
+<span id="L278" class="line"><a href="#L278">278</a>             Some(token) =&gt; verifier.identity(token).await,</span>
+<span id="L279" class="line"><a href="#L279">279</a>             None =&gt; None,</span>
+<span id="L280" class="line"><a href="#L280">280</a>         },</span>
+<span id="L281" class="line"><a href="#L281">281</a>         _ =&gt; None,</span>
+<span id="L282" class="line"><a href="#L282">282</a>     };</span>
+<span id="L283" class="line"><a href="#L283">283</a>     let mut caller = classify(peer, request.headers(), email);</span>
+<span id="L284" class="line"><a href="#L284">284</a>     // A phone&#x27;s report carries its own token (checked by the route): the</span>
+<span id="L285" class="line"><a href="#L285">285</a>     // one way in without the home network or Cloudflare Access.</span>
+<span id="L286" class="line"><a href="#L286">286</a>     if caller.via == Via::Outside</span>
+<span id="L287" class="line"><a href="#L287">287</a>         &amp;&amp; let Some(id) = phone_report(request.uri().path())</span>
+<span id="L288" class="line"><a href="#L288">288</a>         &amp;&amp; request</span>
+<span id="L289" class="line"><a href="#L289">289</a>             .headers()</span>
+<span id="L290" class="line"><a href="#L290">290</a>             .contains_key(axum::http::header::AUTHORIZATION)</span>
+<span id="L291" class="line"><a href="#L291">291</a>     {</span>
+<span id="L292" class="line"><a href="#L292">292</a>         caller = Caller {</span>
+<span id="L293" class="line"><a href="#L293">293</a>             key: format!(&quot;phone:{id}&quot;),</span>
+<span id="L294" class="line"><a href="#L294">294</a>             via: Via::Phone,</span>
+<span id="L295" class="line"><a href="#L295">295</a>             person: None,</span>
+<span id="L296" class="line"><a href="#L296">296</a>         };</span>
+<span id="L297" class="line"><a href="#L297">297</a>     }</span>
+<span id="L298" class="line"><a href="#L298">298</a>     // Who it is, when Moli knows: the person Access vouched for, else the</span>
+<span id="L299" class="line"><a href="#L299">299</a>     // person signed in on this browser (from anywhere: a phone moves).</span>
+<span id="L300" class="line"><a href="#L300">300</a>     if let Via::Access { email } = &amp;caller.via {</span>
+<span id="L301" class="line"><a href="#L301">301</a>         caller.person = gate.people.by_email(email);</span>
+<span id="L302" class="line"><a href="#L302">302</a>         if caller.person.is_none()</span>
+<span id="L303" class="line"><a href="#L303">303</a>             &amp;&amp; gate.people.known_email(email)</span>
+<span id="L304" class="line"><a href="#L304">304</a>             &amp;&amp; !public(request.method(), request.uri().path())</span>
+<span id="L305" class="line"><a href="#L305">305</a>         {</span>
+<span id="L306" class="line"><a href="#L306">306</a>             return (</span>
+<span id="L307" class="line"><a href="#L307">307</a>                 StatusCode::FORBIDDEN,</span>
+<span id="L308" class="line"><a href="#L308">308</a>                 axum::Json(</span>
+<span id="L309" class="line"><a href="#L309">309</a>                     serde_json::json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.commande.acces_expire&quot;) }),</span>
+<span id="L310" class="line"><a href="#L310">310</a>                 ),</span>
+<span id="L311" class="line"><a href="#L311">311</a>             )</span>
+<span id="L312" class="line"><a href="#L312">312</a>                 .into_response();</span>
+<span id="L313" class="line"><a href="#L313">313</a>         }</span>
+<span id="L314" class="line"><a href="#L314">314</a>     }</span>
+<span id="L315" class="line"><a href="#L315">315</a>     if caller.person.is_none()</span>
+<span id="L316" class="line"><a href="#L316">316</a>         &amp;&amp; let Some(person) = gate.people.signed_in(request.headers())</span>
+<span id="L317" class="line"><a href="#L317">317</a>     {</span>
+<span id="L318" class="line"><a href="#L318">318</a>         if caller.via == Via::Outside {</span>
+<span id="L319" class="line"><a href="#L319">319</a>             caller.via = Via::Person;</span>
+<span id="L320" class="line"><a href="#L320">320</a>             caller.key = format!(&quot;person:{}&quot;, person.id);</span>
+<span id="L321" class="line"><a href="#L321">321</a>         }</span>
+<span id="L322" class="line"><a href="#L322">322</a>         caller.person = Some(person);</span>
+<span id="L323" class="line"><a href="#L323">323</a>     }</span>
+<span id="L324" class="line"><a href="#L324">324</a>     if caller</span>
+<span id="L325" class="line"><a href="#L325">325</a>         .person</span>
+<span id="L326" class="line"><a href="#L326">326</a>         .as_ref()</span>
+<span id="L327" class="line"><a href="#L327">327</a>         .is_some_and(crate::people::PersonRef::is_guest)</span>
+<span id="L328" class="line"><a href="#L328">328</a>         &amp;&amp; !guest_allowed(request.method(), request.uri().path())</span>
+<span id="L329" class="line"><a href="#L329">329</a>     {</span>
+<span id="L330" class="line"><a href="#L330">330</a>         return (</span>
+<span id="L331" class="line"><a href="#L331">331</a>             StatusCode::FORBIDDEN,</span>
+<span id="L332" class="line"><a href="#L332">332</a>             axum::Json(</span>
+<span id="L333" class="line"><a href="#L333">333</a>                 serde_json::json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.personnes.invite_limite&quot;) }),</span>
+<span id="L334" class="line"><a href="#L334">334</a>             ),</span>
+<span id="L335" class="line"><a href="#L335">335</a>         )</span>
+<span id="L336" class="line"><a href="#L336">336</a>             .into_response();</span>
+<span id="L337" class="line"><a href="#L337">337</a>     }</span>
+<span id="L338" class="line"><a href="#L338">338</a>     // A demo house lets anyone in, as a visitor, but keeps itself as it is.</span>
+<span id="L339" class="line"><a href="#L339">339</a>     if gate.demo {</span>
+<span id="L340" class="line"><a href="#L340">340</a>         if demo_locked(request.method(), request.uri().path()) {</span>
+<span id="L341" class="line"><a href="#L341">341</a>             return (</span>
+<span id="L342" class="line"><a href="#L342">342</a>                 StatusCode::FORBIDDEN,</span>
+<span id="L343" class="line"><a href="#L343">343</a>                 axum::Json(serde_json::json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.demo.reserve&quot;) })),</span>
+<span id="L344" class="line"><a href="#L344">344</a>             )</span>
+<span id="L345" class="line"><a href="#L345">345</a>                 .into_response();</span>
+<span id="L346" class="line"><a href="#L346">346</a>         }</span>
+<span id="L347" class="line"><a href="#L347">347</a>         if caller.via == Via::Outside {</span>
+<span id="L348" class="line"><a href="#L348">348</a>             caller.via = Via::Visitor;</span>
+<span id="L349" class="line"><a href="#L349">349</a>         }</span>
+<span id="L350" class="line"><a href="#L350">350</a>     }</span>
+<span id="L351" class="line"><a href="#L351">351</a>     // Strangers get nothing: not a reading, not a PIN attempt. Moli is the</span>
+<span id="L352" class="line"><a href="#L352">352</a>     // home network&#x27;s, and Cloudflare Access&#x27;s for the people it lets in.</span>
+<span id="L353" class="line"><a href="#L353">353</a>     if caller.via == Via::Outside &amp;&amp; !public(request.method(), request.uri().path()) {</span>
+<span id="L354" class="line"><a href="#L354">354</a>         tracing::warn!(client = caller.key, path = %request.uri().path(), &quot;stranger refused&quot;);</span>
+<span id="L355" class="line"><a href="#L355">355</a>         return (</span>
+<span id="L356" class="line"><a href="#L356">356</a>             StatusCode::FORBIDDEN,</span>
+<span id="L357" class="line"><a href="#L357">357</a>             axum::Json(serde_json::json!({ &quot;error&quot;: moli_i18n::tr!(&quot;serveur.acces.refuse&quot;) })),</span>
+<span id="L358" class="line"><a href="#L358">358</a>         )</span>
+<span id="L359" class="line"><a href="#L359">359</a>             .into_response();</span>
+<span id="L360" class="line"><a href="#L360">360</a>     }</span>
+<span id="L361" class="line"><a href="#L361">361</a>     request.extensions_mut().insert(caller);</span>
+<span id="L362" class="line"><a href="#L362">362</a>     next.run(request).await</span>
+<span id="L363" class="line"><a href="#L363">363</a> }</span>
+<span id="L364" class="line"><a href="#L364">364</a> </span>
+<span id="L365" class="line"><a href="#L365">365</a> impl&lt;S: Send + Sync&gt; FromRequestParts&lt;S&gt; for Caller {</span>
+<span id="L366" class="line"><a href="#L366">366</a>     type Rejection = (StatusCode, &amp;&#x27;static str);</span>
+<span id="L367" class="line"><a href="#L367">367</a> </span>
+<span id="L368" class="line"><a href="#L368">368</a>     fn from_request_parts(</span>
+<span id="L369" class="line"><a href="#L369">369</a>         parts: &amp;mut Parts,</span>
+<span id="L370" class="line"><a href="#L370">370</a>         _state: &amp;S,</span>
+<span id="L371" class="line"><a href="#L371">371</a>     ) -&gt; impl Future&lt;Output = Result&lt;Self, Self::Rejection&gt;&gt; + Send {</span>
+<span id="L372" class="line"><a href="#L372">372</a>         std::future::ready(</span>
+<span id="L373" class="line"><a href="#L373">373</a>             parts</span>
+<span id="L374" class="line"><a href="#L374">374</a>                 .extensions</span>
+<span id="L375" class="line"><a href="#L375">375</a>                 .get::&lt;Caller&gt;()</span>
+<span id="L376" class="line"><a href="#L376">376</a>                 .cloned()</span>
+<span id="L377" class="line"><a href="#L377">377</a>                 .ok_or((StatusCode::INTERNAL_SERVER_ERROR, &quot;caller not identified&quot;)),</span>
+<span id="L378" class="line"><a href="#L378">378</a>         )</span>
+<span id="L379" class="line"><a href="#L379">379</a>     }</span>
+<span id="L380" class="line"><a href="#L380">380</a> }</span>
+<span id="L381" class="line"><a href="#L381">381</a> </span>
+<span id="L382" class="line"><a href="#L382">382</a> #[cfg(test)]</span>
+<span id="L383" class="line"><a href="#L383">383</a> mod tests {</span>
+<span id="L384" class="line"><a href="#L384">384</a>     use super::*;</span>
+<span id="L385" class="line"><a href="#L385">385</a> </span>
+<span id="L386" class="line"><a href="#L386">386</a>     fn headers(pairs: &amp;[(&amp;&#x27;static str, &amp;str)]) -&gt; HeaderMap {</span>
+<span id="L387" class="line"><a href="#L387">387</a>         let mut h = HeaderMap::new();</span>
+<span id="L388" class="line"><a href="#L388">388</a>         for (k, v) in pairs {</span>
+<span id="L389" class="line"><a href="#L389">389</a>             h.insert(*k, v.parse().unwrap());</span>
+<span id="L390" class="line"><a href="#L390">390</a>         }</span>
+<span id="L391" class="line"><a href="#L391">391</a>         h</span>
+<span id="L392" class="line"><a href="#L392">392</a>     }</span>
+<span id="L393" class="line"><a href="#L393">393</a> </span>
+<span id="L394" class="line"><a href="#L394">394</a>     #[test]</span>
+<span id="L395" class="line"><a href="#L395">395</a>     fn a_demo_visitor_plays_but_changes_nothing_that_lasts() {</span>
+<span id="L396" class="line"><a href="#L396">396</a>         for (method, path) in [</span>
+<span id="L397" class="line"><a href="#L397">397</a>             (Method::POST, &quot;/api/command&quot;),</span>
+<span id="L398" class="line"><a href="#L398">398</a>             (Method::POST, &quot;/api/ambiance&quot;),</span>
+<span id="L399" class="line"><a href="#L399">399</a>             (Method::POST, &quot;/api/session&quot;),</span>
+<span id="L400" class="line"><a href="#L400">400</a>             (Method::DELETE, &quot;/api/session&quot;),</span>
+<span id="L401" class="line"><a href="#L401">401</a>             (Method::POST, &quot;/api/approvals/42&quot;),</span>
+<span id="L402" class="line"><a href="#L402">402</a>             (Method::POST, &quot;/api/automations/check&quot;),</span>
+<span id="L403" class="line"><a href="#L403">403</a>             (Method::POST, &quot;/api/automations/soir/test&quot;),</span>
+<span id="L404" class="line"><a href="#L404">404</a>             (Method::POST, &quot;/api/automations/soir/run&quot;),</span>
+<span id="L405" class="line"><a href="#L405">405</a>             (Method::POST, &quot;/mcp&quot;),</span>
+<span id="L406" class="line"><a href="#L406">406</a>             (Method::GET, &quot;/api/devices&quot;),</span>
+<span id="L407" class="line"><a href="#L407">407</a>         ] {</span>
+<span id="L408" class="line"><a href="#L408">408</a>             assert!(!demo_locked(&amp;method, path), &quot;{method} {path}&quot;);</span>
+<span id="L409" class="line"><a href="#L409">409</a>         }</span>
+<span id="L410" class="line"><a href="#L410">410</a>         for (method, path) in [</span>
+<span id="L411" class="line"><a href="#L411">411</a>             (Method::PUT, &quot;/api/labels/hue:lampe&quot;),</span>
+<span id="L412" class="line"><a href="#L412">412</a>             (Method::POST, &quot;/api/automations&quot;),</span>
+<span id="L413" class="line"><a href="#L413">413</a>             (Method::PUT, &quot;/api/automations/soir&quot;),</span>
+<span id="L414" class="line"><a href="#L414">414</a>             (Method::POST, &quot;/api/automations/soir/approve&quot;),</span>
+<span id="L415" class="line"><a href="#L415">415</a>             (Method::POST, &quot;/api/automations/draft&quot;),</span>
+<span id="L416" class="line"><a href="#L416">416</a>             (Method::PUT, &quot;/api/assistant/recording&quot;),</span>
+<span id="L417" class="line"><a href="#L417">417</a>             (Method::POST, &quot;/api/assistant/recap&quot;),</span>
+<span id="L418" class="line"><a href="#L418">418</a>             (Method::PUT, &quot;/api/session/pin&quot;),</span>
+<span id="L419" class="line"><a href="#L419">419</a>             (Method::POST, &quot;/api/session/setup&quot;),</span>
+<span id="L420" class="line"><a href="#L420">420</a>             (Method::POST, &quot;/api/machines/pc/remote&quot;),</span>
+<span id="L421" class="line"><a href="#L421">421</a>             (Method::POST, &quot;/api/automations/soir/run/again&quot;),</span>
+<span id="L422" class="line"><a href="#L422">422</a>             (Method::POST, &quot;/api/approvals/&quot;),</span>
+<span id="L423" class="line"><a href="#L423">423</a>         ] {</span>
+<span id="L424" class="line"><a href="#L424">424</a>             assert!(demo_locked(&amp;method, path), &quot;{method} {path}&quot;);</span>
+<span id="L425" class="line"><a href="#L425">425</a>         }</span>
+<span id="L426" class="line"><a href="#L426">426</a>     }</span>
+<span id="L427" class="line"><a href="#L427">427</a> </span>
+<span id="L428" class="line"><a href="#L428">428</a>     #[test]</span>
+<span id="L429" class="line"><a href="#L429">429</a>     fn the_home_network_is_the_household() {</span>
+<span id="L430" class="line"><a href="#L430">430</a>         let lan = classify(&quot;192.168.0.20&quot;.parse().unwrap(), &amp;HeaderMap::new(), None);</span>
+<span id="L431" class="line"><a href="#L431">431</a>         assert_eq!(lan.via, Via::Lan);</span>
+<span id="L432" class="line"><a href="#L432">432</a>         assert_eq!(lan.key, &quot;192.168.0.20&quot;);</span>
+<span id="L433" class="line"><a href="#L433">433</a>         assert!(lan.is_household() &amp;&amp; !lan.is_local_machine());</span>
+<span id="L434" class="line"><a href="#L434">434</a>         let local = classify(&quot;127.0.0.1&quot;.parse().unwrap(), &amp;HeaderMap::new(), None);</span>
+<span id="L435" class="line"><a href="#L435">435</a>         assert!(local.is_local_machine());</span>
+<span id="L436" class="line"><a href="#L436">436</a>         let mapped = classify(</span>
+<span id="L437" class="line"><a href="#L437">437</a>             &quot;::ffff:192.168.0.20&quot;.parse().unwrap(),</span>
+<span id="L438" class="line"><a href="#L438">438</a>             &amp;HeaderMap::new(),</span>
+<span id="L439" class="line"><a href="#L439">439</a>             None,</span>
+<span id="L440" class="line"><a href="#L440">440</a>         );</span>
+<span id="L441" class="line"><a href="#L441">441</a>         assert_eq!(mapped.via, Via::Lan);</span>
+<span id="L442" class="line"><a href="#L442">442</a>         assert_eq!(mapped.key, &quot;192.168.0.20&quot;);</span>
+<span id="L443" class="line"><a href="#L443">443</a>         let ula = classify(&quot;fd00::1&quot;.parse().unwrap(), &amp;HeaderMap::new(), None);</span>
+<span id="L444" class="line"><a href="#L444">444</a>         assert_eq!(ula.via, Via::Lan);</span>
+<span id="L445" class="line"><a href="#L445">445</a>         let public = classify(&quot;8.8.8.8&quot;.parse().unwrap(), &amp;HeaderMap::new(), None);</span>
+<span id="L446" class="line"><a href="#L446">446</a>         assert_eq!(public.via, Via::Outside);</span>
+<span id="L447" class="line"><a href="#L447">447</a>         assert!(!public.is_household());</span>
+<span id="L448" class="line"><a href="#L448">448</a>         // A proxy on this machine would make everyone local: relayed is a stranger.</span>
+<span id="L449" class="line"><a href="#L449">449</a>         for relay in [&quot;x-forwarded-for&quot;, &quot;forwarded&quot;, &quot;tailscale-user-login&quot;] {</span>
+<span id="L450" class="line"><a href="#L450">450</a>             let mut headers = HeaderMap::new();</span>
+<span id="L451" class="line"><a href="#L451">451</a>             headers.insert(relay, &quot;100.64.0.7&quot;.parse().unwrap());</span>
+<span id="L452" class="line"><a href="#L452">452</a>             let relayed = classify(&quot;127.0.0.1&quot;.parse().unwrap(), &amp;headers, None);</span>
+<span id="L453" class="line"><a href="#L453">453</a>             assert_eq!(relayed.via, Via::Outside, &quot;{relay}&quot;);</span>
+<span id="L454" class="line"><a href="#L454">454</a>             assert!(!relayed.is_household() &amp;&amp; !relayed.is_local_machine());</span>
+<span id="L455" class="line"><a href="#L455">455</a>         }</span>
+<span id="L456" class="line"><a href="#L456">456</a>     }</span>
+<span id="L457" class="line"><a href="#L457">457</a> </span>
+<span id="L458" class="line"><a href="#L458">458</a>     #[test]</span>
+<span id="L459" class="line"><a href="#L459">459</a>     fn only_a_report_path_names_a_phone() {</span>
+<span id="L460" class="line"><a href="#L460">460</a>         assert_eq!(</span>
+<span id="L461" class="line"><a href="#L461">461</a>             phone_report(&quot;/api/phones/pab12cd34/report&quot;),</span>
+<span id="L462" class="line"><a href="#L462">462</a>             Some(&quot;pab12cd34&quot;)</span>
+<span id="L463" class="line"><a href="#L463">463</a>         );</span>
+<span id="L464" class="line"><a href="#L464">464</a>         assert_eq!(phone_report(&quot;/api/phones/../devices/report&quot;), None);</span>
+<span id="L465" class="line"><a href="#L465">465</a>         assert_eq!(phone_report(&quot;/api/phones/p1/report/x&quot;), None);</span>
+<span id="L466" class="line"><a href="#L466">466</a>         assert_eq!(phone_report(&quot;/api/devices&quot;), None);</span>
+<span id="L467" class="line"><a href="#L467">467</a>     }</span>
+<span id="L468" class="line"><a href="#L468">468</a> </span>
+<span id="L469" class="line"><a href="#L469">469</a>     #[test]</span>
+<span id="L470" class="line"><a href="#L470">470</a>     fn a_guest_reaches_its_rooms_and_the_dashboard_only() {</span>
+<span id="L471" class="line"><a href="#L471">471</a>         for path in [</span>
+<span id="L472" class="line"><a href="#L472">472</a>             &quot;/&quot;,</span>
+<span id="L473" class="line"><a href="#L473">473</a>             &quot;/assets/index.js&quot;,</span>
+<span id="L474" class="line"><a href="#L474">474</a>             &quot;/api/devices&quot;,</span>
+<span id="L475" class="line"><a href="#L475">475</a>             &quot;/api/devices/hue:1&quot;,</span>
+<span id="L476" class="line"><a href="#L476">476</a>             &quot;/api/events&quot;,</span>
+<span id="L477" class="line"><a href="#L477">477</a>             &quot;/api/history&quot;,</span>
+<span id="L478" class="line"><a href="#L478">478</a>             &quot;/api/home&quot;,</span>
+<span id="L479" class="line"><a href="#L479">479</a>             &quot;/api/plan&quot;,</span>
+<span id="L480" class="line"><a href="#L480">480</a>             &quot;/api/weather/forecast&quot;,</span>
+<span id="L481" class="line"><a href="#L481">481</a>             &quot;/api/session&quot;,</span>
+<span id="L482" class="line"><a href="#L482">482</a>         ] {</span>
+<span id="L483" class="line"><a href="#L483">483</a>             assert!(guest_allowed(&amp;Method::GET, path), &quot;{path}&quot;);</span>
+<span id="L484" class="line"><a href="#L484">484</a>         }</span>
+<span id="L485" class="line"><a href="#L485">485</a>         for path in [</span>
+<span id="L486" class="line"><a href="#L486">486</a>             &quot;/api/devices/hue:1/snapshot&quot;,</span>
+<span id="L487" class="line"><a href="#L487">487</a>             &quot;/api/journal&quot;,</span>
+<span id="L488" class="line"><a href="#L488">488</a>             &quot;/api/assistant&quot;,</span>
+<span id="L489" class="line"><a href="#L489">489</a>             &quot;/api/assistant/exchanges&quot;,</span>
+<span id="L490" class="line"><a href="#L490">490</a>             &quot;/api/assistant/recordings/1-1.wav&quot;,</span>
+<span id="L491" class="line"><a href="#L491">491</a>             &quot;/api/machines/machines:pc&quot;,</span>
+<span id="L492" class="line"><a href="#L492">492</a>             &quot;/api/energy&quot;,</span>
+<span id="L493" class="line"><a href="#L493">493</a>             &quot;/api/energy/series&quot;,</span>
+<span id="L494" class="line"><a href="#L494">494</a>             &quot;/api/bench&quot;,</span>
+<span id="L495" class="line"><a href="#L495">495</a>             &quot;/api/system&quot;,</span>
+<span id="L496" class="line"><a href="#L496">496</a>             &quot;/api/automations&quot;,</span>
+<span id="L497" class="line"><a href="#L497">497</a>             &quot;/api/mobile/phones&quot;,</span>
+<span id="L498" class="line"><a href="#L498">498</a>             &quot;/mcp&quot;,</span>
+<span id="L499" class="line"><a href="#L499">499</a>         ] {</span>
+<span id="L500" class="line"><a href="#L500">500</a>             assert!(!guest_allowed(&amp;Method::GET, path), &quot;{path}&quot;);</span>
+<span id="L501" class="line"><a href="#L501">501</a>         }</span>
+<span id="L502" class="line"><a href="#L502">502</a>         assert!(guest_allowed(&amp;Method::POST, &quot;/api/command&quot;));</span>
+<span id="L503" class="line"><a href="#L503">503</a>         assert!(!guest_allowed(&amp;Method::POST, &quot;/api/mobile/register&quot;));</span>
+<span id="L504" class="line"><a href="#L504">504</a>         assert!(!guest_allowed(&amp;Method::PUT, &quot;/api/zones&quot;));</span>
+<span id="L505" class="line"><a href="#L505">505</a>         assert!(!guest_allowed(&amp;Method::POST, &quot;/api/people&quot;));</span>
+<span id="L506" class="line"><a href="#L506">506</a>     }</span>
+<span id="L507" class="line"><a href="#L507">507</a> </span>
+<span id="L508" class="line"><a href="#L508">508</a>     #[test]</span>
+<span id="L509" class="line"><a href="#L509">509</a>     fn the_network_cannot_pose_as_the_tunnel() {</span>
+<span id="L510" class="line"><a href="#L510">510</a>         let cf = headers(&amp;[(&quot;cf-ray&quot;, &quot;x&quot;), (&quot;cf-connecting-ip&quot;, &quot;203.0.113.9&quot;)]);</span>
+<span id="L511" class="line"><a href="#L511">511</a>         let posing = classify(</span>
+<span id="L512" class="line"><a href="#L512">512</a>             &quot;192.168.0.30&quot;.parse().unwrap(),</span>
+<span id="L513" class="line"><a href="#L513">513</a>             &amp;cf,</span>
+<span id="L514" class="line"><a href="#L514">514</a>             Some(&quot;moi@example.org&quot;.into()),</span>
+<span id="L515" class="line"><a href="#L515">515</a>         );</span>
+<span id="L516" class="line"><a href="#L516">516</a>         assert_eq!(</span>
+<span id="L517" class="line"><a href="#L517">517</a>             posing.via,</span>
+<span id="L518" class="line"><a href="#L518">518</a>             Via::Outside,</span>
+<span id="L519" class="line"><a href="#L519">519</a>             &quot;headers from the LAN are not Cloudflare&#x27;s&quot;</span>
+<span id="L520" class="line"><a href="#L520">520</a>         );</span>
+<span id="L521" class="line"><a href="#L521">521</a>         assert_eq!(</span>
+<span id="L522" class="line"><a href="#L522">522</a>             posing.key, &quot;192.168.0.30&quot;,</span>
+<span id="L523" class="line"><a href="#L523">523</a>             &quot;keyed by its real address, not a header&quot;</span>
+<span id="L524" class="line"><a href="#L524">524</a>         );</span>
+<span id="L525" class="line"><a href="#L525">525</a>     }</span>
+<span id="L526" class="line"><a href="#L526">526</a> </span>
+<span id="L527" class="line"><a href="#L527">527</a>     #[test]</span>
+<span id="L528" class="line"><a href="#L528">528</a>     fn the_tunnel_is_trusted_only_with_a_verified_person() {</span>
+<span id="L529" class="line"><a href="#L529">529</a>         // The tunnel ends on this machine: without proof, a stranger, and</span>
+<span id="L530" class="line"><a href="#L530">530</a>         // never the CLI.</span>
+<span id="L531" class="line"><a href="#L531">531</a>         let cf = headers(&amp;[(&quot;cf-ray&quot;, &quot;8c…-CDG&quot;), (&quot;cf-connecting-ip&quot;, &quot;203.0.113.7&quot;)]);</span>
+<span id="L532" class="line"><a href="#L532">532</a>         let stranger = classify(&quot;127.0.0.1&quot;.parse().unwrap(), &amp;cf, None);</span>
+<span id="L533" class="line"><a href="#L533">533</a>         assert_eq!(stranger.via, Via::Outside);</span>
+<span id="L534" class="line"><a href="#L534">534</a>         assert_eq!(stranger.key, &quot;cf:203.0.113.7&quot;);</span>
+<span id="L535" class="line"><a href="#L535">535</a>         assert!(!stranger.is_household() &amp;&amp; !stranger.is_local_machine());</span>
+<span id="L536" class="line"><a href="#L536">536</a>         let owner = classify(</span>
+<span id="L537" class="line"><a href="#L537">537</a>             &quot;127.0.0.1&quot;.parse().unwrap(),</span>
+<span id="L538" class="line"><a href="#L538">538</a>             &amp;cf,</span>
+<span id="L539" class="line"><a href="#L539">539</a>             Some(&quot;moi@example.org&quot;.into()),</span>
+<span id="L540" class="line"><a href="#L540">540</a>         );</span>
+<span id="L541" class="line"><a href="#L541">541</a>         assert_eq!(</span>
+<span id="L542" class="line"><a href="#L542">542</a>             owner.via,</span>
+<span id="L543" class="line"><a href="#L543">543</a>             Via::Access {</span>
+<span id="L544" class="line"><a href="#L544">544</a>                 email: &quot;moi@example.org&quot;.into()</span>
+<span id="L545" class="line"><a href="#L545">545</a>             }</span>
+<span id="L546" class="line"><a href="#L546">546</a>         );</span>
+<span id="L547" class="line"><a href="#L547">547</a>         assert_eq!(owner.key, &quot;access:moi@example.org&quot;);</span>
+<span id="L548" class="line"><a href="#L548">548</a>         assert!(owner.is_household() &amp;&amp; !owner.is_local_machine());</span>
+<span id="L549" class="line"><a href="#L549">549</a>         assert_eq!(owner.describe(), &quot;tableau de bord (moi@example.org)&quot;);</span>
+<span id="L550" class="line"><a href="#L550">550</a>     }</span>
+<span id="L551" class="line"><a href="#L551">551</a> }</span></pre></body></html>
