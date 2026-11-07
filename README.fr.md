@@ -1,5 +1,7 @@
 # Moli OS
 
+[Organisation du dépôt et sources des plugins](STRUCTURE.md).
+
 Une domotique ultra-légère pensée pour les agents, écrite en Rust. [English version](README.md).
 
 Home Assistant a été conçu pour une personne qui clique dans une interface. Moli OS est conçu
@@ -13,7 +15,7 @@ n'est promis ; les signalements et les contributions sont bienvenus
 ([`CONTRIBUTING.md`](CONTRIBUTING.md)). L'interface parle français et anglais.
 
 Mesuré le 4 octobre 2026, à côté d'un vrai Home Assistant sur la même machine (détail et
-historique : [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)) :
+historique : [`docs/old/PERFORMANCE.md`](docs/old/PERFORMANCE.md)) :
 
 | | Moli OS | Home Assistant |
 |---|---|---|
@@ -29,7 +31,7 @@ historique : [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)) :
   écriture, le dernier état connu restauré avec son âge, un coffre chiffré pour les secrets, et
   une garde qui retient les ordres des agents dans les pièces protégées pour qu'une personne
   les valide.
-- **25 intégrations** (`integrations/`) : Zigbee2MQTT, Hue, Sonos, Tuya, Reolink, Frigate,
+- **25 intégrations** (`plugins/`) : Zigbee2MQTT, Hue, Sonos, Tuya, Reolink, Frigate,
   télés Philips, Bambu Lab, Klipper, serrures Nuki, Tapo, imprimantes IPP, box UPnP, présence, Telegram,
   téléphones, et des profils déclaratifs (Daikin, Meross, Open-Meteo, Tempo, iopool…).
 - **Le tableau de bord** (Svelte 5), embarqué dans le binaire : pièces, lumières, climat,
@@ -38,7 +40,7 @@ historique : [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)) :
   sous la garde.
 - **Les automatismes** : des graphes dessinés dans un éditeur visuel ou par Moli, exécutés par un
   moteur déterministe, jamais actifs avant qu'une personne valide la version exacte.
-- **L'appli mobile** (`mobile/`, Expo) : le tableau de bord, les notifications, le téléphone comme
+- **L'appli mobile** (`clients/shared/mobile/`, Expo) : le tableau de bord, les notifications, le téléphone comme
   capteur.
 - **Les surfaces**, sur un seul port : REST, événements (SSE), **MCP** (HTTP). Liste des hôtes
   autorisés sur chaque route.
@@ -54,7 +56,7 @@ docker compose logs moli-os                  # le code d'installation, au premie
 
 Ouvrir `http://<adresse>:8790`, choisir la langue, taper le code d'installation et choisir le
 code de la maison. Ensuite, ajouter ses appareils dans `data/moli.toml` (un `[[driver]]` par
-intégration). Guide : [`docs/components/installation.md`](docs/components/installation.md).
+intégration). Guide : [`docs/v3/exploitation/installation.md`](docs/v3/exploitation/installation.md).
 
 **Avec un agent** : ouvrir ce dépôt dans Claude Code et lui demander d'installer Moli : le skill
 `installer-moli` (`.claude/skills/`) vous accompagne, vos codes et secrets toujours tapés par
@@ -64,7 +66,7 @@ sur `http://<adresse>:8790/mcp`.
 ## Développer
 
 Aucune chaîne Rust à installer : voir `AGENTS.md`. Architecture : [`docs/`](docs/README.md).
-Traduire : [`docs/components/traduction.md`](docs/components/traduction.md).
+Traduire : [`docs/v3/reference/traduction.md`](docs/v3/reference/traduction.md).
 
 ## Remerciements
 

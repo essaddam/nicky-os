@@ -1,5 +1,7 @@
 # Moli OS
 
+[Repository layout and plugin source registry](STRUCTURE.md).
+
 Agent-native, ultra-light home automation, written in Rust. [Version française](README.fr.md).
 
 Home Assistant was designed for a human clicking through a UI. Moli OS is designed for
@@ -13,7 +15,7 @@ requests are welcome ([`CONTRIBUTING.md`](CONTRIBUTING.md)). The interface speak
 English.
 
 Measured on 2026-10-04, next to a real Home Assistant on the same machine
-(details and history: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)):
+(details and history: [`docs/old/PERFORMANCE.md`](docs/old/PERFORMANCE.md)):
 
 | | Moli OS | Home Assistant |
 |---|---|---|
@@ -28,7 +30,7 @@ Measured on 2026-10-04, next to a real Home Assistant on the same machine
   driver is restarted with backoff, the core never goes down), journal of every write,
   last-known-state cache restored with its original age, encrypted secret store, a guard
   that holds agent commands in protected rooms for a human.
-- **25 integrations** (`integrations/`): Zigbee2MQTT, Hue, Sonos, Tuya, Reolink, Frigate,
+- **25 integrations** (`plugins/`): Zigbee2MQTT, Hue, Sonos, Tuya, Reolink, Frigate,
   Philips TV, Bambu Lab, Klipper, Nuki locks, Tapo, IPP printers, UPnP routers, presence, Telegram,
   phones, plus declarative profiles (Daikin, Meross, Open-Meteo, Tempo, iopool…).
 - **Dashboard** (Svelte 5) embedded in the binary: rooms, lights, climate, cameras, energy,
@@ -37,7 +39,7 @@ Measured on 2026-10-04, next to a real Home Assistant on the same machine
   acting under the guard.
 - **Automations**: graphs drawn in a visual editor or by Moli, run by a deterministic engine,
   never active until a human validates the exact version.
-- **Mobile app** (`mobile/`, Expo): the dashboard, notifications, the phone as a sensor.
+- **Mobile app** (`clients/shared/mobile/`, Expo): the dashboard, notifications, the phone as a sensor.
 - **Surfaces**, one port: REST, server-sent events, **MCP** (streamable HTTP). Host
   allowlist on every route.
 
@@ -52,7 +54,7 @@ docker compose logs moli-os                  # the installation code, at first s
 
 Open `http://<host>:8790`, choose the language, type the installation code and choose the
 house's code. Then add your devices in `data/moli.toml` (one `[[driver]]` per integration).
-Guide (in French): [`docs/components/installation.md`](docs/components/installation.md).
+Guide (in French): [`docs/v3/exploitation/installation.md`](docs/v3/exploitation/installation.md).
 
 **With an agent**: open this repository in Claude Code and ask it to install Moli: the
 `installer-moli` skill (`.claude/skills/`) walks you through it, your codes and secrets

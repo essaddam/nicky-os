@@ -7,7 +7,7 @@ temperature and colour. Home Assistant keeps the profiles it downloaded under
 `.storage/powercalc_profiles/<maker>/<model>/`. This script condenses each
 into two curves (white, colour: watts by brightness, averaged over the
 temperatures and hues) and prints the Rust table of
-`crates/moli-energy/src/estimate.rs`.
+`modules/energy/moli-energy/src/estimate.rs`.
 
     sudo python3 scripts/light-profiles.py <powercalc_profiles dir> signify/LCA006 … > table.rs
 """

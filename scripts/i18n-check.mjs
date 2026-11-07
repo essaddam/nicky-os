@@ -6,7 +6,7 @@
 //
 // Catalogues : locales/<langue>/<zone>.json, objet plat ; chaque clé commence par « <zone>. » ;
 // le français est la référence : toute clé existe dans chaque langue, avec les mêmes {paramètres}.
-// Textes en dur : une ligne d'interface (web/src, hors commentaires et tests) qui porte du français
+// Textes en dur : une ligne d'interface (clients/web/src, hors commentaires et tests) qui porte du français
 // visible. Exceptions motivées : scripts/i18n-allow.txt (« chemin  expression »).
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
@@ -18,7 +18,7 @@ const report = process.argv.includes('--report');
 const problems = [];
 
 // ---- catalogues ---------------------------------------------------------------
-const locales = join(root, 'locales');
+const locales = join(root, 'shared/locales');
 const catalogues = {};
 for (const language of readdirSync(locales)) {
   catalogues[language] = {};
@@ -107,7 +107,7 @@ function scan(path) {
       hard.get(rel).push(`${i + 1}: ${s.slice(0, 110)}`);
     });
 }
-walk(join(root, 'web/src'));
+walk(join(root, 'clients/web/src'));
 
 // ---- verdict -----------------------------------------------------------------------
 const total = [...hard.values()].reduce((n, l) => n + l.length, 0);

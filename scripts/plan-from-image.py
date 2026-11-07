@@ -4,7 +4,7 @@
 An agent's first step when it redraws a house from a photo or a screenshot
 of its plan: the walls (the plan's dark-grey fills) become rectangles in cm.
 Rooms, openings and fixtures are then written by the agent (types and
-format: docs/components/api.md, /api/plan), and checked on the overlay.
+format: docs/v3/reference/api.md, /api/plan), and checked on the overlay.
 
     python scripts/plan-from-image.py plan.png --scale 0.848 --out etage.json
         [--crop TOP BOTTOM]   rows to keep (default: drop black phone bars)

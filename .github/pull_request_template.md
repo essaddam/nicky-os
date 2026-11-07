@@ -5,7 +5,7 @@
 ## Checked
 
 - [ ] `sh scripts/check.sh` (fmt, clippy, tests, catalogue, leak check)
-- [ ] `npm run build` in `web/` and `node scripts/i18n-check.mjs`
-- [ ] New texts in `locales/fr` **and** `locales/en`
+- [ ] `npm run build` in `clients/web/` and `node scripts/i18n-check.mjs`
+- [ ] New texts in `shared/locales/fr` **and** `shared/locales/en`
 - [ ] No personal data (names, addresses, MACs, serials, keys): fake values only
 - [ ] Tried on real hardware? Which model, firmware, date (in the integration's README)
