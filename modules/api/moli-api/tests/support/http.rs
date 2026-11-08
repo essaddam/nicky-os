@@ -3,7 +3,14 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), receive(stream))
+    read_response_with_timeout(stream, std::time::Duration::from_secs(5)).await
+}
+
+pub async fn read_response_with_timeout(
+    stream: &mut (impl AsyncRead + Unpin),
+    timeout: std::time::Duration,
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(timeout, receive(stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP test response timed out"))?
 }
@@ -179,6 +186,47 @@ mod tests {
         )
         .await;
         assert_eq!(reply.unwrap().unwrap(), COMPLETE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_peer_is_bounded_with_default_and_explicit_deadlines() {
+        for seconds in [5, 60] {
+            let budget = std::time::Duration::from_secs(seconds);
+            for bytes in [b"".as_slice(), &COMPLETE[..COMPLETE.len() - 1]] {
+                let started = tokio::time::Instant::now();
+                let mut peer = input(bytes, Tail::Pending);
+                let result = if seconds == 5 {
+                    read_response(&mut peer).await
+                } else {
+                    read_response_with_timeout(&mut peer, budget).await
+                };
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(started.elapsed(), budget);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_progress_does_not_restart_the_response_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        let budget = std::time::Duration::from_secs(60);
+        let (mut client, mut peer) = tokio::io::duplex(256);
+        let writer = tokio::spawn(async move {
+            peer.write_all(&COMPLETE[..COMPLETE.len() - 2])
+                .await
+                .unwrap();
+            for byte in b"{}" {
+                tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+                peer.write_all(&[*byte]).await.unwrap();
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let result = read_response_with_timeout(&mut client, budget).await;
+        writer.abort();
+        let _ = writer.await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), budget);
     }
 
     #[tokio::test]

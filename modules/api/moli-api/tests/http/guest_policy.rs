@@ -478,3 +478,74 @@ async fn concurrent_http_redemptions_accept_one_password_without_revoking_the_wi
     }
     let _ = std::fs::remove_dir_all(house.dir);
 }
+
+/// Explicit traffic load, kept out of the ordinary parallel integration suite.
+#[tokio::test]
+#[ignore = "bounded HTTP invitation load; run explicitly during a reserved test window"]
+async fn simultaneous_invitations_keep_their_authorized_sessions_under_load() {
+    const INVITATIONS: usize = 24;
+    let house = guest_house("guest-invitation-load", |_| {}).await;
+    let mut codes = Vec::new();
+    for index in 0..INVITATIONS {
+        let draft =
+            json!({"name":format!("Synthetic load {index}"),"role":"guest","rooms":[GUEST_ROOM]});
+        let (status, body) =
+            request_with(&house.addr, "POST", "/api/people", Some(&draft), &house.pin).await;
+        assert_eq!(status, 201, "{body}");
+        let person: Json = serde_json::from_str(&body).unwrap();
+        let path = format!("/api/people/{}/invite", person["id"].as_str().unwrap());
+        let (status, body) = request_with(&house.addr, "POST", &path, None, &house.pin).await;
+        assert_eq!(status, 200, "{body}");
+        codes.push(serde_json::from_str::<Json>(&body).unwrap()["code"].clone());
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(INVITATIONS + 1));
+    let mut calls = Vec::new();
+    for code in codes {
+        let addr = house.addr.clone();
+        let barrier = barrier.clone();
+        calls.push(tokio::spawn(async move {
+            barrier.wait().await;
+            request_cookie(
+                &addr,
+                "POST",
+                "/api/invitation",
+                &json!({"code":code,"password":"synthetic load password"}),
+                "X-Forwarded-For: 203.0.113.9\r\n",
+                "moli_person",
+            )
+            .await
+        }));
+    }
+    barrier.wait().await;
+    // Collect every task before asserting, including a failing client's panic.
+    let mut replies = Vec::new();
+    let mut failed = 0;
+    for call in calls {
+        match call.await {
+            Ok(reply) => replies.push(reply),
+            Err(error) => {
+                eprintln!("HTTP_LOAD task failed: {error}");
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(
+        failed, 0,
+        "all {INVITATIONS} invitation clients must finish"
+    );
+    assert_eq!(replies.len(), INVITATIONS);
+    for (status, cookie, body) in replies {
+        assert_eq!(status, 200, "{body}");
+        let headers = format!(
+            "X-Forwarded-For: 203.0.113.9\r\nCookie: {}\r\n",
+            cookie.unwrap()
+        );
+        assert_eq!(
+            request_with(&house.addr, "GET", "/api/devices", None, &headers)
+                .await
+                .0,
+            200
+        );
+    }
+    let _ = std::fs::remove_dir_all(house.dir);
+}

@@ -114,9 +114,7 @@ async fn request_with(
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(body.as_bytes()).await.unwrap();
-    let raw = http_client::read_response(&mut stream)
-        .await
-        .unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+    let raw = measured_response(&mut stream, method, path).await;
     let raw = String::from_utf8_lossy(&raw).to_string();
     let status = raw[9..12].parse().unwrap();
     let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
@@ -129,6 +127,32 @@ async fn request_with(
         body.to_owned()
     };
     (status, body)
+}
+
+async fn measured_response(
+    stream: &mut tokio::net::TcpStream,
+    method: &str,
+    path: &str,
+) -> Vec<u8> {
+    let started = std::time::Instant::now();
+    // Integration binaries use production-strength PBKDF2. A measured queue
+    // of 24 invitations took up to 27.719 s on a current-thread runtime.
+    // Allow twice that backlog, rounded to 60 s; ordinary reads retain 5 s.
+    // Tokio deadlines are cooperative: the load runner also needs a wall cap.
+    let response = if method == "POST" && matches!(path, "/api/invitation" | "/api/session") {
+        http_client::read_response_with_timeout(stream, Duration::from_secs(60)).await
+    } else {
+        http_client::read_response(stream).await
+    };
+    if std::env::var_os("MOLI_HTTP_TIMINGS").is_some() {
+        eprintln!(
+            "HTTP_SAMPLE method={method} path={path} elapsed_ms={} success={}",
+            started.elapsed().as_millis(),
+            response.is_ok()
+        );
+    }
+    response
+        .unwrap_or_else(|error| panic!("{method} {path} after {:?}: {error}", started.elapsed()))
 }
 
 fn dechunk(mut body: &str) -> String {
@@ -765,9 +789,7 @@ async fn request_cookie(
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(body.as_bytes()).await.unwrap();
-    let raw = http_client::read_response(&mut stream)
-        .await
-        .unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+    let raw = measured_response(&mut stream, method, path).await;
     let raw = String::from_utf8_lossy(&raw).to_string();
     let status = raw[9..12].parse().unwrap();
     let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
