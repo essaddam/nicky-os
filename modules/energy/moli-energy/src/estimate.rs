@@ -1,14 +1,17 @@
 //! Light power estimates: what a smart bulb draws, from its state and its
 //! model's measured profile (brightness, white or colour; standby when
-//! off; nothing when it has no power). Never a measure: an appliance meter
+//! off; unavailable when observations are missing). Never a measure: an appliance meter
 //! with `estimate = true` (shown « ≈ », never added to a total).
 //!
-//! The profiles come from powercalc, whose contributors measured each model
-//! with a plug meter (`scripts/light-profiles.py` condenses them). MIT,
+//! Powercalc publishes measured profile data; some values are manually
+//! approximated upstream. `powercalc-provenance.json` records these limits and
+//! the new tables' revision. `scripts/light-profiles.py` condenses the LUTs. MIT,
 //! (c) 2021 Bram Gerritsen: see `NOTICE` and `licenses/powercalc-MIT.txt`.
 
-use moli_core::{DeviceId, Kind, Semantic, Unit, Value};
+use moli_core::{DeviceId, Kind, MAX_AGGREGATE_SOURCES, PointSpec, Semantic, Unit, Value};
 use moli_runtime::{DeviceView, Hub};
+
+use crate::meter::{Integral, MAX_HOLD_MS, Reading};
 
 /// One bulb model: watts by brightness (at [`STEPS`] out of 255), in white
 /// and in colour, and on standby.
@@ -82,103 +85,408 @@ pub(crate) const PROFILES: &[Profile] = &[
     },
 ];
 
-fn profile_of(model: &str) -> Option<&'static Profile> {
-    PROFILES.iter().find(|p| {
-        p.models
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(model.trim()))
-    })
+// Only these three tables were generated from the pinned public inputs.
+const ADDED_PROFILES: &[Profile] = &[
+    Profile {
+        models: &["LED1732G11", "TRADFRI bulb E27 WS opal 1000lm"],
+        name: "TRADFRI bulb E27 WS opal 1000lm",
+        standby: 0.26,
+        white: [
+            0.87, 0.99, 1.14, 1.33, 1.52, 1.77, 2.11, 2.47, 2.86, 3.27, 3.89, 4.49, 5.3, 6.32,
+            7.46, 9.14, 10.35,
+        ],
+        colour: [
+            0.87, 0.99, 1.14, 1.33, 1.52, 1.77, 2.11, 2.47, 2.86, 3.27, 3.89, 4.49, 5.3, 6.32,
+            7.46, 9.14, 10.35,
+        ],
+    },
+    Profile {
+        models: &["LED1649C5", "TRADFRI bulb E14 W op/ch 400lm"],
+        name: "TRADFRI bulb E14 W op/ch 400lm",
+        standby: 0.4,
+        white: [
+            0.73, 0.75, 0.86, 0.91, 1.01, 1.19, 1.3, 1.48, 1.63, 1.91, 2.19, 2.37, 2.75, 3.3, 4.25,
+            5.1, 5.55,
+        ],
+        colour: [
+            0.73, 0.75, 0.86, 0.91, 1.01, 1.19, 1.3, 1.48, 1.63, 1.91, 2.19, 2.37, 2.75, 3.3, 4.25,
+            5.1, 5.55,
+        ],
+    },
+    Profile {
+        models: &[
+            "LED1624G9",
+            "TRADFRI bulb E14 CWS opal 600lm",
+            "TRADFRI bulb E26 CWS opal 600lm",
+            "TRADFRI bulb E27 CWS opal 600lm",
+        ],
+        name: "TRADFRI bulb E27 CWS opal 600lm",
+        standby: 0.48,
+        white: [
+            0.55, 0.71, 0.77, 0.84, 0.92, 1.02, 1.13, 1.26, 1.43, 1.61, 1.88, 2.16, 2.5, 2.99, 3.5,
+            4.23, 4.84,
+        ],
+        colour: [
+            0.62, 0.65, 0.68, 0.72, 0.79, 0.84, 0.91, 0.99, 1.07, 1.22, 1.36, 1.52, 1.72, 1.96,
+            2.36, 2.73, 3.09,
+        ],
+    },
+];
+
+/// An estimate carries the oldest necessary observation and its validity end.
+/// A tick or a read never creates a new source timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Power {
+    pub watts: f64,
+    pub ts: u64,
+    pub valid_until: u64,
 }
 
-/// Watts along a curve at `bri` (0–255), between its measured steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modes {
+    Brightness,
+    White,
+    WhiteAndColor,
+}
+
+fn modes(profile: &Profile) -> Modes {
+    match profile.models[0] {
+        "LWA017" | "LED1649C5" => Modes::Brightness,
+        "LTW001" | "LED1732G11" => Modes::White,
+        _ => Modes::WhiteAndColor,
+    }
+}
+
+fn manufacturer_matches(profile: &Profile, manufacturer: &str) -> bool {
+    let names: &[&str] = match profile.models[0] {
+        "LED1732G11" | "LED1649C5" | "LED1624G9" => &["IKEA", "IKEA of Sweden"],
+        "L530" => &["TP-Link", "Tapo"],
+        _ => &["Philips", "Signify", "Signify Netherlands B.V."],
+    };
+    names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(manufacturer.trim()))
+}
+
+fn unique_profile<'a>(
+    profiles: impl Iterator<Item = &'a Profile>,
+    manufacturer: &str,
+    model: &str,
+) -> Option<&'a Profile> {
+    let mut matches = profiles.filter(|profile| {
+        manufacturer_matches(profile, manufacturer)
+            && profile
+                .models
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(model.trim()))
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
+fn profile_of(manufacturer: &str, model: &str) -> Option<&'static Profile> {
+    unique_profile(PROFILES.iter().chain(ADDED_PROFILES), manufacturer, model)
+}
+
+/// Interpolation is used only inside the measured brightness domain.
 fn along(curve: &[f64; 17], bri: f64) -> f64 {
-    let bri = bri.clamp(1.0, 255.0);
     let i = STEPS
         .iter()
         .rposition(|s| f64::from(*s) <= bri)
         .unwrap_or(0);
-    if i + 1 >= STEPS.len() {
-        return curve[STEPS.len() - 1];
+    if i + 1 == STEPS.len() {
+        return curve[i];
     }
     let (a, b) = (f64::from(STEPS[i]), f64::from(STEPS[i + 1]));
     curve[i] + (curve[i + 1] - curve[i]) * (bri - a) / (b - a)
 }
 
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::Int(i) => *i != 0,
-        Value::Text(t) => t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true"),
-        _ => false,
+fn observed_on(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(on) => Some(*on),
+        Value::Int(0) => Some(false),
+        Value::Int(1) => Some(true),
+        Value::Text(text)
+            if text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") =>
+        {
+            Some(true)
+        }
+        Value::Text(text)
+            if text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false") =>
+        {
+            Some(false)
+        }
+        _ => None,
     }
 }
 
-/// What one bulb draws now (W), if its model is known.
-fn bulb(view: &DeviceView) -> Option<f64> {
-    let profile = profile_of(view.device.model.as_deref()?)?;
-    // No answer, no power: a wall switch cut it.
-    if view.online == Some(false) {
-        return Some(0.0);
+struct Frame<'a> {
+    view: &'a DeviceView,
+    now: u64,
+    ts: u64,
+    valid_until: u64,
+}
+
+impl<'a> Frame<'a> {
+    fn read(&mut self, point: &'a PointSpec) -> Option<&'a Value> {
+        if !point.access.read {
+            return None;
+        }
+        let sample = self.view.state.get(&point.key)?;
+        // Same half-open freshness contract as calculated points; use the
+        // existing energy hold budget, never a new global timeout.
+        let until = sample.ts.checked_add(MAX_HOLD_MS)?;
+        if sample.ts > self.now || self.now >= until {
+            return None;
+        }
+        self.ts = self.ts.min(sample.ts);
+        self.valid_until = self.valid_until.min(until);
+        Some(&sample.value)
     }
-    let get = |semantic: Semantic| {
-        let p = view.device.points.iter().find(|p| p.semantic == semantic)?;
-        Some((p, view.state.get(&p.key).map(|s| &s.value)?))
-    };
-    let on = get(Semantic::OnOff).is_some_and(|(_, v)| truthy(v));
-    if !on {
-        return Some(profile.standby);
-    }
-    let pct = get(Semantic::Brightness)
-        .and_then(|(p, v)| {
-            let raw = v.as_f64()?;
-            Some(match (&p.unit, &p.kind) {
-                (Some(Unit::Percent), _) => raw,
-                (_, Kind::Numeric { max: Some(max), .. }) if *max > 0.0 => raw * 100.0 / max,
-                _ => raw,
-            })
-        })
-        .unwrap_or(100.0);
-    // A Hue bulb in colour has no white temperature.
-    let colour = get(Semantic::Color).is_some()
-        && view
+
+    fn semantic(&mut self, semantic: Semantic) -> Option<(&'a PointSpec, &'a Value)> {
+        let mut points = self
+            .view
             .device
             .points
             .iter()
-            .any(|p| p.semantic == Semantic::ColorTemp)
-        && get(Semantic::ColorTemp).is_none_or(|(_, v)| matches!(v, Value::Null));
-    let curve = if colour {
-        &profile.colour
-    } else {
-        &profile.white
-    };
-    Some(along(curve, pct * 2.55))
-}
-
-/// What a light draws now (W): a bulb by its profile, a fixture
-/// (`lumieres:…`) by its bulbs'. None when no model is known.
-pub(crate) fn watts(hub: &Hub, device: &DeviceId) -> Option<f64> {
-    let view = hub.device(device)?;
-    if view.device.model.as_deref() == Some("Luminaire") {
-        let parts: Vec<f64> = view
-            .device
-            .members
-            .iter()
-            .filter_map(|m| hub.device(m).as_ref().and_then(bulb))
-            .collect();
-        return (!parts.is_empty()).then(|| parts.iter().sum());
+            .filter(|point| point.semantic == semantic);
+        let point = points.next()?;
+        if points.next().is_some() {
+            return None;
+        }
+        Some((point, self.read(point)?))
     }
-    bulb(&view)
+
+    fn named(&mut self, key: &str) -> Option<(&'a PointSpec, &'a Value)> {
+        let point = self.view.device.point(key)?;
+        Some((point, self.read(point)?))
+    }
+
+    fn numeric(point: &PointSpec, value: &Value) -> Option<f64> {
+        let Kind::Numeric { min, max, .. } = &point.kind else {
+            return None;
+        };
+        let value = value.as_f64().filter(|v| v.is_finite())?;
+        if min.is_some_and(|min| !min.is_finite() || value < min)
+            || max.is_some_and(|max| !max.is_finite() || value > max)
+        {
+            return None;
+        }
+        Some(value)
+    }
+
+    fn color(&mut self) -> Option<()> {
+        if self
+            .view
+            .device
+            .points
+            .iter()
+            .any(|p| p.semantic == Semantic::Color)
+        {
+            let (_, value) = self.semantic(Semantic::Color)?;
+            let Value::Text(value) = value else {
+                return None;
+            };
+            return (value.len() == 7
+                && value.starts_with('#')
+                && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+            .then_some(());
+        }
+        let (px, vx) = self.named("color.x")?;
+        let x = Self::numeric(px, vx)?;
+        let (py, vy) = self.named("color.y")?;
+        let y = Self::numeric(py, vy)?;
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) && x + y <= 1.0).then_some(())
+    }
 }
 
-/// The devices whose state moves a light's estimate: itself, and a
-/// fixture's members.
+fn bulb_at(view: &DeviceView, now: u64) -> Option<Power> {
+    if view.online != Some(true) {
+        return None;
+    }
+    let profile = profile_of(
+        view.device.manufacturer.as_deref()?,
+        view.device.model.as_deref()?,
+    )?;
+    let mut frame = Frame {
+        view,
+        now,
+        ts: u64::MAX,
+        valid_until: u64::MAX,
+    };
+    let (_, value) = frame.semantic(Semantic::OnOff)?;
+    let on = observed_on(value)?;
+    if !on {
+        return Some(Power {
+            watts: profile.standby,
+            ts: frame.ts,
+            valid_until: frame.valid_until,
+        });
+    }
+    let (point, value) = frame.semantic(Semantic::Brightness)?;
+    let raw = Frame::numeric(point, value)?;
+    let scale = if point.unit == Some(Unit::Percent) {
+        100.0
+    } else {
+        let Kind::Numeric { max: Some(max), .. } = &point.kind else {
+            return None;
+        };
+        *max
+    };
+    if !scale.is_finite() || scale <= 0.0 || raw <= 0.0 || raw > scale {
+        return None;
+    }
+    let bri = raw / scale * 255.0;
+    if !(1.0..=255.0).contains(&bri) {
+        return None;
+    }
+
+    let supported = modes(profile);
+    let color = if view.device.point("color_mode").is_some() {
+        let (_, mode) = frame.named("color_mode")?;
+        let Value::Text(mode) = mode else {
+            return None;
+        };
+        match mode.as_ref() {
+            "white" | "color_temp" => false,
+            "xy" | "hs" | "rgb" if supported == Modes::WhiteAndColor => true,
+            _ => return None,
+        }
+    } else {
+        // Only single-mode profiles have an implicit mode. Missing or Null
+        // white temperature never supplies evidence for switching to color.
+        if supported == Modes::WhiteAndColor {
+            return None;
+        }
+        false
+    };
+    if color {
+        frame.color()?;
+    } else if supported != Modes::Brightness {
+        let (point, value) = frame.semantic(Semantic::ColorTemp)?;
+        if Frame::numeric(point, value)? <= 0.0 {
+            return None;
+        }
+    }
+    let watts = along(
+        if color {
+            &profile.colour
+        } else {
+            &profile.white
+        },
+        bri,
+    );
+    (watts.is_finite() && watts >= 0.0).then_some(Power {
+        watts,
+        ts: frame.ts,
+        valid_until: frame.valid_until,
+    })
+}
+
+#[cfg(test)]
+fn bulb(view: &DeviceView) -> Option<Power> {
+    bulb_at(view, moli_core::now_ms())
+}
+
+fn complete(
+    view: &DeviceView,
+    now: u64,
+    mut member: impl FnMut(&DeviceId) -> Option<DeviceView>,
+) -> Option<Power> {
+    if view.device.model.as_deref() != Some("Luminaire") {
+        return bulb_at(view, now);
+    }
+    if view.online == Some(false)
+        || view.device.members.is_empty()
+        || view.device.members.len() > MAX_AGGREGATE_SOURCES
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut total = Power {
+        watts: 0.0,
+        ts: u64::MAX,
+        valid_until: u64::MAX,
+    };
+    for id in &view.device.members {
+        if !seen.insert(id) {
+            return None;
+        }
+        let part = bulb_at(&member(id)?, now)?;
+        total.watts += part.watts;
+        total.ts = total.ts.min(part.ts);
+        total.valid_until = total.valid_until.min(part.valid_until);
+    }
+    total.watts.is_finite().then_some(total)
+}
+
+pub(crate) fn watts_at(hub: &Hub, device: &DeviceId, now: u64) -> Option<Power> {
+    complete(&hub.device(device)?, now, |id| hub.device(id))
+}
+
 pub(crate) fn sources(hub: &Hub, device: &DeviceId) -> Vec<DeviceId> {
     let mut out = vec![device.clone()];
-    if let Some(view) = hub.device(device) {
+    if let Some(view) = hub.device(device)
+        && view.device.members.len() <= MAX_AGGREGATE_SOURCES
+    {
         out.extend(view.device.members.iter().cloned());
     }
     out
 }
+
+/// Pending integrated energy survives a failed write, but no new power is
+/// admitted before its anchor has been durably advanced by the recorder.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Accumulator {
+    integral: Integral,
+    through: u64,
+    until: Option<u64>,
+}
+
+impl Accumulator {
+    pub(crate) fn new(last: Reading) -> Self {
+        Self {
+            integral: Integral::new(last.kwh),
+            through: last.ts,
+            until: None,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, now: u64, floor: u64) -> Reading {
+        if let Some((_, since)) = self.integral.held {
+            if now >= since {
+                let end = now.min(self.until.unwrap_or(since)).max(since);
+                self.through = self.integral.observe(None, end, floor).ts;
+            } else {
+                self.integral.held = None;
+            }
+        }
+        self.until = None;
+        Reading {
+            kwh: self.integral.kwh,
+            ts: self.through,
+        }
+    }
+
+    pub(crate) fn start(&mut self, power: Power, now: u64) -> bool {
+        if now < self.through || power.ts > now || now >= power.valid_until {
+            return false;
+        }
+        self.integral.held = Some((power.watts / 1000.0, now));
+        self.through = now;
+        self.until = Some(power.valid_until);
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/estimate/absence.rs"]
+mod powercalc_absence;
+
+#[cfg(test)]
+#[path = "../tests/estimate/profiles.rs"]
+mod powercalc_profiles;
 
 #[cfg(test)]
 mod tests {
@@ -186,7 +494,7 @@ mod tests {
 
     #[test]
     fn curves_read_between_their_steps() {
-        let lca = profile_of("LCA006").unwrap();
+        let lca = profile_of("Philips", "LCA006").unwrap();
         assert!((along(&lca.white, 255.0) - 7.3).abs() < 1e-9, "full white");
         assert!((along(&lca.white, 1.0) - 1.08).abs() < 1e-9);
         let mid = along(&lca.white, 136.0);
@@ -195,10 +503,13 @@ mod tests {
             "between 128 and 144"
         );
         assert!(
-            profile_of("9290024689").is_some(),
+            profile_of("Philips", "9290024689").is_some(),
             "by its product number too"
         );
-        assert!(profile_of("CK-BL702-AL-01").is_none(), "unknown: no guess");
+        assert!(
+            profile_of("Philips", "CK-BL702-AL-01").is_none(),
+            "unknown: no guess"
+        );
         for p in PROFILES {
             assert!(
                 p.white.windows(2).all(|w| w[1] >= w[0] - 0.2),

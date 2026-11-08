@@ -34,6 +34,18 @@ pub struct Config {
     pub live: Option<Live>,
     #[serde(default, rename = "meter")]
     pub meters: Vec<MeterConfig>,
+    /// Read-only day/month views of a declared measured cumulative index.
+    #[serde(default)]
+    pub periodic: Vec<PeriodicConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodicConfig {
+    pub id: String,
+    pub name: String,
+    pub meter: String,
+    pub cycle: crate::periodic::Cycle,
 }
 
 fn default_timezone() -> String {
@@ -208,6 +220,16 @@ impl Config {
             }
             if let Some(price) = m.price {
                 check_price(price).map_err(|e| format!("meter {:?}: {e}", m.id))?;
+            }
+        }
+        if self.periodic.len() > crate::periodic::MAX_METERS {
+            return Err("periodic.limit".into());
+        }
+        let mut periodic_ids = HashSet::new();
+        for periodic in &self.periodic {
+            crate::periodic_source::Declaration::of(self, periodic).map_err(|e| e.to_string())?;
+            if !periodic_ids.insert(&periodic.id) {
+                return Err("periodic.duplicate_id".into());
             }
         }
         if let Some(live) = &self.live {

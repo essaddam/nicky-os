@@ -2837,6 +2837,7 @@ mod tests {
             month_projection: None,
             monthly_fee: None,
             budget_point: None,
+            periodic: Vec::new(),
         };
         if full {
             let mut light = meter("l", "Suspension", Role::Appliance, "s/e", None, Some(12.0));

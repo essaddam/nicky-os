@@ -1,6 +1,7 @@
 <script>
   import { kwh, euros } from '../lib/energy-live.svelte.js';
-  import { deviceSeries } from '../lib/energy-series.js';
+  import { deviceSeries, detailSeries } from '../lib/energy-series.js';
+  import { measuredAmount, selectedAmount, chartBuckets, chartSummary, stackedParts } from '../lib/energy-breakdown.js';
   import { t, locale } from '../../lib/i18n.svelte.js';
 
   /** Bars over 24 h / 30 days / 12 months, stacked by what drew it
@@ -14,7 +15,6 @@
     day: { step: 'day', count: 30 },
     month: { step: 'month', count: 12 },
   };
-  const PALETTE = ['#e9a23b', '#5b8def', '#3fae7c', '#c46ad8', '#e0705a', '#2fb3b8'];
 
   let report = $state(null);
   let error = $state('');
@@ -36,17 +36,14 @@
   // Hour by hour, the Linky (whole kWh) is too coarse: circuits then.
   const meters = $derived(report?.meters ?? []);
   const circuits = $derived(meters.filter((m) => m.role === 'circuit'));
-  const whole = $derived(meters.find((m) => m.role === 'total'));
   const grid = $derived(meters.filter((m) => m.role === 'grid'));
   const byCircuit = $derived(range === 'hour' || !grid.length);
   const parts = $derived(deviceSeries(meters));
+  const details = $derived(by === 'devices' ? detailSeries(meters) : []);
+  const measuredParts = $derived(by === 'devices' || (byCircuit && circuits.length > 0));
 
   const series = $derived.by(() => {
-    if (by === 'devices' && parts.length) return parts;
-    if (byCircuit && circuits.length) {
-      const parts = circuits.map((m, i) => ({ id: m.id, name: m.name, color: PALETTE[i % PALETTE.length] }));
-      return whole ? [...parts, { id: '__rest', name: t('energie.reste'), color: 'var(--surface-3)', rest: true }] : parts;
-    }
+    if (measuredParts) return parts;
     const billed = grid.length ? grid : meters.filter((m) => m.role === 'total');
     return billed.map((m) => ({
       id: m.id,
@@ -55,39 +52,22 @@
     }));
   });
 
-  const amount = (bucket, s) => {
-    if (s.kwh) return { kwh: s.kwh(bucket), cost: s.cost(bucket) ?? undefined };
-    if (!s.rest) return bucket.meters[s.id] ?? { kwh: 0 };
-    const all = bucket.meters[whole.id];
-    const parts = circuits.map((m) => bucket.meters[m.id]).filter(Boolean);
-    const sum = (k) => parts.reduce((t, a) => t + (a[k] ?? 0), 0);
-    return { kwh: Math.max(0, (all?.kwh ?? 0) - sum('kwh')), cost: all?.cost != null ? Math.max(0, all.cost - sum('cost')) : undefined };
-  };
-
-  const bars = $derived(
-    (report?.buckets ?? []).map((b) => {
-      const parts = series.map((s) => ({ s, a: amount(b, s) }));
-      return {
-        start: b.start,
-        parts,
-        total: parts.reduce((t, p) => t + p.a.kwh, 0),
-        cost: parts.some((p) => p.a.cost != null) ? parts.reduce((t, p) => t + (p.a.cost ?? 0), 0) : null,
-      };
-    }),
-  );
+  const bars = $derived(report ? chartBuckets(report, series, details,
+    (bucket) => measuredParts ? measuredAmount(meters, bucket.meters) : selectedAmount(bucket, series)) : []);
 
   let W = $state(720);
   const H = 240;
   const B = 24;
   const T = 18;
-  const max = $derived(niceMax(Math.max(0, ...bars.map((b) => b.total))));
+  const max = $derived(niceMax(bars.reduce((largest, bar) => Math.max(largest, bar.kwh ?? 0,
+    ...bar.parts.map((part) => part.a.kwh ?? 0), ...bar.details.map((part) => part.a.kwh ?? 0)), 0)));
   const slot = $derived(bars.length ? W / bars.length : 0);
   const y = (v) => T + (H - B - T) * (1 - v / max);
 
   function niceMax(v) {
     if (v <= 0) return 1;
     const p = 10 ** Math.floor(Math.log10(v));
-    return [1, 2, 2.5, 5, 10].map((m) => m * p).find((m) => m >= v);
+    return [1, 2, 2.5, 5, 10].map((m) => m * p).filter(Number.isFinite).find((m) => m >= v) ?? v;
   }
 
   const tz = $derived(report?.timezone);
@@ -108,16 +88,9 @@
     return s.charAt(0).toUpperCase() + s.slice(1);
   }
 
-  const totals = $derived.by(() => {
-    const per = series.map((s) => ({
-      s,
-      kwh: bars.reduce((t, b) => t + (b.parts.find((p) => p.s === s)?.a.kwh ?? 0), 0),
-      cost: bars.reduce((t, b) => t + (b.parts.find((p) => p.s === s)?.a.cost ?? 0), 0),
-    }));
-    return { per, kwh: per.reduce((t, p) => t + p.kwh, 0), cost: bars.some((b) => b.cost != null) ? per.reduce((t, p) => t + p.cost, 0) : null };
-  });
-
+  const totals = $derived(chartSummary(bars, series, details));
   const shown = $derived(hover != null ? bars[hover] : null);
+  const legend = $derived(shown ? chartSummary([shown], series, details).per : totals.per);
 </script>
 
 {#if error}
@@ -128,11 +101,11 @@
   <div class="readout" aria-live="polite">
     {#if shown}
       <span class="when">{when(shown.start)}</span>
-      <strong class="num">{kwh(shown.total)} kWh</strong>
+      <strong class="num">{shown.kwh == null ? t('energie.indisponible') : `${kwh(shown.kwh)} kWh`}</strong>
       {#if shown.cost != null}<span class="num">{euros(shown.cost, report.currency)}</span>{/if}
     {:else}
       <span class="when">{t('energie.chart.periode')}</span>
-      <strong class="num">{kwh(totals.kwh)} kWh</strong>
+      <strong class="num">{totals.kwh == null ? t('energie.indisponible') : `${kwh(totals.kwh)} kWh`}</strong>
       {#if totals.cost != null}<span class="num">{euros(totals.cost, report.currency)}</span>{/if}
     {/if}
   </div>
@@ -147,9 +120,14 @@
       {@const w = slot * 0.68}
       <g class:dim={hover != null && hover !== i}>
         <rect x={i * slot} y="0" width={slot} height={H} class="hit" role="presentation" onpointerenter={() => (hover = i)} />
-        {#each bar.parts.reduce((acc, p) => [...acc, { p, base: acc.at(-1)?.top ?? 0, top: (acc.at(-1)?.top ?? 0) + p.a.kwh }], []) as seg, k (seg.p.s.id)}
+        {#each stackedParts(bar.parts) as seg, k (seg.p.s.id)}
           {#if seg.p.a.kwh > 0}
             <rect {x} width={w} y={y(seg.top)} height={Math.max(0, y(seg.base) - y(seg.top) - (k ? 1.5 : 0))} rx={Math.min(5, w / 3)} fill={seg.p.s.color} />
+          {/if}
+        {/each}
+        {#each bar.details as detail (detail.s.id)}
+          {#if detail.a.kwh != null}
+            <line x1={x} x2={x + w} y1={y(detail.a.kwh)} y2={y(detail.a.kwh)} stroke={detail.s.color} stroke-width="2" stroke-dasharray="3 2" />
           {/if}
         {/each}
       </g>
@@ -161,15 +139,26 @@
   </svg>
   </div>
 
+  {#if details.length}<p class="muted">{t('energie.estimations_separees')}</p>{/if}
+  {#if !totals.complete || totals.per.some((row) => !row.complete)}<p class="muted">{t('energie.historique_partiel')}</p>{/if}
+  {#if details.some((row) => row.estimated)}<p class="muted">{t('energie.historique_estime')}</p>{/if}
   <ul class="legend" class:hovering={shown}>
-    {#each shown ? shown.parts.map((p) => ({ s: p.s, kwh: p.a.kwh, cost: p.a.cost ?? 0 })) : totals.per as row (row.s.id)}
-      {#if row.kwh > 0.0005}
-        <li>
-          <i style="background:{row.s.color}"></i>
-          <span>{row.s.name}{#if row.s.estimated} <small class="muted">≈</small>{/if}</span>
-          <b class="num">{kwh(row.kwh)} kWh</b>
-          {#if row.cost > 0}<small class="muted num">{euros(row.cost, report.currency)}</small>{/if}
-        </li>
+    {#each legend as row (row.s.id)}
+      <li>
+        <i style="background:{row.s.color}"></i>
+        <span>{row.s.name}{#if row.s.estimated} <small class="muted">≈</small>{/if}</span>
+        <b class="num">{row.kwh == null ? t('energie.indisponible') : `${kwh(row.kwh)} kWh`}</b>
+        <small class="muted num">{row.cost == null ? t('energie.cout_indisponible') : euros(row.cost, report.currency)}</small>
+      </li>
+      {#if !row.complete}
+        {#each row.children ?? [] as child (child.s.id)}
+          <li>
+            <i style="background:{row.s.color}"></i>
+            <span>{t('energie.dont', { name: child.s.name })} ≈</span>
+            <b class="num">{child.kwh == null ? t('energie.indisponible') : `${kwh(child.kwh)} kWh`}</b>
+            <small class="muted num">{child.cost == null ? t('energie.cout_indisponible') : euros(child.cost, report.currency)}</small>
+          </li>
+        {/each}
       {/if}
     {/each}
   </ul>

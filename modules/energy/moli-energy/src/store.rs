@@ -14,8 +14,16 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::meter::Reading;
 
+mod periodic;
+mod periodic_source;
+
+#[cfg(test)]
+mod periodic_tests;
+
 #[derive(Debug, thiserror::Error)]
 pub enum EnergyError {
+    #[error(transparent)]
+    Periodic(#[from] crate::periodic::Rejected),
     #[error("energy database: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -37,6 +45,7 @@ pub struct HourRow {
 pub struct Store {
     conn: Mutex<Connection>,
     writes: Writes,
+    source_errors: Mutex<HashMap<String, String>>,
 }
 
 /// Readings written, and not, since start; the last failure (when, what).
@@ -63,6 +72,25 @@ const SCHEMA: &str = "
         PRIMARY KEY (meter, hour)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS energy_hour_by_hour ON energy_hour (hour);
+    -- Periodic counters never feed the existing measured hourly totals.
+    CREATE TABLE IF NOT EXISTS periodic_state (
+        meter TEXT PRIMARY KEY,
+        state TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS periodic_balance (
+        meter TEXT NOT NULL,
+        cycle INTEGER NOT NULL,
+        tariff TEXT NOT NULL,
+        consumed REAL NOT NULL,
+        correction REAL NOT NULL,
+        cost REAL,
+        estimated INTEGER NOT NULL,
+        PRIMARY KEY (meter, cycle, tariff)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS periodic_source (
+        meter TEXT PRIMARY KEY,
+        checkpoint TEXT NOT NULL
+    ) STRICT;
     -- When live recording of each meter began (its first reference
     -- reading): imported history stops there, so nothing counts twice.
     CREATE TABLE IF NOT EXISTS meter_first (
@@ -98,6 +126,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             writes: Writes::default(),
+            source_errors: Mutex::new(HashMap::new()),
         })
     }
 
@@ -108,6 +137,7 @@ impl Store {
         Self {
             conn: Mutex::new(conn),
             writes: Writes::default(),
+            source_errors: Mutex::new(HashMap::new()),
         }
     }
 

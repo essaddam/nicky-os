@@ -267,6 +267,143 @@ Les compteurs cumulés deviennent des **kWh et des euros heure par heure**, gard
   Énergie, carte Accueil ; la ligne « Électricité en direct » du prompt de Moli.
 - **Brique future : production** (panneaux solaires, injection, batterie).
 
+### Compteurs périodiques jour/mois — candidat de raccord du 29 octobre 2026
+
+Le candidat ajoute une configuration optionnelle, l'ingestion sous le recorder énergie
+et une lecture dans `Summary.periodic`, donc dans GET `/api/energy`, MCP `energy` sans
+`step` et une section en lecture seule de la page Énergie. Les preuves du lot
+rapportent séparément les contrôles exécutés et leurs limites ; cette description
+du candidat ne vaut ni livraison ni clôture de #42.
+
+```toml
+[[energy.periodic]]
+id = "main_day"
+name = "Daily counter"
+meter = "main_index"
+cycle = "day" # ou "month"
+```
+
+`meter` référence un `[[energy.meter]]` cumulatif mesuré existant, avec `reset = "never"`,
+sans `period`, `integrate` ou `estimate`. Le descripteur doit être numérique, lisible,
+non inscriptible, de sémantique énergie, en Wh/kWh ; les points calculés sont refusés.
+Cette admissibilité repose sur le contrat du pilote qui publie la mesure ; elle ne
+transforme pas une estimation externe mal déclarée en preuve physique.
+
+L'activation est persistée une seule fois. Le premier relevé valide strictement
+postérieur devient l'ancre ; aucune donnée antérieure n'est importée. Cette première
+période est partielle. Une ancre seule ne donne aucune quantité ; une seconde observation
+valide égale peut donner un vrai zéro. Une source indisponible reste distincte de zéro,
+sans effacer ses consommations acquises. Les fenêtres courante et précédente sont
+calculées côté serveur au fuseau IANA de la liaison, avec les jours de 23/25 heures.
+
+Liaison (source, provenance, unité/facteur, normalisation, cycle/fuseau), activation,
+normaliseur/suspect, dernier relevé vu, séquence, état et balances partagent une
+transaction FULL sous le même verrou. L'ingestion périodique est indépendante des
+prix inconnus et du commit horaire. Chaque essai relit le durable : un refus SQL/COMMIT
+n'avance pas le checkpoint ; un échec de restauration PRAGMA après un commit peut
+laisser un état durable avancé malgré l'erreur, sans garantir le retour à NORMAL.
+
+Doublons, conflits à timestamp identique, désordre et futur sont filtrés avant le
+normaliseur. Les baisses suspectes restent confirmables (100→99→101 peut reprendre).
+Un Rebase confirmé ou une liaison remplacée suspend ce compteur sans Reset implicite,
+sans perte de ses balances et sans mécanisme de réinitialisation dans cette tranche.
+Le bus ne garantit pas les deltas exactement une fois ; une remise à zéro cachée pendant
+une absence ne peut être déduite d'un index resté croissant au retour.
+
+Au plus 128 identités durables, dormantes comprises ; aucun identifiant lié n'accepte
+une mutation manuelle par l'entrée bibliothèque. Les identités autonomes restent
+utilisables séparément. Un rattrapage dépassant 512 fragments reste refusé explicitement.
+Les quantités de ces vues ne sont ajoutées ni aux totaux mesurés, ni au reste, ni aux
+estimations Powercalc. Leur répartition temporelle peut différer du lissage horaire.
+Les prix variables, corrections signées et droits/journal, deltas, resets métier,
+reprise après remplacement, CLI et publication de points Hub restent des suites de #42.
+
+<a id="periodic-fixed-costs"></a>
+
+### Coûts périodiques fixes
+
+Le raccord Rust/API du prix fixe est accepté **de phase** le 7 novembre 2026
+(candidat `78254935`, 40 tests ciblés et contre-revue indépendante). Il relie le
+`price` optionnel déjà présent sur le `[[energy.meter]]` référencé au compteur
+périodique, sans nouveau champ TOML, moteur de prix ou route. Son affichage web et
+sa livraison intégrée ont leurs contrôles distincts ; cette description ne clôture
+pas #42 et ne qualifie ni navigateur vivant, ni Linux/#119, ni binaire portant un
+bundle reconstruit plus tard.
+
+Un prix absent laisse la quantité connue et le coût inconnu ; un prix explicitement
+égal à zéro est valide. La table globale HC/HP n'est pas raccordée à ces coûts
+périodiques : aucun prix courant, voisin, moyen ou horaire n'est utilisé en repli.
+L'abonnement mensuel n'est pas ventilé dans ces fenêtres. Il s'agit d'un coût calculé
+sur la consommation observée, pas d'une facture fournisseur certifiée.
+
+**Effet après le prochain relevé.** Une première configuration, révision, suppression
+ou remise d'un prix arme une intention durable, séparée de la liaison physique.
+Le segment encore ouvert n'a pas de prix prouvé. Le prochain Sample admissible
+strictement postérieur à l'armement compte ce segment au coût inconnu, puis installe
+le nouveau prix pour les intervalles suivants. Exemple : index 100 à 10 h, prix révisé
+à 11 h, index 102 à 12 h puis 103 à 13 h : 2 kWh inconnus, puis 1 kWh au nouveau prix.
+Les montants déjà acquis avant 10 h ne changent pas.
+
+Le point de départ du pont est le `State.snapshot.ts` durable, même après un index
+égal dont le normaliseur a conservé une date plus ancienne. Un Sample admissible
+antérieur ou égal à l'armement peut encore compter son énergie dans l'inconnu, mais
+ne promeut pas le prix. Doublon, rejet ou suspect n'activent pas l'intention.
+P0→P1→P0 sans observation conserve le pont inconnu ; le retour à P0 ne prouve pas
+le prix du segment ouvert. Une requête identique après redémarrage ne réarme pas
+la date. Le prix fixe n'a pas de TTL de capteur inventé ; un tick ne redâte ni prix
+ni relevé. Les configurations intermédiaires jamais vues restent non prouvables.
+
+Intention, version monétaire, normaliseur/Tracker, séquences, Inputs et balances
+partagent la transaction FULL et sa connexion empruntée. Une activation SQL échouée
+est resynchronisée avant ingestion avec la requête explicite de la configuration.
+Une erreur SQL/COMMIT garde le refus/retry ; une erreur de restauration PRAGMA après
+COMMIT peut laisser le durable avancé malgré Err : relire avant réessai, sans promettre
+un rollback universel ou le retour à NORMAL.
+
+La valorisation prépare les vrais fragments du réducteur avant écriture. Un produit
+ou une addition monétaire nouvellement non finis seuls permettent un repli de tout
+le nouvel intervalle dans le compartiment inconnu, sans perdre ses kWh ni les coûts
+acquis. La requête fautive reste bloquée monétairement après redémarrage jusqu'à
+révision. Une vraie panne SQL, une limite, une quantité non finie ou un coût acquis
+corrompu ne deviennent pas ce repli ; leur erreur est conservée.
+
+Deux compartiments owned sont admis : nom vide pour l'inconnu, `configured` pour
+les coûts calculés dans la monnaie durable. Les changements de coefficient additionnent
+les coûts calculés sans réévaluer les anciennes quantités. La lecture de chaque
+fenêtre cherche trois lignes sentinelles sans filtre de noms ; troisième ligne ou
+nom étranger rend la fenêtre invalide, jamais une somme partielle affichée comme
+complète. Une ancienne ligne inconnue reste inconnue même si un delta nul y porte
+Some(0) dans la bibliothèque. Une ancre sans balance reste une absence de quantité.
+
+La monnaie du registre est durable. Une nouvelle monnaie incompatible ne convertit
+ni ne réétiquette les anciens chiffres et n'arrête pas l'énergie : seule la nouvelle
+valorisation devient indisponible. Le DTO donne cette monnaie historique et distingue
+prix configuré, dernier prix appliqué/date, intention pendante et état monétaire.
+Il n'expose pas une monnaie désirée séparée : le client ne peut pas affecter la monnaie
+historique à un nouveau coefficient incompatible. Le schéma exact est dans
+[Summary.periodic](api.md#periodic-summary).
+
+`cost_status` distingue absent, inconnu, connu et invalide. Un coût connu peut porter
+sur une quantité partielle ; `partial` et `allocation_estimated` restent deux faits
+indépendants. Les fenêtres serveur courante/précédente sont conservées au fuseau
+du compteur. Aucune somme ou part de ces vues n'est ajoutée aux totaux mesurés,
+au reste ou aux estimations. Ancien DTO sans coût/pricing : quantité conservée,
+coût présenté inconnu, sans multiplication client prix×kWh ni repli sur le cache Hub.
+
+Le checkpoint ancien sans champ monétaire est lu comme historique non valorisé,
+jamais revalorisé au prix actuel. Le nouveau writer conserve `pricing.version=1`
+même après retrait du prix ; l'ancien writer strict refuse alors le checkpoint
+avant mutation. Version future, champ présent nul/invalide ou état incohérent : refus
+fermé, sans effacement ni réinitialisation. La monnaie n'est pas réétiquetée au retour
+d'une ancienne configuration. Les identifiants owned refusent les mutations manuelles.
+
+Plafonds conservés : 128 identités durables/dormantes/standalone, 128 tarifs pendants ancre
+comprise, 512 fragments, checkpoint 8 Kio et State 128 Kio. Les preuves de legacy et de
+résultat perdu après COMMIT sont des simulations, pas un ancien binaire exécuté ou
+une panne PRAGMA injectée. La traversée DST est prouvée au Store, pas par un essai
+physique du Recorder. Les profils privés insuffisants et autres suites de #42 restent
+indépendants de ce raccord fixe.
+
 ## Service d’archive indépendant (C1)
 
 `moli-archive` reçoit le journal immuable par HTTP, même sur la même machine. Il ne

@@ -477,10 +477,89 @@ raw:[[ts, valeur]…], buckets:[{ts, avg, min, max, count}], truncated}`. `raw` 
 changements tiennent dans `points`, sinon `buckets` pour un point numérique (ou les
 changements les plus récents et `truncated:true` pour un point non numérique).
 
+<a id="periodic-summary"></a>
+
 **`Summary`** (`/api/energy`) : `{currency, timezone, since?, period?, price_now?, period_point?,
 meters:[{id, name, role:"grid"|"total"|"circuit", point, power?, power_w?, power_ts?}],
-live?:{point, max, warn, unit?, value?, ts?}, today, yesterday, month, last_month, month_projection?, monthly_fee?, budget_point?}` ; chaque période =
+periodic?:[PeriodicInfo], live?:{point, max, warn, unit?, value?, ts?}, today, yesterday, month, last_month, month_projection?, monthly_fee?, budget_point?}` ; chaque période =
 `{from, to, total:{kwh, cost?}, meters:{<id>:{kwh, cost?}}, unmeasured?}`.
+
+`periodic` est omis sans compteur périodique déclaré. Ces vues du même index ne sont
+ajoutées ni à `total`, ni à `unmeasured`, ni aux estimations. GET `/api/energy` et MCP
+`energy` sans `step` sérialisent le même DTO, sous les droits existants ; aucune
+nouvelle route ou mutation de tarif n'est ajoutée.
+
+**`PeriodicInfo`** (jour/mois cumulatif mesuré, raccord Rust/API accepté de phase
+le 7 novembre 2026) :
+
+```text
+{id, name, meter, point, cycle:"day"|"month", timezone, basis:"measured",
+ status, source_available, activated_at:u64|null, sequence:u64,
+ consumed_at:u64|null, source_kwh:number|null,
+ pricing:{currency:string|null, configured_price:number|null,
+          applied_price:number|null, applied_at:u64|null, armed_at:u64|null,
+          pending:boolean, status, source:"config"},
+ current:PeriodicWindow|null, previous:PeriodicWindow|null}
+```
+
+Les timestamps sont des millisecondes UTC. `timezone` est le fuseau IANA durable du
+compteur ; les bornes de fenêtres viennent du serveur. `sequence` compte tous les
+Inputs, transitions tarifaires comprises : ce n'est pas le nombre de publications
+du capteur. `consumed_at` est la date durable du réducteur, pas l'heure du dernier GET.
+`status` et `source_available` décrivent la source physique, séparément de `pricing`.
+
+**`PeriodicWindow`** :
+
+```text
+{from:u64, to:u64, kwh:number|null, cost:number|null,
+ cost_status:"absent"|"unknown"|"known"|"invalid",
+ partial:boolean, allocation_estimated:boolean}
+```
+
+| Champ ou état | Contrat de lecture |
+|---|---|
+| `kwh:null` | Pas de quantité prouvée pour cette fenêtre, notamment une ancre seule ; jamais un zéro implicite |
+| `cost_status:"absent"` | Aucune balance observée ; `cost:null` |
+| `cost_status:"unknown"` | Quantité observée mais coût non prouvé pour toute cette quantité ; `cost:null`, même si une part possède un montant connu |
+| `cost_status:"known"` | Coût calculé fini de toute la quantité observée, dans `pricing.currency` ; zéro est une valeur valide |
+| `cost_status:"invalid"` | Fenêtre ou montant incohérent ; aucun coût publié. Une anomalie physique/structurelle rend aussi `kwh:null` ; une anomalie monétaire seule peut laisser les kWh connus |
+| `partial` | Première période observée partiellement ; un coût connu ne certifie pas la couverture du cycle entier |
+| `allocation_estimated` | Répartition temporelle approximative de l'index cumulatif ; ce n'est ni une énergie Powercalc ni un prix estimé par le client |
+
+`pricing.currency` est la monnaie conservée du registre, distincte de
+`Summary.currency` actuelle. Le client ne multiplie jamais le prix courant par les
+kWh de la fenêtre, ne transforme pas un montant `null` en zéro et ne remplace pas
+la monnaie d'une entrée par celle du résumé.
+
+| `pricing.status` | Sens |
+|---|---|
+| `ready` | Prix fixe installé pour les intervalles suivants ; ne rend pas connus les segments anciens sans prix |
+| `pending` | Changement armé, en attente d'un relevé admissible strictement postérieur ; le pont encore ouvert reste au coût inconnu |
+| `unconfigured` | Aucun prix fixe désiré ; les montants acquis restent lisibles |
+| `invalid_currency` | Monnaie configurée absente/invalide pour la valorisation ; énergie indépendante |
+| `currency_mismatch` | Monnaie actuelle incompatible avec le registre ; pas de conversion/réétiquette des anciens montants, nouvelle valorisation indisponible |
+| `overflow` | Nouveau calcul monétaire non représentable ; segment enregistré dans l'inconnu, coûts acquis conservés, requête verrouillée jusqu'à révision |
+| `integrity_error` | Données de coût ou compartiments incohérents dans une fenêtre ; pas de total partiel présenté comme complet |
+| `storage_error` | Lecture durable indisponible ; ne pas fabriquer de montant de repli |
+
+`pending` est un booléen distinct : une incompatibilité monétaire peut être prioritaire
+dans le statut tout en gardant un pont en attente. `configured_price` est le coefficient
+désiré, `applied_price` le dernier régime effectivement installé. `applied_at` peut
+aussi être la borne d'un passage au régime inconnu lorsque `applied_price:null` ; il
+ne désigne pas une mesure de prix fournisseur. `armed_at` est durable et ne se renouvelle
+pas au tick ou au redémarrage avec la même requête.
+
+Le DTO ne porte pas la monnaie désirée séparément : en cas `currency_mismatch` ou
+`invalid_currency`, ne pas étiqueter `configured_price` avec `pricing.currency`.
+Les fenêtres anciennes encore `known` conservent leur propre montant/monnaie,
+même lorsque la nouvelle valorisation est indisponible.
+
+Un ancien serveur peut omettre `pricing`, `cost` ou `cost_status` : le client conserve
+la quantité disponible et présente le coût comme inconnu, sans prix ou monnaie devinés.
+Les limites, la frontière « après le prochain relevé » et la compatibilité durable
+sont détaillées dans [historique et énergie](historique-energie.md#periodic-fixed-costs).
+L'acceptation Rust/API ne constitue pas une validation du rendu web, d'un bundle
+reconstruit ultérieurement ou d'une livraison intégrée.
 
 **Vue d'automatisme** (réponses de `/api/automations*`) :
 

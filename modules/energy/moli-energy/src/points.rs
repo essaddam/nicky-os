@@ -274,6 +274,7 @@ mod tests {
             month_projection: projection,
             monthly_fee: Some(19.56),
             budget_point: None,
+            periodic: Vec::new(),
         }
     }
 

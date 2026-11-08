@@ -3,6 +3,7 @@
   import { energy, kwh, euros } from '../lib/energy-live.svelte.js';
   import { deviceSeries, offPeakShare } from '../lib/energy-series.js';
   import { t } from '../../lib/i18n.svelte.js';
+  import { tariffBreakdown, sumKnown, percentage } from '../lib/energy-breakdown.js';
 
   /** Off-peak against peak, and inside each who drew what: an inner ring
    *  (the two tariffs), an outer ring (the parts of the house in each), a
@@ -39,27 +40,9 @@
   const split = $derived.by(() => {
     const period = s?.[span];
     if (!report || !period) return null;
-    const acc = parts.map((p) => ({ p, hc: 0, hp: 0, hcCost: 0, hpCost: 0, priced: false }));
-    for (const b of report.buckets) {
-      if (b.start < period.from || b.start >= period.to) continue;
-      const share = offPeakShare(b.start, windows);
-      for (const a of acc) {
-        const k = a.p.kwh(b);
-        const c = a.p.cost(b);
-        a.hc += k * share;
-        a.hp += k * (1 - share);
-        if (c != null) {
-          a.priced = true;
-          a.hcCost += c * share;
-          a.hpCost += c * (1 - share);
-        }
-      }
-    }
-    const sum = (key) => acc.reduce((t, a) => t + a[key], 0);
-    const priced = acc.some((a) => a.priced);
-    return { acc, hc: sum('hc'), hp: sum('hp'), hcCost: priced ? sum('hcCost') : null, hpCost: priced ? sum('hpCost') : null };
+    return tariffBreakdown(report.buckets, parts, period, (bucket) => offPeakShare(bucket.start, windows));
   });
-  const total = $derived(split ? split.hc + split.hp : 0);
+  const total = $derived(split?.complete ? sumKnown([split.hc, split.hp]) : null);
 
   // ---- the rings ---------------------------------------------------------------------
 
@@ -76,7 +59,7 @@
   };
 
   const rings = $derived.by(() => {
-    if (!split || total <= 0) return null;
+    if (!split?.complete || total == null || total <= 0) return null;
     const turn = Math.PI * 2;
     const hcEnd = (split.hc / total) * turn;
     const inner = [
@@ -105,7 +88,7 @@
       .map((a) => ({ id: a.p.id, name: a.p.name, color: a.p.color, estimated: a.p.estimated, kwh: a[tariff], cost: a.priced ? a[`${tariff}Cost`] : null }))
       .filter((r) => r.kwh > 0.0005)
       .sort((x, y) => y.kwh - x.kwh);
-  const pct = (v) => (total > 0 ? Math.round((v / total) * 100) : 0);
+  const pct = (v) => percentage(v, total);
 </script>
 
 <section class="card pie">
@@ -120,7 +103,8 @@
   {#if !windows.length}
     <p class="muted">{t('energie.tarif.pas_apprises')}</p>
   {:else if !rings}
-    <p class="muted">{report ? t('energie.repartition.vide') : t('energie.chargement')}</p>
+    <p class="muted">{!report ? t('energie.chargement') : total === 0 ? `${kwh(total)} kWh` : t('energie.indisponible')}</p>
+    {#if report && !split?.complete}<p class="muted">{t('energie.historique_partiel')}</p>{/if}
   {:else}
     <div class="body">
       <svg viewBox="0 0 220 220" role="img" aria-label={t('energie.tarif.repartition')} onpointerleave={() => (hover = null)}>
@@ -136,7 +120,7 @@
       <div class="cols">
         {#each [['hc', 'energie.hc', 'cool', split.hcCost], ['hp', 'energie.hp', 'warm', split.hpCost]] as [tariff, name, tone, cost] (tariff)}
           <div class="col">
-            <h3><i class={tone}></i>{t(name)} <span class="muted">{t('energie.pct', { n: pct(split[tariff]) })}</span></h3>
+            <h3><i class={tone}></i>{t(name)} <span class="muted">{pct(split[tariff]) == null ? t('energie.part_indisponible') : t('energie.pct', { n: Math.round(pct(split[tariff])) })}</span></h3>
             <p class="sum"><b class="num">{kwh(split[tariff])} kWh</b>{#if cost != null}<span class="muted num">{euros(cost, cur)}</span>{/if}</p>
             <ul>
               {#each rows(tariff) as r (r.id)}

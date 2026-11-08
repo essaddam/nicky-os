@@ -9,6 +9,9 @@
 pub mod config;
 mod estimate;
 pub mod meter;
+pub mod periodic;
+mod periodic_source;
+pub use periodic_source::{PeriodicInfo, PricingInfo, Window as PeriodicWindow};
 pub mod points;
 pub mod report;
 mod store;
@@ -43,6 +46,9 @@ struct Inner {
     config: Config,
     tz: TimeZone,
     hub: Hub,
+    /// One periodic operation may occupy a blocking worker, including after
+    /// its async caller is dropped. Excess calls fail before spawning work.
+    periodic_slot: Arc<tokio::sync::Semaphore>,
 }
 
 /// A meter as the surfaces show it, with its live power if known.
@@ -103,6 +109,8 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub period_point: Option<String>,
     pub meters: Vec<MeterInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub periodic: Vec<PeriodicInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveInfo>,
     pub today: Period,
@@ -147,6 +155,58 @@ pub struct Report {
 }
 
 impl Energy {
+    /// Apply one explicitly sequenced periodic input. No input is acknowledged
+    /// before its balances and receipt commit together. This library entry does
+    /// not authorize callers, subscribe to the bus or activate a definition.
+    pub async fn periodic_apply(
+        &self,
+        definition: periodic::Definition,
+        input: periodic::Input,
+    ) -> Result<periodic::Receipt, EnergyError> {
+        let permit = Arc::clone(&self.inner.periodic_slot)
+            .try_acquire_owned()
+            .map_err(|_| periodic::Rejected::Busy)?;
+        let store = Arc::clone(&self.inner.store);
+        blocking(move || {
+            let _permit = permit;
+            store.periodic_apply(&definition, &input)
+        })
+        .await
+    }
+
+    pub async fn periodic_state(
+        &self,
+        definition: periodic::Definition,
+    ) -> Result<Option<periodic::Snapshot>, EnergyError> {
+        let permit = Arc::clone(&self.inner.periodic_slot)
+            .try_acquire_owned()
+            .map_err(|_| periodic::Rejected::Busy)?;
+        let store = Arc::clone(&self.inner.store);
+        blocking(move || {
+            let _permit = permit;
+            store.periodic_state(&definition)
+        })
+        .await
+    }
+
+    /// Observed cycle starts in `[from, to)`, never synthesized zero buckets.
+    pub async fn periodic_balances(
+        &self,
+        definition: periodic::Definition,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<periodic::Balance>, EnergyError> {
+        let permit = Arc::clone(&self.inner.periodic_slot)
+            .try_acquire_owned()
+            .map_err(|_| periodic::Rejected::Busy)?;
+        let store = Arc::clone(&self.inner.store);
+        blocking(move || {
+            let _permit = permit;
+            store.periodic_balances(&definition, from, to)
+        })
+        .await
+    }
+
     /// Opens `energy.db` and starts recording. Start it before the
     /// drivers, like the history: it subscribes first.
     pub fn start(
@@ -161,6 +221,19 @@ impl Energy {
         let store = Arc::new(Store::open(path)?);
         // Subscribe before reading anything: no reading falls in between.
         let events = hub.subscribe();
+        for entry in &config.periodic {
+            let declaration = periodic_source::Declaration::of(&config, entry)?;
+            let price = config
+                .meters
+                .iter()
+                .find(|meter| meter.id == entry.meter)
+                .and_then(|meter| meter.price);
+            if let Err(error) =
+                store.source_activate_pricing(&declaration, price, &config.currency, now_ms())
+            {
+                store.source_status(&entry.id, source_error(&error));
+            }
+        }
         let last = store.last_readings()?;
         let recorder = Recorder::new(hub.clone(), config.clone(), last, Arc::clone(&store));
         let task = tokio::spawn(recorder.run(events, cancel));
@@ -170,6 +243,7 @@ impl Energy {
                 config,
                 tz,
                 hub: hub.clone(),
+                periodic_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
         };
         Ok((energy, task))
@@ -181,6 +255,10 @@ impl Energy {
     }
 
     fn meters(&self) -> Vec<MeterInfo> {
+        self.meters_at(now_ms())
+    }
+
+    fn meters_at(&self, now: u64) -> Vec<MeterInfo> {
         let hub = &self.inner.hub;
         self.inner
             .config
@@ -189,8 +267,8 @@ impl Energy {
             .map(|m| {
                 let power = if m.estimate {
                     device_of(&m.point)
-                        .and_then(|d| estimate::watts(hub, &d))
-                        .map(|w| (w, now_ms()))
+                        .and_then(|d| estimate::watts_at(hub, &d, now))
+                        .map(|power| (power.watts, power.ts))
                 } else {
                     m.power_point()
                         .and_then(|p| hub.state(&PointId::from(p.to_owned())))
@@ -259,6 +337,41 @@ impl Energy {
         let (rows, since) =
             blocking(move || Ok((store.hours(from, tomorrow)?, store.first_hour()?))).await?;
         let config = &self.inner.config;
+        let declarations: Vec<_> = config
+            .periodic
+            .iter()
+            .map(|entry| {
+                periodic_source::Declaration::of(config, entry).map(|d| (d, entry.name.clone()))
+            })
+            .collect::<Result<_, _>>()?;
+        let store = Arc::clone(&self.inner.store);
+        let mut periodic = if declarations.is_empty() {
+            Vec::new()
+        } else {
+            blocking(move || {
+                Ok(declarations
+                    .iter()
+                    .map(|(d, name)| store.source_info(d, name, now))
+                    .collect::<Vec<_>>())
+            })
+            .await?
+        };
+        for (info, entry) in periodic.iter_mut().zip(&config.periodic) {
+            let mut declaration = periodic_source::Declaration::of(config, entry)?;
+            declaration.point.clone_from(&info.point);
+            info.source_available = periodic_source::available(&self.inner.hub, &declaration);
+            if matches!(
+                info.status.as_str(),
+                "ready" | "initializing" | "unavailable" | "missing"
+            ) {
+                info.status = match periodic_source::descriptor(&self.inner.hub, &declaration) {
+                    Err(code) => code.into(),
+                    Ok(_) if !info.source_available => "unavailable".into(),
+                    Ok(_) if info.sequence == 0 => "initializing".into(),
+                    Ok(_) => "ready".into(),
+                };
+            }
+        }
         let month_period = Period::of(config, &rows, month, month_end);
         let period = self.period_now();
         Ok(Summary {
@@ -269,6 +382,7 @@ impl Energy {
             period_point: config.tariff.as_ref().map(|t| t.period.clone()),
             period,
             meters: self.meters(),
+            periodic,
             live: self.live(),
             today: Period::of(config, &rows, today, tomorrow),
             yesterday: Period::of(config, &rows, yesterday, today),
@@ -506,6 +620,7 @@ struct Recorder {
     store: Arc<Store>,
     /// Meter index by point id.
     by_point: HashMap<String, usize>,
+    periodic_by_point: HashMap<String, Vec<periodic_source::Declaration>>,
     trackers: HashMap<String, Tracker>,
     /// kWh per unit of each meter's point, once its device is known (kW per
     /// unit for an integrated meter).
@@ -513,6 +628,9 @@ struct Recorder {
     periods: Periods,
     /// Integrated meters (power × time), by meter id.
     integrals: HashMap<String, Integral>,
+    /// Estimated lights have a source expiry and retain one pending reading;
+    /// ticks cannot renew an observation or count across a missing interval.
+    estimates: HashMap<String, estimate::Accumulator>,
     /// When recording started: a power known from before is not counted
     /// over the time Moli was stopped.
     started: u64,
@@ -534,11 +652,22 @@ impl Recorder {
             .filter(|(_, m)| !m.estimate)
             .map(|(i, m)| (m.point.clone(), i))
             .collect();
+        let mut periodic_by_point: HashMap<String, Vec<periodic_source::Declaration>> =
+            HashMap::new();
+        for entry in &config.periodic {
+            if let Ok(declaration) = periodic_source::Declaration::of(&config, entry) {
+                periodic_by_point
+                    .entry(declaration.point.clone())
+                    .or_default()
+                    .push(declaration);
+            }
+        }
         Self {
             hub,
             config,
             store,
             by_point,
+            periodic_by_point,
             trackers: last
                 .into_iter()
                 .map(|(k, r)| (k, Tracker::new(r)))
@@ -546,6 +675,7 @@ impl Recorder {
             factors: HashMap::new(),
             periods: Periods::default(),
             integrals: HashMap::new(),
+            estimates: HashMap::new(),
             started: now_ms(),
             lit_by: HashMap::new(),
         }
@@ -582,7 +712,10 @@ impl Recorder {
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
-                _ = tick.tick() => self.hold_powers(None).await,
+                _ = tick.tick() => {
+                    self.read_periodic().await;
+                    self.hold_powers(None).await;
+                },
                 event = events.recv() => match event {
                     Ok(Event::Availability { device, online }) => {
                         if !online {
@@ -599,6 +732,7 @@ impl Recorder {
                         }
                     }
                     Ok(Event::DeviceUpserted { device }) => {
+                        self.read_periodic().await;
                         if self.config.meters.iter().any(|m| m.estimate) {
                             self.index_estimates();
                         }
@@ -649,7 +783,7 @@ impl Recorder {
 
     /// A light's estimated power, counted over time like an integrated
     /// meter's (when its state, or one of its fixture's bulbs, moved).
-    async fn on_estimate(&mut self, moved: &moli_core::DeviceId, ts: u64) {
+    async fn on_estimate(&mut self, moved: &moli_core::DeviceId, _ts: u64) {
         let Some(indexes) = self.lit_by.get(moved) else {
             return; // no light moved
         };
@@ -660,20 +794,73 @@ impl Recorder {
             .iter()
             .map(|&i| self.config.meters[i].clone())
             .collect();
+        let now = now_ms();
         for meter in meters {
-            let Some(w) = device_of(&meter.point).and_then(|d| estimate::watts(&self.hub, &d))
-            else {
-                continue;
-            };
-            let started = self.started;
-            let next = self
-                .integral(&meter.id)
-                .observe(Some(w / 1000.0), ts, started);
-            self.file(&meter, next).await;
+            let power =
+                device_of(&meter.point).and_then(|id| estimate::watts_at(&self.hub, &id, now));
+            self.record_estimate_at(&meter, power, now).await;
+        }
+    }
+
+    /// Finish known power at its validity end before admitting another value.
+    /// A missing input stops the hold; return only anchors a new interval.
+    async fn record_estimate_at(
+        &mut self,
+        meter: &MeterConfig,
+        power: Option<estimate::Power>,
+        now: u64,
+    ) {
+        if power.is_none() && !self.estimates.contains_key(&meter.id) {
+            return;
+        }
+        let last = self.trackers.get(&meter.id).map_or(
+            Reading {
+                kwh: 0.0,
+                ts: self.started,
+            },
+            |tracker| tracker.last,
+        );
+        let mut held = self
+            .estimates
+            .remove(&meter.id)
+            .unwrap_or_else(|| estimate::Accumulator::new(last));
+        let ended = held.finish(now, self.started);
+        // Preserve pending energy on failure, but clear its running hold now:
+        // a retry cannot invent more energy after the input was lost.
+        self.estimates.insert(meter.id.clone(), held);
+        self.file(meter, ended).await;
+        let persisted = self.trackers.get(&meter.id).map(|tracker| tracker.last);
+        if persisted.is_none_or(|reading| reading.kwh.to_bits() != ended.kwh.to_bits()) {
+            return;
+        }
+        let Some(power) = power else {
+            return;
+        };
+        if now < ended.ts || power.ts > now || now >= power.valid_until {
+            return;
+        }
+        let anchor = Reading {
+            kwh: ended.kwh,
+            ts: now,
+        };
+        if persisted.is_none_or(|reading| reading.ts != now) {
+            // The zero-energy anchor prevents the next consumption being
+            // spread backwards over a gap or over process downtime.
+            self.commit(&meter.id, Tracker::new(anchor), Vec::new())
+                .await;
+        }
+        if self.trackers.get(&meter.id).is_some_and(|tracker| {
+            tracker.last.ts == now && tracker.last.kwh.to_bits() == anchor.kwh.to_bits()
+        }) {
+            self.estimates
+                .get_mut(&meter.id)
+                .expect("estimate was inserted")
+                .start(power, now);
         }
     }
 
     async fn on_state(&mut self, point: &str, value: &Value, ts: u64) {
+        self.on_periodic(point).await;
         if self
             .config
             .tariff
@@ -698,6 +885,54 @@ impl Recorder {
             if let Some(sample) = self.hub.state(&PointId::from(point.clone())) {
                 self.on_meter(&point, &sample.value, sample.ts).await;
             }
+        }
+    }
+
+    /// Bounded reread of declared indexes, including equal values refreshed
+    /// without an Event. Never substitutes the tick time for Sample.ts.
+    async fn read_periodic(&self) {
+        for point in self.periodic_by_point.keys() {
+            self.on_periodic(point).await;
+        }
+    }
+
+    async fn on_periodic(&self, point: &str) {
+        let Some(declarations) = self.periodic_by_point.get(point) else {
+            return;
+        };
+        // One coherent view for the source, shared by day/month definitions.
+        // The event payload may precede a unit change, so it is only a wakeup.
+        let observation = periodic_source::observation(&self.hub, point);
+        for declaration in declarations {
+            let descriptor = observation.descriptor.clone();
+            let available = observation.available;
+            let sample = observation.sample;
+            let store = Arc::clone(&self.store);
+            let declaration = declaration.clone();
+            let id = declaration.definition.id.clone();
+            let price = self
+                .config
+                .meters
+                .iter()
+                .find(|meter| meter.id == declaration.meter)
+                .and_then(|meter| meter.price);
+            let pricing = periodic_source::PriceRequest::new(price, &self.config.currency);
+            let result = blocking(move || {
+                store.source_update_pricing(&declaration, descriptor, sample, pricing?, now_ms())
+            })
+            .await;
+            let status = match &result {
+                Ok(code) => *code,
+                Err(error) => source_error(error),
+            };
+            self.store.source_status(
+                &id,
+                if available && sample.is_none() && status == "unavailable" {
+                    "invalid_sample"
+                } else {
+                    status
+                },
+            );
         }
     }
 
@@ -740,7 +975,10 @@ impl Recorder {
     /// Counts every held power until now (all meters, or one device's going
     /// offline: then nothing more is held).
     async fn hold_powers(&mut self, offline: Option<&moli_core::DeviceId>) {
-        let now = now_ms();
+        self.hold_powers_at(offline, now_ms()).await;
+    }
+
+    async fn hold_powers_at(&mut self, offline: Option<&moli_core::DeviceId>, now: u64) {
         let meters: Vec<MeterConfig> = self
             .config
             .meters
@@ -756,6 +994,15 @@ impl Recorder {
             .cloned()
             .collect();
         for meter in meters {
+            if meter.estimate {
+                let power = if offline.is_none() {
+                    device_of(&meter.point).and_then(|id| estimate::watts_at(&self.hub, &id, now))
+                } else {
+                    None
+                };
+                self.record_estimate_at(&meter, power, now).await;
+                continue;
+            }
             let started = self.started;
             let integral = self.integral(&meter.id);
             let Some((kw, _)) = integral.held else {
@@ -863,11 +1110,168 @@ impl Recorder {
     }
 }
 
+fn source_error(error: &EnergyError) -> &'static str {
+    match error {
+        EnergyError::Periodic(periodic::Rejected::Limit) => "limit",
+        EnergyError::Periodic(periodic::Rejected::DefinitionChanged) => "binding_changed",
+        _ => "storage_error",
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/estimate/support.rs"]
+mod powercalc_test_support;
+
+#[cfg(test)]
+#[path = "../tests/estimate/recorder.rs"]
+mod powercalc_recorder;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const H: u64 = meter::HOUR_MS;
+
+    #[tokio::test]
+    async fn periodic_admission_is_bounded_before_spawning_work() {
+        let hub = Hub::new(moli_runtime::HubOptions::default()).unwrap();
+        let store = Arc::new(Store::memory());
+        let energy = Energy {
+            inner: Arc::new(Inner {
+                store,
+                config: serde_json::from_str("{}").unwrap(),
+                tz: TimeZone::get("UTC").unwrap(),
+                hub,
+                periodic_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
+        };
+        let definition: periodic::Definition = serde_json::from_str(
+            r#"{"id":"synthetic","cycle":"day","timezone":"UTC","source":"delta","basis":"measured"}"#,
+        ).unwrap();
+        let input = periodic::Input {
+            sequence: 1,
+            ts: H,
+            change: periodic::Change::Sample { kwh: 1.0 },
+        };
+        let permit = Arc::clone(&energy.inner.periodic_slot)
+            .try_acquire_owned()
+            .unwrap();
+        assert!(matches!(
+            energy
+                .periodic_apply(definition.clone(), input.clone())
+                .await,
+            Err(EnergyError::Periodic(periodic::Rejected::Busy))
+        ));
+        assert!(
+            energy
+                .inner
+                .store
+                .periodic_state(&definition)
+                .unwrap()
+                .is_none()
+        );
+        drop(permit);
+        assert!(
+            !energy
+                .periodic_apply(definition.clone(), input.clone())
+                .await
+                .unwrap()
+                .duplicate
+        );
+        assert!(
+            energy
+                .periodic_apply(definition.clone(), input)
+                .await
+                .unwrap()
+                .duplicate
+        );
+        assert_eq!(
+            energy
+                .periodic_state(definition.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .sequence,
+            1
+        );
+        assert_eq!(
+            energy
+                .periodic_balances(definition, 0, 24 * H)
+                .await
+                .unwrap()[0]
+                .consumed_kwh,
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn periodic_abandoned_call_keeps_its_worker_slot_until_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("moli-periodic-abandon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("energy.db");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let energy = Energy {
+            inner: Arc::new(Inner {
+                store,
+                config: serde_json::from_str("{}").unwrap(),
+                tz: TimeZone::get("UTC").unwrap(),
+                hub: Hub::new(moli_runtime::HubOptions::default()).unwrap(),
+                periodic_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            }),
+        };
+        let definition: periodic::Definition = serde_json::from_str(
+            r#"{"id":"synthetic","cycle":"day","timezone":"UTC","source":"delta","basis":"measured"}"#,
+        ).unwrap();
+        let input = periodic::Input {
+            sequence: 1,
+            ts: H,
+            change: periodic::Change::Sample { kwh: 1.0 },
+        };
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let submitted = {
+            let energy = energy.clone();
+            let definition = definition.clone();
+            let input = input.clone();
+            tokio::spawn(async move { energy.periodic_apply(definition, input).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while energy.inner.periodic_slot.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // No await occurs between admission and spawn_blocking: even when the
+        // caller disappears, its accepted transaction owns the permit.
+        submitted.abort();
+        assert!(submitted.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            energy
+                .periodic_apply(definition.clone(), input.clone())
+                .await,
+            Err(EnergyError::Periodic(periodic::Rejected::Busy))
+        ));
+        blocker.execute_batch("COMMIT").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while energy.inner.periodic_slot.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            energy
+                .periodic_apply(definition, input)
+                .await
+                .unwrap()
+                .duplicate
+        );
+        drop(blocker);
+        drop(energy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn imports_price_unbilled_hours_by_hour_of_day() {
@@ -928,5 +1332,256 @@ mod tests {
         assert_eq!(p.time_in("HP", 20 * H, 24 * H), 2 * H);
         // Before 10:00 nothing is known: eligible.
         assert_eq!(p.time_in("HC", 8 * H, 11 * H), 2 * H);
+    }
+}
+
+#[cfg(test)]
+mod periodic_source_r1 {
+    use super::*;
+    use moli_core::{Access, Device, Kind, PointSpec, Semantic};
+    use moli_runtime::{BoxFuture, Driver, DriverCtx, HubOptions, spawn_driver};
+    use std::sync::Mutex;
+    use tokio::sync::{mpsc, oneshot};
+
+    enum Update {
+        Unit(Unit),
+        Index(f64),
+    }
+    type Message = (Update, oneshot::Sender<()>);
+    struct Source {
+        updates: Mutex<Option<mpsc::Receiver<Message>>>,
+        ready: Mutex<Option<oneshot::Sender<()>>>,
+    }
+    fn device(ctx: &DriverCtx, unit: Unit) -> Device {
+        Device {
+            id: ctx.device_id("meter"),
+            instance: ctx.instance().clone(),
+            native_name: "Synthetic index".into(),
+            manufacturer: None,
+            model: None,
+            description: None,
+            native_room: None,
+            members: Vec::new(),
+            points: vec![PointSpec {
+                key: "index".into(),
+                label: "Index".into(),
+                semantic: Semantic::Energy,
+                kind: Kind::Numeric {
+                    min: Some(0.0),
+                    max: None,
+                    step: None,
+                },
+                unit: Some(unit),
+                access: Access {
+                    read: true,
+                    write: false,
+                },
+            }],
+        }
+    }
+    impl Driver for Source {
+        fn kind(&self) -> &'static str {
+            "synthetic"
+        }
+        fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
+            let mut updates = self.updates.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                let id = ctx.device_id("meter");
+                ctx.upsert_device(device(ctx, Unit::KiloWattHour));
+                ctx.set_availability(&id, true);
+                ctx.ready();
+                let _ = self.ready.lock().unwrap().take().unwrap().send(());
+                while let Some((update, ack)) = updates.recv().await {
+                    // Enforce distinct real timestamps after persistent activation.
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    match update {
+                        Update::Unit(unit) => ctx.upsert_device(device(ctx, unit)),
+                        Update::Index(value) => ctx.pulse_state(&id, "index", Value::Float(value)),
+                    }
+                    let _ = ack.send(());
+                }
+                Ok(())
+            })
+        }
+    }
+    struct Fixture {
+        recorder: Recorder,
+        declaration: periodic_source::Declaration,
+        events: tokio::sync::broadcast::Receiver<Event>,
+        updates: mpsc::Sender<Message>,
+        stop: CancellationToken,
+        driver: JoinHandle<()>,
+    }
+    impl Fixture {
+        async fn new() -> Self {
+            let hub = Hub::new(HubOptions::default()).unwrap();
+            let events = hub.subscribe();
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "meter":[{"id":"index","name":"Index","point":"synthetic:meter/index","role":"total","reset":"never"}],
+                "periodic":[{"id":"day","name":"Daily","meter":"index","cycle":"day"}]
+            })).unwrap();
+            let declaration =
+                periodic_source::Declaration::of(&config, &config.periodic[0]).unwrap();
+            let store = Arc::new(Store::memory());
+            store.source_activate(&declaration, now_ms()).unwrap();
+            let recorder = Recorder::new(hub.clone(), config, HashMap::new(), store);
+            let (updates, receiver) = mpsc::channel(4);
+            let (send, wait) = oneshot::channel();
+            let stop = CancellationToken::new();
+            let driver = spawn_driver(
+                &hub,
+                "synthetic".into(),
+                Arc::new(Source {
+                    updates: Mutex::new(Some(receiver)),
+                    ready: Mutex::new(Some(send)),
+                }),
+                stop.clone(),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                recorder,
+                declaration,
+                events,
+                updates,
+                stop,
+                driver,
+            }
+        }
+        async fn update(&self, update: Update) {
+            let (send, wait) = oneshot::channel();
+            self.updates.send((update, send)).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        async fn publish(&mut self, value: f64) -> (Value, u64) {
+            self.update(Update::Index(value)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Event::State {
+                        point, value, ts, ..
+                    } = self.events.recv().await.unwrap()
+                        && point.as_str() == "synthetic:meter/index"
+                        && value.as_f64().is_some()
+                    {
+                        return (value, ts);
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+        async fn deliver(&mut self, event: &(Value, u64)) {
+            self.recorder
+                .on_state("synthetic:meter/index", &event.0, event.1)
+                .await;
+        }
+        fn snapshot(&self) -> Option<periodic::Snapshot> {
+            self.recorder
+                .store
+                .periodic_state(&self.declaration.definition)
+                .unwrap()
+        }
+        fn amount(&self) -> Option<f64> {
+            let rows = self
+                .recorder
+                .store
+                .periodic_balances(&self.declaration.definition, 0, i64::MAX as u64)
+                .unwrap();
+            (!rows.is_empty()).then(|| rows.iter().map(|r| r.consumed_kwh).sum())
+        }
+        async fn close(self) {
+            self.stop.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.driver)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn periodic_source_r1_queued_kwh_event_cannot_bind_to_a_new_wh_descriptor() {
+        let mut f = Fixture::new().await;
+        f.recorder.read_periodic().await;
+        let retained = f.publish(0.5).await;
+        f.update(Update::Unit(Unit::WattHour)).await;
+        assert_eq!(
+            f.recorder
+                .hub
+                .state(&PointId::from("synthetic:meter/index"))
+                .unwrap()
+                .value,
+            Value::Null
+        );
+        f.deliver(&retained).await;
+        let after_retained = f.snapshot();
+        let fresh = f.publish(500.0).await;
+        f.deliver(&fresh).await;
+        let fresh_anchor = f.snapshot().unwrap().source_kwh;
+        let before_equal = f.amount();
+        let equal = f.publish(500.0).await;
+        f.deliver(&equal).await;
+        let amount = f.amount();
+        f.close().await;
+        assert!(
+            after_retained.is_none(),
+            "an event from the old descriptor must not create the first anchor"
+        );
+        assert_eq!(fresh_anchor, Some(0.5));
+        assert!(before_equal.is_none());
+        assert_eq!(
+            amount,
+            Some(0.0),
+            "same physical index in Wh must not invent 0.4995 kWh"
+        );
+    }
+    #[tokio::test]
+    async fn periodic_source_r1_stable_unit_still_counts_a_real_increment() {
+        let mut f = Fixture::new().await;
+        let first = f.publish(0.5).await;
+        f.deliver(&first).await;
+        let second = f.publish(1.0).await;
+        f.deliver(&second).await;
+        assert_eq!(f.amount(), Some(0.5));
+        assert_eq!(f.snapshot().unwrap().sequence, 2);
+        f.close().await;
+    }
+    #[tokio::test]
+    async fn periodic_source_r1_reread_uses_the_current_sample_and_its_unit() {
+        let mut f = Fixture::new().await;
+        let _retained = f.publish(0.5).await;
+        f.update(Update::Unit(Unit::WattHour)).await;
+        f.recorder.read_periodic().await;
+        assert!(f.snapshot().is_none());
+        let _fresh = f.publish(500.0).await;
+        f.recorder.read_periodic().await;
+        assert_eq!(f.snapshot().unwrap().source_kwh, Some(0.5));
+        let _equal = f.publish(500.0).await;
+        f.recorder.read_periodic().await;
+        assert_eq!(f.amount(), Some(0.0));
+        f.close().await;
+    }
+    #[tokio::test]
+    async fn periodic_source_r1_rebase_requires_three_consumed_coherent_observations() {
+        let mut f = Fixture::new().await;
+        for value in [100.0, 100.5, 50.0, 50.1, 50.2] {
+            let event = f.publish(value).await;
+            // Await the real recorder, not merely publication into the Hub.
+            f.deliver(&event).await;
+        }
+        let status = f
+            .recorder
+            .store
+            .source_info(&f.declaration, "Counter", now_ms())
+            .status;
+        let sequence = f.snapshot().unwrap().sequence;
+        let amount = f.amount();
+        f.close().await;
+        assert_eq!(status, "discontinuity");
+        assert_eq!(sequence, 2);
+        assert_eq!(amount, Some(0.5));
     }
 }

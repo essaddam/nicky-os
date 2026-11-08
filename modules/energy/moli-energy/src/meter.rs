@@ -11,6 +11,7 @@
 //! the next readings tell a glitch from a real change.
 
 use crate::config::Reset;
+use serde::{Deserialize, Serialize};
 
 pub const HOUR_MS: u64 = 3_600_000;
 /// A longer gap is crammed into its last 31 days (better than nothing).
@@ -21,7 +22,8 @@ const SLACK_KWH: f64 = 1.0;
 /// (replaced meter, recalibration): rebased, nothing counted.
 const REBASE_AFTER: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reading {
     pub kwh: f64,
     pub ts: u64,
@@ -39,7 +41,8 @@ pub enum Outcome {
 }
 
 /// A meter's memory: its last accepted reading and a pending suspect one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tracker {
     pub last: Reading,
     suspect: Option<(Reading, u32)>,
@@ -58,6 +61,15 @@ impl Tracker {
             last,
             suspect: None,
         }
+    }
+
+    /// Reject corrupt checkpoints before they enter the normalizer.
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        let valid = |r: Reading| r.kwh.is_finite() && r.kwh >= 0.0 && i64::try_from(r.ts).is_ok();
+        valid(self.last)
+            && self.suspect.is_none_or(|(r, n)| {
+                valid(r) && r.ts > self.last.ts && (1..REBASE_AFTER).contains(&n)
+            })
     }
 
     /// Takes `next` into account; `self.last` follows unless held.

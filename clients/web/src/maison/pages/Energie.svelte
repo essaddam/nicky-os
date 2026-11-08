@@ -3,7 +3,9 @@
   import { home, hub, value, isOn, nameOf, deviceKind, doorOpen, act } from '../lib/home.svelte.js';
   import { energy, useEnergy, euros, kwh, watts, power, liveLook, billOf } from '../lib/energy-live.svelte.js';
   import { offPeak, nextChange, clockText, minutesText, windowText, baseload, typicalDay, todayByHour, prices, advise } from '../lib/energy-advice.js';
-  import { t } from '../../lib/i18n.svelte.js';
+  import { t, locale } from '../../lib/i18n.svelte.js';
+  import { periodicStatus, periodicQuantity, periodicDate, periodicCost, periodicCostStatus, periodicPricing, periodicMoney, periodicPrice } from '../lib/periodic-energy.js';
+  import { liveBreakdown, historyBreakdown } from '../lib/energy-breakdown.js';
   import Icon from '../ui/Icon.svelte';
   import EnergyChart from '../ui/EnergyChart.svelte';
   import TariffPie from '../ui/TariffPie.svelte';
@@ -38,44 +40,12 @@
     return typeof v === 'number' ? v : (fallback ?? null);
   };
 
-  const total = $derived(s?.meters.find((m) => m.role === 'total'));
-  const now = $derived(total ? livePower(total.power, total.power_w) : null);
+  const direct = $derived(liveBreakdown(s, hub.devices, Math.max(home.now, Date.now()), { rest: t('energie.reste'), lights: t('energie.lumieres') }));
+  const now = $derived(direct.total);
   const meterNow = $derived(s?.live ? livePower(s.live.point, s.live.value) : null);
   const look = $derived(liveLook(meterNow, s?.live?.warn));
 
-  // Appliances measured at their plug: shown inside their circuit, or
-  // inside what no circuit explains (never added on top).
-  const appliances = $derived((s?.meters ?? []).filter((m) => m.role === 'appliance'));
-  // The smart lights (estimated) outside any measured circuit: a line of
-  // their own, taken out of « le reste » (so the lines add up to the total).
-  const lights = $derived(appliances.filter((a) => a.estimated && !a.within));
-  const inside = (row) =>
-    row === '__lights' ? lights : appliances.filter((a) => (a.within ?? '__rest') === row && !(a.estimated && !a.within));
-
-  // Who draws power right now: each circuit, then what none explains.
-  const draws = $derived.by(() => {
-    if (!s) return [];
-    const list = s.meters
-      .filter((m) => m.role === 'circuit' && m.power)
-      .map((m) => ({ id: m.id, name: m.name, w: Math.max(0, livePower(m.power, m.power_w) ?? 0) }));
-    const lit = lights.reduce((t, a) => t + Math.max(0, livePower(a.power, a.power_w) ?? 0), 0);
-    if (lights.length) list.push({ id: '__lights', name: t('energie.lumieres'), w: lit, estimated: true });
-    if (now != null) {
-      const rest = Math.max(0, now - list.reduce((t, c) => t + c.w, 0));
-      list.push({ id: '__rest', name: t('energie.reste'), w: rest, rest: true });
-    }
-    return list
-      .filter((c) => c.w >= 1)
-      .sort((a, b) => b.w - a.w)
-      .map((c) => ({
-        ...c,
-        subs: inside(c.id)
-          .map((a) => ({ id: a.id, name: a.name, estimated: a.estimated, w: Math.max(0, livePower(a.power, a.power_w) ?? 0) }))
-          .filter((a) => a.w >= 1)
-          .sort((a, b) => b.w - a.w),
-      }));
-  });
-  const drawMax = $derived(Math.max(1, ...draws.map((d) => d.w)));
+  const draws = $derived([...direct.rows].sort((a, b) => (b.w ?? -1) - (a.w ?? -1)));
 
   const isHc = $derived(/hc/i.test(s?.period ?? ''));
   const vsYesterday = $derived.by(() => {
@@ -101,39 +71,9 @@
     ['yesterday', 'energie.span.yesterday'],
     ['month', 'energie.span.month'],
   ];
-  const parts = $derived.by(() => {
-    const period = s?.[span];
-    if (!period) return [];
-    const list = s.meters
-      .filter((m) => m.role === 'circuit')
-      .map((m) => ({ id: m.id, name: m.name, ...(period.meters[m.id] ?? { kwh: 0 }) }));
-    const of = (a) => period.meters[a.id] ?? { kwh: 0 };
-    const lit = lights.reduce((t, a) => t + (of(a).kwh ?? 0), 0);
-    const litCost = lights.some((a) => of(a).cost != null) ? lights.reduce((t, a) => t + (of(a).cost ?? 0), 0) : null;
-    if (lights.length) list.push({ id: '__lights', name: t('energie.lumieres'), kwh: lit, cost: litCost, estimated: true });
-    if (period.unmeasured) {
-      const r = period.unmeasured;
-      list.push({
-        id: '__rest',
-        name: t('energie.reste'),
-        kwh: Math.max(0, r.kwh - lit),
-        cost: r.cost != null ? Math.max(0, r.cost - (litCost ?? 0)) : null,
-        rest: true,
-      });
-    }
-    return list
-      .filter((p) => p.kwh > 0.01)
-      .sort((a, b) => b.kwh - a.kwh)
-      .map((p) => ({
-        ...p,
-        subs: inside(p.id)
-          .map((a) => ({ id: a.id, name: a.name, estimated: a.estimated, ...(period.meters[a.id] ?? { kwh: 0 }) }))
-          .filter((a) => a.kwh > 0.005)
-          .sort((a, b) => b.kwh - a.kwh),
-      }));
-  });
-  const partsMax = $derived(Math.max(0.01, ...parts.map((p) => p.kwh)));
-  const partsTotal = $derived(parts.reduce((t, p) => t + p.kwh, 0));
+  const history = $derived(historyBreakdown(s?.[span], s?.meters ?? [], { rest: t('energie.reste'), lights: t('energie.lumieres') }));
+  const parts = $derived(history.rows);
+
   // This month, the share billed off-peak.
   const offShare = $derived.by(() => {
     const grid = (s?.meters ?? []).filter((m) => m.role === 'grid');
@@ -331,14 +271,14 @@
             {#each draws as d (d.id)}
               <li class:rest={d.rest}>
                 <span class="name">{d.name}{#if d.estimated} <small class="muted" title={t('energie.estime_ampoules')}>{t('energie.estime')}</small>{/if}</span>
-                <span class="track"><i style="width:{(d.w / drawMax) * 100}%"></i></span>
-                <b class="num">{watts(d.w)}</b>
+                <span class="track">{#if d.percent != null}<i style="width:{d.percent}%"></i>{/if}</span>
+                <b class="num">{d.w == null ? t('energie.indisponible') : watts(d.w)}</b>
               </li>
               {#each d.subs as a (a.id)}
                 <li class="sub">
                   <span class="name">{t('energie.dont', { name: a.name })}{#if a.estimated} <small class="muted" title={t('energie.estime_ampoule')}>{t('energie.estime')}</small>{/if}</span>
-                  <span class="track"><i style="width:{(a.w / drawMax) * 100}%"></i></span>
-                  <b class="num">{watts(a.w)}</b>
+                  <span class="track">{#if a.percent != null}<i style="width:{a.percent}%"></i>{/if}</span>
+                  <b class="num">{a.w == null ? t('energie.indisponible') : watts(a.w)}</b>
                 </li>
               {/each}
             {/each}
@@ -361,21 +301,24 @@
           <ul class="bars">
             {#each parts as p (p.id)}
               <li class:rest={p.rest}>
-                <span class="name">{p.name} <small class="muted">{t('energie.pct', { n: Math.round((p.kwh / partsTotal) * 100) })}{p.estimated ? ' ≈' : ''}</small></span>
-                <span class="track"><i style="width:{(p.kwh / partsMax) * 100}%"></i></span>
-                <b class="num">{kwh(p.kwh)} kWh</b>
-                {#if p.cost != null}<small class="muted num cost">{euros(p.cost, cur)}</small>{/if}
+                <span class="name">{p.name} <small class="muted">{p.percent == null ? t('energie.part_indisponible') : t('energie.pct', { n: Math.round(p.percent) })}{p.estimated ? ' ≈' : ''}</small></span>
+                <span class="track">{#if p.percent != null}<i style="width:{p.percent}%"></i>{/if}</span>
+                <b class="num">{p.kwh == null ? t('energie.indisponible') : `${kwh(p.kwh)} kWh`}</b>
+                <small class="muted num cost">{p.cost == null ? t('energie.cout_indisponible') : euros(p.cost, cur)}</small>
               </li>
               {#each p.subs as a (a.id)}
                 <li class="sub">
                   <span class="name">{t('energie.dont', { name: a.name })}{#if a.estimated} <small class="muted" title={t('energie.estime_ampoule')}>{t('energie.estime')}</small>{/if}</span>
-                  <span class="track"><i style="width:{(a.kwh / partsMax) * 100}%"></i></span>
-                  <b class="num">{kwh(a.kwh)} kWh</b>
-                  {#if a.cost != null}<small class="muted num cost">{euros(a.cost, cur)}</small>{/if}
+                  <span class="track">{#if a.percent != null}<i style="width:{a.percent}%"></i>{/if}</span>
+                  <b class="num">{a.kwh == null ? t('energie.indisponible') : `${kwh(a.kwh)} kWh`}</b>
+                  <small class="muted num cost">{a.cost == null ? t('energie.cout_indisponible') : euros(a.cost, cur)}</small>
                 </li>
               {/each}
             {/each}
           </ul>
+          {#if parts.some((part) => part.estimated || part.subs.some((sub) => sub.estimated))}
+            <p class="muted">{t('energie.historique_estime')}</p>
+          {/if}
         {:else}
           <p class="muted">{t('energie.repartition.vide')}</p>
         {/if}
@@ -413,10 +356,81 @@
         {t('energie.histo.avant_moli')}
       </p>
     </section>
+    {#if s.periodic?.length}
+      <section class="card periodic">
+        <h2>{t('energie.periodic.title')}</h2>
+        <p class="muted">{t('energie.periodic.note')}</p>
+        <p class="muted">{t('energie.periodic.cost.note')}</p>
+        <div class="periodic-scroll">
+          <table>
+            <thead><tr>
+              <th scope="col">{t('energie.periodic.name')}</th>
+              <th scope="col">{t('energie.periodic.current')}</th>
+              <th scope="col">{t('energie.periodic.previous')}</th>
+              <th scope="col">{t('energie.periodic.last')}</th>
+              <th scope="col">{t('energie.periodic.status')}</th>
+            </tr></thead>
+            <tbody>
+              {#each s.periodic as counter (counter.id)}
+                {@const pricing = periodicPricing(counter)}
+                <tr>
+                  <th scope="row">{counter.name}<small>{counter.cycle === 'day' ? t('energie.periodic.day') : t('energie.periodic.month')}</small></th>
+                  {#each [counter.current, counter.previous] as window}
+                    {@const cost = periodicCost(window, counter.pricing)}
+                    <td>
+                      {#if periodicQuantity(window) == null}
+                        <span>{t('energie.periodic.absent')}</span>
+                      {:else}
+                        <span>{kwh(periodicQuantity(window))} kWh</span>
+                      {/if}
+                      <small class="periodic-cost">
+                        {#if cost == null}
+                          {t(periodicCostStatus(window, counter.pricing))}
+                        {:else}
+                          {t('energie.periodic.cost.known', { amount: periodicMoney(cost, pricing.currency, locale()) })}
+                        {/if}
+                      </small>
+                      {#if window}
+                        <small>{t('energie.periodic.window', { from: periodicDate(window.from, counter.timezone, locale()), to: periodicDate(window.to, counter.timezone, locale()) })}</small>
+                        {#if window.partial}<small>{t('energie.periodic.partial')}</small>{/if}
+                        {#if window.allocation_estimated}<small>{t('energie.periodic.allocation')}</small>{/if}
+                      {/if}
+                    </td>
+                  {/each}
+                  <td>{kwh(counter.source_kwh)} kWh<small>{periodicDate(counter.consumed_at, counter.timezone, locale())}</small></td>
+                  <td>{t(periodicStatus(counter.status))}
+                    {#if !counter.source_available && counter.status !== 'unavailable'}<small>{t('energie.periodic.offline')}</small>{/if}
+                    {#if pricing.statusKey !== 'energie.periodic.pricing.status.ready'}
+                      <small class="periodic-price">{t(pricing.statusKey)}</small>
+                    {/if}
+                    {#if pricing.configuredPrice != null && (pricing.pending || pricing.configuredPrice !== pricing.appliedPrice)}
+                      <small class="periodic-price">{t('energie.periodic.pricing.configured', { amount: periodicPrice(pricing.configuredPrice, pricing.currency, locale()) })}</small>
+                    {/if}
+                    {#if pricing.appliedPrice != null}
+                      <small class="periodic-price">{t('energie.periodic.pricing.applied', { amount: periodicPrice(pricing.appliedPrice, pricing.currency, locale()) })}</small>
+                      {#if pricing.appliedAt != null}
+                        <small>{t('energie.periodic.pricing.applied_after', { at: periodicDate(pricing.appliedAt, counter.timezone, locale()) })}</small>
+                      {/if}
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
   {/if}
 </div>
 
 <style>
+  .periodic-scroll { overflow-x: auto; }
+  .periodic table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+  .periodic th, .periodic td { padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .periodic small { display: block; margin-top: 4px; color: var(--ink-3); font-weight: 400; }
+  .periodic .periodic-cost { color: var(--ink-2); font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .periodic-price { max-width: 34ch; overflow-wrap: anywhere; }
+
   .energie {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
