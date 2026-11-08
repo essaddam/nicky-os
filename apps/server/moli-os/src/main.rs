@@ -12,6 +12,9 @@ use std::time::Instant;
 #[path = "timer_cli_tests.rs"]
 mod timer_cli_tests;
 
+#[cfg(test)]
+mod backup_demo_tests;
+
 use anyhow::{Context as _, bail, ensure};
 use clap::{Parser, Subcommand};
 use moli_core::InstanceId;
@@ -64,7 +67,7 @@ enum Command {
     /// Tuya devices.
     #[command(subcommand)]
     Tuya(TuyaCommand),
-    /// Copy everything Moli knows into a new folder (safe while it runs).
+    #[command(about = moli_i18n::tr("backup.help"))]
     Backup { dir: PathBuf },
     /// Put a backup back into the data directory (moli-os stopped).
     Restore {
@@ -72,6 +75,8 @@ enum Command {
         /// Overwrite the files already there.
         #[arg(long)]
         force: bool,
+        #[arg(long, help = moli_i18n::tr("backup.check_help"))]
+        check: bool,
     },
     /// Exit 0 if the local instance answers `/api/health` (container
     /// healthcheck: the image has no curl).
@@ -238,6 +243,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Health) = &cli.command {
         return health();
     }
+    if let Some(Command::Restore {
+        dir, check: true, ..
+    }) = &cli.command
+    {
+        return backup::check(dir);
+    }
     // Profile tools need no configuration (any agent can check a profile
     // anywhere), except approving one: that is for this installation.
     if let Some(Command::Profile(command)) = &cli.command {
@@ -249,22 +260,103 @@ fn main() -> anyhow::Result<()> {
     // A new house starts without a configuration: `serve` writes a minimal
     // one; every other command needs the real thing.
     let serving = matches!(cli.command, None | Some(Command::Serve));
-    let config = if serving && !cli.config.exists() && fresh(&cli.config) {
+    let starting = serving && !cli.config.exists() && fresh(&cli.config);
+    // Even creation of a starter config must obey an interrupted restore fence.
+    let starter_lease = if starting {
+        Some(backup::StorageLease::writer(
+            cli.config
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new(".")),
+        )?)
+    } else {
+        None
+    };
+    let config = if starting {
         Config::starter(&cli.config)?
     } else {
         Config::load(&cli.config)?
     };
+    let lease = if local_storage_writer(cli.command.as_ref()) && starter_lease.is_none() {
+        Some(backup::StorageLease::writer(&config.server.data_dir)?)
+    } else {
+        starter_lease
+    };
+    // Loading config precedes locating its storage lock. Reload under the lease
+    // so a concurrent restore cannot leave a server using the previous guard.
+    let config = if !starting && let Some(lease) = &lease {
+        let current = Config::load(&cli.config)?;
+        ensure!(
+            lease.covers(&current.server.data_dir)?,
+            "{}",
+            moli_i18n::tr!("backup.changed")
+        );
+        current
+    } else {
+        config
+    };
     run_command(cli.command.unwrap_or(Command::Serve), config, boot)
 }
 
+fn local_storage_writer(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        None | Some(
+            Command::Serve
+                | Command::CheckConfig
+                | Command::Secrets(_)
+                | Command::Tuya(_)
+                | Command::Energy(_)
+        )
+    )
+}
+
+#[cfg(test)]
+mod backup_cli_tests {
+    use super::*;
+
+    #[test]
+    fn local_writer_hooks_cover_every_disk_mutating_command() {
+        for args in [
+            vec!["moli-os"],
+            vec!["moli-os", "serve"],
+            vec!["moli-os", "secrets", "set", "fixture", "key"],
+            vec!["moli-os", "secrets", "forget", "fixture", "key"],
+            vec!["moli-os", "tuya", "import"],
+            vec!["moli-os", "energy", "import"],
+            vec!["moli-os", "energy", "demo"],
+        ] {
+            assert!(local_storage_writer(
+                Cli::try_parse_from(args).unwrap().command.as_ref()
+            ));
+        }
+    }
+
+    #[test]
+    fn read_only_and_remote_commands_do_not_take_the_writer_lease() {
+        for args in [
+            vec!["moli-os", "health"],
+            vec!["moli-os", "profile", "list"],
+            vec!["moli-os", "timer", "fixture", "cancel"],
+            vec!["moli-os", "restore", "fixture", "--check"],
+            vec!["moli-os", "backup", "fixture"],
+        ] {
+            assert!(!local_storage_writer(
+                Cli::try_parse_from(args).unwrap().command.as_ref()
+            ));
+        }
+    }
+}
+
 fn run_command(command: Command, config: Config, boot: Instant) -> anyhow::Result<()> {
+    let data_dir = &config.server.data_dir;
     match command {
         Command::Profile(_) | Command::Catalogue(_) | Command::Health => {
             unreachable!("handled above")
         }
         Command::Dependency(command) => dependency_command(&config, command),
         Command::Scene(command) => scene_command(&config, command),
-        Command::Backup { dir } => backup::backup(&config.server.data_dir, &dir),
+        Command::Backup { dir } => backup::backup(data_dir, &dir),
         Command::Temporal { device, value } => temporal_command(&config, &device, value),
         Command::Press { point, request_id } => press(&config, &point, request_id.as_deref()),
         Command::Timer {
@@ -288,7 +380,7 @@ fn run_command(command: Command, config: Config, boot: Instant) -> anyhow::Resul
                 "moli-os counter",
             )
         }
-        Command::Restore { dir, force } => backup::restore(&config.server.data_dir, &dir, force),
+        Command::Restore { dir, force, .. } => backup::restore(data_dir, &dir, force),
         Command::Tuya(TuyaCommand::Import {
             instance,
             devices_file,
@@ -307,14 +399,11 @@ fn run_command(command: Command, config: Config, boot: Instant) -> anyhow::Resul
                 "no master key (MOLI_MASTER_KEY[_FILE], or master.key in the data directory)",
             )?;
             let path = config.server.data_dir.join("secrets.enc");
+            let secret_name = format!("{instance}/{name}");
             let existed = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(moli_runtime::forget_secret(
-                    &path,
-                    &key,
-                    &format!("{instance}/{name}"),
-                ))?;
+                .block_on(moli_runtime::forget_secret(&path, &key, &secret_name))?;
             println!(
                 "{instance}/{name}: {}",
                 if existed { "forgotten" } else { "not found" }
@@ -322,8 +411,7 @@ fn run_command(command: Command, config: Config, boot: Instant) -> anyhow::Resul
             Ok(())
         }
         Command::Secrets(SecretsCommand::Set { instance, name }) => {
-            // Typed at a terminal, the value would echo on screen (and end
-            // up in scrollback, recordings…): demand a pipe.
+            // Require a pipe so a typed secret never reaches terminal history.
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 bail!(
                     "pipe the value, never type it: read -rs V; printf %s \"$V\" | moli-os secrets set {instance} {name}"
@@ -374,15 +462,21 @@ fn demo_fresh(config: &Config) -> anyhow::Result<()> {
     };
     let data = &config.server.data_dir;
     std::fs::create_dir_all(data).with_context(|| format!("cannot create {}", data.display()))?;
-    let empty = std::fs::read_dir(data)?.next().is_none();
+    let entries = std::fs::read_dir(data)?.collect::<Result<Vec<_>, _>>()?;
+    let empty = entries
+        .iter()
+        .all(|entry| entry.file_name() == backup::STORAGE_LOCK);
     if !empty && !data.join(DEMO_MARKER).exists() {
         bail!(
             "{} holds data that is not a demo's (no {DEMO_MARKER}): it is never emptied",
             data.display()
         );
     }
-    for entry in std::fs::read_dir(data)? {
-        let path = entry?.path();
+    for entry in entries {
+        if entry.file_name() == backup::STORAGE_LOCK {
+            continue;
+        }
+        let path = entry.path();
         if path.is_dir() {
             std::fs::remove_dir_all(&path)?;
         } else {
@@ -398,7 +492,7 @@ fn demo_fresh(config: &Config) -> anyhow::Result<()> {
         std::fs::read_dir(seed).with_context(|| format!("cannot read {}", seed.display()))?
     {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
+        if entry.file_type()?.is_file() && entry.file_name() != backup::STORAGE_LOCK {
             std::fs::copy(entry.path(), data.join(entry.file_name()))?;
         }
     }
@@ -837,6 +931,13 @@ fn profile_command(command: &ProfileCommand, config_path: &std::path::Path) -> a
                 );
             };
             let config = Config::load(config_path)?;
+            let lease = backup::StorageLease::writer(&config.server.data_dir)?;
+            let config = Config::load(config_path)?;
+            ensure!(
+                lease.covers(&config.server.data_dir)?,
+                "{}",
+                moli_i18n::tr!("backup.changed")
+            );
             print_profile(&compiled, Some(&file));
             let trust_file = config.server.data_dir.join(moli_profile::TRUST_FILE);
             let recorded = moli_profile::trust(&trust_file, &file).with_context(|| {
