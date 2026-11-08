@@ -244,6 +244,33 @@ struct Approvals {
     next_id: u64,
     pending: BTreeMap<u64, Arc<ApprovalRequest>>,
     permits: BTreeMap<u64, crate::CommandPermit>,
+    private_values: BTreeMap<u64, PrivateValue>,
+}
+
+struct PrivateValue(Value);
+
+#[derive(Debug)]
+struct ApprovalInput {
+    request: Arc<ApprovalRequest>,
+    permit: Option<crate::CommandPermit>,
+    private_value: Option<PrivateValue>,
+}
+
+#[cfg(test)]
+#[path = "hub_private_tests.rs"]
+mod private_command_tests;
+
+impl std::fmt::Debug for PrivateValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateValue").finish_non_exhaustive()
+    }
+}
+
+fn private_command_error(point: &PointId, value: &Value, mut error: CommandError) -> CommandError {
+    if let CommandError::Driver(reason) = &mut error {
+        moli_core::privacy::redact_command_error(point.as_str(), value, reason);
+    }
+    error
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1008,24 +1035,12 @@ impl Hub {
         let started = Instant::now();
         let actor = clean_actor(actor);
         if let Some(error) = command_input_error(point, &value) {
-            let target = if error == CommandError::Invalid(ValueError::TooLong) {
-                PointId::from(point.as_str().chars().take(MAX_POINT).collect::<String>())
-            } else {
-                point.clone()
-            };
-            self.record(
-                origin,
-                actor,
-                Action::Command {
-                    point: target,
-                    value: Value::Null,
-                },
-                outcome_of(&Err(error.clone())),
-                started,
-            );
+            self.record_input_error(point, &error, origin, actor, started);
             return Err(error);
         }
         let mut journal_correlation = None;
+        let private_input =
+            moli_core::privacy::private_command_point(point.as_str()).then(|| value.clone());
         let prepared = if permit.as_ref().is_some_and(|permit| !permit.allows(point)) {
             Err(CommandError::AccessDenied)
         } else {
@@ -1051,7 +1066,7 @@ impl Hub {
                             value,
                         };
                         let correlation = metadata.correlation.clone();
-                        return self
+                        let result = self
                             .send(
                                 prepared,
                                 Box::new(move |outcome| {
@@ -1068,6 +1083,13 @@ impl Hub {
                                 permit,
                             )
                             .await;
+                        return result.map_err(|error| {
+                            if let Some(input) = &private_input {
+                                private_command_error(point, input, error)
+                            } else {
+                                error
+                            }
+                        });
                     }
                     Verdict::Approval(reason) => {
                         let operation = prepared.is_operation();
@@ -1256,20 +1278,8 @@ impl Hub {
             .collect()
     }
 
-    /// Holds an order for a human; returns the request id.
-    fn hold(
-        &self,
-        point: &PointId,
-        value: &Value,
-        metadata: &CommandMetadata,
-        reason: &str,
-        operation: bool,
-        permit: Option<crate::CommandPermit>,
-    ) -> Result<u64, CommandError> {
-        let origin = metadata.origin;
-        let actor = metadata.actor.clone();
-        let now = now_ms();
-        let (device_name, native_name, rooms) = point
+    fn approval_identity(&self, point: &PointId) -> (String, String, Vec<String>) {
+        point
             .split()
             .map(|(device, _)| {
                 let (label, native) = {
@@ -1287,7 +1297,23 @@ impl Hub {
                     self.rooms_of(&device),
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Holds an order for a human; returns the request id.
+    fn hold(
+        &self,
+        point: &PointId,
+        value: &Value,
+        metadata: &CommandMetadata,
+        reason: &str,
+        operation: bool,
+        permit: Option<crate::CommandPermit>,
+    ) -> Result<u64, CommandError> {
+        let origin = metadata.origin;
+        let actor = metadata.actor.clone();
+        let now = now_ms();
+        let (device_name, native_name, rooms) = self.approval_identity(point);
         let replaced;
         let request = {
             let mut approvals = self
@@ -1304,7 +1330,11 @@ impl Hub {
                         && request.request_id.as_ref() == Some(key)
                 })
             {
-                if existing.value != *value {
+                let existing_value = approvals
+                    .private_values
+                    .get(&existing.id)
+                    .map_or(&existing.value, |private| &private.0);
+                if existing_value != value {
                     return Err(crate::TimerError::Conflict.into());
                 }
                 return Ok(existing.id);
@@ -1323,23 +1353,26 @@ impl Hub {
             for r in &superseded {
                 approvals.pending.remove(&r.id);
                 approvals.permits.remove(&r.id);
+                approvals.private_values.remove(&r.id);
             }
             while approvals.pending.len() >= MAX_PENDING {
                 let Some((&oldest, _)) = approvals.pending.iter().next() else {
                     break;
                 };
                 approvals.permits.remove(&oldest);
+                approvals.private_values.remove(&oldest);
                 if let Some(r) = approvals.pending.remove(&oldest) {
                     superseded.push(r);
                 }
             }
             replaced = superseded;
+            let private = moli_core::privacy::private_command_point(point.as_str());
             let request = Arc::new(ApprovalRequest {
                 id: approvals.next_id,
                 ts: now,
                 expires: now + APPROVAL_TTL_MS,
                 point: point.clone(),
-                value: value.clone(),
+                value: if private { Value::Null } else { value.clone() },
                 origin,
                 actor,
                 reason: reason.to_owned(),
@@ -1351,6 +1384,11 @@ impl Hub {
             });
             if let Some(permit) = permit {
                 approvals.permits.insert(request.id, permit);
+            }
+            if private {
+                approvals
+                    .private_values
+                    .insert(request.id, PrivateValue(value.clone()));
             }
             approvals.pending.insert(request.id, Arc::clone(&request));
             request
@@ -1383,6 +1421,33 @@ impl Hub {
             .collect()
     }
 
+    fn take_approval(
+        &self,
+        id: u64,
+        expected_point: &PointId,
+    ) -> Result<ApprovalInput, ApprovalError> {
+        let mut approvals = self
+            .0
+            .approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let request = match approvals.pending.get(&id) {
+            None => return Err(ApprovalError::Unknown),
+            Some(request) if &request.point != expected_point => {
+                return Err(ApprovalError::Mismatch);
+            }
+            Some(_) => approvals
+                .pending
+                .remove(&id)
+                .ok_or(ApprovalError::Unknown)?,
+        };
+        Ok(ApprovalInput {
+            request,
+            permit: approvals.permits.remove(&id),
+            private_value: approvals.private_values.remove(&id),
+        })
+    }
+
     /// A human approves (the order runs now) or denies a held order.
     /// Only the dashboard (`Origin::Ui`) may decide, and it must name the
     /// point it saw: a decision never lands on a request it did not show.
@@ -1398,22 +1463,11 @@ impl Hub {
             return Err(ApprovalError::HumanOnly);
         }
         let started = Instant::now();
-        let (request, permit) = {
-            let mut approvals = self
-                .0
-                .approvals
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let request = match approvals.pending.get(&id) {
-                None => return Err(ApprovalError::Unknown),
-                Some(r) if &r.point != expected_point => return Err(ApprovalError::Mismatch),
-                Some(_) => approvals
-                    .pending
-                    .remove(&id)
-                    .ok_or(ApprovalError::Unknown)?,
-            };
-            (request, approvals.permits.remove(&id))
-        };
+        let ApprovalInput {
+            request,
+            permit,
+            private_value,
+        } = self.take_approval(id, expected_point)?;
         if request.expires <= now_ms() {
             self.resolved(
                 &request,
@@ -1436,7 +1490,24 @@ impl Hub {
             );
             return Ok(());
         }
-        let prepared = match self.prepare(&request.point, &request.value) {
+        let value = match private_value {
+            Some(value) => value.0,
+            None if !moli_core::privacy::private_command_point(request.point.as_str()) => {
+                request.value.clone()
+            }
+            None => {
+                self.resolved(
+                    &request,
+                    Decision::Expired,
+                    Origin::System,
+                    None,
+                    Outcome::Err(moli_i18n::tr!("serveur.garde.expiree")),
+                    started,
+                );
+                return Err(ApprovalError::Unknown);
+            }
+        };
+        let prepared = match self.prepare(&request.point, &value) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let outcome = Outcome::Err(e.to_string());
@@ -1459,9 +1530,19 @@ impl Hub {
             request_id: request.request_id.clone(),
             correlation: request.correlation.clone(),
         };
+        let point = request.point.clone();
+        let private_input =
+            moli_core::privacy::private_command_point(point.as_str()).then(|| value.clone());
         self.send(
             prepared,
-            Box::new(move |outcome| {
+            Box::new(move |mut outcome| {
+                if let Some(input) = &private_input {
+                    moli_core::privacy::redact_command_outcome(
+                        request.point.as_str(),
+                        input,
+                        &mut outcome,
+                    );
+                }
                 hub.resolved(
                     &request,
                     Decision::Approved,
@@ -1475,7 +1556,7 @@ impl Hub {
             permit,
         )
         .await
-        .map_err(ApprovalError::Command)
+        .map_err(|error| ApprovalError::Command(private_command_error(&point, &value, error)))
     }
 
     /// Drops held orders nobody decided on in time.
@@ -1495,6 +1576,7 @@ impl Hub {
                 .collect();
             for id in &ids {
                 approvals.permits.remove(id);
+                approvals.private_values.remove(id);
             }
             ids.iter()
                 .filter_map(|id| approvals.pending.remove(id))
@@ -1931,15 +2013,41 @@ impl Hub {
         self.record_correlated(origin, actor, action, outcome, started, None);
     }
 
+    fn record_input_error(
+        &self,
+        point: &PointId,
+        error: &CommandError,
+        origin: Origin,
+        actor: Option<String>,
+        started: Instant,
+    ) {
+        let target = if *error == CommandError::Invalid(ValueError::TooLong) {
+            PointId::from(point.as_str().chars().take(MAX_POINT).collect::<String>())
+        } else {
+            point.clone()
+        };
+        self.record(
+            origin,
+            actor,
+            Action::Command {
+                point: target,
+                value: Value::Null,
+            },
+            outcome_of(&Err(error.clone())),
+            started,
+        );
+    }
+
     fn record_correlated(
         &self,
         origin: Origin,
         actor: Option<String>,
-        action: Action,
-        outcome: Outcome,
+        mut action: Action,
+        mut outcome: Outcome,
         started: Instant,
         correlation: Option<String>,
     ) {
+        moli_core::privacy::redact_journal_action(&mut action, &mut outcome);
         let actor = clean_actor(actor);
         let entry = {
             let mut journal = self

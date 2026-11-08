@@ -9,3 +9,7 @@
   (application Access « bypass » sur ce chemin ; Moli vérifie le jeton).
 - La maison est apprise : première position précise sur le Wi-Fi de la maison.
 - Appli : `clients/shared/mobile/` (Expo).
+- Sous Unix, le registre et l’ancien temporaire régulier sont remis en 0600 sans
+  changer leur contenu. Les nouveaux temporaires sont privés avant écriture et
+  portent un nom aléatoire. Le renommage remplace le registre ; un échec conserve
+  la destination et retire le temporaire de cette tentative.

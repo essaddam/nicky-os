@@ -14,6 +14,9 @@ mod encode;
 #[cfg(test)]
 mod guard_tests;
 
+#[cfg(test)]
+mod privacy_tests;
+
 use std::collections::HashMap;
 use std::time::Duration;
 

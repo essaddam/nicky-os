@@ -39,7 +39,13 @@ impl JournalLog {
             Ok(text) => text
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok())
-                .map(Arc::new)
+                .map(|mut entry: JournalEntry| {
+                    moli_core::privacy::redact_journal_action(
+                        &mut entry.action,
+                        &mut entry.outcome,
+                    );
+                    Arc::new(entry)
+                })
                 .collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),

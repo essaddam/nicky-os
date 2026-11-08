@@ -9,6 +9,9 @@
 
 mod ams;
 
+#[cfg(test)]
+mod secret_tests;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -279,9 +282,44 @@ async fn idle(ctx: &mut DriverCtx, delay: Duration) -> bool {
     }
 }
 
-/// MQTT options with the access code. `MqttOptions`'s `Debug` prints the
-/// password: never log these.
-fn mqtt_options(ctx: &DriverCtx, config: &Config, code: String, tls: &PinnedTls) -> MqttOptions {
+/// Keep credential-bearing library types behind a redacted Debug boundary.
+struct PrivateMqttOptions(MqttOptions);
+
+impl std::fmt::Debug for PrivateMqttOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateMqttOptions").finish_non_exhaustive()
+    }
+}
+
+impl PrivateMqttOptions {
+    fn into_client(self) -> (AsyncClient, PrivateEvents) {
+        let (client, events) = AsyncClient::new(self.0, 16);
+        (client, PrivateEvents(events))
+    }
+}
+
+struct PrivateEvents(rumqttc::EventLoop);
+
+impl std::fmt::Debug for PrivateEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateEvents").finish_non_exhaustive()
+    }
+}
+
+impl PrivateEvents {
+    // Forward the upstream error unchanged; do not alter reconnect handling.
+    #[allow(clippy::result_large_err)]
+    async fn poll(&mut self) -> Result<Event, rumqttc::ConnectionError> {
+        self.0.poll().await
+    }
+}
+
+fn mqtt_options(
+    ctx: &DriverCtx,
+    config: &Config,
+    code: String,
+    tls: &PinnedTls,
+) -> PrivateMqttOptions {
     let mut options = MqttOptions::new(format!("moli-{}", ctx.instance()), &config.host, PORT);
     options.set_credentials("bblp", code);
     options.set_keep_alive(Duration::from_secs(30));
@@ -289,7 +327,7 @@ fn mqtt_options(ctx: &DriverCtx, config: &Config, code: String, tls: &PinnedTls)
     options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
         Arc::clone(&tls.config),
     )));
-    options
+    PrivateMqttOptions(options)
 }
 
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
@@ -323,7 +361,7 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         }
     };
     let tls = PinnedTls::new(Some(pin))?;
-    let (client, mut events) = AsyncClient::new(mqtt_options(ctx, config, code, &tls), 16);
+    let (client, mut events) = mqtt_options(ctx, config, code, &tls).into_client();
     let report_topic = format!("device/{}/report", config.serial);
     let request_topic = format!("device/{}/request", config.serial);
     let pushall = json!({"pushing": {"sequence_id": "0", "command": "pushall"}}).to_string();

@@ -62,7 +62,6 @@ impl CommandPermit {
 /// A validated write addressed to a driver. The driver must answer through
 /// [`CommandRequest::reply`] once the order has been handed to the device
 /// (state confirmation arrives later as a regular state update).
-#[derive(Debug)]
 pub struct CommandRequest {
     pub point: PointId,
     pub device: Arc<Device>,
@@ -78,6 +77,26 @@ pub struct CommandRequest {
     /// Who has the order: still queued, taken by the driver, or given up by
     /// its caller. Decided once, atomically (see [`Claim`]).
     pub(crate) claim: Arc<AtomicU8>,
+}
+
+impl std::fmt::Debug for CommandRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut view = f.debug_struct("CommandRequest");
+        view.field("point", &self.point)
+            .field("key", &self.key)
+            .field("deadline", &self.deadline);
+        if moli_core::privacy::private_command_point(self.point.as_str()) {
+            view.field("value", &Value::Null).finish_non_exhaustive()
+        } else {
+            view.field("device", &self.device)
+                .field("value", &self.value)
+                .field("metadata", &self.metadata)
+                .field("permit", &self.permit)
+                .field("reply", &self.reply)
+                .field("claim", &self.claim)
+                .finish()
+        }
+    }
 }
 
 /// The states of [`CommandRequest::claim`]. An order is either taken by its

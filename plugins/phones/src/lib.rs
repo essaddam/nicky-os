@@ -17,6 +17,10 @@
 //!   whose stay ended: [`Gateway::members`]) is notified of nothing more.
 
 mod push;
+mod storage;
+
+#[cfg(test)]
+mod storage_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -176,11 +180,10 @@ pub struct Registry {
 
 impl Registry {
     fn open(path: PathBuf) -> anyhow::Result<Self> {
-        let file = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+        let file = match storage::open(&path)? {
+            Some(input) => serde_json::from_reader(input)
                 .with_context(|| format!("{} is unreadable", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
-            Err(e) => return Err(e.into()),
+            None => File::default(),
         };
         Ok(Self {
             path,
@@ -193,9 +196,9 @@ impl Registry {
     }
 
     fn save(&self, file: &File) -> anyhow::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(file)? + "\n")?;
-        std::fs::rename(&tmp, &self.path)?;
+        let mut bytes = serde_json::to_vec_pretty(file)?;
+        bytes.push(b'\n');
+        storage::replace(&self.path, &bytes)?;
         Ok(())
     }
 

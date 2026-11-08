@@ -4,6 +4,132 @@
 use crate::Value;
 use serde_json::Value as Json;
 
+/// Credential input commands still execute; only their public audit is redacted.
+#[must_use]
+pub fn private_command_point(point: &str) -> bool {
+    point
+        .split_once('/')
+        .is_some_and(|(_, key)| key == "sign_in")
+}
+
+/// Keep the result category and safe diagnostics, without echoed input tokens.
+pub fn redact_command_error(point: &str, value: &Value, error: &mut String) {
+    if !private_command_point(point) {
+        return;
+    }
+    let Value::Text(input) = value else { return };
+    if input.is_empty() {
+        return;
+    }
+    // Alexa trims pasted callbacks before extracting tokens. Cover the audit's
+    // original text and those normalized echoes without changing execution.
+    let mut fragments = vec![input.to_string(), input.trim().to_owned()];
+    for section in input.split(['?', '#']).skip(1) {
+        for parameter in section.split('&') {
+            let Some((name, raw)) = parameter.split_once('=') else {
+                continue;
+            };
+            if !matches!(
+                decode_component(name).as_str(),
+                "openid.oa2.authorization_code"
+                    | "code"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "code_verifier"
+                    | "state"
+            ) || raw.is_empty()
+            {
+                continue;
+            }
+            if fragments.len() + 5 > 64 {
+                *error = "[…]".into();
+                return;
+            }
+            fragments.push(raw.to_owned());
+            fragments.push(raw.trim().to_owned());
+            fragments.push(trim_encoded_component(raw).to_owned());
+            let decoded = decode_component(raw);
+            fragments.push(decoded.trim().to_owned());
+            fragments.push(decoded);
+        }
+    }
+    fragments.sort_unstable();
+    fragments.dedup();
+    fragments.sort_unstable_by_key(|text| std::cmp::Reverse(text.len()));
+    for fragment in fragments {
+        if !fragment.is_empty() {
+            *error = error.replace(&fragment, "[…]");
+        }
+    }
+}
+
+// Preserve the token's original percent spelling while trimming URL-encoded
+// ASCII whitespace. Decoding alone loses that spelling in an encoded echo.
+fn trim_encoded_component(mut text: &str) -> &str {
+    fn whitespace(text: &str) -> bool {
+        ["%09", "%0a", "%0b", "%0c", "%0d", "%20"]
+            .iter()
+            .any(|encoded| text.eq_ignore_ascii_case(encoded))
+    }
+    loop {
+        let before = text;
+        text = text.trim().trim_matches('+');
+        if text.get(..3).is_some_and(whitespace) {
+            text = &text[3..];
+        }
+        if let Some(end) = text.len().checked_sub(3)
+            && text.get(end..).is_some_and(whitespace)
+        {
+            text = &text[..end];
+        }
+        if text == before {
+            return text;
+        }
+    }
+}
+
+fn decode_component(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(value);
+            index += 3;
+            continue;
+        }
+        decoded.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+pub fn redact_command_outcome(point: &str, value: &Value, outcome: &mut crate::Outcome) {
+    if let crate::Outcome::Err(error) | crate::Outcome::Pending(error) = outcome {
+        redact_command_error(point, value, error);
+    }
+}
+
+/// Used both before publication and when reading an older journal in memory.
+pub fn redact_journal_action(action: &mut crate::Action, outcome: &mut crate::Outcome) {
+    if let crate::Action::Command { point, value } | crate::Action::Approval { point, value, .. } =
+        action
+        && private_command_point(point.as_str())
+    {
+        redact_command_outcome(point.as_str(), value, outcome);
+        *value = Value::Null;
+    }
+}
+
 mod json_text;
 
 /// Maximum JSON text inspected or restored as a public value.
@@ -100,6 +226,76 @@ pub fn private_value(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_command_audit_masks_trimmed_callback_tokens_without_changing_execution_input() {
+        for suffix in [" ", "\n", "\r\n", "\t", " \n\t", "%0A"] {
+            for token in ["fixture-private-trimmed", "fixture%2Dprivate%2Dtrimmed"] {
+                let callback = format!(
+                    "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code={token}"
+                );
+                let input = Value::from(format!(" \t{callback}{suffix}").as_str());
+                let before = input.clone();
+                let mut error =
+                    format!("HTTP 401 refused fixture-private-trimmed {token} {callback}");
+                redact_command_error("fixture:account/sign_in", &input, &mut error);
+                assert_eq!(input, before, "redaction changed the execution input");
+                assert!(error.contains("HTTP 401 refused"));
+                assert!(!error.contains("fixture-private-trimmed"));
+                assert!(!error.contains("fixture%2Dprivate%2Dtrimmed"));
+                let mut action = crate::Action::Command {
+                    point: "fixture:account/sign_in".into(),
+                    value: input,
+                };
+                let mut outcome = crate::Outcome::Err(format!(
+                    "HTTP 401 refused fixture-private-trimmed {token}"
+                ));
+                redact_journal_action(&mut action, &mut outcome);
+                let public = serde_json::to_string(&(action, outcome)).unwrap();
+                assert!(!public.contains("fixture-private-trimmed"));
+                assert!(!public.contains("fixture%2Dprivate%2Dtrimmed"));
+                assert!(public.contains("HTTP 401 refused"));
+            }
+        }
+    }
+
+    #[test]
+    fn private_command_audit_masks_encoded_and_decoded_tokens_without_changing_result_kind() {
+        let value = Value::from(
+            "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=fixture%2Dprivate&state=fixture%2Bstate",
+        );
+        let mut action = crate::Action::Command {
+            point: "fixture:account/sign_in".into(),
+            value,
+        };
+        let mut outcome =
+            crate::Outcome::Err("HTTP 401 refused fixture-private and fixture+state".into());
+        redact_journal_action(&mut action, &mut outcome);
+        let crate::Action::Command { value, .. } = action else {
+            panic!("wrong action")
+        };
+        assert_eq!(value, Value::Null);
+        let crate::Outcome::Err(error) = outcome else {
+            panic!("failure was hidden")
+        };
+        assert!(error.contains("HTTP 401 refused"));
+        assert!(!error.contains("fixture-private") && !error.contains("fixture+state"));
+    }
+
+    #[test]
+    fn ordinary_commands_and_public_sign_in_challenges_keep_their_audit() {
+        for point in ["fixture:lamp/state", "fixture:account/sign_in_url"] {
+            let mut action = crate::Action::Command {
+                point: point.into(),
+                value: Value::from("ordinary text"),
+            };
+            let before = action.clone();
+            let mut outcome = crate::Outcome::Ok;
+            redact_journal_action(&mut action, &mut outcome);
+            assert_eq!(action, before);
+            assert_eq!(outcome, crate::Outcome::Ok);
+        }
+    }
     #[test]
     fn equivalent_credential_names_and_composites_are_private() {
         for name in [

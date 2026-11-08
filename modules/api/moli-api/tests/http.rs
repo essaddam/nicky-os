@@ -3,6 +3,9 @@
 #[path = "support/http.rs"]
 mod http_client;
 
+#[path = "support/private_commands.rs"]
+mod private_commands;
+
 use std::sync::Arc;
 use std::time::Duration;
 

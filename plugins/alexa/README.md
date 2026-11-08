@@ -52,6 +52,9 @@ music = ""             # le service par défaut : vide = celui du compte (AMAZON
   depuis un téléphone).
 - Un changement de mot de passe Amazon peut obliger à refaire la connexion.
 - L'état de lecture est relu toutes les 30 s.
+- L’adresse collée à la connexion reste privée : elle atteint le pilote,
+  mais ses valeurs d’audit et d’approbation publiques sont masquées. Les anciennes
+  traces sur disque demandent une [procédure séparée](tools/README.md).
 - La commande Alexa libre (`command`) porte la sémantique `Control` : un agent
   ou le tableau de bord sans session humaine demande une approbation. Le volume,
   la lecture, les phrases dites et les annonces conservent leur garde habituelle.

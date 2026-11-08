@@ -7,3 +7,6 @@
 - Lecture seule sauf la lumière : aucun agent ne peut arrêter une impression.
 - Reste : pas encore vu répondre en vrai (A1, P1 et X1) ; le format suit le rapport MQTT
   documenté que lit ha-bambulab.
+- Les options et la boucle MQTT ont un `Debug` opaque au code d’accès. Le test
+  de ce risque latent emploie un faux code, sans connexion ; aucune fuite courante
+  de données réelles n’est affirmée par ce constat.

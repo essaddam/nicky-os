@@ -228,8 +228,13 @@ pub(crate) async fn register(sign_in: &SignIn, code: &str) -> anyhow::Result<Reg
     )?;
     let (status, answer) = moli_net::web(AUTH_HOST, 443, true, request, LIMIT, MAX_BODY).await?;
     let answer: Json = serde_json::from_slice(&answer).unwrap_or(Json::Null);
-    if let Some(message) = answer["response"]["error"]["message"].as_str() {
-        bail!("Amazon refused the registration: {message}");
+    registration_result(status, &answer)
+}
+
+fn registration_result(status: http::StatusCode, answer: &Json) -> anyhow::Result<Registered> {
+    if answer["response"]["error"]["message"].is_string() {
+        // A provider may echo codes, verifiers or other request credentials.
+        bail!("Amazon refused the registration (HTTP {status})");
     }
     let refresh = answer["response"]["success"]["tokens"]["bearer"]["refresh_token"]
         .as_str()
@@ -407,6 +412,25 @@ pub(crate) async fn csrf(jar: &mut Jar, host: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_refusal_is_real_but_never_echoes_private_request_data() {
+        let marker = "fixture-registration-private-marker";
+        let answer =
+            json!({"response":{"error":{"message":format!("refused code and verifier {marker}")}}});
+        let error = registration_result(http::StatusCode::UNAUTHORIZED, &answer).unwrap_err();
+        let shown = format!("{error:#}");
+        assert!(
+            !shown.contains(marker),
+            "provider response echoed private request data"
+        );
+        assert!(shown.contains("401"));
+        let success =
+            json!({"response":{"success":{"tokens":{"bearer":{"refresh_token":marker}}}}});
+        let registered = registration_result(http::StatusCode::OK, &success).unwrap();
+        assert_eq!(registered.refresh_token, marker);
+        assert!(!format!("{registered:?}").contains(marker));
+    }
 
     #[test]
     fn the_client_id_is_the_serial_and_the_app_in_hex() {
