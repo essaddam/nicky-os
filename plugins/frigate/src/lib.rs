@@ -13,6 +13,9 @@ use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde::Deserialize;
 
+#[cfg(test)]
+mod guard_tests;
+
 /// Objects counted per camera (Frigate publishes one topic per label), with
 /// the key of their label in the catalogue.
 const OBJECTS: [(&str, &str); 6] = [
@@ -118,7 +121,11 @@ fn spec(key: &str, label: &str, kind: Kind, write: bool) -> PointSpec {
     PointSpec {
         key: key.into(),
         label: label.into(),
-        semantic: Semantic::infer(key, None),
+        semantic: if SWITCHES.iter().any(|(_, switch, _)| *switch == key) {
+            Semantic::Control
+        } else {
+            Semantic::infer(key, None)
+        },
         kind,
         access: Access { read: true, write },
         unit: None,

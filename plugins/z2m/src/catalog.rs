@@ -213,6 +213,17 @@ fn flatten(
     points: &mut Vec<PointSpec>,
     codecs: &mut HashMap<Arc<str>, Codec>,
 ) {
+    flatten_in_lock(expose, prefix, points, codecs, false);
+}
+
+fn flatten_in_lock(
+    expose: &RawExpose,
+    prefix: &str,
+    points: &mut Vec<PointSpec>,
+    codecs: &mut HashMap<Arc<str>, Codec>,
+    in_lock: bool,
+) {
+    let in_lock = in_lock || expose.kind == "lock";
     if expose
         .property
         .as_deref()
@@ -230,7 +241,7 @@ fn flatten(
             _ => prefix.to_owned(),
         };
         for feature in &expose.features {
-            flatten(feature, &prefix, points, codecs);
+            flatten_in_lock(feature, &prefix, points, codecs, in_lock);
         }
         return;
     }
@@ -244,7 +255,7 @@ fn flatten(
     if points.iter().any(|p| p.key == key) {
         return;
     }
-    let (kind, binary) = match &*expose.kind {
+    let (kind, mut binary) = match &*expose.kind {
         "binary" => (
             Kind::Binary,
             Some((
@@ -273,6 +284,7 @@ fn flatten(
         "text" => (Kind::Text, None),
         _ => return,
     };
+    let lock_semantic = lock_semantic(expose, in_lock, &mut binary);
     let codec = Codec {
         binary,
         gettable: expose.access & ACCESS_GET != 0,
@@ -280,7 +292,9 @@ fn flatten(
     };
     let unit = expose.unit.as_deref().and_then(Unit::parse);
     // A calibration offset in °C is configuration, not a temperature reading.
-    let semantic = if expose.category.as_deref() == Some("config") {
+    let semantic = if let Some(semantic) = lock_semantic {
+        semantic
+    } else if expose.category.as_deref() == Some("config") {
         Semantic::Config
     } else {
         Semantic::infer(&key, unit.as_ref())
@@ -301,6 +315,38 @@ fn flatten(
         key: key.clone(),
     });
     codecs.insert(key, codec);
+}
+
+/// Identify door lock states and normalize the Hub's true = locked contract.
+fn lock_semantic(
+    expose: &RawExpose,
+    in_lock: bool,
+    binary: &mut Option<(Json, Json)>,
+) -> Option<Semantic> {
+    let reversed = binary
+        .as_ref()
+        .and_then(|(on, off)| match (on.as_str(), off.as_str()) {
+            (Some("LOCK"), Some("UNLOCK")) => Some(false),
+            (Some("UNLOCK"), Some("LOCK")) => Some(true),
+            _ => None,
+        });
+    if expose.name.as_deref().or(expose.property.as_deref()) != Some("state")
+        || (!in_lock && reversed.is_none())
+    {
+        return None;
+    }
+    // The Hub permits true on a readable Lock point: it must always lock.
+    if reversed == Some(true)
+        && let Some((on, off)) = binary
+    {
+        std::mem::swap(on, off);
+    }
+    Some(if reversed.is_some() || expose.access & ACCESS_SET == 0 {
+        Semantic::Lock
+    } else {
+        // An unknown representation cannot safely get an unguarded true write.
+        Semantic::Control
+    })
 }
 
 #[derive(Debug, Deserialize)]

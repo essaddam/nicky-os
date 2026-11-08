@@ -79,7 +79,12 @@ fn point(key: &str, label: &str, kind: Kind, write: bool, unit: Option<Unit>) ->
         kind,
         access: Access { read: true, write },
         unit,
-        semantic: Semantic::infer(key, None),
+        semantic: if key == "command" {
+            // Free voice commands can operate locks and other sensitive devices.
+            Semantic::Control
+        } else {
+            Semantic::infer(key, None)
+        },
     }
 }
 

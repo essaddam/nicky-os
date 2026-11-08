@@ -287,3 +287,6 @@ mod privacy_tests;
 
 #[cfg(test)]
 mod privacy_transport_tests;
+
+#[cfg(test)]
+mod guard_tests;

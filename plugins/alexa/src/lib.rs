@@ -11,6 +11,9 @@ mod auth;
 mod echo;
 mod encode;
 
+#[cfg(test)]
+mod guard_tests;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
