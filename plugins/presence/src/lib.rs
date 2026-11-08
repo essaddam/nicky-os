@@ -16,14 +16,15 @@
 //! Wi-Fi » (private, but fixed for this network); on Android, Paramètres ›
 //! Wi-Fi › the network › « Adresse MAC de l'appareil ».
 
-use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
-use moli_core::{Access, Device, Kind, PointSpec, Semantic, Value};
 use moli_runtime::{BoxFuture, Driver, DriverCtx};
 use serde::Deserialize;
+
+mod poll;
+use poll::Poll;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,65 +186,11 @@ impl Driver for Presence {
 }
 
 async fn run(this: &Presence, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let people: Vec<(moli_core::DeviceId, &Person, Vec<String>)> = this
-        .config
-        .people
-        .iter()
-        .map(|p| {
-            (
-                ctx.device_id(&p.id),
-                p,
-                p.macs.iter().filter_map(|m| mac(m)).collect(),
-            )
-        })
-        .collect();
-    for (id, p, _) in &people {
-        ctx.upsert_device(Device {
-            id: id.clone(),
-            instance: ctx.instance().clone(),
-            native_name: p.name.as_str().into(),
-            manufacturer: Some("Moli".into()),
-            model: Some("Présence".into()),
-            description: None,
-            native_room: None,
-            members: Vec::new(),
-            points: vec![PointSpec {
-                key: "home".into(),
-                label: "À la maison".into(),
-                kind: Kind::Binary,
-                access: Access {
-                    read: true,
-                    write: false,
-                },
-                unit: None,
-                semantic: Semantic::Occupancy,
-            }],
-        });
-        ctx.set_availability(id, true);
-    }
-    let machines: Vec<(moli_core::DeviceId, &Machine)> = this
-        .config
-        .machines
-        .iter()
-        .map(|m| (ctx.device_id(&m.id), m))
-        .collect();
-    for (id, m) in &machines {
-        ctx.upsert_device(machine_device(ctx, id, m));
-        ctx.set_availability(id, true);
-    }
+    let mut poll = Poll::new(&this.config, ctx, Instant::now());
     ctx.ready();
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
         .await
         .context("udp socket")?;
-    let away = Duration::from_secs(this.config.away_after.saturating_mul(60));
-    // Only the phones of the people configured are remembered (the rest of
-    // the network is none of Moli's business, and stays bounded).
-    let wanted: HashSet<&String> = people.iter().flat_map(|(_, _, macs)| macs).collect();
-    let mut seen: HashMap<String, Instant> = HashMap::new();
-    let mut machines_seen: HashMap<Ipv4Addr, Instant> = HashMap::new();
-    // A machine is off after two looks without an answer.
-    let off_after = Duration::from_secs(this.config.every.saturating_mul(2) + 5);
-    let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(this.config.every));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -258,60 +205,15 @@ async fn run(this: &Presence, ctx: &mut DriverCtx) -> anyhow::Result<()> {
                     let _ = socket.send_to(&[0], SocketAddrV4::new(*host, 9)).await;
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                let table = tokio::fs::read_to_string("/proc/net/arp").await.unwrap_or_default();
-                let now = Instant::now();
-                for (ip, m) in answering_at(&table) {
-                    if machines.iter().any(|(_, x)| x.ip == ip) {
-                        machines_seen.insert(ip, now);
-                    }
-                    if wanted.contains(&m) {
-                        seen.insert(m, now);
-                    }
-                }
-                for (id, m) in &machines {
-                    let on = machines_seen.get(&m.ip).is_some_and(|t| now.duration_since(*t) < off_after);
-                    ctx.set_state(id, "online", Value::Bool(on));
-                }
-                for (id, _, macs) in &people {
-                    let last = macs.iter().filter_map(|m| seen.get(m)).max();
-                    // Until a whole « away » delay has passed since start,
-                    // nobody is declared gone (the first looks may miss).
-                    let home = match last {
-                        Some(t) => now.duration_since(*t) < away,
-                        None if now.duration_since(started) < away => continue,
-                        None => false,
-                    };
-                    ctx.set_state(id, "home", Value::Bool(home));
-                }
+                let read = tokio::fs::read_to_string("/proc/net/arp").await;
+                poll.observe(ctx, read, Instant::now());
             }
         }
     }
 }
 
-fn machine_device(ctx: &DriverCtx, id: &moli_core::DeviceId, m: &Machine) -> Device {
-    Device {
-        id: id.clone(),
-        instance: ctx.instance().clone(),
-        native_name: m.name.as_str().into(),
-        manufacturer: Some("Moli".into()),
-        model: Some("Machine".into()),
-        // Its address: where to find it, and how a bench matches HA's « ping ».
-        description: Some(m.ip.to_string().into()),
-        native_room: None,
-        members: Vec::new(),
-        points: vec![PointSpec {
-            key: "online".into(),
-            label: "Allumée".into(),
-            kind: Kind::Binary,
-            access: Access {
-                read: true,
-                write: false,
-            },
-            unit: None,
-            semantic: Semantic::Other,
-        }],
-    }
-}
+#[cfg(test)]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {
