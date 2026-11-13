@@ -27,6 +27,7 @@ async fn v7_f2_retiring_an_epoch_preserves_the_new_epoch_route_and_result() {
             &mut routes,
             "old_correlation".into(),
             Route {
+                emitted: false,
                 session: slot.clone(),
                 epoch: epoch.clone(),
                 id: "old".into(),
@@ -43,6 +44,7 @@ async fn v7_f2_retiring_an_epoch_preserves_the_new_epoch_route_and_result() {
             &mut routes,
             "new_correlation".into(),
             Route {
+                emitted: false,
                 session: next.id.clone(),
                 epoch: next.epoch.clone(),
                 id: "new".into(),

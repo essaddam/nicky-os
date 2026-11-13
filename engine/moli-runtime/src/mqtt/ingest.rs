@@ -1,3 +1,4 @@
+use super::recovery;
 use super::{
     AtomicU64, Description, Frame, Hub, InstanceId, LinkPublisher, Official, Ordering, Owner,
     PointId, Result, Stamp, Value, ensure, next_rank, publish,
@@ -18,8 +19,13 @@ pub(super) fn lost(hub: &Hub, owner: &mut Owner, publisher: &LinkPublisher, rank
         return;
     }
     owner.active.store(false, Ordering::Release);
+    owner.resume_after_signal = false;
+    owner.admission.fetch_add(1, Ordering::AcqRel);
     owner.terminal = true;
-    owner.waiting.clear();
+    super::discontinuity::discard_waiting(owner);
+    owner.resync = None;
+    owner.candidate = None;
+    owner.description_started = None;
     if owner.description.is_none() {
         owner.parts.clear();
         owner.next_part = 0;
@@ -63,19 +69,47 @@ pub(super) fn apply(
     rank: &AtomicU64,
 ) -> Result<()> {
     match frame {
+        frame @ Frame::Replace { .. } => super::transition::begin(owner, frame),
         frame @ Frame::Describe { .. } => describe(hub, owner, frame, publisher, rank),
-        frame @ Frame::Observe { .. } => observe(hub, owner, frame, publisher, rank),
+        frame @ (Frame::Observe { .. } | Frame::Occur { .. }) => {
+            observe(hub, owner, &frame, publisher, rank)
+        }
         Frame::Seen {
             module,
             generation: incoming,
+            sequence,
             ..
         } => {
             ensure!(
                 module == owner.spec.id && incoming == generation(owner)? && !owner.terminal,
                 "stale heartbeat"
             );
+            if sequence < owner.sequence {
+                return Ok(());
+            }
+            if sequence > owner.sequence {
+                owner.sequence = sequence;
+                recovery::request(hub, owner, false, publisher, rank);
+            }
+            if let Some(repair) = &mut owner.resync {
+                repair.live(sequence);
+            }
             owner.last_seen = Instant::now();
             Ok(())
+        }
+        Frame::Synced {
+            module,
+            generation: incoming,
+            id,
+            first,
+            last,
+            ..
+        } => {
+            ensure!(
+                module == owner.spec.id && incoming == generation(owner)?,
+                "stale synced"
+            );
+            recovery::synced(hub, owner, &id, first, last)
         }
         Frame::Lost {
             module,
@@ -83,7 +117,12 @@ pub(super) fn apply(
             ..
         } => {
             ensure!(
-                module == owner.spec.id && incoming == generation(owner)?,
+                module == owner.spec.id
+                    && (incoming == generation(owner)?
+                        || owner
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|c| c.generation == incoming)),
                 "stale lost"
             );
             lost(hub, owner, publisher, rank);
@@ -115,7 +154,7 @@ fn describe(
     ensure!(
         module == owner.spec.id
             && moli_courtier::identifier(&incoming)
-            && catalogue == 1
+            && catalogue > 0
             && total > 0
             && usize::from(total) <= wire::MAX_COLD.div_ceil(wire::CHUNK)
             && bytes.len() <= wire::CHUNK,
@@ -126,12 +165,24 @@ fn describe(
         .lock()
         .map_err(|_| anyhow::anyhow!("generation poisoned"))?
         .clone();
-    if old.as_deref() != Some(&incoming) {
+    if let Some(candidate) = &owner.candidate {
+        ensure!(
+            candidate.generation == incoming
+                && candidate.catalogue == catalogue
+                && Instant::now() < candidate.deadline,
+            "invalid/expired catalogue candidate"
+        );
+    } else if old.as_deref() != Some(&incoming) {
         ensure!(
             old.is_none() || owner.terminal,
             "live owner cannot be displaced"
         );
         ensure!(index == 0, "description prefix missing");
+        ensure!(
+            !owner.generations.contains(&incoming) && owner.generations.len() < 129,
+            "generation replay/bound"
+        );
+        owner.generations.insert(incoming.clone());
         *owner
             .generation
             .lock()
@@ -140,18 +191,47 @@ fn describe(
         owner.parts.clear();
         owner.next_part = 0;
         owner.sequence = 0;
+        owner.resync = None;
+        owner.resync_attempts = 0;
+        owner.resync_window = Instant::now();
+        owner.description_started = Some(Instant::now());
         if old.is_some() {
-            owner.waiting.clear();
+            super::discontinuity::discard_waiting(owner);
         }
         owner.terminal = false;
     }
     ensure!(
-        owner.description.is_none()
+        (owner.description.is_none()
+            || owner.candidate.is_some()
+            || owner
+                .resync
+                .as_ref()
+                .is_some_and(|r| r.description.requested()))
             && index == owner.next_part
             && (owner.next_part == 0 || owner.total_parts == total),
         "description sequence"
     );
+    if owner.candidate.is_none() {
+        owner.description_started.get_or_insert_with(Instant::now);
+    }
+    if index == 0 && owner.description.is_none() {
+        owner.catalogue.store(catalogue, Ordering::Release);
+    }
+    ensure!(
+        catalogue
+            == owner.candidate.as_ref().map_or_else(
+                || owner.catalogue.load(Ordering::Acquire),
+                |candidate| candidate.catalogue
+            ),
+        "description catalogue changed"
+    );
     owner.total_parts = total;
+    if index == 0
+        && let Some(repair) = &mut owner.resync
+        && repair.description.requested()
+    {
+        repair.description = super::DescriptionPhase::Receiving;
+    }
     owner.parts.push(bytes);
     owner.next_part += 1;
     if owner.next_part == total {
@@ -172,14 +252,13 @@ fn install_description(
     ensure!(cold.len() <= wire::MAX_COLD, "description byte bound");
     let description: Description = serde_json::from_slice(&cold)?;
     ensure!(
-        !description.devices.is_empty()
-            && description.devices.len() <= 8
+        description.devices.len() <= wire::MAX_DEVICES
             && description
                 .devices
                 .iter()
                 .map(|d| d.points.len())
                 .sum::<usize>()
-                <= 256,
+                <= wire::MAX_POINTS,
         "description scope bound"
     );
     let mut seen = std::collections::BTreeSet::new();
@@ -193,26 +272,53 @@ fn install_description(
         );
         for point in &device.points {
             ensure!(
-                moli_courtier::identifier(&point.key)
+                wire::point_key(&point.key)
+                    && !moli_core::privacy::code_property(&point.key)
                     && identities.insert(PointId::new(&device.id, &point.key)),
                 "invalid/duplicate point"
             );
         }
     }
-    // This first slice has fixed fixture identities. A host restart
-    // cannot grow the model by introducing new device/point IDs;
-    // equipment retirement/replacement remains its separate gate.
-    ensure!(
-        !identities.is_empty() && (owner.identities.is_empty() || owner.identities == identities),
-        "fixture identity set changed"
-    );
+
+    if owner.resync.is_some()
+        && let Some(previous) = &owner.description
+    {
+        ensure!(
+            owner.identities == identities
+                && previous
+                    .devices
+                    .iter()
+                    .map(|d| &d.id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    == seen.iter().collect(),
+            "resynchronization changed identities"
+        );
+    }
+    owner.generations.insert(incoming.to_owned());
+    owner.commands.install(identities.clone());
     owner.identities = identities;
-    for device in &description.devices {
-        hub.upsert_device(device.clone());
-        hub.set_availability(&device.id, false);
+    hub.module_install(&InstanceId::from(module), &description.devices)?;
+    if let Some(candidate) = owner.candidate.take() {
+        *owner
+            .generation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("generation poisoned"))? = Some(candidate.generation);
+        owner
+            .catalogue
+            .store(candidate.catalogue, Ordering::Release);
+        owner.sequence = 0;
+        owner.resync_attempts = 0;
     }
     owner.description = Some(description);
-    owner.active.store(true, Ordering::Release);
+    owner.description_started = None;
+    if let Some(repair) = &mut owner.resync {
+        repair.description = super::DescriptionPhase::Complete;
+    }
+    owner.resume_after_signal = owner.resync.is_none() && !owner.discontinuities.is_empty();
+    owner.active.store(
+        owner.resync.is_none() && !owner.resume_after_signal,
+        Ordering::Release,
+    );
     owner.last_seen = Instant::now();
     hub.set_driver_status(&InstanceId::from(module), DriverStatus::Running);
     for (part, bytes) in owner.parts.iter().enumerate() {
@@ -224,27 +330,46 @@ fn install_description(
                 v: 1,
                 module: module.to_owned(),
                 generation: incoming.to_owned(),
-                catalogue: 1,
+                catalogue: owner.catalogue.load(Ordering::Acquire),
                 index: u16::try_from(part)?,
                 total,
                 bytes: bytes.clone(),
             },
         )?;
     }
-    let waiting = std::mem::take(&mut owner.waiting);
-    for frame in waiting {
-        apply(hub, owner, frame, publisher, rank)?;
+    drain_waiting(hub, owner, publisher, rank)
+}
+fn drain_waiting(
+    hub: &Hub,
+    owner: &mut Owner,
+    publisher: &LinkPublisher,
+    rank: &AtomicU64,
+) -> Result<()> {
+    let mut waiting = std::mem::take(&mut owner.waiting).into_iter();
+    while let Some(frame) = waiting.next() {
+        if !current(owner, &frame) {
+            super::discontinuity::record(owner, &frame);
+            continue;
+        }
+        if let Err(error) = observe(hub, owner, &frame, publisher, rank) {
+            super::discontinuity::record(owner, &frame);
+            for remaining in waiting {
+                super::discontinuity::record(owner, &remaining);
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
 fn observe(
     hub: &Hub,
     owner: &mut Owner,
-    frame: Frame,
+    frame: &Frame,
     publisher: &LinkPublisher,
     rank: &AtomicU64,
 ) -> Result<()> {
-    let Frame::Observe {
+    let occurrence = matches!(frame, Frame::Occur { .. });
+    let (Frame::Observe {
         module,
         generation: incoming,
         catalogue,
@@ -253,44 +378,36 @@ fn observe(
         value,
         source_ms,
         ..
-    } = &frame
+    }
+    | Frame::Occur {
+        module,
+        generation: incoming,
+        catalogue,
+        sequence,
+        point,
+        value,
+        source_ms,
+        ..
+    }) = frame
     else {
         unreachable!()
     };
     ensure!(
-        module == &owner.spec.id && !owner.terminal && catalogue == &1,
+        module == &owner.spec.id
+            && !owner.terminal
+            && *catalogue == owner.catalogue.load(Ordering::Acquire),
         "observation owner/catalogue"
     );
-    if owner.description.is_none() {
-        ensure!(
-            moli_courtier::identifier(incoming) && owner.waiting.len() < 8,
-            "catalogue wait bound"
-        );
-        {
-            let mut current = owner
-                .generation
-                .lock()
-                .map_err(|_| anyhow::anyhow!("generation poisoned"))?;
-            if current.is_none() {
-                *current = Some(incoming.clone());
-            }
-        }
-        owner.waiting.push(frame);
+    if wait_for_description(owner, incoming, frame)? {
         return Ok(());
     }
-    ensure!(
-        incoming == &generation(owner)?
-            && *sequence
-                == owner
-                    .sequence
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?,
-        "old generation or observation gap"
-    );
-    ensure!(
-        *source_ms <= moli_core::now_ms() && moli_core::now_ms().saturating_sub(*source_ms) <= 3000,
-        "stale/future observation"
-    );
+    ensure!(incoming == &generation(owner)?, "old generation");
+    let expected = owner
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
+    let gap = *sequence != expected;
+    validate_source(*source_ms)?;
     let (device, key) = point
         .split()
         .ok_or_else(|| anyhow::anyhow!("invalid point"))?;
@@ -300,34 +417,39 @@ fn observe(
         .and_then(|d| d.devices.iter().find(|d| d.id == device))
         .and_then(|d| d.point(key))
         .ok_or_else(|| anyhow::anyhow!("undeclared observation"))?;
-    ensure!(spec.access.read, "command-only observation");
+    ensure!(
+        spec.access.read && spec.kind.is_occurrence() == occurrence,
+        "observation/occurrence kind mismatch"
+    );
     let canonical = if *value == Value::Null {
         Value::Null
     } else {
         validate(&spec.kind, value)?
     };
-    hub.module_observe(
-        point,
-        canonical,
-        Stamp {
-            module: module.clone(),
-            generation: incoming.clone(),
-            catalogue: *catalogue,
-            sequence: *sequence,
-            received_ms: moli_core::now_ms(),
-            changed_ms: 0,
-            source_ms: *source_ms,
-            quality: if *value == Value::Null {
-                "unknown"
-            } else {
-                "simulated"
-            }
-            .into(),
-        },
+    let stamp = sample_stamp(
+        module, incoming, *catalogue, *sequence, *source_ms, &canonical,
     );
-    hub.set_availability(&device, true);
+    if occurrence {
+        hub.module_occur(point, &canonical)?;
+    } else {
+        hub.module_observe(point, canonical.clone(), stamp.clone());
+    }
+    hub.set_availability(&device, owner.active.load(Ordering::Acquire));
     owner.sequence = *sequence;
+    if gap {
+        recovery::request(hub, owner, false, publisher, rank);
+    } else if let Some(repair) = &mut owner.resync {
+        repair.numbered(*sequence, occurrence);
+    }
     owner.last_seen = Instant::now();
+    if occurrence {
+        return publish(
+            publisher,
+            "evt",
+            module,
+            &serde_json::json!({"v":1,"rank":next_rank(rank)?,"point":point,"value":canonical,"stamp":stamp}),
+        );
+    }
     let (value, stamp) = hub
         .module_present(point)
         .ok_or_else(|| anyhow::anyhow!("official observation absent"))?;
@@ -341,9 +463,67 @@ fn observe(
             point: point.clone(),
             value,
             stamp,
-            available: true,
+            available: owner.active.load(Ordering::Acquire),
         },
     )
+}
+
+fn wait_for_description(owner: &mut Owner, incoming: &str, frame: &Frame) -> Result<bool> {
+    // The installed schema is immutable within this generation. Live traffic
+    // preceding a requested re-description can use it without filling a prefix.
+    if owner.description.is_some() {
+        return Ok(false);
+    }
+    owner.description_started.get_or_insert_with(Instant::now);
+    ensure!(
+        moli_courtier::identifier(incoming),
+        "invalid waiting generation"
+    );
+    if owner.waiting.len() >= 8 {
+        super::discontinuity::record(owner, frame);
+        anyhow::bail!("catalogue wait bound");
+    }
+    let mut current = owner
+        .generation
+        .lock()
+        .map_err(|_| anyhow::anyhow!("generation poisoned"))?;
+    if current.is_none() {
+        *current = Some(incoming.to_owned());
+    }
+    owner.waiting.push(frame.clone());
+    Ok(true)
+}
+fn validate_source(source_ms: u64) -> Result<()> {
+    let now = moli_core::now_ms();
+    ensure!(
+        source_ms <= now && now.saturating_sub(source_ms) <= wire::MAX_SOURCE_AGE_MS,
+        "stale/future observation"
+    );
+    Ok(())
+}
+fn sample_stamp(
+    module: &str,
+    generation: &str,
+    catalogue: u32,
+    sequence: u64,
+    source_ms: u64,
+    value: &Value,
+) -> Stamp {
+    Stamp {
+        module: module.to_owned(),
+        generation: generation.to_owned(),
+        catalogue,
+        sequence,
+        received_ms: moli_core::now_ms(),
+        changed_ms: 0,
+        source_ms,
+        quality: if *value == Value::Null {
+            "unknown"
+        } else {
+            "simulated"
+        }
+        .into(),
+    }
 }
 
 /// An old incarnation/duplicate cannot suspend the current owner. A genuine
@@ -351,6 +531,7 @@ fn observe(
 pub(super) fn current(owner: &Owner, frame: &Frame) -> bool {
     let expected = owner.generation.lock().ok().and_then(|g| g.clone());
     match frame {
+        Frame::Replace {module,generation,next_generation,catalogue,..} => module == &owner.spec.id && expected.as_deref() == Some(generation.as_str()) && owner.active.load(Ordering::Acquire) && owner.resync.is_none() && owner.candidate.is_none() && owner.generations.len() < 129 && moli_courtier::identifier(next_generation) && next_generation != generation && !owner.generations.contains(next_generation) && owner.catalogue.load(Ordering::Acquire).checked_add(1) == Some(*catalogue),
         Frame::Describe {
             module,
             generation,
@@ -359,38 +540,39 @@ pub(super) fn current(owner: &Owner, frame: &Frame) -> bool {
         } => {
             module == &owner.spec.id
                 && match expected {
+                    _ if owner.candidate.as_ref().is_some_and(|c| c.generation == *generation) => true,
                     None => true,
                     Some(old) if old == *generation => {
-                        !owner.terminal && owner.description.is_none()
+                        !owner.terminal
+                            && (owner.description.is_none()
+                                || owner.resync.as_ref().is_some_and(|r| r.description.requested()))
                     }
                     Some(_) => owner.terminal && *index == 0,
                 }
         }
-        Frame::Observe {
-            module,
-            generation,
-            sequence,
-            ..
-        } => {
+        Frame::Observe { module, generation, sequence, .. } | Frame::Occur { module, generation, sequence, .. } => {
             module == &owner.spec.id
                 && !owner.terminal
                 && expected.as_deref().is_none_or(|g| g == generation)
+                && *sequence > 0
                 && (*sequence > owner.sequence || owner.description.is_none())
                 && !owner
                     .waiting
                     .iter()
-                    .any(|frame| matches!(frame,Frame::Observe{sequence:old,..} if old==sequence))
+                    .any(|frame| matches!(frame,Frame::Observe{sequence:old,..} | Frame::Occur{sequence:old,..} if old==sequence))
         }
         Frame::Seen {
             module, generation, ..
         }
-        | Frame::Lost {
+        | Frame::Synced {
             module, generation, ..
-        } => {
+        }
+        => {
             module == &owner.spec.id
                 && !owner.terminal
                 && expected.as_deref() == Some(generation.as_str())
         }
+        Frame::Lost {module,generation,..} => module==&owner.spec.id && !owner.terminal && (expected.as_deref()==Some(generation.as_str()) || owner.candidate.as_ref().is_some_and(|c| c.generation==*generation)),
         _ => false,
     }
 }

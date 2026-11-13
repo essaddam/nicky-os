@@ -1,4 +1,6 @@
 //! Actual assembled processes must be provided by the allocated build.
+#[path = "incidents.rs"]
+mod incidents;
 pub mod support;
 use anyhow::Context as _;
 use moli_modules::plan::Mode;
@@ -108,4 +110,46 @@ async fn v7_t11_isolated_host_death_preserves_master_core_and_other_host() {
             .iter()
             .any(|device| device["online"] == false)
     );
+}
+
+#[tokio::test]
+async fn v7_public_second_module_runs_unchanged_in_every_topology() {
+    for mode in [Mode::Merged, Mode::Grouped, Mode::Isolated] {
+        let running = support::Assembly::synthetic(mode).await;
+        let result = async {
+            let mut observer = running.observer().await?;
+            let description = &observer.descriptions["fixture_two"];
+            let points = description["devices"][0]["points"]
+                .as_array()
+                .context("synthetic points")?;
+            assert!(points.iter().any(|p| p["key"] == "color.x"));
+            assert!(points.iter().any(|p| p["kind"]["type"] == "button"));
+            let point = "fixture_two:device/on";
+            assert_eq!(observer.values[point]["value"], false);
+            let outcome = observer
+                .command("synthetic_public_order", point, serde_json::json!(true))
+                .await?;
+            assert_eq!(outcome["status"], "confirme");
+            assert_eq!(outcome["sent"], true);
+            assert_eq!(outcome["state_confirmed"], true);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                for sequence in 0..30 {
+                    observer
+                        .snapshot(&format!("synthetic_state_{sequence}"))
+                        .await?;
+                    if observer.values[point]["value"] == true {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                anyhow::bail!("synthetic observation absent")
+            })
+            .await??;
+            assert!(!observer.values.contains_key("fixture_two:device/press"));
+            observer.close().await
+        }
+        .await;
+        running.stop();
+        result.unwrap();
+    }
 }

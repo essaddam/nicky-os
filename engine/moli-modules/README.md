@@ -1,4 +1,9 @@
-# Première verticale V7 — fixtures synthétiques
+# Kit de modules V7 — fixtures synthétiques
+
+Le guide [écrire un module V7](GUIDE.md) décrit le trait asynchrone public, le
+registre ouvert, les services privés et les issues génériques ajoutés par #146.
+Le détail historique ci-dessous décrit la première verticale ; ses anciennes
+limites ne remplacent pas le contrat courant du guide et de D-V3-19.
 
 Première verticale synthétique de #115. Les contrats et anciens bancs ne valent
 pas qualification de ce raccord. Les familles réelles #126–#131 restent
@@ -75,7 +80,7 @@ Modules32, groupes8, observateurs32, demandes/réponses en vol64 ; file driver64
 acquise, paquets courts4Kio, commandes fixture1Kio au plus,128identifiants
 admis/révoqués par génération. L’épuisement refuse plutôt que d’évincer une fence.
 Identités fixture fixes dans une vie du core, sans croissance par redémarrage ;
-le retrait/remplacement général reste séparé. Descriptions froides64Kio au plus par module, blocs768octets, huit observations
+le retrait/remplacement général reste séparé. Descriptions froides64Kio au plus par module, blocs2048octets, huit observations
 au plus attendent le bon catalogue. Pertes/queues pleines sont refus ou rupture,
 aucun succès silencieux. Les générations et catalogues sont vérifiés avant usage.
 

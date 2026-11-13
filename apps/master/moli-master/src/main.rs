@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
     let signal = supervise::signals(stop.clone())?;
     let mut children = Vec::new();
     let launch = async {
+        let services = service_boot(&layout)?;
         let remote = layout.mode != Mode::Merged && !plans.is_empty();
         let mut core_credentials = None;
         let mut host_credentials = Vec::new();
@@ -90,6 +91,7 @@ async fn main() -> Result<()> {
                     port,
                     credentials: core_credentials,
                     layout: layout.clone(),
+                    services: services.clone(),
                 },
                 true,
             )
@@ -102,12 +104,7 @@ async fn main() -> Result<()> {
                     supervise::start(
                         &worker,
                         &[],
-                        &Boot::Host {
-                            port,
-                            credentials,
-                            plan,
-                            language: language.clone(),
-                        },
+                        &host_boot(port, credentials, plan, &language, services.as_ref()),
                         false,
                     )
                     .await?,
@@ -127,6 +124,50 @@ async fn main() -> Result<()> {
     stop.cancel();
     signal.await?;
     launch.and(monitored).and(stopped)
+}
+
+fn host_boot(
+    port: u16,
+    credentials: Credentials,
+    plan: moli_modules::plan::HostPlan,
+    language: &str,
+    services: Option<&moli_modules::services::ServiceBoot>,
+) -> Boot {
+    let services = services.map(|boot| moli_modules::services::ServiceBoot {
+        port: boot.port,
+        tokens: boot
+            .tokens
+            .iter()
+            .filter(|(id, _)| plan.modules.iter().any(|module| &module.id == *id))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    });
+    Boot::Host {
+        port,
+        credentials,
+        plan,
+        language: language.to_owned(),
+        services,
+    }
+}
+
+fn service_boot(layout: &Layout) -> Result<Option<moli_modules::services::ServiceBoot>> {
+    let active: Vec<_> = layout
+        .modules
+        .iter()
+        .filter(|module| module.enabled)
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let port = reserved.local_addr()?.port();
+    drop(reserved);
+    let mut tokens = std::collections::BTreeMap::new();
+    for spec in active {
+        tokens.insert(spec.id.clone(), moli_modules::wire::nonce()?);
+    }
+    Ok(Some(moli_modules::services::ServiceBoot { port, tokens }))
 }
 
 fn read_configuration() -> Result<(String, Configuration)> {

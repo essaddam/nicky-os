@@ -9,6 +9,30 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+// Readiness follows the descriptor, not a property of one integration.
+// Occurrences have no stored value; availability is checked by the fault tests.
+fn device_state_ready(row: &Value) -> bool {
+    let (Some(points), Some(state)) = (row["points"].as_array(), row["state"].as_object()) else {
+        return false;
+    };
+    points.iter().all(|point| {
+        match point["access"]["read"].as_bool() {
+            Some(false) => return true,
+            Some(true) => {}
+            None => return false,
+        }
+        let Ok(kind) = serde_json::from_value::<moli_core::Kind>(point["kind"].clone()) else {
+            return false;
+        };
+        kind.is_occurrence()
+            || point["key"].as_str().is_some_and(|key| {
+                state
+                    .get(key)
+                    .is_some_and(|sample| sample.get("value").is_some())
+            })
+    })
+}
+
 pub struct Assembly {
     pub child: Child,
     pub children: Vec<Value>,
@@ -21,15 +45,23 @@ pub struct Assembly {
 }
 impl Assembly {
     pub async fn start(mode: moli_modules::plan::Mode) -> Self {
-        Self::start_options(mode, true, false).await
+        Self::start_options(mode, true, false, "ariston").await
     }
     pub async fn disabled() -> Self {
-        Self::start_options(moli_modules::plan::Mode::Merged, false, false).await
+        Self::start_options(moli_modules::plan::Mode::Merged, false, false, "ariston").await
     }
     pub async fn durable() -> Self {
-        Self::start_options(moli_modules::plan::Mode::Grouped, true, true).await
+        Self::start_options(moli_modules::plan::Mode::Grouped, true, true, "ariston").await
     }
-    async fn start_options(mode: moli_modules::plan::Mode, enabled: bool, durable: bool) -> Self {
+    pub async fn synthetic(mode: moli_modules::plan::Mode) -> Self {
+        Self::start_options(mode, true, false, "synthetic").await
+    }
+    async fn start_options(
+        mode: moli_modules::plan::Mode,
+        enabled: bool,
+        durable: bool,
+        second_kind: &str,
+    ) -> Self {
         let bins = PathBuf::from(
             std::env::var_os("MOLI_V7_BIN_DIR")
                 .expect("allocated product binary directory required"),
@@ -52,7 +84,7 @@ impl Assembly {
         };
         let data = toml::Value::String(dir.join("data").to_string_lossy().into_owned());
         let config = format!(
-            "[server]\nlisten='127.0.0.1:{port}'\ndata_dir={data}\n[modules]\nmode='{mode}'\n[[modules.modules]]\nid='fixture_one'\nkind='ariston'\nsource_ref='synthetic_one'\nenabled={enabled}\n[[modules.modules]]\nid='fixture_two'\nkind='ariston'\nsource_ref='synthetic_two'\nenabled={enabled}\n[[modules.groups]]\nid='shared'\nmodules=['fixture_one','fixture_two']\n"
+            "[server]\nlisten='127.0.0.1:{port}'\ndata_dir={data}\n[modules]\nmode='{mode}'\n[[modules.modules]]\nid='fixture_one'\nkind='ariston'\nsource_ref='synthetic_one'\nenabled={enabled}\n[[modules.modules]]\nid='fixture_two'\nkind='{second_kind}'\nsource_ref='synthetic_two'\nenabled={enabled}\n[[modules.groups]]\nid='shared'\nmodules=['fixture_one','fixture_two']\n"
         );
         let config = if durable {
             config.replace("[modules]", "[energy]\n[[energy.periodic]]\nid='durable_delta'\nname='Synthetic durable delta'\ncycle='day'\n[energy.periodic.delta]\nproducer='synthetic_durable'\n\n[modules]")
@@ -227,11 +259,7 @@ impl Assembly {
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                if rows.len() == 2
-                    && rows
-                        .iter()
-                        .all(|row| row["state"]["temperature"].is_object())
-                {
+                if rows.len() == 2 && rows.iter().all(device_state_ready) {
                     return Value::Array(rows);
                 }
                 tokio::task::yield_now().await;
@@ -256,11 +284,69 @@ impl Assembly {
         .await
         .unwrap()
     }
+    pub async fn restarted(&mut self, role: &str, previous: u64) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                while let Ok(line) = self.lines.as_ref().unwrap().try_recv() {
+                    if let Some(json) = line.strip_prefix("MOLI_V7_CHILD ") {
+                        let child: Value = serde_json::from_str(json).unwrap();
+                        self.children.push(child.clone());
+                        if child["role"] == role && child["pid"] != previous {
+                            return child;
+                        }
+                    }
+                }
+                assert!(
+                    self.child.try_wait().unwrap().is_none(),
+                    "master exited during recovery"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("bounded process recovery")
+    }
+    pub async fn healthy_again(&mut self) -> Value {
+        // A core restart drops owner sessions. Reauthenticate on the new core.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(stream) =
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)).await
+                {
+                    drop(stream);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        self.login().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let data = self.devices().await;
+                if data
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|device| device["online"] == true)
+                {
+                    return data;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fixtures recover availability")
+    }
     pub fn signal_owned(&self, pid: u64) {
+        self.signal_owned_role(pid, "host");
+    }
+    pub fn signal_owned_role(&self, pid: u64, role: &str) {
         assert!(
             self.children
                 .iter()
-                .any(|child| child["pid"] == pid && child["role"] == "host")
+                .any(|child| child["pid"] == pid && child["role"] == role)
         );
         #[cfg(target_os = "linux")]
         {
@@ -283,9 +369,13 @@ impl Assembly {
                     .unwrap()
                     .file_name()
                     .unwrap(),
-                "moli-module-host"
+                if role == "core" {
+                    "moli-os"
+                } else {
+                    "moli-module-host"
+                }
             );
-            rustix::process::pidfd_send_signal(&descriptor, rustix::process::Signal::TERM).unwrap();
+            rustix::process::pidfd_send_signal(&descriptor, rustix::process::Signal::KILL).unwrap();
         }
         #[cfg(not(target_os = "linux"))]
         panic!("owned-grandchild fault witness requires Linux pidfd");
@@ -349,5 +439,64 @@ pub fn canonical(value: &Value) -> Vec<Value> {
 impl std::fmt::Debug for Assembly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Assembly").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    async fn observed_device(kind: &str) -> Value {
+        let mut module = moli_modules::ModuleContext::new(
+            moli_modules::Module {
+                id: "readiness".into(),
+                kind: kind.into(),
+                enabled: true,
+                source_ref: "fixture".into(),
+            },
+            moli_modules::wire::nonce().unwrap(),
+        )
+        .unwrap();
+        let device = module.description().unwrap().devices.remove(0);
+        let mut row = serde_json::to_value(device).unwrap();
+        let mut state = serde_json::Map::new();
+        for frame in module.observations(0).await.unwrap() {
+            if let moli_modules::wire::Frame::Observe { point, value, .. } = frame {
+                let (_, key) = point.split().unwrap();
+                state.insert(key.to_owned(), serde_json::json!({"value":value,"ts":0}));
+            }
+        }
+        row["state"] = Value::Object(state);
+        row["online"] = Value::Bool(false);
+        row
+    }
+    #[tokio::test]
+    async fn readiness_accepts_observed_devices_from_both_public_fixture_types() {
+        for kind in ["ariston", "synthetic"] {
+            let row = observed_device(kind).await;
+            assert!(
+                device_state_ready(&row),
+                "declared observed values must suffice for {kind}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn readiness_waits_for_each_declared_value_without_requiring_occurrence_state() {
+        let mut row = observed_device("synthetic").await;
+        assert!(row["state"].get("press").is_none());
+        assert!(device_state_ready(&row));
+        let sample = row["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("color.x")
+            .unwrap();
+        assert!(!device_state_ready(&row));
+        row["state"]["color.x"] = sample;
+        row["state"]["on"]["value"] = Value::Null;
+        assert!(
+            device_state_ready(&row),
+            "an observed unknown is not a missing sample"
+        );
+        row["state"]["on"] = serde_json::json!({"ts":0});
+        assert!(!device_state_ready(&row));
     }
 }

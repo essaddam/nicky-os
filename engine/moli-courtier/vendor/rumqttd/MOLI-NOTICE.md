@@ -20,3 +20,8 @@ connection and notification/buffer assertions. It now uses 16 scoped, joined
 writers instead of 1000 detached OS threads to fit the 512-PID validation
 container. This does not qualify 1000 simultaneous OS writers or production
 performance; the change remains part of the integration review.
+
+Incident recovery (#144): local LinkError exposes a typed backpressure predicate
+for BoundedIngress and a full router wakeup queue. Moli's TCP bridge can wait
+within its fixed admission deadline instead of closing a healthy peer. Refused
+enqueues still leave no packet behind; disconnected channels are not retried.

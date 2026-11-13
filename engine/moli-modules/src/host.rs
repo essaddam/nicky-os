@@ -1,9 +1,12 @@
 //! One owned actor loop per host, shared by its configured fixture instances.
+mod egress;
 use crate::{
     ModuleContext, ModuleLink,
     wire::{Frame, topic},
 };
 use anyhow::{Result, ensure};
+use egress::emit;
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -32,37 +35,81 @@ pub async fn run_report(
         link.subscribe(&topic("cmd", &module.spec.id)).await?;
         link.subscribe(&topic("control", &module.spec.id)).await?;
     }
-    for module in &modules {
-        for frame in module.declarations()? {
-            link.publish(&topic("in", &module.spec.id), &frame.encode()?)?;
-        }
+    let mut inbox = VecDeque::new();
+    for index in 0..modules.len() {
+        let id = modules[index].spec.id.clone();
+        let frames = modules[index].declarations()?;
+        emit(&mut link, &id, frames, &stop, &mut modules, &mut inbox).await?;
     }
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let observation_step = 0u64;
+    let mut executions = tokio::task::JoinSet::new();
+    let mut polls = tokio::task::JoinSet::new();
+    let mut polling = std::collections::BTreeSet::new();
     let result=async {
         loop {tokio::select!{biased;
             ()=stop.cancelled()=>break,
             _=interval.tick()=>{
-                for module in &mut modules {for frame in module.observations(observation_step)?{link.publish(&topic("in",&module.spec.id),&frame.encode()?)?;}}
+                for module in &modules {
+                    if polling.insert(module.spec.id.clone()) {
+                        let id=module.spec.id.clone();let poll=module.begin_poll(observation_step);
+                        polls.spawn(async move { (id,poll.await) });
+                    }
+                }
             }
-            packet=link.recv()=>{
+            finished=polls.join_next(), if !polls.is_empty()=>{
+                let (id,poll)=finished.ok_or_else(||anyhow::anyhow!("missing poll"))??;
+                polling.remove(&id);
+                let module=modules.iter_mut().find(|m|m.spec.id==id).ok_or_else(||anyhow::anyhow!("foreign poll"))?;
+                let frames=module.apply_poll(poll?)?;emit(&mut link,&id,frames,&stop,&mut modules,&mut inbox).await?;
+            }
+            finished=executions.join_next(), if !executions.is_empty()=>{
+                let reply: Frame = finished.ok_or_else(||anyhow::anyhow!("missing execution"))??;
+                if let Frame::Result{module,id,..}=&reply {
+                    if let Some(context)=modules.iter_mut().find(|m|m.spec.id==*module){context.finish(id);}
+                    link.publish(&topic("res",module),&reply.encode()?)?;
+                }
+            }
+            packet=egress::recv(&mut link,&mut inbox)=>{
                 let packet=packet?;let frame=Frame::decode(&packet.body)?;
                 let id=packet.topic.rsplit('/').next().unwrap_or_default();
                 let module=modules.iter_mut().find(|m|m.spec.id==id).ok_or_else(||anyhow::anyhow!("foreign host topic"))?;
+                if let Frame::Resync { module: target, generation, id, describe, expires_ms, .. } = &frame {
+                    if packet.topic == topic("control", &module.spec.id) && target == &module.spec.id && generation == &module.generation {
+                        let frames = module.resynchronize(id.clone(), *describe, *expires_ms).await?;
+                        // Stay in this branch until synced has been emitted: no
+                        // observation interval or execution result interleaves.
+                        let target = module.spec.id.clone();
+                        emit(&mut link, &target, frames, &stop, &mut modules, &mut inbox).await?;
+                    }
+                    continue;
+                }
                 // Rejected packets never call the encoder. Their failure is
                 // not a successful execution receipt; the core owns its timeout.
                 let request=match &frame{Frame::Command{generation,id:request,..} if generation==&module.generation=>Some(request.clone()),_=>None};
+                if request.as_deref().is_some_and(|id| module.has_admitted(id)) { continue; }
                 let valid_cancel=matches!(&frame,Frame::Cancel{generation,..} if generation==&module.generation);
-                match module.accept(frame){
-                    Ok(Some(reply))=>link.publish(&topic("res",id),&reply.encode()?)?,
+                let refusal=module.rejection_issue(&frame);
+                match module.prepare(frame){
+                    Ok(Some(execution))=>{executions.spawn(execution.run());},
                     Ok(None)=>{},
-                    Err(error)=>{if let Some(request)=request{let reply=Frame::Result{v:1,module:module.spec.id.clone(),generation:module.generation.clone(),id:request,status:crate::wire::Issue::Refused};link.publish(&topic("res",id),&reply.encode()?)?;}else if valid_cancel{return Err(error);}}
+                    Err(error)=>{if let Some(request)=request{let reply=Frame::Result{v:1,module:module.spec.id.clone(),generation:module.generation.clone(),id:request,status:refusal};link.publish(&topic("res",id),&reply.encode()?)?;}else if valid_cancel{return Err(error);}}
                 }
             }
         }}
         Ok::<_,anyhow::Error>(())
     }.await;
+    for module in &modules {
+        module.cancel_pending();
+    }
+    while polls.join_next().await.is_some() {}
+    while let Some(reply) = executions.join_next().await {
+        let reply = reply?;
+        if let Frame::Result { module, .. } = &reply {
+            let _ = link.publish(&topic("res", module), &reply.encode()?);
+        }
+    }
     for module in &modules {
         let frame = Frame::Lost {
             v: 1,

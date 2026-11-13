@@ -1,11 +1,18 @@
 //! The hub: single source of truth for the live model of the home.
 
+#[path = "hub_modules.rs"]
+mod hub_modules;
+#[path = "module_commands.rs"]
+mod module_commands;
+pub use module_commands::ModuleCompletion;
+pub(crate) use module_commands::ModuleHttpPermit;
+
 #[path = "temporal_hub.rs"]
 mod temporal_hub;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 #[path = "computed_clock.rs"]
 mod computed_clock;
@@ -208,6 +215,53 @@ fn command_input_error(point: &PointId, value: &Value) -> Option<CommandError> {
         return Some(CommandError::Invalid(ValueError::TooLong));
     }
     None
+}
+
+/// Live module admission, shared with the MQTT actor. Captured revisions never reopen.
+#[derive(Clone, Debug)]
+pub(crate) struct ModuleAdmission {
+    active: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
+    points: Arc<Mutex<std::collections::BTreeSet<PointId>>>,
+}
+impl ModuleAdmission {
+    pub(crate) fn new(active: Arc<AtomicBool>, revision: Arc<AtomicU64>) -> Self {
+        Self {
+            active,
+            revision,
+            points: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+        }
+    }
+    pub(crate) fn install(&self, points: std::collections::BTreeSet<PointId>) {
+        *self.points.lock().unwrap_or_else(PoisonError::into_inner) = points;
+    }
+    fn capture(&self, point: &PointId) -> Result<crate::CommandPermit, CommandError> {
+        let expected = self.revision.load(Ordering::Acquire);
+        let gate = self.clone();
+        let permit = crate::CommandPermit::new(move |point| {
+            gate.active.load(Ordering::Acquire)
+                && gate.revision.load(Ordering::Acquire) == expected
+                && gate
+                    .points
+                    .lock()
+                    .is_ok_and(|points| points.contains(point))
+        });
+        if !permit.allows(point) {
+            return Err(CommandError::DriverUnavailable);
+        }
+        Ok(permit)
+    }
+}
+fn combine_permits(
+    first: Option<crate::CommandPermit>,
+    second: Option<crate::CommandPermit>,
+) -> Option<crate::CommandPermit> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(crate::CommandPermit::new(move |point| {
+            first.allows(point) && second.allows(point)
+        })),
+        (first, second) => first.or(second),
+    }
 }
 
 /// An order resolved and validated, ready for its driver.
@@ -464,6 +518,7 @@ pub struct Hub(Arc<Inner>);
 #[derive(Debug)]
 struct Inner {
     model: RwLock<Model>,
+    module_commands: module_commands::Book,
     journal: Mutex<Journal>,
     keypad: crate::keypad::Inputs,
     approvals: Mutex<Approvals>,
@@ -538,6 +593,7 @@ type LastImage = Arc<tokio::sync::Mutex<Option<(Instant, crate::media::Image)>>>
 
 #[derive(Debug, Default)]
 struct Model {
+    module_admission: BTreeMap<InstanceId, ModuleAdmission>,
     module_stamps: HashMap<PointId, crate::mqtt::Stamp>,
     devices: BTreeMap<DeviceId, Arc<Device>>,
     states: States,
@@ -619,6 +675,7 @@ impl Hub {
         };
         let (events, _) = broadcast::channel(opts.event_capacity.max(16));
         Ok(Self(Arc::new(Inner {
+            module_commands: module_commands::Book::default(),
             model: RwLock::new(Model {
                 restored,
                 labels,
@@ -1039,6 +1096,10 @@ impl Hub {
             self.record_input_error(point, &error, origin, actor, started);
             return Err(error);
         }
+        let source = self.module_permit(point).inspect_err(|error| {
+            self.record_input_error(point, error, origin, actor.clone(), started);
+        })?;
+        let permit = combine_permits(permit, source);
         let mut journal_correlation = None;
         let private_input =
             moli_core::privacy::private_command_point(point.as_str()).then(|| value.clone());
@@ -2180,22 +2241,39 @@ impl Hub {
     pub(crate) fn module_receiver(
         &self,
         instance: &InstanceId,
+        kind: &str,
+        admission: ModuleAdmission,
     ) -> Result<mpsc::Receiver<CommandRequest>, CommandError> {
         let (commands, rx) = mpsc::channel(COMMAND_QUEUE);
         let mut model = self.write();
         if model.drivers.contains_key(instance) {
             return Err(CommandError::DriverUnavailable);
         }
+        model.module_admission.insert(instance.clone(), admission);
         model.drivers.insert(
             instance.clone(),
             DriverSlot {
-                kind: "ariston-fixture",
-                integration: Arc::from("ariston"),
+                kind: "v7-module",
+                integration: Arc::from(kind),
                 status: DriverStatus::Starting,
                 commands,
             },
         );
         Ok(rx)
+    }
+    fn module_permit(&self, point: &PointId) -> Result<Option<crate::CommandPermit>, CommandError> {
+        let Some((device, _)) = point.split() else {
+            return Ok(None);
+        };
+        let model = self.read();
+        let Some(device) = model.devices.get(&device) else {
+            return Ok(None);
+        };
+        model
+            .module_admission
+            .get(&device.instance)
+            .map(|gate| gate.capture(point))
+            .transpose()
     }
     pub(crate) fn module_observe(
         &self,
@@ -2223,6 +2301,15 @@ impl Hub {
             };
             model.module_stamps.insert(point.clone(), stamp);
         });
+    }
+    pub(crate) fn module_occur(
+        &self,
+        point: &PointId,
+        value: &Value,
+    ) -> Result<(), crate::OccurrenceError> {
+        let (device, key) = point.split().ok_or(crate::OccurrenceError::Source)?;
+        self.publish_occurrence(&device, key, value, None, None, false)
+            .map(|_| ())
     }
     pub(crate) fn module_present(&self, point: &PointId) -> Option<(Value, crate::mqtt::Stamp)> {
         let (device, key) = point.split()?;

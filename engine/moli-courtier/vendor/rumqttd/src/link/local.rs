@@ -38,6 +38,14 @@ pub enum LinkError {
     Elapsed(#[from] tokio::time::error::Elapsed),
 }
 
+impl LinkError {
+    /// Moli: a refused bounded enqueue is retryable without duplicating a packet.
+    pub fn is_backpressure(&self) -> bool {
+        matches!(self, Self::BoundedIngress)
+            || matches!(self, Self::TrySend(error) if matches!(error.as_ref(), TrySendError::Full(_)))
+    }
+}
+
 // used to build LinkTx and LinkRx
 pub struct LinkBuilder<'a> {
     tenant_id: Option<String>,

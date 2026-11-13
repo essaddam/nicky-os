@@ -1,6 +1,6 @@
 //! Synthetic broker/host roles. No Hub, StorageLease or encrypted store.
 use anyhow::{Result, ensure};
-use moli_modules::{ModuleContext, ModuleLink, plan::Boot};
+use moli_modules::{ModuleLink, plan::Boot};
 use tokio::{io::AsyncReadExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 #[tokio::main(flavor = "current_thread")]
@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
                 credentials,
                 plan,
                 language,
+                services,
             } => {
                 ensure!(
                     moli_i18n::set_language(&language),
@@ -57,7 +58,17 @@ async fn main() -> Result<()> {
                 let modules = plan
                     .modules
                     .into_iter()
-                    .map(|spec| ModuleContext::new(spec, moli_modules::wire::nonce()?))
+                    .map(|spec| {
+                        let services = services.as_ref().map_or_else(
+                            || Ok(moli_modules::services::Services::unavailable(&spec.id)),
+                            |boot| moli_modules::services::Services::remote(&spec.id, boot),
+                        )?;
+                        moli_modules::fixtures::registry()?.create(
+                            spec,
+                            moli_modules::wire::nonce()?,
+                            services,
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 println!("MOLI_V7_READY host");
                 moli_modules::host::run(link, modules, stop.clone()).await

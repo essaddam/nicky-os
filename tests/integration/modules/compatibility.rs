@@ -151,11 +151,7 @@ async fn v7_t13_legacy_event_history_and_energy_have_one_official_ingestion() {
 
 #[tokio::test]
 async fn v7_t13_ported_in_source_reaches_history_energy_once_without_val_feedback() {
-    use moli_modules::{
-        ModuleLink,
-        plan::{Kind as ModuleKind, Module},
-        wire::nonce,
-    };
+    use moli_modules::{ModuleLink, plan::Module, wire::nonce};
     let dir = std::env::temp_dir().join(format!("moli-v7-ported-{}", nonce().unwrap()));
     std::fs::create_dir(&dir).unwrap();
     let hub = Hub::new(HubOptions::default()).unwrap();
@@ -169,7 +165,7 @@ async fn v7_t13_ported_in_source_reaches_history_energy_once_without_val_feedbac
     let bus = moli_courtier::MqttBus::start().unwrap();
     let spec = Module {
         id: "ported".into(),
-        kind: ModuleKind::Ariston,
+        kind: "ariston".into(),
         enabled: true,
         source_ref: "neutral_energy_contract_fixture".into(),
     };

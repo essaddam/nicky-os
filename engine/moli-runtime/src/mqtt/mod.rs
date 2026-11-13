@@ -1,7 +1,13 @@
 //! Official RAM ingress and guarded dispatch for the explicit fixture vertical.
+mod discontinuity;
 mod endpoint;
+mod http_services;
+mod incarnation;
 mod ingest;
+mod recovery;
 mod requests;
+pub mod services;
+mod transition;
 use crate::Hub;
 use anyhow::{Result, ensure};
 use moli_core::{InstanceId, PointId, Value};
@@ -14,7 +20,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 use tokio::{
@@ -43,6 +49,7 @@ pub struct Official {
     pub available: bool,
 }
 struct Route {
+    emitted: bool,
     session: String,
     epoch: String,
     id: String,
@@ -51,36 +58,109 @@ struct Pending {
     module: String,
     generation: String,
     reply: oneshot::Sender<Issue>,
+    point: PointId,
+    value: Value,
+    metadata: crate::CommandMetadata,
+    deadline: std::time::Instant,
+    started: std::time::Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptionPhase {
+    NotRequested,
+    Awaiting,
+    Receiving,
+    Complete,
+}
+impl DescriptionPhase {
+    fn requested(self) -> bool {
+        self != Self::NotRequested
+    }
+    fn complete(self) -> bool {
+        matches!(self, Self::NotRequested | Self::Complete)
+    }
+    fn begun(self) -> bool {
+        matches!(self, Self::Receiving | Self::Complete)
+    }
+}
+struct Resync {
+    id: String,
+    description: DescriptionPhase,
+    deadline: std::time::Instant,
+    first: Option<u64>,
+    last: u64,
+    last_live_sequence: Option<u64>,
+    interleaved: bool,
+}
+impl Resync {
+    fn numbered(&mut self, sequence: u64, occurrence: bool) {
+        self.first.get_or_insert(sequence);
+        self.last = sequence;
+        self.interleaved |= self.description == DescriptionPhase::Receiving;
+        if occurrence {
+            self.live(sequence);
+        }
+    }
+    fn live(&mut self, sequence: u64) {
+        self.last_live_sequence = Some(sequence);
+        self.interleaved |= self.description.begun();
+    }
 }
 struct Owner {
     spec: Module,
     generation: Arc<Mutex<Option<String>>>,
     active: Arc<AtomicBool>,
     terminal: bool,
+    resume_after_signal: bool,
+    catalogue: Arc<AtomicU32>,
+    admission: Arc<AtomicU64>,
     description: Option<Description>,
     identities: std::collections::BTreeSet<PointId>,
+    commands: crate::hub::ModuleAdmission,
+    candidate: Option<transition::Candidate>,
+    generations: std::collections::BTreeSet<String>,
     parts: Vec<Vec<u8>>,
     next_part: u16,
     total_parts: u16,
     sequence: u64,
     waiting: Vec<Frame>,
+    discontinuities: BTreeMap<String, (u64, u64)>,
     last_seen: std::time::Instant,
+    resync: Option<Resync>,
+    resync_attempts: u8,
+    resync_window: std::time::Instant,
+    description_started: Option<std::time::Instant>,
+    last_rank: u64,
 }
 impl Owner {
     fn new(spec: Module) -> Self {
+        let active = Arc::new(AtomicBool::new(false));
+        let admission = Arc::new(AtomicU64::new(0));
+        let commands = crate::hub::ModuleAdmission::new(active.clone(), admission.clone());
         Self {
             spec,
             generation: Arc::new(Mutex::new(None)),
-            active: Arc::new(AtomicBool::new(false)),
+            active,
             terminal: false,
+            resume_after_signal: false,
+            catalogue: Arc::new(AtomicU32::new(1)),
+            admission,
             description: None,
             identities: std::collections::BTreeSet::new(),
+            commands,
+            candidate: None,
+            generations: std::collections::BTreeSet::new(),
             parts: Vec::new(),
             next_part: 0,
             total_parts: 0,
             sequence: 0,
             waiting: Vec::new(),
+            discontinuities: BTreeMap::new(),
             last_seen: std::time::Instant::now(),
+            resync: None,
+            resync_attempts: 0,
+            resync_window: std::time::Instant::now(),
+            description_started: None,
+            last_rank: 0,
         }
     }
 }
@@ -107,9 +187,11 @@ impl HubMqtt {
                 "duplicate/inactive owner"
             );
         }
-        for filter in ["in", "res", "req", "val", "meta"] {
+        for filter in ["in", "res", "req", "val", "meta", "evt", "avail"] {
             link.subscribe(&format!("moli/v1/{filter}/+")).await?;
         }
+        link.subscribe("moli/v1/sys/$hub").await?;
+        let hub_epoch = moli_modules::wire::nonce()?;
         let publisher = link.publisher();
         let (events, _) = broadcast::channel(64);
         let pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -123,10 +205,17 @@ impl HubMqtt {
         let mut prepared = Vec::new();
         for owner in owners.values() {
             prepared.push(endpoint::Endpoint {
+                hub: hub.clone(),
                 module: owner.spec.id.clone(),
                 generation: owner.generation.clone(),
                 active: owner.active.clone(),
-                rx: hub.module_receiver(&InstanceId::from(owner.spec.id.as_str()))?,
+                catalogue: owner.catalogue.clone(),
+                admission: owner.admission.clone(),
+                rx: hub.module_receiver(
+                    &InstanceId::from(owner.spec.id.as_str()),
+                    &owner.spec.kind,
+                    owner.commands.clone(),
+                )?,
                 publisher: publisher.clone(),
                 pending: pending.clone(),
                 routes: gateway.routes.clone(),
@@ -147,6 +236,9 @@ impl HubMqtt {
             endpoints,
             requests: JoinSet::new(),
             rank: AtomicU64::new(0),
+            sys_rank: AtomicU64::new(0),
+            hub_epoch,
+            last_beat: std::time::Instant::now(),
             stop,
             link_live: true,
             closing: false,
@@ -165,6 +257,9 @@ struct Actor {
     endpoints: JoinSet<()>,
     requests: JoinSet<()>,
     rank: AtomicU64,
+    sys_rank: AtomicU64,
+    hub_epoch: String,
+    last_beat: std::time::Instant,
     stop: CancellationToken,
     link_live: bool,
     closing: bool,
@@ -179,55 +274,176 @@ impl Actor {
     }
     fn lose_sources(&mut self) {
         for owner in self.owners.values_mut() {
+            let before = self.rank.load(Ordering::Acquire);
             ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
-            self.gateway
-                .record(owner, self.rank.load(Ordering::Acquire));
+            let after = self.rank.load(Ordering::Acquire);
+            if after != before {
+                owner.last_rank = after;
+            }
+            self.gateway.record(owner, owner.last_rank);
         }
     }
     fn tick(&mut self) {
+        let mut changed = false;
         for owner in self.owners.values_mut() {
+            let before = recovery::state(owner);
+            let rank_before = self.rank.load(Ordering::Acquire);
+            if owner
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| std::time::Instant::now() >= candidate.deadline)
+            {
+                ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
+            } else {
+                recovery::tick(&self.hub, owner, &self.publisher, &self.rank);
+            }
             if owner.active.load(Ordering::Acquire)
                 && owner.last_seen.elapsed() > std::time::Duration::from_secs(3)
             {
                 ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
-                self.gateway
-                    .record(owner, self.rank.load(Ordering::Acquire));
+            }
+            changed |= before != recovery::state(owner);
+            let rank_after = self.rank.load(Ordering::Acquire);
+            if rank_after != rank_before {
+                owner.last_rank = rank_after;
+            }
+            if before != recovery::state(owner) || rank_after != rank_before {
+                self.gateway.record(owner, owner.last_rank);
             }
         }
+        discontinuity::flush(self);
+        if changed {
+            let _ = self.system("health");
+        }
+        if self.last_beat.elapsed() >= recovery::HUB_BEAT {
+            self.last_beat = std::time::Instant::now();
+            let _ = self.system("beat");
+        }
+    }
+    fn system(&self, kind: &str) -> Result<()> {
+        let common = serde_json::json!({"v":1,"hub_epoch":self.hub_epoch,
+            "broker":{"healthy":self.link_live},"beat_ms":recovery::HUB_BEAT.as_millis(),
+            "timeout_ms":recovery::HUB_TIMEOUT.as_millis()});
+        if kind == "beat" {
+            let ranks: BTreeMap<_, _> = self
+                .owners
+                .values()
+                .map(|owner| (owner.spec.id.clone(), owner.last_rank))
+                .collect();
+            let mut frame = common;
+            frame["kind"] = "beat".into();
+            frame["rank"] = next_rank(&self.sys_rank)?.into();
+            frame["ranks"] = serde_json::to_value(ranks)?;
+            return publish(&self.publisher, "sys", "$hub", &frame);
+        }
+        let modules: Vec<_> = self.owners.values().map(|owner| serde_json::json!({
+            "module":owner.spec.id,"generation":owner.generation.lock().ok().and_then(|g|g.clone()),
+            "state":recovery::state(owner)
+        })).collect();
+        // Long module identifiers must still fit the 4096-byte hard bound.
+        // The first start is sys rank 1; subsequent pages are health messages.
+        let pages: Vec<_> = if modules.is_empty() {
+            vec![modules.as_slice()]
+        } else {
+            modules.chunks(16).collect()
+        };
+        for (index, chunk) in pages.iter().enumerate() {
+            let mut frame = common.clone();
+            frame["kind"] = if kind == "start" && index > 0 {
+                "health"
+            } else {
+                kind
+            }
+            .into();
+            frame["rank"] = next_rank(&self.sys_rank)?.into();
+            frame["modules"] = serde_json::to_value(*chunk)?;
+            frame["index"] = index.into();
+            frame["total"] = pages.len().into();
+            publish(&self.publisher, "sys", "$hub", &frame)?;
+        }
+        Ok(())
     }
     fn packet(&mut self, packet: moli_courtier::Message) {
-        if packet.topic.starts_with("moli/v1/val/") || packet.topic.starts_with("moli/v1/meta/") {
+        let family = packet
+            .topic
+            .strip_prefix("moli/v1/")
+            .and_then(|topic| topic.split_once('/'))
+            .map(|(family, _)| family);
+        if matches!(family, Some("val" | "meta" | "evt" | "avail" | "sys")) {
             self.gateway.forward(packet);
             return;
         }
         if let Some(session) = packet.topic.strip_prefix("moli/v1/req/") {
-            if !self.closing {
-                let context = requests::Dispatch {
-                    gateway: &self.gateway,
-                    hub: &self.hub,
-                    owners: &self.owners,
-                    publisher: &self.publisher,
-                    rank: &self.rank,
-                };
-                if requests::dispatch(&context, &mut self.requests, session, &packet.body).is_err()
-                {
-                    requests::refuse(&self.gateway, &self.publisher, session, &packet.body);
-                }
-            }
+            self.request_packet(session, &packet.body);
             return;
         }
         if let Some(id) = packet.topic.strip_prefix("moli/v1/in/") {
             if let Some(owner) = self.owners.get_mut(id)
                 && let Ok(frame) = Frame::decode(&packet.body)
             {
-                if ingest::current(owner, &frame)
+                let retired = if let Frame::Lost {
+                    module, generation, ..
+                } = &frame
+                {
+                    (module == id).then(|| {
+                        (
+                            generation.clone(),
+                            owner
+                                .generation
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .as_deref()
+                                == Some(generation.as_str())
+                                || owner
+                                    .candidate
+                                    .as_ref()
+                                    .is_some_and(|c| c.generation == *generation),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let before = recovery::state(owner);
+                let rank_before = self.rank.load(Ordering::Acquire);
+                if transition::interleaved(owner, &frame) {
+                    if let Frame::Occur {
+                        generation,
+                        sequence,
+                        ..
+                    } = &frame
+                    {
+                        let _ = next_rank(&self.sys_rank).and_then(|rank| publish(&self.publisher,"sys","$hub",&serde_json::json!({"v":1,"kind":"health","hub_epoch":self.hub_epoch,"rank":rank,"discontinuity":{"module":id,"generation":generation,"first":sequence,"last":sequence,"reason":"catalogue_transition"}})));
+                    }
+                    ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
+                } else if !incarnation::recover_prefix(
+                    &self.hub,
+                    owner,
+                    &frame,
+                    &self.publisher,
+                    &self.rank,
+                ) && ingest::current(owner, &frame)
                     && ingest::apply(&self.hub, owner, frame, &self.publisher, &self.rank).is_err()
                 {
-                    ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
+                    if owner.candidate.is_some() {
+                        ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
+                    } else {
+                        recovery::request(&self.hub, owner, true, &self.publisher, &self.rank);
+                    }
                 }
-                self.gateway
-                    .record(owner, self.rank.load(Ordering::Acquire));
+                let rank_after = self.rank.load(Ordering::Acquire);
+                if rank_after != rank_before {
+                    owner.last_rank = rank_after;
+                }
+                self.gateway.record(owner, owner.last_rank);
+                if before != recovery::state(owner) {
+                    let _ = self.system("health");
+                }
+                if let Some((generation, all)) = retired {
+                    self.retire(Some(id), if all { None } else { Some(generation.as_str()) });
+                }
             }
+            discontinuity::flush(self);
             return;
         }
         if let Some(id) = packet.topic.strip_prefix("moli/v1/res/") {
@@ -236,6 +452,56 @@ impl Actor {
             } else {
                 self.gateway.forward(packet);
             }
+        }
+    }
+    fn request_packet(&mut self, session: &str, body: &[u8]) {
+        if self.closing {
+            return;
+        }
+        let context = requests::Dispatch {
+            gateway: &self.gateway,
+            hub: &self.hub,
+            owners: &self.owners,
+            publisher: &self.publisher,
+            rank: &self.rank,
+        };
+        if requests::dispatch(&context, &mut self.requests, session, body).is_err() {
+            requests::refuse(&self.gateway, &self.publisher, session, body);
+        }
+    }
+    fn retire(&self, module: Option<&str>, generation: Option<&str>) {
+        let retired = if let Ok(mut pending) = self.pending.lock() {
+            let ids: Vec<_> = pending
+                .iter()
+                .filter(|(_, p)| {
+                    module.is_none_or(|m| p.module == m)
+                        && generation.is_none_or(|g| p.generation == g)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id).map(|p| (id, p)))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for (id, pending) in retired {
+            let late = std::time::Instant::now() >= pending.deadline || pending.reply.is_closed();
+            let _ = pending.reply.send(Issue::Uncertain);
+            self.hub.module_complete(
+                crate::ModuleCompletion {
+                    id,
+                    module: pending.module,
+                    generation: pending.generation,
+                    point: pending.point,
+                    status: Issue::Uncertain,
+                    late,
+                    acquired_ms: moli_core::now_ms(),
+                },
+                pending.metadata,
+                pending.value,
+                pending.started,
+            );
         }
     }
     fn result(&self, owner: &str, bytes: &[u8]) {
@@ -258,24 +524,50 @@ impl Actor {
                 .is_some_and(|p| p.module == module && p.generation == generation)
             && let Some(pending) = pending.remove(&id)
         {
+            let late = std::time::Instant::now() >= pending.deadline || pending.reply.is_closed();
             let _ = pending.reply.send(status);
+            self.hub.module_complete(
+                crate::ModuleCompletion {
+                    id,
+                    module,
+                    generation,
+                    point: pending.point,
+                    status,
+                    late,
+                    acquired_ms: moli_core::now_ms(),
+                },
+                pending.metadata,
+                pending.value,
+                pending.started,
+            );
         }
     }
     async fn run(mut self) -> Result<()> {
+        if self.system("start").is_err() {
+            self.failed = true;
+            self.stop.cancel();
+        }
         let mut pulse = tokio::time::interval(std::time::Duration::from_millis(20));
         loop {
-            if self.rank.load(Ordering::Acquire) == u64::MAX {
+            if self.rank.load(Ordering::Acquire) == u64::MAX
+                || self.sys_rank.load(Ordering::Acquire) == u64::MAX
+            {
                 self.stop.cancel();
             }
             self.close_admission();
-            if self.closing && self.endpoints.is_empty() && self.requests.is_empty() {
+            if self.closing
+                && self.endpoints.is_empty()
+                && self.requests.is_empty()
+                && self.pending.lock().is_ok_and(|pending| pending.is_empty())
+                && self.hub.module_in_flight() == 0
+            {
                 break;
             }
             tokio::select! {
                 joined=self.endpoints.join_next(),if !self.endpoints.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 joined=self.requests.join_next(),if !self.requests.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 _=pulse.tick()=>self.tick(),
-                packet=self.link.recv(),if self.link_live=>if let Ok(packet) = packet { self.packet(packet) } else {self.link_live=false;self.stop.cancel();self.lose_sources();}
+                packet=self.link.recv(),if self.link_live=>if let Ok(packet) = packet { self.packet(packet) } else {self.link_live=false;self.stop.cancel();self.lose_sources();self.retire(None,None);}
             }
         }
         self.lose_sources();
@@ -303,3 +595,6 @@ fn next_rank(rank: &AtomicU64) -> Result<u64> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recovery_tests;

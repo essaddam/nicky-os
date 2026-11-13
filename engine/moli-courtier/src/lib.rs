@@ -1,4 +1,5 @@
 //! Bounded, capability-scoped access to the owned rumqttd router.
+mod generation;
 #[cfg(test)]
 mod publisher_tests;
 mod tcp;
@@ -50,9 +51,18 @@ impl Role {
         match self {
             Self::Hub => {
                 if publish {
-                    matches!(kind, "val" | "meta" | "cmd" | "control" | "res" | "req")
+                    (matches!(
+                        kind,
+                        "val" | "evt" | "avail" | "meta" | "cmd" | "control" | "res" | "req"
+                    ) && !id.starts_with('$'))
+                        || (kind == "sys" && id == "$hub")
+                        || (matches!(kind, "res" | "req") && id.starts_with("$observer_"))
                 } else {
-                    matches!(kind, "in" | "res" | "req" | "val" | "meta") && id == "+"
+                    (matches!(
+                        kind,
+                        "in" | "res" | "req" | "val" | "evt" | "avail" | "meta"
+                    ) && id == "+")
+                        || (kind == "sys" && id == "$hub")
                 }
             }
             Self::Module { ids } => {
@@ -67,7 +77,9 @@ impl Role {
                 if publish {
                     kind == "req" && id == session
                 } else {
-                    (matches!(kind, "val" | "meta") && modules.iter().any(|known| known == id))
+                    (matches!(kind, "val" | "evt" | "avail" | "meta")
+                        && modules.iter().any(|known| known == id))
+                        || (kind == "sys" && id == "$hub")
                         || (kind == "res" && id == session)
                 }
             }
@@ -141,6 +153,7 @@ impl MqttBus {
             rx,
             closed,
             pending: std::collections::VecDeque::new(),
+            needs_wake: false,
             _slot: slot,
         })
     }
@@ -188,10 +201,40 @@ impl Publisher {
             );
             sender.try_publish(topic.to_owned(), body.to_vec())
         };
-        if result.is_err() {
-            self.closed.cancel();
-        }
         result.map(|_| ()).map_err(Into::into)
+    }
+    /// Retry only a refused enqueue, never a packet already admitted or sent.
+    pub(crate) async fn publish_ready(
+        &self,
+        topic: &str,
+        body: &[u8],
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let due = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            ensure!(!stop.is_cancelled(), "peer stopped");
+            ensure!(
+                tokio::time::Instant::now() < due,
+                "broker admission deadline exceeded"
+            );
+            match self.publish(topic, body, false) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if !error
+                        .downcast_ref::<rumqttd::local::LinkError>()
+                        .is_some_and(rumqttd::local::LinkError::is_backpressure)
+                        || tokio::time::Instant::now() >= due =>
+                {
+                    return Err(error);
+                }
+                Err(_) => tokio::select! { biased;
+                    () = stop.cancelled() => return Err(anyhow!("peer stopped")),
+                    () = self.bus.cancelled() => return Err(anyhow!("bus stopped")),
+                    () = self.closed.cancelled() => return Err(anyhow!("link closed")),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {},
+                },
+            }
+        }
     }
     pub fn subscribe(&self, topic: &str) -> Result<()> {
         ensure!(self.role.permits(topic, false), "subscription refused");
@@ -216,6 +259,7 @@ pub struct Link {
     rx: LinkRx,
     closed: CancellationToken,
     pending: std::collections::VecDeque<Message>,
+    needs_wake: bool,
     _slot: OwnedSemaphorePermit,
 }
 impl std::fmt::Debug for Link {
@@ -224,6 +268,18 @@ impl std::fmt::Debug for Link {
     }
 }
 impl Link {
+    // Keep the wake pending across cancellation of recv() by an actor select.
+    async fn wake_if_needed(&mut self) -> Result<()> {
+        if self.needs_wake {
+            tokio::select! {
+                () = self.sender.bus.cancelled() => return Err(anyhow!("bus stopped")),
+                () = self.closed.cancelled() => return Err(anyhow!("link closed")),
+                result = self.rx.wake() => result?,
+            }
+            self.needs_wake = false;
+        }
+        Ok(())
+    }
     pub fn publisher(&self) -> Publisher {
         self.sender.clone()
     }
@@ -231,6 +287,7 @@ impl Link {
         self.sender.subscribe(topic)?;
         tokio::time::timeout(std::time::Duration::from_secs(2),async {
             loop {
+                self.wake_if_needed().await?;
                 let next=tokio::select!{() = self.sender.bus.cancelled()=>return Err(anyhow!("bus stopped")), n=self.rx.next()=>n?};
                 match next {
                     Some(Notification::DeviceAck(rumqttd::Ack::SubAck(_)))=>return Ok(()),
@@ -238,7 +295,7 @@ impl Link {
                         ensure!(self.pending.len()<CAPACITY && !frame.publish.retain && frame.publish.payload.len()<=MAX_PACKET,"subscription bootstrap rupture");
                         self.pending.push_back(Message{topic:String::from_utf8(frame.publish.topic.to_vec())?,body:frame.publish.payload.to_vec()});
                     }
-                    Some(Notification::Unschedule)=>return Err(anyhow!("subscription bootstrap rupture")),
+                    Some(Notification::Unschedule)=>self.needs_wake = true,
                     _=>{},
                 }
             }
@@ -250,6 +307,7 @@ impl Link {
             return Ok(message);
         }
         loop {
+            self.wake_if_needed().await?;
             let notice = tokio::select! {biased; ()=self.sender.bus.cancelled()=>return Err(anyhow!("bus stopped")), ()=self.closed.cancelled()=>return Err(anyhow!("link closed")), n=self.rx.next()=>n?};
             match notice {
                 Some(Notification::Forward(frame)) => {
@@ -263,8 +321,7 @@ impl Link {
                     });
                 }
                 Some(Notification::Unschedule) => {
-                    self.closed.cancel();
-                    return Err(anyhow!("subscriber rupture"));
+                    self.needs_wake = true;
                 }
                 _ => {}
             }

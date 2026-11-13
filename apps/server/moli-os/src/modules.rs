@@ -1,7 +1,7 @@
 //! Optional synthetic V7 startup, before any vault or StorageLease acquisition.
 use anyhow::{Context as _, Result, ensure};
 use moli_modules::{
-    ModuleContext, ModuleLink,
+    ModuleLink,
     plan::{Boot, Mode},
 };
 use moli_runtime::{
@@ -91,12 +91,17 @@ pub fn validate(config: &crate::config::Config) -> Result<()> {
 pub struct Running {
     pub gateway: Gateway,
     transport: JoinHandle<Result<()>>,
+    services: Option<JoinHandle<Result<()>>>,
+    service_worker: JoinHandle<Result<()>>,
     hosts: Vec<JoinHandle<Result<()>>>,
     bus: Option<moli_courtier::MqttBus>,
     stop: CancellationToken,
+    shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Running {
     pub async fn stop(self) -> Result<()> {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         self.stop.cancel();
         let mut failed = None;
         for host in self.hosts {
@@ -106,6 +111,14 @@ impl Running {
         }
         if !matches!(self.transport.await, Ok(Ok(()))) {
             failed = Some(anyhow::anyhow!("Hub MQTT stop failed"));
+        }
+        if let Some(services) = self.services
+            && !matches!(services.await, Ok(Ok(())))
+        {
+            failed = Some(anyhow::anyhow!("module services stop failed"));
+        }
+        if !matches!(self.service_worker.await, Ok(Ok(()))) {
+            failed = Some(anyhow::anyhow!("service worker collection failed"));
         }
         if let Some(bus) = self.bus {
             bus.stop()?;
@@ -131,6 +144,7 @@ pub async fn start(
         port,
         credentials,
         layout: expected,
+        services,
     } = boot
     else {
         return Err(anyhow::anyhow!("invalid core role"));
@@ -149,6 +163,7 @@ pub async fn start(
         return Ok(None);
     }
     let stop = parent.child_token();
+    let shutting_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut bus = None;
     let link = if layout.mode == Mode::Merged {
         let broker = moli_courtier::MqttBus::start()?;
@@ -163,37 +178,123 @@ pub async fn start(
         )
         .await?
     };
-    // Complete all fallible fixture/link construction before starting an actor.
-    let prepared = if let Some(bus) = &bus {
-        let role = moli_courtier::Role::Module {
-            ids: specs.iter().map(|m| m.id.clone()).collect(),
-        };
-        let host_link = ModuleLink::Local(bus.link(role)?);
-        let modules = specs
-            .iter()
-            .cloned()
-            .map(|spec| ModuleContext::new(spec, moli_modules::wire::nonce()?))
-            .collect::<Result<Vec<_>>>()?;
-        Some((host_link, modules))
+    let provider = std::sync::Arc::new(moli_runtime::mqtt::services::HubServices::new(hub.clone()));
+    let (pool, service_worker) = moli_modules::services::ServicePool::new(provider);
+    let listener = if let Some(services) = services {
+        Some(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, services.port)).await?)
     } else {
         None
     };
+    // Complete all fallible fixture/link construction before starting an actor.
+    let prepared = prepare_host(bus.as_ref(), &specs, &pool)?;
     let (gateway, transport) = HubMqtt::start(hub.clone(), link, specs, stop.clone()).await?;
+    let transport = watch(transport, parent, shutting_down.clone());
+    let service_worker = watch(
+        tokio::spawn(service_worker.run(stop.clone())),
+        parent,
+        shutting_down.clone(),
+    );
     let mut hosts = Vec::new();
     if let Some((link, modules)) = prepared {
-        hosts.push(tokio::spawn(moli_modules::host::run(
-            link,
-            modules,
-            stop.clone(),
-        )));
+        hosts.push(watch(
+            tokio::spawn(moli_modules::host::run(link, modules, stop.clone())),
+            parent,
+            shutting_down.clone(),
+        ));
     }
+    let services = if let (Some(listener), Some(boot)) = (listener, services) {
+        Some(watch(
+            tokio::spawn(moli_modules::services::serve(
+                listener,
+                boot.clone(),
+                pool,
+                stop.clone(),
+            )),
+            parent,
+            shutting_down.clone(),
+        ))
+    } else {
+        None
+    };
     Ok(Some(Running {
         gateway,
         transport,
+        services,
+        service_worker,
         hosts,
         bus,
         stop,
+        shutting_down,
     }))
+}
+
+type PreparedHost = (ModuleLink, Vec<moli_modules::ModuleContext>);
+fn prepare_host(
+    bus: Option<&moli_courtier::MqttBus>,
+    specs: &[moli_modules::Module],
+    pool: &moli_modules::services::ServicePool,
+) -> Result<Option<PreparedHost>> {
+    let Some(bus) = bus else {
+        return Ok(None);
+    };
+    let role = moli_courtier::Role::Module {
+        ids: specs.iter().map(|m| m.id.clone()).collect(),
+    };
+    let link = ModuleLink::Local(bus.link(role)?);
+    let registry = moli_modules::fixtures::registry()?;
+    let modules = specs
+        .iter()
+        .cloned()
+        .map(|spec| {
+            let services = moli_modules::services::Services::local(&spec.id, pool.clone());
+            registry.create(spec, moli_modules::wire::nonce()?, services)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some((link, modules)))
+}
+
+/// Keep ownership of a worker, including panics. An unexpected completion asks
+/// the core to drain its ordinary durable shutdown; only the master relaunches.
+fn watch(
+    task: JoinHandle<Result<()>>,
+    parent: &CancellationToken,
+    shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> JoinHandle<Result<()>> {
+    let parent = parent.clone();
+    tokio::spawn(async move {
+        let result = task
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("module worker panicked")));
+        if !parent.is_cancelled() && !shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            parent.cancel();
+            return result.and(Err(anyhow::anyhow!("module worker stopped unexpectedly")));
+        }
+        result
+    })
+}
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_merged_worker_requests_cooperative_shutdown_and_is_collected() {
+        let parent = CancellationToken::new();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = watch(
+            tokio::spawn(async { anyhow::bail!("synthetic worker failure") }),
+            &parent,
+            shutdown,
+        );
+        assert!(task.await.unwrap().is_err());
+        assert!(parent.is_cancelled());
+    }
+    #[tokio::test]
+    async fn ordinary_worker_collection_does_not_request_another_shutdown() {
+        let parent = CancellationToken::new();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let task = watch(tokio::spawn(async { Ok(()) }), &parent, shutdown);
+        task.await.unwrap().unwrap();
+        assert!(!parent.is_cancelled());
+    }
 }
 
 #[cfg(unix)]

@@ -265,7 +265,9 @@ impl Observer {
                 }
             } else if let Some(module) = packet.topic.strip_prefix("moli/v1/meta/") {
                 ensure!(
-                    value["v"] == 1 && value["kind"] == "describe" && value["catalogue"] == 1,
+                    value["v"] == 1
+                        && value["kind"] == "describe"
+                        && value["catalogue"].as_u64().is_some_and(|v| v > 0),
                     "description envelope"
                 );
                 let generation = value["generation"]
@@ -285,11 +287,15 @@ impl Observer {
                     parts.clear();
                 }
                 ensure!(
-                    index == u64::try_from(parts.len())? && parts.len() < 86,
+                    index == u64::try_from(parts.len())? && parts.len() < 32,
                     "catalogue order/bound"
                 );
-                let bytes = serde_json::from_value::<Vec<u8>>(value["bytes"].clone())?;
-                ensure!(bytes.len() <= 768, "chunk bound");
+                let moli_modules::wire::Frame::Describe { bytes, .. } =
+                    moli_modules::wire::Frame::decode(&packet.payload)?
+                else {
+                    anyhow::bail!("description expected")
+                };
+                ensure!(bytes.len() <= 2048, "chunk bound");
                 parts.push(bytes);
                 if value["total"].as_u64() == Some(u64::try_from(parts.len())?) {
                     let bytes = parts.concat();
@@ -380,7 +386,7 @@ impl Observer {
             for device in devices {
                 let specs = device["points"].as_array()?;
                 for spec in specs {
-                    if spec["access"]["read"] == true {
+                    if spec["access"]["read"] == true && spec["kind"]["type"] != "button" {
                         points.push(format!(
                             "{}/{}",
                             device["id"].as_str().unwrap_or_default(),

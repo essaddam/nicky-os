@@ -577,17 +577,15 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
         };
         tracing::info!(listen=%config.server.listen,drivers=tasks.len(),boot_ms=boot.elapsed().as_millis(),"moli-os ready");
         if config.modules.is_some() { println!("MOLI_V7_READY core"); }
-        let shutdown = cancel.clone();
+        let signalled = async move {
+            #[cfg(unix)]
+            if let Some(signals) = module_signals { signals.wait().await; } else { wait_for_signal().await; }
+            #[cfg(not(unix))]
+            wait_for_signal().await;
+        };
         axum::serve(listener, moli_api::router(hub.clone(), cancel.clone(), &surfaces)
             .into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async move {
-                #[cfg(unix)]
-                if let Some(signals) = module_signals { signals.wait().await; } else { wait_for_signal().await; }
-                #[cfg(not(unix))]
-                wait_for_signal().await;
-                tracing::info!("shutting down");
-                shutdown.cancel();
-            }).await?;
+            .with_graceful_shutdown(graceful_shutdown(cancel.clone(), signalled)).await?;
         Ok::<_, anyhow::Error>(())
     }.await;
     cancel.cancel();
@@ -1896,6 +1894,18 @@ fn send_value_operation(
         );
     }
     Ok(())
+}
+
+async fn graceful_shutdown(
+    cancel: CancellationToken,
+    signal: impl std::future::Future<Output = ()> + Send,
+) {
+    tokio::select! {
+        () = cancel.cancelled() => {},
+        () = signal => {},
+    }
+    tracing::info!("shutting down");
+    cancel.cancel();
 }
 
 async fn wait_for_signal() {

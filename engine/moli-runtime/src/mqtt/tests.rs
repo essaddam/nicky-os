@@ -4,7 +4,7 @@ use crate::{CommandPermit, HubOptions};
 use moli_core::{Origin, PointId, Value};
 use moli_modules::{
     ModuleContext,
-    plan::{Kind, Module},
+    plan::Module,
     wire::{Frame, nonce, topic},
 };
 use std::time::Duration;
@@ -37,7 +37,7 @@ impl Rig {
         .unwrap();
         let spec = Module {
             id: "fixture_one".into(),
-            kind: Kind::Ariston,
+            kind: "ariston".into(),
             enabled: true,
             source_ref: "source_one".into(),
         };
@@ -83,7 +83,7 @@ impl Rig {
     }
     async fn observe(&mut self, step: u64) {
         let mut expected = Vec::new();
-        for frame in self.module.observations(step).unwrap() {
+        for frame in self.module.observations(step).await.unwrap() {
             if let Frame::Observe {
                 point,
                 value,
@@ -134,6 +134,17 @@ impl Rig {
         }
     }
     async fn collect(mut self) -> bool {
+        let lost = Frame::Lost {
+            v: 1,
+            module: self.module.spec.id.clone(),
+            generation: self.module.generation.clone(),
+        };
+        let _ = self
+            .source
+            .publish(&topic("in", &self.module.spec.id), &lost.encode().unwrap());
+        if matches!(self.source, ModuleLink::Tcp { .. }) {
+            let _ = tokio::time::timeout(Duration::from_millis(10), self.source.recv()).await;
+        }
         self.stop.cancel();
         let (late, collected) =
             match tokio::time::timeout(Duration::from_secs(7), &mut self.task).await {
@@ -205,8 +216,8 @@ async fn v7_t03_guarded_request_has_one_encoder_call_and_no_command_echo() {
         .unwrap()
         .unwrap();
     let command = Frame::decode(&packet.body).unwrap();
-    let result = rig.module.accept(command.clone()).unwrap().unwrap();
-    assert!(rig.module.accept(command).is_err());
+    let result = rig.module.accept(command.clone()).await.unwrap().unwrap();
+    assert!(rig.module.accept(command).await.is_err());
     rig.source
         .publish(&topic("res", "fixture_one"), &result.encode().unwrap())
         .unwrap();
@@ -282,7 +293,7 @@ async fn v7_t07_t11_loss_marks_only_the_owned_points_unavailable_without_refresh
     })
     .await
     .unwrap();
-    let old = rig.module.observations(1).unwrap();
+    let old = rig.module.observations(1).await.unwrap();
     for frame in old {
         rig.source
             .publish(&topic("in", "fixture_one"), &frame.encode().unwrap())
@@ -402,7 +413,7 @@ async fn v7_t14_owned_business_file_is_not_cancelled_by_module_shutdown() {
 async fn v7_t02_null_and_stale_samples_never_become_zero_or_fresh() {
     let mut rig = Rig::new(false).await;
     let point = rig.point("temperature");
-    let mut frames = rig.module.observations(0).unwrap();
+    let mut frames = rig.module.observations(0).await.unwrap();
     for frame in &mut frames {
         if let Frame::Observe {
             point: id, value, ..
@@ -428,7 +439,7 @@ async fn v7_t02_null_and_stale_samples_never_become_zero_or_fresh() {
     })
     .await
     .unwrap();
-    for mut frame in rig.module.observations(1).unwrap() {
+    for mut frame in rig.module.observations(1).await.unwrap() {
         if let Frame::Observe { source_ms, .. } = &mut frame {
             *source_ms = moli_core::now_ms().saturating_sub(4000);
         }
@@ -438,9 +449,10 @@ async fn v7_t02_null_and_stale_samples_never_become_zero_or_fresh() {
     }
     let stale = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let present = rig.hub.module_present(&point).unwrap();
-            if present.1.quality == "unavailable" {
-                break present;
+            if rig.gateway.owners().iter().any(|owner| {
+                !owner.available && matches!(owner.state.as_str(), "resynchronisation" | "perdu")
+            }) {
+                break rig.hub.module_present(&point).unwrap();
             }
             tokio::task::yield_now().await;
         }
@@ -492,14 +504,14 @@ async fn v7_t07_new_incarnation_rejects_a_pre_restart_request() {
         .is_err();
     let encoded = rig.module.encoded;
     rig.close().await;
-    assert_eq!(result["status"], "non_envoye");
+    assert_eq!(result["status"], "refuse");
     assert!(no_command);
     assert_eq!(encoded, 0);
 }
 #[tokio::test]
 async fn v7_t08_observations_wait_for_the_matching_catalogue_with_a_fixed_bound() {
     let mut rig = Rig::unseeded(false).await;
-    let frames = rig.module.observations(0).unwrap();
+    let frames = rig.module.observations(0).await.unwrap();
     let point = rig.point("on");
     for frame in frames.iter().take(2) {
         rig.source
@@ -533,7 +545,14 @@ async fn v7_t08_observations_wait_for_the_matching_catalogue_with_a_fixed_bound(
     assert_eq!(settled.1.catalogue, 1);
     assert_ne!(settled.1.quality, "unavailable");
     let mut bounded = Rig::unseeded(false).await;
-    for frame in bounded.module.observations(0).unwrap().into_iter().take(9) {
+    for frame in bounded
+        .module
+        .observations(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .take(9)
+    {
         bounded
             .source
             .publish(&topic("in", "fixture_one"), &frame.encode().unwrap())
@@ -556,3 +575,12 @@ async fn v7_t08_observations_wait_for_the_matching_catalogue_with_a_fixed_bound(
         "overflow is not silently promoted after description"
     );
 }
+
+#[path = "module_api_tests.rs"]
+mod module_api;
+
+#[path = "transition_tests.rs"]
+mod transitions;
+
+#[path = "service_command_tests.rs"]
+mod service_commands;

@@ -1,7 +1,13 @@
-//! Owned children and cooperative Unix shutdown. No autonomous replay/restart.
+//! Owned children, bounded restart and cooperative Unix shutdown. No command replay.
 use anyhow::{Context as _, Result, ensure};
 use moli_modules::plan::Boot;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+#[path = "recovery.rs"]
+mod recovery;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
@@ -14,6 +20,12 @@ pub struct Owned {
     broker: bool,
     reader: Option<JoinHandle<()>>,
     pub exited: bool,
+    executable: PathBuf,
+    args: Vec<String>,
+    boot: Boot,
+    attempts: u8,
+    restart_at: Option<tokio::time::Instant>,
+    environment: Option<(String, std::ffi::OsString)>,
 }
 async fn bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
     let mut line = Vec::new();
@@ -73,6 +85,12 @@ async fn start_command(
         broker: matches!(boot, Boot::Broker { .. }),
         reader: None,
         exited: false,
+        executable: executable.to_path_buf(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        boot: boot.clone(),
+        attempts: 0,
+        restart_at: None,
+        environment: environment.map(|(name, value)| (name.to_owned(), value.to_owned())),
     };
     let startup = async {
         let mut stdin = owned.child.stdin.take().context("child stdin")?;
@@ -118,13 +136,7 @@ pub async fn monitor(
     children: &mut [Owned],
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    loop {
-        tokio::select! {
-            ()=stop.cancelled()=>return Ok(()),
-            _=tick.tick()=>{for child in children.iter_mut(){if !child.exited&& let Some(status)=child.child.try_wait()?{child.exited=true;println!("MOLI_V7_EXIT {}",serde_json::json!({"pid":child.child.id(),"success":status.success(),"core":child.core}));if child.core{return Ok(());}}}}
-        }
-    }
+    recovery::monitor(children, stop).await
 }
 
 async fn stop_one(child: &mut Owned) -> Result<()> {

@@ -1,6 +1,6 @@
 //! Public Ariston fixture decoder/encoder reused without its cloud client.
-use super::adapter::{Adapter, Observation};
 use super::ariston_model;
+use crate::{Adapter, BoxFuture, Command, Observation, services::Services, wire::Issue};
 use anyhow::{Context, Result, ensure};
 use moli_core::{Device, DeviceId, InstanceId, PointId, Value};
 use serde_json::{Value as Json, json};
@@ -51,29 +51,43 @@ impl Adapter for AristonAdapter {
         self.description.take().unwrap_or_default()
     }
 
-    fn observe(&mut self, step: u64) -> Result<Vec<Observation>> {
-        let mut state = self.state.clone();
-        let offset = f64::from(u32::try_from(step % 7).unwrap_or_default());
-        state["temp"] = json!(50.0 + offset * 0.5);
-        state["reqTemp"] = json!(55.0 + offset * 0.5);
-        state["procReqTemp"] = state["reqTemp"].clone();
-        state["mode"] = json!(if step.is_multiple_of(2) { 1 } else { 5 });
-        state["eco"] = json!(step.is_multiple_of(2));
+    fn observe(&self, step: u64) -> BoxFuture<'_, Result<Vec<Observation>>> {
+        Box::pin(async move {
+            let mut state = self.state.clone();
+            let offset = f64::from(u32::try_from(step % 7).unwrap_or_default());
+            state["temp"] = json!(50.0 + offset * 0.5);
+            state["reqTemp"] = json!(55.0 + offset * 0.5);
+            state["procReqTemp"] = state["reqTemp"].clone();
+            state["mode"] = json!(if step.is_multiple_of(2) { 1 } else { 5 });
+            state["eco"] = json!(step.is_multiple_of(2));
 
-        let mut values = ariston_model::state(&state);
-        values.extend(ariston_model::settings(&self.settings));
-        values.push(("errors", ariston_model::errors(&self.errors)));
-        let mut observations = Vec::new();
-        for heater in &self.heaters {
-            let device = DeviceId::new(&self.instance, &heater.gateway);
-            observations.extend(values.iter().map(|(key, value)| Observation {
-                point: PointId::new(&device, key),
-                value: value.clone(),
-            }));
-        }
-        Ok(observations)
+            let mut values = ariston_model::state(&state);
+            values.extend(ariston_model::settings(&self.settings));
+            values.push(("errors", ariston_model::errors(&self.errors)));
+            let mut observations = Vec::new();
+            for heater in &self.heaters {
+                let device = DeviceId::new(&self.instance, &heater.gateway);
+                observations.extend(values.iter().map(|(key, value)| Observation {
+                    point: PointId::new(&device, key),
+                    value: value.clone(),
+                }));
+            }
+            Ok(observations)
+        })
     }
 
+    fn execute<'a>(
+        &'a self,
+        command: Command,
+        _services: &'a Services,
+    ) -> BoxFuture<'a, Result<Issue>> {
+        Box::pin(async move {
+            let _body = self.simulate_command(&command.point, &command.value)?;
+            Ok(Issue::Simulation)
+        })
+    }
+}
+impl AristonAdapter {
     fn simulate_command(&self, point: &PointId, value: &Value) -> Result<Json> {
         let (device, key) = point.split().context("malformed Ariston point ID")?;
         self.heaters

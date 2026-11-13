@@ -1,21 +1,27 @@
 //! Fixture observations and single-use encoding; command outcomes never update state.
 use crate::{
+    adapter::{Adapter, Command},
     catalogue::{CatalogRef, Choice, Pool},
-    fixtures::adapter::Adapter,
     plan::Module,
+    services::Services,
     wire::{self, Description, Frame, Issue},
 };
 use anyhow::{Context as _, Result, ensure};
-use moli_core::{Device, EnumCodes, InstanceId, Kind, PointId, Value, now_ms, validate};
+use moli_core::{Device, EnumCodes, Kind, PointId, Value, now_ms, validate};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 pub struct ModuleContext {
     pub spec: Module,
     pub generation: String,
     devices: Vec<Device>,
-    adapter: Box<dyn Adapter>,
+    adapter: Arc<dyn Adapter>,
+    services: Services,
+    catalogue: u32,
+    in_flight: BTreeMap<String, Command>,
+    observed: BTreeMap<PointId, (Value, u64)>,
     pool: Pool,
     enums: BTreeMap<PointId, CatalogRef>,
     sequence: u64,
@@ -34,22 +40,62 @@ impl std::fmt::Debug for ModuleContext {
     }
 }
 impl ModuleContext {
+    #[cfg(feature = "fixtures")]
     pub fn new(spec: Module, generation: String) -> Result<Self> {
+        let services = Services::unavailable(&spec.id);
+        crate::fixtures::registry()?.create(spec, generation, services)
+    }
+    pub fn with_adapter(
+        spec: Module,
+        generation: String,
+        mut adapter: Box<dyn Adapter>,
+        services: Services,
+    ) -> Result<Self> {
         ensure!(
-            spec.enabled && moli_courtier::identifier(&generation),
+            spec.enabled
+                && moli_courtier::identifier(&generation)
+                && moli_courtier::identifier(&spec.id)
+                && moli_courtier::identifier(&spec.kind)
+                && moli_courtier::identifier(&spec.source_ref)
+                && spec.id == services.module(),
             "inactive/invalid module"
         );
-        let mut adapter = crate::fixtures::ariston::ariston(&InstanceId::from(spec.id.as_str()))?;
         let mut devices = adapter.take_description();
-        ensure!(devices.len() <= 8, "device bound");
+        Self::validate_description(&spec.id, &devices)?;
         let mut pool = Pool::default();
+        let enums =
+            Self::encode_enums(&mut devices, &mut pool, &BTreeMap::new(), adapter.as_ref())?;
+        Ok(Self {
+            spec,
+            generation,
+            devices,
+            adapter: Arc::from(adapter),
+            services,
+            catalogue: 1,
+            in_flight: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            pool,
+            enums,
+            sequence: 0,
+            used: BTreeSet::new(),
+            revoked: BTreeMap::new(),
+            started: Instant::now(),
+            wall_started: now_ms(),
+            encoded: 0,
+        })
+    }
+    fn encode_enums(
+        devices: &mut [Device],
+        pool: &mut Pool,
+        previous: &BTreeMap<PointId, CatalogRef>,
+        adapter: &dyn Adapter,
+    ) -> Result<BTreeMap<PointId, CatalogRef>> {
         let mut enums = BTreeMap::new();
         let mut count = 0;
-        for device in &mut devices {
-            ensure!(device.instance.as_str() == spec.id, "foreign description");
+        for device in devices {
             for point in &mut device.points {
                 count += 1;
-                ensure!(count <= 256, "point bound");
+                ensure!(count <= wire::MAX_POINTS, "point bound");
                 if let Kind::Enum { values } = &point.kind {
                     let key = PointId::new(&device.id, &point.key);
                     let choices = values
@@ -59,7 +105,7 @@ impl ModuleContext {
                             label: adapter.enum_label(&key, v),
                         })
                         .collect::<Vec<_>>();
-                    let reference = pool.update(None, &choices)?;
+                    let reference = pool.update(previous.get(&key).copied(), &choices)?;
                     let mut codes = EnumCodes::empty();
                     for code in pool
                         .active_codes(reference)
@@ -73,23 +119,30 @@ impl ModuleContext {
                         codes,
                     };
                     enums.insert(key, reference);
+                } else if let Kind::EnumCode {
+                    catalogue,
+                    version,
+                    codes,
+                } = &point.kind
+                {
+                    let key = PointId::new(&device.id, &point.key);
+                    let reference = previous
+                        .get(&key)
+                        .context("unknown encoded enum reference")?;
+                    ensure!(
+                        reference.id == *catalogue
+                            && reference.version == *version
+                            && pool
+                                .active_codes(*reference)
+                                .is_some_and(|active| active.into_iter().eq(codes.iter())),
+                        "encoded enum mismatch"
+                    );
+                    enums.insert(key, *reference);
                 }
             }
         }
-        Ok(Self {
-            spec,
-            generation,
-            devices,
-            adapter,
-            pool,
-            enums,
-            sequence: 0,
-            used: BTreeSet::new(),
-            revoked: BTreeMap::new(),
-            started: Instant::now(),
-            wall_started: now_ms(),
-            encoded: 0,
-        })
+        pool.retain_refs(enums.values().copied());
+        Ok(enums)
     }
     pub fn description(&self) -> Result<Description> {
         Ok(Description {
@@ -116,7 +169,7 @@ impl ModuleContext {
                     v: 1,
                     module: self.spec.id.clone(),
                     generation: self.generation.clone(),
-                    catalogue: 1,
+                    catalogue: self.catalogue,
                     index: u16::try_from(i)?,
                     total,
                     bytes: chunk.to_vec(),
@@ -128,9 +181,66 @@ impl ModuleContext {
         let (device, key) = id.split()?;
         self.devices.iter().find(|d| d.id == device)?.point(key)
     }
-    pub fn observations(&mut self, step: u64) -> Result<Vec<Frame>> {
+    pub(crate) fn begin_poll(&self, step: u64) -> crate::BoxFuture<'static, Result<Poll>> {
+        let adapter = self.adapter.clone();
+        let generation = self.generation.clone();
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let description = adapter.description_update().await?;
+                let observations = adapter.observe(step).await?;
+                Ok(Poll {
+                    generation,
+                    description,
+                    observations,
+                    source_ms: now_ms(),
+                })
+            })
+            .await?
+        })
+    }
+    pub(crate) fn apply_poll(&mut self, poll: Poll) -> Result<Vec<Frame>> {
+        ensure!(
+            poll.generation == self.generation,
+            "poll crossed catalogue generation"
+        );
+        let mut frames = if let Some(devices) = poll.description {
+            self.replace_description(devices)?
+        } else {
+            Vec::new()
+        };
+        frames.extend(self.encode_observations(poll.observations, poll.source_ms)?);
+        frames.push(self.seen());
+        Ok(frames)
+    }
+    pub fn has_admitted(&self, id: &str) -> bool {
+        self.used.contains(id)
+    }
+    pub async fn refresh_description(&mut self) -> Result<Vec<Frame>> {
+        if let Some(devices) =
+            tokio::time::timeout(Duration::from_secs(1), self.adapter.description_update())
+                .await??
+        {
+            self.replace_description(devices)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    pub async fn observations(&mut self, step: u64) -> Result<Vec<Frame>> {
+        let observations =
+            tokio::time::timeout(Duration::from_secs(1), self.adapter.observe(step)).await??;
+        self.encode_observations(observations, now_ms())
+    }
+    fn encode_observations(
+        &mut self,
+        observations: Vec<crate::Observation>,
+        source_ms: u64,
+    ) -> Result<Vec<Frame>> {
+        ensure!(
+            observations.len() <= wire::MAX_POINTS,
+            "observation batch bound"
+        );
         let mut frames = Vec::new();
-        for observation in self.adapter.observe(step)? {
+        for observation in observations {
             let spec = self.point(&observation.point).context("undeclared point")?;
             ensure!(spec.access.read, "command-only observation");
             let value = if let Some(reference) = self.enums.get(&observation.point) {
@@ -146,16 +256,48 @@ impl ModuleContext {
             } else {
                 validate(&spec.kind, &observation.value)?
             };
+            let occurrence = spec.kind.is_occurrence();
+            if !occurrence {
+                self.observed
+                    .insert(observation.point.clone(), (value.clone(), source_ms));
+            }
             self.sequence = self.sequence.checked_add(1).context("sequence exhausted")?;
-            frames.push(Frame::Observe {
+            let frame = Frame::Observe {
                 v: 1,
                 module: self.spec.id.clone(),
                 generation: self.generation.clone(),
-                catalogue: 1,
+                catalogue: self.catalogue,
                 sequence: self.sequence,
                 point: observation.point,
                 value,
-                source_ms: now_ms(),
+                source_ms,
+            };
+            frames.push(if occurrence {
+                let Frame::Observe {
+                    v,
+                    module,
+                    generation,
+                    catalogue,
+                    sequence,
+                    point,
+                    value,
+                    source_ms,
+                } = frame
+                else {
+                    unreachable!()
+                };
+                Frame::Occur {
+                    v,
+                    module,
+                    generation,
+                    catalogue,
+                    sequence,
+                    point,
+                    value,
+                    source_ms,
+                }
+            } else {
+                frame
             });
         }
         Ok(frames)
@@ -169,7 +311,40 @@ impl ModuleContext {
     }
     /// One generation has at most128 admitted/revoked IDs; exhaustion closes
     /// command admission rather than evicting a replay fence.
-    pub fn accept(&mut self, frame: Frame) -> Result<Option<Frame>> {
+    pub async fn accept(&mut self, frame: Frame) -> Result<Option<Frame>> {
+        match self.prepare(frame)? {
+            Some(execution) => {
+                let reply = execution.run().await;
+                if let Frame::Result { id, .. } = &reply {
+                    self.finish(id);
+                }
+                Ok(Some(reply))
+            }
+            None => Ok(None),
+        }
+    }
+    /// Admission is synchronous, so the host keeps consuming cancellations while
+    /// the owned execution future acquires its result. One physical order in flight.
+    pub fn rejection_issue(&self, frame: &Frame) -> Issue {
+        if let Frame::Command {
+            module,
+            generation,
+            id,
+            expires_ms,
+            ..
+        } = frame
+            && module == &self.spec.id
+            && generation == &self.generation
+            && (*expires_ms <= self.effective_now()
+                || self.revoked.contains_key(id)
+                || !self.in_flight.is_empty()
+                || self.used.len() + self.revoked.len() >= 128)
+        {
+            return Issue::NotSent;
+        }
+        Issue::Refused
+    }
+    pub fn prepare(&mut self, frame: Frame) -> Result<Option<Execution>> {
         let (module, generation, id, expires_ms) = match &frame {
             Frame::Command {
                 module,
@@ -198,6 +373,9 @@ impl ModuleContext {
                 self.revoked.contains_key(&id) || self.revoked.len() + self.used.len() < 128,
                 "revocation bound"
             );
+            if let Some(command) = self.in_flight.get(&id) {
+                command.cancel();
+            }
             self.revoked.insert(id.clone(), expires_ms);
             return Ok(None);
         }
@@ -221,7 +399,8 @@ impl ModuleContext {
         else {
             unreachable!()
         };
-        ensure!(catalogue == 1, "catalogue mismatch");
+        ensure!(catalogue == self.catalogue, "catalogue mismatch");
+        ensure!(self.in_flight.is_empty(), "module order in flight");
         let spec = self.point(&point).context("unknown point")?;
         ensure!(spec.access.write, "read-only point");
         let value = validate(&spec.kind, &value)?;
@@ -240,18 +419,221 @@ impl ModuleContext {
         // synchronous fixture encoder. This is not a physical send permit.
         ensure!(self.effective_now() < expires_ms, "expired before encoding");
         self.used.insert(id.clone());
-        let body = self.adapter.simulate_command(&point, &native)?;
-        ensure!(
-            serde_json::to_vec(&body)?.len() <= 256,
-            "native fixture bound"
+        let command = Command::new(
+            id.clone(),
+            point,
+            native,
+            Instant::now() + Duration::from_millis(expires_ms.saturating_sub(self.effective_now())),
+            expires_ms,
         );
+        self.in_flight.insert(id.clone(), command.clone());
         self.encoded += 1;
-        Ok(Some(Frame::Result {
+        Ok(Some(Execution {
+            module: self.spec.id.clone(),
+            generation: self.generation.clone(),
+            id,
+            adapter: self.adapter.clone(),
+            services: self.services.clone(),
+            command,
+        }))
+    }
+    fn validate_description(module: &str, devices: &[Device]) -> Result<()> {
+        ensure!(
+            devices.len() <= wire::MAX_DEVICES
+                && devices.iter().map(|d| d.points.len()).sum::<usize>() <= wire::MAX_POINTS,
+            "description scope bound"
+        );
+        let mut points = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        for device in devices {
+            ensure!(
+                device.instance.as_str() == module
+                    && device.id.as_str().starts_with(&format!("{module}:"))
+                    && identities.insert(device.id.clone()),
+                "foreign/duplicate device"
+            );
+            for point in &device.points {
+                ensure!(
+                    wire::point_key(&point.key)
+                        && !moli_core::privacy::code_property(&point.key)
+                        && points.insert(PointId::new(&device.id, &point.key)),
+                    "invalid/private/duplicate point"
+                );
+            }
+        }
+        ensure!(
+            serde_json::to_vec(devices)?.len() <= wire::MAX_COLD,
+            "description byte bound"
+        );
+        Ok(())
+    }
+    pub fn cancel_pending(&self) {
+        for command in self.in_flight.values() {
+            command.cancel();
+        }
+    }
+    pub fn finish(&mut self, id: &str) {
+        self.in_flight.remove(id);
+    }
+    /// Explicit live handover, not a source failure. Caller publishes this batch
+    /// contiguously. Previous generation commands can never address the new model.
+    pub fn replace_description(&mut self, mut devices: Vec<Device>) -> Result<Vec<Frame>> {
+        Self::validate_description(&self.spec.id, &devices)?;
+        let mut pool = self.pool.clone();
+        let enums =
+            Self::encode_enums(&mut devices, &mut pool, &self.enums, self.adapter.as_ref())?;
+        let description = Description {
+            devices: devices.clone(),
+            catalogues: enums
+                .values()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|r| pool.descriptor(r))
+                .collect(),
+        };
+        ensure!(
+            serde_json::to_vec(&description)?.len() <= wire::MAX_COLD,
+            "description byte bound"
+        );
+        ensure!(self.catalogue < 129, "generation renewal bound");
+        let catalogue = self
+            .catalogue
+            .checked_add(1)
+            .context("catalogue exhausted")?;
+        let next_generation = wire::nonce()?;
+        let replace = Frame::Replace {
             v: 1,
             module: self.spec.id.clone(),
             generation: self.generation.clone(),
-            id: id.clone(),
-            status: Issue::Simulation,
-        }))
+            next_generation: next_generation.clone(),
+            catalogue,
+        };
+        for command in self.in_flight.values() {
+            command.cancel();
+        }
+        self.catalogue = catalogue;
+        self.generation = next_generation;
+        self.devices = devices;
+        self.observed.clear();
+        self.pool = pool;
+        self.enums = enums;
+        self.sequence = 0;
+        self.used.clear();
+        self.revoked.clear();
+        let mut frames = vec![replace];
+        frames.extend(self.declarations()?);
+        Ok(frames)
     }
+    pub async fn resynchronize(
+        &mut self,
+        id: String,
+        describe: bool,
+        expires_ms: u64,
+    ) -> Result<Vec<Frame>> {
+        ensure!(
+            self.effective_now() < expires_ms,
+            "expired resynchronization"
+        );
+        let mut frames = if describe {
+            self.declarations()?
+        } else {
+            Vec::new()
+        };
+        let first = self.sequence.checked_add(1).context("sequence exhausted")?;
+        // Rebuilding state must never consume an upstream event stream. Keep
+        // the source timestamp: re-serving a value is not a physical reread.
+        tokio::task::yield_now().await;
+        let now = now_ms();
+        for (point, (value, source_ms)) in &self.observed {
+            if *source_ms > now || now.saturating_sub(*source_ms) > wire::MAX_SOURCE_AGE_MS {
+                continue;
+            }
+            self.sequence = self.sequence.checked_add(1).context("sequence exhausted")?;
+            frames.push(Frame::Observe {
+                v: 1,
+                module: self.spec.id.clone(),
+                generation: self.generation.clone(),
+                catalogue: self.catalogue,
+                sequence: self.sequence,
+                point: point.clone(),
+                value: value.clone(),
+                source_ms: *source_ms,
+            });
+        }
+        ensure!(
+            self.effective_now() < expires_ms,
+            "expired resynchronization"
+        );
+        frames.push(Frame::Synced {
+            v: 1,
+            module: self.spec.id.clone(),
+            generation: self.generation.clone(),
+            id,
+            first,
+            last: self.sequence,
+        });
+        Ok(frames)
+    }
+    pub fn seen(&self) -> Frame {
+        Frame::Seen {
+            v: 1,
+            module: self.spec.id.clone(),
+            generation: self.generation.clone(),
+            sequence: self.sequence,
+        }
+    }
+}
+/// Owned execution survives caller cancellation; never retried by the kit.
+pub struct Execution {
+    module: String,
+    generation: String,
+    id: String,
+    adapter: Arc<dyn Adapter>,
+    services: Services,
+    command: Command,
+}
+impl Execution {
+    pub async fn run(self) -> Frame {
+        // The response deadline closes admission and bounds what the Hub tells
+        // the caller. It does not drop an already emitted transport future.
+        // Adapters must bound their own I/O; this owned task is harvested even
+        // when acquisition finishes after the caller's response deadline.
+        let outcome = self
+            .adapter
+            .execute(self.command.clone(), &self.services)
+            .await;
+        let status = match outcome {
+            Ok(issue)
+                if (self.command.emitted() && issue.sent() != Some(false))
+                    || (!self.command.emitted() && issue.sent() != Some(true)) =>
+            {
+                issue
+            }
+            _ if self.command.emitted() => Issue::Uncertain,
+            _ => Issue::NotSent,
+        };
+        Frame::Result {
+            v: 1,
+            module: self.module,
+            generation: self.generation,
+            id: self.id,
+            status,
+        }
+    }
+}
+
+impl std::fmt::Debug for Execution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Execution")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct Poll {
+    generation: String,
+    description: Option<Vec<Device>>,
+    observations: Vec<crate::Observation>,
+    source_ms: u64,
 }

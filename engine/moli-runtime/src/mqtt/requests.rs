@@ -27,6 +27,7 @@ pub struct OwnerInfo {
     pub sequence: u64,
     pub rank: u64,
     pub available: bool,
+    pub state: String,
 }
 #[derive(Clone)]
 pub struct Gateway {
@@ -84,6 +85,7 @@ impl Gateway {
                     sequence: owner.sequence,
                     rank,
                     available: owner.active.load(Ordering::Acquire),
+                    state: super::recovery::state(owner).into(),
                 },
             );
         }
@@ -287,7 +289,7 @@ fn snapshot(
                             .ok()
                             .and_then(|g| g.clone())
                             .unwrap_or_default(),
-                        catalogue: 1,
+                        catalogue: owner.catalogue.load(Ordering::Acquire),
                         index: u16::try_from(index)?,
                         total: owner.total_parts,
                         bytes: chunk.clone(),
@@ -375,7 +377,7 @@ fn dispatch_request(
         .get(instance)
         .ok_or_else(|| anyhow::anyhow!("request outside fixture scope"))?;
     ensure!(
-        catalogue == 1
+        catalogue == owner.catalogue.load(Ordering::Acquire)
             && owner.active.load(Ordering::Acquire)
             && owner
                 .generation
@@ -397,6 +399,7 @@ fn dispatch_request(
             &mut routes,
             correlation.clone(),
             Route {
+                emitted: false,
                 session: session.to_owned(),
                 epoch: context.epoch.clone(),
                 id: id.clone(),
@@ -415,12 +418,21 @@ fn dispatch_request(
         // local durable G18 operations. Only registered external owners
         // have a MQTT CommandRequest endpoint; no fictitious Hub adapter.
         let result=hub.command_correlated_with_permit(&point,value,origin,Some(actor),Some(correlation.clone()),permit).await;
-        if routes.lock().is_ok_and(|routes|!routes.contains_key(&correlation)){return;}
-        if !matches!(&result,Err(CommandError::NeedsApproval{..}))&& let Ok(mut routes)=routes.lock(){routes.remove(&correlation);}
-        let body=match result {
-            Err(CommandError::NeedsApproval{id:approval,..})=>serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"retenue","approval":approval,"sent":false,"state_confirmed":false}),
-            _=>serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"non_envoye","reason":"refused_or_uncertain","sent":false,"state_confirmed":false}),
-        };let _=publish(&publisher,"res",&session,&body);
+        let held = matches!(&result, Err(CommandError::NeedsApproval { .. }));
+        let route = if let Ok(mut routes) = routes.lock() {
+            if held {
+                if !routes.contains_key(&correlation) { return; }
+                None
+            } else { let Some(route) = routes.remove(&correlation) else { return; }; Some(route) }
+        } else { return; };
+        let emitted = route.is_some_and(|route| route.emitted);
+        let body = match result {
+            Err(CommandError::NeedsApproval { id: approval, .. }) => serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"retenue","approval":approval,"sent":false,"state_confirmed":false}),
+            _ if emitted => serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"incertain","reason":"outcome_missing","sent":null,"state_confirmed":false}),
+            Err(CommandError::AccessDenied | CommandError::UnknownPoint | CommandError::ReadOnly | CommandError::Invalid(_)) => serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"refuse","reason":"refused","sent":false,"state_confirmed":false}),
+            _ => serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"non_envoye","reason":"not_sent","sent":false,"state_confirmed":false}),
+        };
+        let _ = publish(&publisher,"res",&session,&body);
     });
     Ok(())
 }
@@ -447,7 +459,7 @@ pub(super) fn refuse(gateway: &Gateway, publisher: &LinkPublisher, session: &str
         publisher,
         "res",
         session,
-        &serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"non_envoye","reason":"refused","sent":false,"state_confirmed":false}),
+        &serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"refuse","reason":"refused","sent":false,"state_confirmed":false}),
     );
 }
 
@@ -458,11 +470,14 @@ mod tests;
 fn request_permit(owner: &Owner, context: &SessionState, generation: &str) -> CommandPermit {
     let generation_guard = owner.generation.clone();
     let active_guard = owner.active.clone();
+    let admission = owner.admission.clone();
+    let admitted = admission.load(Ordering::Acquire);
     let expected = generation.to_owned();
     let guard = context.context.permit.clone();
     let closed = context.closed.clone();
     CommandPermit::new(move |point| {
         !closed.is_cancelled()
+            && admission.load(Ordering::Acquire) == admitted
             && active_guard.load(Ordering::Acquire)
             && generation_guard
                 .lock()
