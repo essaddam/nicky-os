@@ -8,6 +8,7 @@
 //! state, and a full report (`pushall`) is asked for every few minutes.
 
 mod ams;
+mod orders;
 
 #[cfg(test)]
 mod secret_tests;
@@ -19,8 +20,10 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use moli_core::{Access, Device, Kind, PointSpec, Semantic, Unit, Value};
 use moli_net::{PinnedHttps, PinnedTls};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
+use moli_runtime::{BoxFuture, Driver, DriverCtx, ScopedSecrets};
+#[cfg(test)]
+use rumqttc::AsyncClient;
+use rumqttc::{MqttOptions, Packet, TlsConfiguration, Transport};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 
@@ -255,15 +258,15 @@ fn values(report: &Map<String, Json>) -> Vec<(&'static str, Value)> {
     out
 }
 
-async fn first_pin(config: &Config, ctx: &DriverCtx) -> anyhow::Result<String> {
-    if !ctx.can_store_secrets() {
+async fn first_pin(config: &Config, secrets: ScopedSecrets) -> anyhow::Result<String> {
+    if !secrets.available() {
         bail!("cannot pin the printer's certificate: the secret store is unavailable");
     }
     let probe = PinnedHttps::new(&config.host, PORT, None)?;
     probe.handshake().await.context("first contact")?;
     let seen = probe.seen_fingerprint().context("no certificate seen")?;
-    ctx.store_secret(CERT, &seen).await?;
-    tracing::info!(instance = %ctx.instance(), "printer certificate pinned");
+    secrets.store(CERT, &seen).await?;
+    tracing::info!("printer certificate pinned");
     Ok(seen)
 }
 
@@ -291,6 +294,7 @@ impl std::fmt::Debug for PrivateMqttOptions {
     }
 }
 
+#[cfg(test)]
 impl PrivateMqttOptions {
     fn into_client(self) -> (AsyncClient, PrivateEvents) {
         let (client, events) = AsyncClient::new(self.0, 16);
@@ -298,19 +302,14 @@ impl PrivateMqttOptions {
     }
 }
 
+#[cfg(test)]
 struct PrivateEvents(rumqttc::EventLoop);
 
+#[cfg(test)]
 impl std::fmt::Debug for PrivateEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = &self.0; // Keep the library object opaque, including its options.
         f.debug_struct("PrivateEvents").finish_non_exhaustive()
-    }
-}
-
-impl PrivateEvents {
-    // Forward the upstream error unchanged; do not alter reconnect handling.
-    #[allow(clippy::result_large_err)]
-    async fn poll(&mut self) -> Result<Event, rumqttc::ConnectionError> {
-        self.0.poll().await
     }
 }
 
@@ -330,6 +329,23 @@ fn mqtt_options(
     PrivateMqttOptions(options)
 }
 
+/// Serve refusals while a single owned initialization future is pending.
+async fn preparing<T>(
+    ctx: &mut DriverCtx,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            value = &mut work => return Some(value),
+            command = ctx.next_command() => match command {
+                Some(command) => command.reply(Err(moli_i18n::tr!("pilotes.bambu.injoignable"))),
+                None => return None,
+            },
+        }
+    }
+}
+
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
     let Some(code) = ctx.secret(ACCESS_CODE) else {
         ctx.wait_for(moli_i18n::tr!(
@@ -337,23 +353,25 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
             instance = ctx.instance(),
             key = ACCESS_CODE
         ));
-        ctx.cancelled().await;
+        let _ = preparing(ctx, std::future::pending::<()>()).await;
         return Ok(());
     };
     let id = ctx.device_id(&config.serial);
     ctx.upsert_device(device(ctx, config));
     ctx.set_availability(&id, false);
     ctx.ready();
-    // The certificate is pinned at first contact: wait for the printer
-    // (often switched off on a smart plug) instead of failing.
     let pin = loop {
         if let Some(pin) = ctx.secret(CERT) {
             break pin;
         }
-        match first_pin(config, ctx).await {
+        let secrets = ctx.scoped_secrets();
+        let Some(result) = preparing(ctx, first_pin(config, secrets)).await else {
+            return Ok(());
+        };
+        match result {
             Ok(pin) => break pin,
-            Err(e) => {
-                tracing::debug!(instance = %ctx.instance(), error = %format!("{e:#}"), "printer not reachable yet");
+            Err(error) => {
+                tracing::debug!(instance = %ctx.instance(), error = %format!("{error:#}"), "printer not reachable yet");
                 if !idle(ctx, Duration::from_secs(60)).await {
                     return Ok(());
                 }
@@ -361,63 +379,38 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         }
     };
     let tls = PinnedTls::new(Some(pin))?;
-    let (client, mut events) = mqtt_options(ctx, config, code, &tls).into_client();
-    let report_topic = format!("device/{}/report", config.serial);
-    let request_topic = format!("device/{}/request", config.serial);
-    let pushall = json!({"pushing": {"sequence_id": "0", "command": "pushall"}}).to_string();
-    let mut state = Map::new();
-    // AMS units and the external spool, declared when first reported.
-    let mut filament: HashSet<moli_core::DeviceId> = HashSet::new();
-    let printer = printer_name(config);
-    let mut refresh = tokio::time::interval(PUSHALL_EVERY);
-    let mut connected = false;
-    let mut last_error: Option<String> = None;
-    let mut paused_until: Option<tokio::time::Instant> = None;
+    let mut last_error = None;
     loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                if connected {
-                    reply(&client, &request_topic, command);
-                } else {
-                    // Queued now, sent when the printer comes back: refuse.
-                    command.reply(Err(moli_i18n::tr!("pilotes.bambu.injoignable")));
+        // Reuse the exact private configuration; never format CONNECT or options.
+        let options = mqtt_options(ctx, config, code.clone(), &tls);
+        let mut connect = rumqttc::Connect::new(options.0.client_id());
+        connect.keep_alive = options.0.keep_alive().as_secs().try_into()?;
+        connect.clean_session = options.0.clean_session();
+        connect.login = options.0.credentials();
+        let bytes = orders::encode(&Packet::Connect(connect))?;
+        let timeout = Duration::from_secs(rumqttc::NetworkOptions::new().connection_timeout());
+        let until = std::time::Instant::now() + timeout;
+        let open = tokio::time::timeout_at(until.into(), orders::connect(&tls, &config.host));
+        let Some(opened) = preparing(ctx, open).await else {
+            return Ok(());
+        };
+        let result = match opened {
+            Ok(Ok(connection)) => orders::session(config, ctx, connection, bytes, until).await,
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                ctx.set_availability(&id, false);
+                if stopped_by(ctx, &format!("{error:#}"), &mut last_error) {
+                    let _ = preparing(ctx, std::future::pending::<()>()).await;
+                    return Ok(());
+                }
+                if !idle(ctx, Duration::from_secs(30)).await {
+                    return Ok(());
                 }
             }
-            _ = refresh.tick(), if connected => {
-                let _ = client.try_publish(&request_topic, QoS::AtMostOnce, false, pushall.clone());
-            }
-            () = async { tokio::time::sleep_until(paused_until.unwrap_or_else(tokio::time::Instant::now)).await }, if paused_until.is_some() => {
-                paused_until = None;
-            }
-            event = events.poll(), if paused_until.is_none() => match event {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    connected = true;
-                    last_error = None;
-                    if let Err(e) = client.try_subscribe(&report_topic, QoS::AtMostOnce) {
-                        tracing::warn!(instance = %ctx.instance(), error = %e, "printer subscription not sent");
-                    }
-                    let _ = client.try_publish(&request_topic, QoS::AtMostOnce, false, pushall.clone());
-                    online(ctx, &id, &filament, true);
-                }
-                Ok(Event::Incoming(Packet::Publish(publish))) if publish.topic == report_topic => {
-                    let Ok(Json::Object(report)) = serde_json::from_slice::<Json>(&publish.payload) else { continue };
-                    if let Some(Json::Object(print)) = report.get("print") {
-                        on_report(ctx, &config.serial, &printer, &id, &mut state, &mut filament, print);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    connected = false;
-                    online(ctx, &id, &filament, false);
-                    if stopped_by(ctx, &format!("{e:#}"), &mut last_error) {
-                        ctx.cancelled().await;
-                        return Ok(());
-                    }
-                    // Printer off: rumqttc reconnects on the next poll.
-                    paused_until = Some(tokio::time::Instant::now() + Duration::from_secs(30));
-                }
-            },
         }
     }
 }
@@ -506,27 +499,6 @@ fn print_order(order: &str) -> Option<Json> {
     CONTROLS
         .contains(&order)
         .then(|| json!({"print": {"sequence_id": "0", "command": order, "param": ""}}))
-}
-
-fn reply(client: &AsyncClient, topic: &str, command: CommandRequest) {
-    let result = match (&*command.key, &command.value) {
-        ("control", Value::Text(order)) => match print_order(order) {
-            Some(payload) => client
-                .try_publish(topic, QoS::AtMostOnce, false, payload.to_string())
-                .map_err(|e| e.to_string()),
-            None => Err(moli_i18n::tr!("pilotes.bambu.ordre_inconnu", order = order)),
-        },
-        ("light", Value::Bool(on)) => {
-            let payload = json!({"system": {"sequence_id": "0", "command": "ledctrl",
-                "led_node": "chamber_light", "led_mode": if *on { "on" } else { "off" },
-                "led_on_time": 500, "led_off_time": 500, "loop_times": 0, "interval_time": 0}});
-            client
-                .try_publish(topic, QoS::AtMostOnce, false, payload.to_string())
-                .map_err(|e| e.to_string())
-        }
-        (key, _) => Err(moli_i18n::tr!("pilotes.bambu.lecture_seule", point = key)),
-    };
-    command.reply(result);
 }
 
 #[cfg(test)]
