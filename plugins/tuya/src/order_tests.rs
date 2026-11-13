@@ -3027,27 +3027,21 @@ async fn tuya_review_f2_failed_up_barrier_blocks_epoch() {
         values.iter().map(Json::as_f64).collect::<Vec<_>>(),
         (1..=8).map(|v| Some(f64::from(v))).collect::<Vec<_>>()
     );
-    let powers: Vec<_> = marks
-        .iter()
-        .flat_map(|m| m.powers.iter().map(move |v| (m.epoch, v.as_f64())))
-        .take(8)
-        .collect();
-    assert_eq!(
-        powers,
-        (1..=8).map(|v| (1, Some(f64::from(v)))).collect::<Vec<_>>(),
-        "retained observations keep their original epoch"
-    );
     let offline = marks
         .iter()
         .position(|m| m.online == Some(false) && m.epoch == 1)
         .expect("old offline acknowledgement");
+    let powers: Vec<_> = marks[..offline]
+        .iter()
+        .flat_map(|m| m.powers.iter().map(move |v| (m.epoch, v.as_f64())))
+        .collect();
+    // The initial UPDATEDPS reply may reach Up after the observer is armed.
+    // Exclude only that exact prefix; check every retained value before offline.
+    let powers = powers.strip_prefix(&[(1, Some(0.0))]).unwrap_or(&powers);
     assert_eq!(
-        marks[..offline]
-            .iter()
-            .map(|m| m.powers.len())
-            .sum::<usize>(),
-        8,
-        "offline follows all old observations"
+        powers,
+        (1..=8).map(|v| (1, Some(f64::from(v)))).collect::<Vec<_>>(),
+        "all retained observations keep their original epoch and precede offline"
     );
 }
 #[tokio::test]
