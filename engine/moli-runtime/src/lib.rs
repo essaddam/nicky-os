@@ -45,7 +45,7 @@ pub use driver::{
 };
 pub use hub::{
     ApprovalError, CORE_NAMESPACE, CommandError, DeviceView, DriverView, Hub, HubOptions,
-    LabelError, LabelPatch, MAX_LABEL, Snapshot,
+    LabelError, LabelPatch, MAX_LABEL, ModuleCompletion, Snapshot,
 };
 pub use keypad::{KeypadCode, KeypadInput, KeypadReceiver};
 pub use occurrences::OccurrenceError;

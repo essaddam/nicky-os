@@ -11,11 +11,8 @@ pub enum Mode {
     Isolated,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "kebab-case")]
-pub enum Kind {
-    Ariston,
-}
+/// Open type identifier; the application supplies its registry at composition.
+pub type Kind = String;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +68,7 @@ impl Layout {
         let mut owners = BTreeSet::new();
         for module in &self.modules {
             ensure!(
-                safe_id(&module.id) && safe_id(&module.source_ref),
+                safe_id(&module.id) && safe_id(&module.source_ref) && safe_id(&module.kind),
                 "invalid module/source identity"
             );
             ensure!(
@@ -80,7 +77,7 @@ impl Layout {
             );
             if module.enabled {
                 ensure!(
-                    owners.insert((module.kind, module.source_ref.clone())),
+                    owners.insert((module.kind.clone(), module.source_ref.clone())),
                     "duplicate source owner"
                 );
             }
@@ -153,10 +150,14 @@ pub enum Boot {
         credentials: moli_courtier::Credentials,
         plan: HostPlan,
         language: String,
+        #[serde(default)]
+        services: Option<crate::services::ServiceBoot>,
     },
     Core {
         port: Option<u16>,
         credentials: Option<moli_courtier::Credentials>,
         layout: Layout,
+        #[serde(default)]
+        services: Option<crate::services::ServiceBoot>,
     },
 }

@@ -65,11 +65,7 @@ async fn v7_t01_t03_positive_authenticated_mqtt_ws_reaches_the_real_host_and_res
 #[tokio::test]
 async fn v7_t15_real_session_revocation_crosses_transit_before_the_real_host_encoder() {
     use moli_courtier::{Credentials, MqttBus, Peer, Role};
-    use moli_modules::{
-        ModuleContext, ModuleLink,
-        plan::{Kind, Module},
-        wire::nonce,
-    };
+    use moli_modules::{ModuleContext, ModuleLink, plan::Module, wire::nonce};
     use tokio_util::sync::CancellationToken;
     let root = CancellationToken::new();
     let host_stop = root.child_token();
@@ -80,7 +76,7 @@ async fn v7_t15_real_session_revocation_crosses_transit_before_the_real_host_enc
     let bus = MqttBus::start().unwrap();
     let spec = Module {
         id: "fixture_one".into(),
-        kind: Kind::Ariston,
+        kind: "ariston".into(),
         enabled: true,
         source_ref: "transit_source".into(),
     };
@@ -154,9 +150,11 @@ async fn v7_t15_real_session_revocation_crosses_transit_before_the_real_host_enc
     let stopped = bus.stop();
     let (remaining_at_refusal_ms, reply, closed) = scenario.unwrap();
     assert!(remaining_at_refusal_ms >= REFUSAL_MARGIN_MS && closed);
-    assert_eq!(reply.unwrap()["status"], "refused");
     let report = host.unwrap().unwrap();
     assert_eq!(report.encoded["fixture_one"], 0);
+    // V7 §5.6: caller abandonment before emission is NotSent. The old
+    // three-issue host returned Refused for every admission rejection.
+    assert_eq!(reply.unwrap()["status"], "not_sent");
     assert!(
         matches!(server, Ok(Ok(())))
             && matches!(core, Ok(Ok(())))

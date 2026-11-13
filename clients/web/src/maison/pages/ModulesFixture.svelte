@@ -31,7 +31,7 @@
       <label>{t('modules.input')}<input bind:value={input} maxlength="256" /></label>
       <button disabled={!state.connected || !points.length}>{t('modules.encode')}</button>
     </form>
-    <ul>{#each state.results as result (result.request_id)}<li>{result.request_id}: {result.status === 'snapshot' ? t('modules.snapshot') : result.status === 'retenue' ? t('modules.held') : t('modules.not_sent')}</li>{/each}</ul>
+    <ul>{#each state.results as result (result.request_id)}<li>{result.request_id}: {result.status === 'snapshot' ? t('modules.snapshot') : t('modules.issue.' + result.status)}</li>{/each}</ul>
   {/if}
 </section>
 <style>
