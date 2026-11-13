@@ -13,14 +13,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context as _;
 use http::{Method, Request};
 use http_body_util::Full;
-use moli_core::{Access, Device, Kind, PointSpec, Semantic, Value};
+use moli_core::{Access, Device, Kind, PointSpec, Semantic};
 use moli_runtime::{BoxFuture, Driver, DriverCtx};
 use serde::Deserialize;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 
+#[cfg(not(test))]
 const HOST: &str = "api.telegram.org";
 /// Telegram's limit is 4096 characters; a little room for the cut mark.
 const MAX_TEXT: usize = 4000;
@@ -67,6 +67,79 @@ impl Driver for Telegram {
     }
 }
 
+/// Owned endpoint; tests must provide their private wire before any I/O.
+#[derive(Clone, Default)]
+struct Api {
+    #[cfg(test)]
+    wire: Option<std::sync::Arc<order_tests::Wire>>,
+}
+
+impl Api {
+    async fn token(&self, config: &Config) -> String {
+        #[cfg(test)]
+        {
+            let _ = config;
+            self.wire
+                .as_ref()
+                .expect("synthetic owner required")
+                .token()
+                .await
+        }
+        #[cfg(not(test))]
+        {
+            tokio::fs::read_to_string(&config.token_file)
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        }
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        request: Request<Full<moli_net::Body>>,
+        limit: Duration,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> Result<(http::StatusCode, moli_net::Body), CallError> {
+        #[cfg(test)]
+        {
+            let wire = self.wire.as_ref().expect("synthetic owner required");
+            let active = wire.before_call(method).await;
+            let result = moli_net::web_once_guarded(
+                "127.0.0.1",
+                wire.port,
+                false,
+                request,
+                limit,
+                MAX_ANSWER,
+                allowed,
+            )
+            .await;
+            wire.after_call(method).await;
+            drop(active);
+            result
+                .map(|(status, _, body)| (status, body))
+                .map_err(transport_error)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = method;
+            moli_net::web_once_guarded(HOST, 443, true, request, limit, MAX_ANSWER, allowed)
+                .await
+                .map(|(status, _, body)| (status, body))
+                .map_err(transport_error)
+        }
+    }
+}
+
+fn transport_error(error: moli_net::OnceError) -> CallError {
+    match error {
+        moli_net::OnceError::BeforeSend => CallError::BeforeSend,
+        moli_net::OnceError::AfterSend => CallError::Unknown,
+    }
+}
+
 /// `123456:ABC-def_…`: what BotFather hands out.
 fn token_ok(token: &str) -> bool {
     let Some((id, secret)) = token.split_once(':') else {
@@ -94,67 +167,95 @@ fn message(text: &str) -> Option<String> {
     Some(cut)
 }
 
-/// One Bot API call. The token is in the path: it never appears in an
-/// error (only Telegram's own description does).
-async fn call(token: &str, method: &str, body: &Json) -> anyhow::Result<Json> {
-    let request = Request::builder()
+#[derive(Clone, Copy, Debug)]
+enum CallError {
+    BeforeSend,
+    Unknown,
+    NonJson(u16),
+    Refused { status: u16, start: bool },
+}
+
+impl CallError {
+    fn description(self) -> String {
+        match self {
+            Self::BeforeSend => moli_i18n::tr!("pilotes.telegram.non_envoye"),
+            Self::Unknown => moli_i18n::tr!("pilotes.telegram.non_confirme"),
+            Self::NonJson(status) => moli_i18n::tr!("pilotes.telegram.sans_json", status = status),
+            Self::Refused { status, start } => {
+                let mut text = moli_i18n::tr!("pilotes.telegram.refus_sans_echo", status = status);
+                if start {
+                    text.push_str(&moli_i18n::tr!("pilotes.telegram.ecrire_start"));
+                }
+                text
+            }
+        }
+    }
+}
+
+fn request(
+    token: &str,
+    method: &str,
+    body: &Json,
+) -> Result<Request<Full<moli_net::Body>>, CallError> {
+    Request::builder()
         .method(Method::POST)
         .uri(format!("/bot{token}/{method}"))
         .header("content-type", "application/json")
         .body(Full::new(moli_net::Body::from(body.to_string())))
-        .context("request")?;
-    let (status, bytes) = moli_net::web(HOST, 443, true, request, TIMEOUT, MAX_ANSWER)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(moli_i18n::tr!(
-                "pilotes.telegram.injoignable",
-                cause = e.root_cause()
-            ))
-        })?;
-    let answer: Json = serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!(moli_i18n::tr!(
-            "pilotes.telegram.sans_json",
-            status = status.as_u16()
-        ))
-    })?;
+        .map_err(|_| CallError::BeforeSend)
+}
+
+async fn call(
+    api: &Api,
+    token: &str,
+    method: &str,
+    body: &Json,
+    limit: Duration,
+    allowed: impl Fn() -> bool + Send + Sync,
+) -> Result<Json, CallError> {
+    let (status, bytes) = api
+        .exchange(method, request(token, method, body)?, limit, allowed)
+        .await?;
+    let answer: Json =
+        serde_json::from_slice(&bytes).map_err(|_| CallError::NonJson(status.as_u16()))?;
     if answer["ok"].as_bool() == Some(true) {
         return Ok(answer["result"].clone());
     }
-    let why = answer["description"].as_str().map_or_else(
-        || moli_i18n::tr!("pilotes.telegram.sans_explication"),
-        str::to_owned,
-    );
-    Err(anyhow::anyhow!(moli_i18n::tr!(
-        "pilotes.telegram.refuse",
-        status = status.as_u16(),
-        why = why
-    )))
+    let why = answer["description"].as_str().unwrap_or("");
+    Err(CallError::Refused {
+        status: status.as_u16(),
+        start: why.contains("chat not found") || why.contains("can't initiate"),
+    })
 }
 
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let token = tokio::fs::read_to_string(&config.token_file)
-        .await
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if !token_ok(&token) {
-        ctx.wait_for(moli_i18n::tr!("pilotes.telegram.pas_de_jeton"));
-        ctx.cancelled().await;
-        return Ok(());
-    }
-    let me = match call(&token, "getMe", &json!({})).await {
-        Ok(me) => me,
-        // A refused token will not get better by retrying every minute.
-        Err(e) if e.to_string().contains("(401)") || e.to_string().contains("(404)") => {
-            ctx.wait_for(moli_i18n::tr!("pilotes.telegram.jeton_refuse", error = e));
-            ctx.cancelled().await;
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    run_at(config, ctx, &Api::default()).await
+}
+
+#[cfg(test)]
+async fn run_fixture(
+    config: &Config,
+    ctx: &mut DriverCtx,
+    wire: std::sync::Arc<order_tests::Wire>,
+) -> anyhow::Result<()> {
+    let api = Api {
+        wire: Some(std::sync::Arc::clone(&wire)),
     };
-    let bot = me["username"].as_str().unwrap_or("bot").to_owned();
+    let result = run_at(config, ctx, &api).await;
+    wire.returned_ok
+        .store(result.is_ok(), std::sync::atomic::Ordering::Release);
+    wire.returned
+        .store(true, std::sync::atomic::Ordering::Release);
+    result
+}
+
+async fn run_at(config: &Config, ctx: &mut DriverCtx, api: &Api) -> anyhow::Result<()> {
+    orders::run(config, ctx, api).await
+}
+
+fn device(ctx: &DriverCtx, bot: &str) -> Device {
     let id = ctx.device_id("bot");
-    ctx.upsert_device(Device {
+    Device {
         id: id.clone(),
         instance: ctx.instance().clone(),
         native_name: "Telegram".into(),
@@ -174,47 +275,13 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
             unit: None,
             semantic: Semantic::Other,
         }],
-    });
-    ctx.set_availability(&id, true);
-    ctx.ready();
-    tracing::info!(instance = %ctx.instance(), bot, chats = config.chats.len(), "telegram ready");
-
-    while let Some(command) = ctx.next_command().await {
-        let result = match (&*command.key, &command.value) {
-            ("notify", Value::Text(text)) => match message(text) {
-                Some(text) => send(&token, &config.chats, &text).await,
-                None => Err(moli_i18n::tr!("pilotes.telegram.message_vide")),
-            },
-            ("notify", _) => Err(moli_i18n::tr!("pilotes.telegram.message_texte")),
-            _ => Err(moli_i18n::tr!(
-                "pilotes.telegram.ne_s_ecrit_pas",
-                point = command.key
-            )),
-        };
-        command.reply(result);
     }
-    Ok(())
 }
 
-/// To every chat; the first refusal is the answer (with the hint a person
-/// needs: write /start to the bot).
-async fn send(token: &str, chats: &[i64], text: &str) -> Result<(), String> {
-    for chat in chats {
-        let body = json!({
-            "chat_id": chat,
-            "text": text,
-            "disable_web_page_preview": true,
-        });
-        if let Err(e) = call(token, "sendMessage", &body).await {
-            let mut why = e.to_string();
-            if why.contains("chat not found") || why.contains("can't initiate") {
-                why.push_str(&moli_i18n::tr!("pilotes.telegram.ecrire_start"));
-            }
-            return Err(why);
-        }
-    }
-    Ok(())
-}
+mod orders;
+
+#[cfg(test)]
+mod order_tests;
 
 #[cfg(test)]
 mod tests {
