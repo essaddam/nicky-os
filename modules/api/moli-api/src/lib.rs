@@ -31,6 +31,7 @@ mod integrations;
 mod limit;
 mod machines;
 mod mcp;
+mod mqtt;
 mod netatmo;
 mod people;
 mod people_api;
@@ -102,6 +103,8 @@ impl Household {
 /// Surface settings.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Explicit synthetic V7 fixture gateway; absent in legacy mode.
+    pub mqtt: Option<moli_runtime::mqtt::Gateway>,
     /// Explicit Cast activation endpoints for configured receivers.
     pub cast: std::collections::BTreeMap<String, moli_cast::gateway::Gateway>,
     /// Host names (or IPs) this instance is reached by, besides localhost.
@@ -314,6 +317,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
     Router::new()
         .route("/api/health", get(rest::health))
         .merge(device_routes())
+        .merge(mqtt::routes(options.mqtt.clone()))
         .merge(dependencies::routes())
         .merge(scenes::routes())
         .merge(native_integration_routes(&humans, options))

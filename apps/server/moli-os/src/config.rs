@@ -35,6 +35,8 @@ data_dir = {data_dir}
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
+    pub modules: Option<moli_modules::Layout>,
+    #[serde(default)]
     pub server: Server,
     #[serde(default, rename = "driver")]
     pub drivers: Vec<DriverConfig>,
@@ -270,6 +272,7 @@ impl Config {
     }
 
     fn check(&self) -> anyhow::Result<()> {
+        crate::modules::validate(self)?;
         if !moli_i18n::languages().contains(&self.server.language.as_str()) {
             bail!(
                 "[server] language = {:?}: Moli speaks {}",

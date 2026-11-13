@@ -19,6 +19,7 @@ mod journal_log;
 mod keypad;
 mod labels;
 pub mod media;
+pub mod mqtt;
 mod occurrences;
 pub mod orders;
 mod private_files;

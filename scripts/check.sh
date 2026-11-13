@@ -3,7 +3,15 @@
 set -eu
 mkdir -p clients/web/dist
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked \
+    --features moli-master/contract-test,moli-os/v7-image-contract -- -D warnings
+# Integration fixtures must use the executables built from this checkout.
+cargo build --locked -p moli-os -p moli-master -p moli-module-host
+MOLI_V7_BIN_DIR="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)"
+export MOLI_V7_BIN_DIR
 cargo test --workspace --locked -q
+cargo build --locked -p moli-master --features contract-test --bin moli-v7-stop-fixture
+MOLI_V7_STOP_FIXTURE="$MOLI_V7_BIN_DIR/moli-v7-stop-fixture" \
+    cargo test --locked -p moli-master --features contract-test --test lifecycle -q
 cargo run -q --locked -p moli-os -- catalogue check plugins
 sh scripts/leak-check.sh

@@ -14,6 +14,7 @@
   import Plan from './pages/Plan.svelte';
   import Cameras from './pages/Cameras.svelte';
   import Energie from './pages/Energie.svelte';
+  import ModulesFixture from './pages/ModulesFixture.svelte';
   import Impression from './pages/Impression.svelte';
   import Dehors from './pages/Dehors.svelte';
   import Moli from './pages/Moli.svelte';
@@ -143,7 +144,9 @@
   </nav>
 
   <main class="content">
-    {#if page === 'salon'}
+    {#if page === 'modules-fixture'}
+      <ModulesFixture />
+    {:else if page === 'salon'}
       <Salon />
     {:else if page === 'pieces'}
       <Pieces />

@@ -17,10 +17,15 @@ COPY . .
 COPY --from=web /clients/web/dist clients/web/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p moli-os && cp target/release/moli-os /moli-os
+    cargo build --release --locked -p moli-os -p moli-master -p moli-module-host && \
+    cp target/release/moli-os /moli-os && \
+    cp target/release/moli-master /moli-master && \
+    cp target/release/moli-module-host /moli-module-host
 
 FROM scratch
 COPY --from=build /moli-os /moli-os
+COPY --from=build /moli-master /moli-master
+COPY --from=build /moli-module-host /moli-module-host
 ENV MOLI_CONFIG=/data/moli.toml
 WORKDIR /data
 USER 1000:1000

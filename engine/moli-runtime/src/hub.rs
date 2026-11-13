@@ -538,6 +538,7 @@ type LastImage = Arc<tokio::sync::Mutex<Option<(Instant, crate::media::Image)>>>
 
 #[derive(Debug, Default)]
 struct Model {
+    module_stamps: HashMap<PointId, crate::mqtt::Stamp>,
     devices: BTreeMap<DeviceId, Arc<Device>>,
     states: States,
     /// Cached values not yet claimed by a device (its driver has not
@@ -2173,6 +2174,68 @@ impl Hub {
         model
             .reservations
             .replace(instance, windows, expires, now_ms(), Instant::now())
+    }
+
+    // ---- V7 fixture compatibility port: one official model, no value mirror ----
+    pub(crate) fn module_receiver(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<mpsc::Receiver<CommandRequest>, CommandError> {
+        let (commands, rx) = mpsc::channel(COMMAND_QUEUE);
+        let mut model = self.write();
+        if model.drivers.contains_key(instance) {
+            return Err(CommandError::DriverUnavailable);
+        }
+        model.drivers.insert(
+            instance.clone(),
+            DriverSlot {
+                kind: "ariston-fixture",
+                integration: Arc::from("ariston"),
+                status: DriverStatus::Starting,
+                commands,
+            },
+        );
+        Ok(rx)
+    }
+    pub(crate) fn module_observe(
+        &self,
+        point: &PointId,
+        value: Value,
+        mut stamp: crate::mqtt::Stamp,
+    ) {
+        let Some((device, key)) = point.split() else {
+            return;
+        };
+        let comparison = value.clone();
+        self.record_state_update(&device, key, value, false, |model| {
+            let changed = model
+                .states
+                .get(&device)
+                .and_then(|s| s.get(key))
+                .is_none_or(|s| s.value != comparison);
+            stamp.changed_ms = if changed {
+                stamp.received_ms
+            } else {
+                model
+                    .module_stamps
+                    .get(point)
+                    .map_or(stamp.received_ms, |old| old.changed_ms)
+            };
+            model.module_stamps.insert(point.clone(), stamp);
+        });
+    }
+    pub(crate) fn module_present(&self, point: &PointId) -> Option<(Value, crate::mqtt::Stamp)> {
+        let (device, key) = point.split()?;
+        let model = self.read();
+        Some((
+            model.states.get(&device)?.get(key)?.value.clone(),
+            model.module_stamps.get(point)?.clone(),
+        ))
+    }
+    pub(crate) fn module_unavailable(&self, point: &PointId) {
+        if let Some(stamp) = self.write().module_stamps.get_mut(point) {
+            stamp.quality = "unavailable".into();
+        }
     }
 
     // ---- writing (drivers, via DriverCtx) -----------------------------------

@@ -3,6 +3,10 @@
 mod backup;
 mod catalogue;
 mod config;
+mod modules;
+#[cfg(test)]
+#[path = "../tests/modules_boot/mod.rs"]
+mod modules_boot;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +37,8 @@ use crate::config::{Config, DriverConfig};
     about = "Agent-native, ultra-light home automation"
 )]
 struct Cli {
+    #[arg(long, hide = true, global = true)]
+    module_core: bool,
     /// Configuration file.
     #[arg(
         short,
@@ -240,6 +246,9 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if cli.module_core {
+        modules::read_core()?;
+    }
     if let Some(Command::Health) = &cli.command {
         return health();
     }
@@ -277,6 +286,9 @@ fn main() -> anyhow::Result<()> {
     } else {
         Config::load(&cli.config)?
     };
+    if serving && config.modules.is_some() && !cli.module_core {
+        return modules::delegate(&cli.config);
+    }
     let lease = if local_storage_writer(cli.command.as_ref()) && starter_lease.is_none() {
         Some(backup::StorageLease::writer(&config.server.data_dir)?)
     } else {
@@ -504,10 +516,14 @@ fn demo_fresh(config: &Config) -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
-    // Before anything opens the data directory.
+    // Install cooperative handling before the fixture core can admit storage work.
+    #[cfg(unix)]
+    let module_signals = if config.modules.is_some() {
+        Some(modules::StopSignals::install()?)
+    } else {
+        None
+    };
     demo_fresh(&config)?;
-    // The house's language: the one chosen at the installation, else the
-    // configuration's.
     let language = moli_api::settings::language(&config.server.data_dir)
         .unwrap_or_else(|| config.server.language.clone());
     if !moli_i18n::set_language(&language) {
@@ -515,96 +531,90 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
     }
     let hub = open_hub(&config)?;
     let cancel = CancellationToken::new();
-
-    // Fence and load the shared migration state before the first driver starts.
     let prepared_home_assistant = prepare_home_assistant(&config, &hub).await?;
-
-    // History first: it must be listening before drivers publish anything.
-    let (history, recorder) = start_history(&config, &hub, &cancel)?.unzip();
-    // Energy too: a reading missed is energy filed in the wrong hour.
-    let (energy, metering) = match &config.energy {
-        Some(energy) => {
+    let mut tasks = Vec::new();
+    let mut recorder = None;
+    let mut metering = None;
+    let mut saver = None;
+    let mut automating = None;
+    let mut module_runtime = None;
+    // Every handle is retained outside the fallible startup/serve future.
+    // Its failure still closes admission and joins admitted business work.
+    let serving = async {
+        let (history, recording) = start_history(&config, &hub, &cancel)?.unzip();
+        recorder = recording;
+        let energy = if let Some(energy) = &config.energy {
             let (energy, task) = moli_energy::Energy::start(
-                &hub,
-                &config.server.data_dir.join("energy.db"),
-                energy.clone(),
-                cancel.clone(),
-            )
-            .context("cannot open the energy database")?;
-            (Some(energy), Some(task))
-        }
-        None => (None, None),
+                &hub, &config.server.data_dir.join("energy.db"), energy.clone(), cancel.clone(),
+            ).context("cannot open the energy database")?;
+            metering = Some(task);
+            Some(energy)
+        } else { None };
+        // Bind and read the PIN before starting any module actor.
+        let listener = tokio::net::TcpListener::bind(config.server.listen).await
+            .with_context(|| format!("cannot listen on {}", config.server.listen))?;
+        let ui_pin = from_env_or_file("MOLI_UI_PIN")?.as_deref().map(moli_api::UiPin::new);
+        let (drivers, gates) = spawn_drivers(&config, &hub, &cancel, prepared_home_assistant)?;
+        tasks.extend(drivers);
+        if let Some(task) = start_timer_scheduler(&config, &hub, &cancel) { tasks.push(task); }
+        tasks.extend(spawn_house_drivers(&config, &hub, energy.as_ref(), &cancel));
+        let (household, whereabouts) = spawn_household(&config, &hub, gates.phones.clone(), &cancel);
+        tasks.push(whereabouts);
+        saver = Some(housekeeping(&hub, &cancel));
+        let (assistant, automations, task) = start_brains(
+            &config, &hub, energy.as_ref(), history.as_ref(), &cancel,
+        ).await?;
+        automating = Some(task);
+        module_runtime = modules::start(&config, &hub, &cancel).await?;
+        let surfaces = moli_api::Options {
+            mqtt: module_runtime.as_ref().map(|running| running.gateway.clone()),
+            allowed_hosts: config.server.allowed_hosts.clone(), ui_pin, history,
+            bench_path: Some(config.server.data_dir.join("bench.json")), energy,
+            home_path: Some(config.server.data_dir.join("home.json")), assistant,
+            automations: Some(automations), access: config.server.access.clone(),
+            demo: config.server.demo, household: Some(household), weather: weather(&config),
+            ..gates.into_api_options()
+        };
+        tracing::info!(listen=%config.server.listen,drivers=tasks.len(),boot_ms=boot.elapsed().as_millis(),"moli-os ready");
+        if config.modules.is_some() { println!("MOLI_V7_READY core"); }
+        let shutdown = cancel.clone();
+        axum::serve(listener, moli_api::router(hub.clone(), cancel.clone(), &surfaces)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(async move {
+                #[cfg(unix)]
+                if let Some(signals) = module_signals { signals.wait().await; } else { wait_for_signal().await; }
+                #[cfg(not(unix))]
+                wait_for_signal().await;
+                tracing::info!("shutting down");
+                shutdown.cancel();
+            }).await?;
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    cancel.cancel();
+    let module_result = if let Some(running) = module_runtime {
+        running.stop().await
+    } else {
+        Ok(())
     };
-
-    let (mut tasks, gates) = spawn_drivers(&config, &hub, &cancel, prepared_home_assistant)?;
-    if let Some(timer_task) = start_timer_scheduler(&config, &hub, &cancel) {
-        tasks.push(timer_task);
-    }
-    tasks.extend(spawn_house_drivers(&config, &hub, energy.as_ref(), &cancel));
-    let (household, whereabouts) = spawn_household(&config, &hub, gates.phones.clone(), &cancel);
-    tasks.push(whereabouts);
-
-    let listener = tokio::net::TcpListener::bind(config.server.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", config.server.listen))?;
-    tracing::info!(
-        listen = %config.server.listen,
-        drivers = tasks.len(),
-        boot_ms = boot.elapsed().as_millis(),
-        "moli-os ready"
-    );
-
-    let saver = housekeeping(&hub, &cancel);
-    let shutdown = cancel.clone();
-    // Given, even empty: the house is set up (its vault is wrong); absent:
-    // a new house, which may ask for its installation.
-    let ui_pin = from_env_or_file("MOLI_UI_PIN")?
-        .as_deref()
-        .map(moli_api::UiPin::new);
-    let (assistant, automations, automating) =
-        start_brains(&config, &hub, energy.as_ref(), history.as_ref(), &cancel).await?;
-    let surfaces = moli_api::Options {
-        allowed_hosts: config.server.allowed_hosts.clone(),
-        ui_pin,
-        history,
-        bench_path: Some(config.server.data_dir.join("bench.json")),
-        energy,
-        home_path: Some(config.server.data_dir.join("home.json")),
-        assistant,
-        automations: Some(automations),
-        access: config.server.access.clone(),
-        demo: config.server.demo,
-        household: Some(household),
-        weather: weather(&config),
-        ..gates.into_api_options()
-    };
-    // Client addresses matter: human sessions are bound to them.
-    axum::serve(
-        listener,
-        moli_api::router(hub.clone(), cancel.clone(), &surfaces)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        wait_for_signal().await;
-        tracing::info!("shutting down");
-        shutdown.cancel();
-    })
-    .await?;
     for task in tasks {
         let _ = task.await;
     }
-    let _ = saver.await;
-    let _ = automating.await;
-    if let Some(recorder) = recorder {
-        stop_history(recorder).await;
+    if let Some(task) = saver {
+        let _ = task.await;
     }
-    if let Some(metering) = metering {
-        let _ = metering.await; // files its queued readings
+    if let Some(task) = automating {
+        let _ = task.await;
     }
-    hub.persist_state()
-        .await
-        .context("final state cache write")?;
-    Ok(())
+    if let Some(task) = recorder {
+        stop_history(task).await;
+    }
+    if let Some(task) = metering {
+        let _ = task.await;
+    }
+    let persisted = hub.persist_state().await.context("final state cache write");
+    serving?;
+    module_result?;
+    persisted.map(|_| ())
 }
 
 /// Opens the hub's state files and encrypted vault before drivers start.
@@ -669,12 +679,20 @@ async fn start_brains(
     let (automations, task) = moli_automation::Automations::start(
         hub,
         config.automations.clone(),
-        Some(&config.server.data_dir),
+        if config.modules.is_some() {
+            None
+        } else {
+            Some(&config.server.data_dir)
+        },
         cancel.clone(),
     )
     .await
     .context("cannot load the automations")?;
-    let assistant = start_assistant(config, hub, energy, history)?;
+    let assistant = if config.modules.is_some() {
+        None
+    } else {
+        start_assistant(config, hub, energy, history)?
+    };
     if let Some(moli) = &assistant {
         moli.set_automations(automations.clone());
         automations.set_writer(Arc::new(moli.clone()));
@@ -1332,6 +1350,7 @@ fn spawn_drivers(
     mut prepared_home_assistant: PreparedHomeAssistant,
 ) -> anyhow::Result<(Vec<tokio::task::JoinHandle<()>>, Gateways)> {
     let mut tasks = Vec::new();
+    let mut prepared_native = Vec::new();
     let mut gates = Gateways::default();
     let mut deferred_home_assistant = Vec::new();
     let cast_owners = cast_ownership(config);
@@ -1387,13 +1406,13 @@ fn spawn_drivers(
         if driver.kind == "home-assistant" {
             deferred_home_assistant.push((driver.id.clone(), built));
         } else {
-            tasks.push(spawn_driver(
-                hub,
-                InstanceId::from(driver.id.as_str()),
-                built,
-                cancel.clone(),
-            ));
+            prepared_native.push((InstanceId::from(driver.id.as_str()), built));
         }
+    }
+    // Finish fallible construction before creating the first actor, so a
+    // later invalid configuration cannot detach already-started drivers.
+    for (instance, driver) in prepared_native {
+        tasks.push(spawn_driver(hub, instance, driver, cancel.clone()));
     }
     // The MQTT bridge only starts after its native owners have registered with
     // the Hub, so an early HA message cannot target an absent driver queue.
