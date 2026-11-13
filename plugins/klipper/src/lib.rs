@@ -7,6 +7,10 @@
 //! cancel), which the guard holds for a human when an agent asks.
 
 mod model;
+mod orders;
+
+#[cfg(test)]
+mod order_tests;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,10 +19,10 @@ use anyhow::{Context as _, bail};
 use http::{Method, Request};
 use moli_core::{Device, DeviceId, Value};
 use moli_runtime::media::{Image, SnapshotSource};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, Driver, DriverCtx, SendPermit};
 use serde::Deserialize;
 use serde_json::Value as Json;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
 pub use model::{Job, ORDERS, STATES, Shape};
 
@@ -88,6 +92,46 @@ impl Api {
         Ok(body.to_vec())
     }
 
+    async fn command(&self, path: &str, permit: &SendPermit) -> Result<(), String> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("accept", "application/json");
+        let exchange = async {
+            let wanted = || permit.wanted();
+            let begin_send = || permit.begin_send();
+            let left = permit
+                .deadline()
+                .saturating_duration_since(std::time::Instant::now());
+            let (status, body) = moli_net::web_if(
+                &self.host,
+                self.port,
+                false,
+                moli_net::empty(request)?,
+                left.min(Duration::from_secs(4)),
+                4 * 1024 * 1024,
+                moli_net::WebGuard {
+                    wanted: &wanted,
+                    begin_send: &begin_send,
+                },
+            )
+            .await?;
+            if !status.is_success() {
+                let why: Json = serde_json::from_slice(&body).unwrap_or_default();
+                let message = why["error"]["message"].as_str().unwrap_or("");
+                bail!("Moonraker {}: {message}", status.as_u16());
+            }
+            anyhow::Ok(())
+        };
+        exchange.await.map_err(|error| {
+            if error.is::<moli_net::NotSent>() {
+                moli_i18n::tr!("pilotes.ordres.non_envoye")
+            } else {
+                error.to_string()
+            }
+        })
+    }
+
     async fn get(&self, path: &str) -> anyhow::Result<Json> {
         let body = self.call(Method::GET, path).await?;
         let json: Json = serde_json::from_slice(&body).context("Moonraker: not JSON")?;
@@ -130,6 +174,7 @@ impl SnapshotSource for Thumbnail {
     }
 }
 
+#[derive(Clone)]
 struct Printer {
     id: DeviceId,
     shape: Shape,
@@ -137,13 +182,14 @@ struct Printer {
     totals_at: Option<Instant>,
 }
 
-/// Who the printer is and what it has; declares it.
-async fn meet(
-    api: &Api,
-    config: &Config,
-    ctx: &DriverCtx,
-    thumb: &Arc<Mutex<Option<String>>>,
-) -> anyhow::Result<Printer> {
+struct Discovery {
+    host: String,
+    shape: Shape,
+    machine: Option<String>,
+}
+
+/// Discovery only does network IO; declaration happens back in the loop.
+async fn discover(api: &Api, config: &Config) -> anyhow::Result<Discovery> {
     let info = api.get("/printer/info").await?;
     let host = info["hostname"].as_str().unwrap_or(&config.host).to_owned();
     let objects: Vec<String> =
@@ -156,6 +202,24 @@ async fn meet(
             .as_str()
             .map(str::to_owned)
     });
+    Ok(Discovery {
+        host,
+        shape,
+        machine,
+    })
+}
+
+fn declare(
+    found: Discovery,
+    config: &Config,
+    ctx: &DriverCtx,
+    thumb: &Arc<Mutex<Option<String>>>,
+) -> Printer {
+    let Discovery {
+        host,
+        shape,
+        machine,
+    } = found;
     let id = ctx.device_id(&host);
     let name = config
         .name
@@ -182,25 +246,29 @@ async fn meet(
     ctx.provide_snapshots(
         &id,
         Arc::new(Thumbnail {
-            api: api.clone(),
+            api: Api {
+                host: config.host.clone(),
+                port: config.port,
+            },
             path: Arc::clone(thumb),
         }),
     );
-    Ok(Printer {
+    Printer {
         id,
         shape,
         job: None,
         totals_at: None,
-    })
+    }
 }
 
-/// One reading. Returns whether a print is under way.
-async fn poll(
-    api: &Api,
-    ctx: &DriverCtx,
-    printer: &mut Printer,
-    thumb: &Arc<Mutex<Option<String>>>,
-) -> anyhow::Result<bool> {
+struct Reading {
+    printer: Printer,
+    values: Vec<(String, Value)>,
+    active: bool,
+}
+
+/// One owned reading; no borrow of the command receiver across network waits.
+async fn poll(api: &Api, mut printer: Printer) -> anyhow::Result<Reading> {
     let status = api.get(&printer.shape.query()).await?["status"].clone();
     let file = status["print_stats"]["filename"]
         .as_str()
@@ -219,98 +287,27 @@ async fn poll(
                 .unwrap_or_default();
             Some(Job::from_metadata(&file, &meta))
         };
-        if let Ok(mut path) = thumb.lock() {
-            *path = printer.job.as_ref().and_then(|j| j.thumbnail.clone());
-        }
     }
-    let values = model::values(&printer.shape, &status, printer.job.as_ref());
+    let mut values = model::values(&printer.shape, &status, printer.job.as_ref());
     let active = values
         .iter()
         .any(|(k, v)| k == "printing" && *v == Value::Bool(true));
-    for (key, value) in values {
-        ctx.set_state(&printer.id, &key, value);
-    }
     if printer
         .totals_at
         .is_none_or(|at| at.elapsed() >= TOTALS_EVERY)
     {
         if let Ok(totals) = api.get("/server/history/totals").await {
-            for (key, value) in model::totals(&totals) {
-                ctx.set_state(&printer.id, &key, value);
-            }
+            values.extend(model::totals(&totals));
         }
         printer.totals_at = Some(Instant::now());
     }
-    Ok(active)
-}
-
-async fn obey(api: &Api, printer: Option<&Printer>, command: CommandRequest) {
-    let Some(printer) = printer else {
-        command.reply(Err(moli_i18n::tr!("pilotes.moonraker.pas_encore_repondu")));
-        return;
-    };
-    let result = match model::order(&printer.shape, &command.key, &command.value) {
-        Err(why) => Err(why),
-        Ok(path) => api
-            .call(Method::POST, &path)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-    };
-    command.reply(result);
+    Ok(Reading {
+        printer,
+        values,
+        active,
+    })
 }
 
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let api = Api {
-        host: config.host.clone(),
-        port: config.port,
-    };
-    let thumb = Arc::new(Mutex::new(None));
-    let mut printer: Option<Printer> = None;
-    let mut online: Option<bool> = None;
-    let mut next = Instant::now();
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => match command {
-                Some(command) => obey(&api, printer.as_ref(), command).await,
-                None => return Ok(()),
-            },
-            () = sleep_until(next) => {
-                if printer.is_none() {
-                    match meet(&api, config, ctx, &thumb).await {
-                        Ok(p) => {
-                            printer = Some(p);
-                            ctx.ready();
-                        }
-                        Err(e) => {
-                            ctx.wait_for(moli_i18n::tr!(
-                                "pilotes.moonraker.injoignable",
-                                cause = e.root_cause()
-                            ));
-                            next = Instant::now() + RETRY;
-                            continue;
-                        }
-                    }
-                }
-                let Some(p) = printer.as_mut() else { continue };
-                match poll(&api, ctx, p, &thumb).await {
-                    Ok(active) => {
-                        if online != Some(true) {
-                            online = Some(true);
-                            ctx.set_availability(&p.id, true);
-                        }
-                        next = Instant::now() + if active { ACTIVE } else { IDLE };
-                    }
-                    Err(e) => {
-                        if online != Some(false) {
-                            online = Some(false);
-                            ctx.set_availability(&p.id, false);
-                            tracing::info!(error = %e.root_cause(), "printer unreachable");
-                        }
-                        next = Instant::now() + RETRY;
-                    }
-                }
-            }
-        }
-    }
+    orders::run(config, ctx).await
 }
