@@ -13,15 +13,17 @@
 
 mod bridge;
 mod model;
+#[cfg(test)]
+mod order_tests;
+mod orders;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use http::Method;
-use http_body_util::BodyExt;
 use moli_core::DeviceId;
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, Driver, DriverCtx, SendPermit};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -31,8 +33,6 @@ pub use model::{Index, Load, Update};
 const PAIRING_RETRY: Duration = Duration::from_secs(2);
 /// No event for this long: reopen the stream and resynchronize.
 const STREAM_IDLE: Duration = Duration::from_secs(600);
-/// Below the hub's 5 s command timeout, so the answer is always ours.
-const COMMAND_BUDGET: Duration = Duration::from_millis(4500);
 const APP_KEY: &str = "app_key";
 const CLIENT_KEY: &str = "client_key";
 const CERT: &str = "cert_sha256";
@@ -135,7 +135,7 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
     };
 
     let bridge = Arc::new(Bridge::new(&config.host, pin, Some(key))?);
-    let mut index = match full_load(&bridge, ctx).await {
+    let index = match full_load(&bridge, ctx).await {
         Ok(index) => index,
         Err(e) if e.is::<KeyRejected>() && !from_env => {
             // Revoked from the Hue app, bridge reset…: pair again.
@@ -155,43 +155,7 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    ctx.ready();
-
-    loop {
-        let mut stream = bridge.events().await?;
-        let mut parser = SseParser::default();
-        loop {
-            tokio::select! {
-                frame = tokio::time::timeout(STREAM_IDLE, stream.frame()) => {
-                    let Ok(frame) = frame else {
-                        tracing::debug!(instance = %ctx.instance(), "hue event stream idle, reopening");
-                        break;
-                    };
-                    let frame = frame.context("hue event stream closed")??;
-                    let Some(data) = frame.data_ref() else { continue };
-                    let payloads = match parser.feed(data) {
-                        Ok(payloads) => payloads,
-                        Err(e) => {
-                            tracing::warn!(instance = %ctx.instance(), error = %e, "hue event stream dropped, reopening");
-                            break;
-                        }
-                    };
-                    for payload in payloads {
-                        if apply_events(ctx, &index, &payload) {
-                            tracing::info!(instance = %ctx.instance(), "hue topology changed, reloading");
-                            index = full_load(&bridge, ctx).await?;
-                        }
-                    }
-                }
-                command = ctx.next_command() => match command {
-                    Some(command) => spawn_command(&bridge, &index, command),
-                    None => return Ok(()),
-                },
-            }
-        }
-        // Whatever happened during the silence, start again from the truth.
-        index = full_load(&bridge, ctx).await?;
-    }
+    orders::run(bridge, ctx, index).await
 }
 
 fn pin_changed(config: &Config, ctx: &DriverCtx) -> String {
@@ -262,6 +226,10 @@ async fn pair(config: &Config, ctx: &mut DriverCtx, pin: String) -> anyhow::Resu
 
 /// Loads every resource, publishes devices and their current values.
 async fn full_load(bridge: &Bridge, ctx: &DriverCtx) -> anyhow::Result<Index> {
+    publish_resources(&resources(bridge).await?, ctx)
+}
+
+async fn resources(bridge: &Bridge) -> anyhow::Result<Json> {
     let (status, body) = bridge.send(Method::GET, "/clip/v2/resource", None).await?;
     if status == http::StatusCode::FORBIDDEN || status == http::StatusCode::UNAUTHORIZED {
         return Err(anyhow!(KeyRejected));
@@ -270,6 +238,10 @@ async fn full_load(bridge: &Bridge, ctx: &DriverCtx) -> anyhow::Result<Index> {
         bail!("hue resource listing failed: {status}");
     }
     let json: Json = serde_json::from_slice(&body).context("hue resources")?;
+    Ok(json)
+}
+
+fn publish_resources(json: &Json, ctx: &DriverCtx) -> anyhow::Result<Index> {
     let resources = json["data"]
         .as_array()
         .context("no data in hue resources")?;
@@ -344,26 +316,16 @@ fn apply_events(ctx: &DriverCtx, index: &Index, payload: &str) -> bool {
     changed
 }
 
-/// Commands run beside the event loop: a slow bridge never freezes events.
-fn spawn_command(bridge: &Arc<Bridge>, index: &Index, command: CommandRequest) {
-    let Some((path, body)) = index.encode(&command.device.id, &command.key, &command.value) else {
-        command.reply(Err(moli_i18n::tr!("pilotes.hue.point_non_ecrivable")));
-        return;
-    };
-    let bridge = Arc::clone(bridge);
-    tokio::spawn(async move {
-        let result = tokio::time::timeout(COMMAND_BUDGET, put(&bridge, &path, &body))
-            .await
-            .unwrap_or_else(|_| Err(moli_i18n::tr!("pilotes.hue.pont_muet")));
-        command.reply(result);
-    });
-}
-
-async fn put(bridge: &Bridge, path: &str, body: &Json) -> Result<(), String> {
+async fn put(
+    bridge: &Bridge,
+    path: &str,
+    body: &Json,
+    permit: &SendPermit,
+    mapping: &orders::TopologyPermit,
+) -> Result<(), String> {
     let (status, body) = bridge
-        .send(Method::PUT, path, Some(body.to_string().into_bytes()))
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+        .order(path, body.to_string().into_bytes(), permit, mapping)
+        .await?;
     let answer: Json = serde_json::from_slice(&body).unwrap_or_default();
     match (
         status.is_success(),

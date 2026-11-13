@@ -4,7 +4,8 @@
 use anyhow::{Context as _, bail};
 use http::StatusCode;
 use hyper::body::{Bytes, Incoming};
-use moli_net::{Method, PinnedHttps};
+use moli_net::{Method, OnceError, PinnedHttps};
+use moli_runtime::SendPermit;
 
 pub use moli_net::PIN_MISMATCH;
 
@@ -18,6 +19,8 @@ pub const MAX_EVENT: usize = 1024 * 1024;
 pub struct Bridge {
     http: PinnedHttps,
     key: Option<String>,
+    #[cfg(test)]
+    synthetic: Option<std::sync::Arc<super::order_tests::Wire>>,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -26,7 +29,7 @@ impl std::fmt::Debug for Bridge {
         f.debug_struct("Bridge")
             .field("http", &self.http)
             .field("has_key", &self.key.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -37,6 +40,8 @@ impl Bridge {
         Ok(Self {
             http: PinnedHttps::new(host, PORT, Some(pin))?,
             key,
+            #[cfg(test)]
+            synthetic: None,
         })
     }
 
@@ -61,14 +66,18 @@ impl Bridge {
         }
     }
 
-    /// A request on the shared connection (every request we send is
-    /// idempotent: GET, PUT, and the pairing POST).
+    /// Resource reads and pairing on the shared connection. Physical PUT
+    /// orders use `order`, which carries the live permit and never retries.
     pub async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<(StatusCode, Bytes)> {
+        #[cfg(test)]
+        if let Some(wire) = &self.synthetic {
+            return wire.send(method, path, body).await;
+        }
         let builder = self.builder(method, path);
         let request = match body {
             Some(body) => builder
@@ -79,8 +88,41 @@ impl Bridge {
         self.http.send(request).await
     }
 
+    /// Physical orders are never retried. The common transport retains the
+    /// permit through slot/connect/TLS waits and checks it at HTTP handoff.
+    pub(super) async fn order(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        permit: &SendPermit,
+        mapping: &super::orders::TopologyPermit,
+    ) -> Result<(StatusCode, Bytes), String> {
+        #[cfg(test)]
+        if let Some(wire) = &self.synthetic {
+            return wire.order(path, body, permit, mapping).await;
+        }
+        let request = self
+            .builder(Method::PUT, path)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(Bytes::from(body)))
+            .map_err(|error| error.to_string())?;
+        self.http
+            .send_once_guarded(request, permit.deadline(), || {
+                mapping.valid() && permit.begin_send()
+            })
+            .await
+            .map_err(|error| match error {
+                OnceError::BeforeSend => moli_i18n::tr!("pilotes.ordres.non_envoye"),
+                OnceError::AfterSend => moli_i18n::tr!("pilotes.ordres.sans_reponse"),
+            })
+    }
+
     /// Opens the CLIP v2 event stream on a dedicated connection.
     pub async fn events(&self) -> anyhow::Result<Incoming> {
+        #[cfg(test)]
+        if let Some(wire) = &self.synthetic {
+            return wire.events().await;
+        }
         let request = moli_net::empty(
             self.builder(Method::GET, "/eventstream/clip/v2")
                 .header("accept", "text/event-stream"),
@@ -128,8 +170,24 @@ impl SseParser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(crate) fn topology_applied(bridge: &Bridge) {
+        if let Some(wire) = &bridge.synthetic {
+            wire.topology_applied.add_permits(1);
+        }
+    }
+
+    pub(crate) fn synthetic(
+        wire: std::sync::Arc<crate::order_tests::Wire>,
+    ) -> std::sync::Arc<Bridge> {
+        std::sync::Arc::new(Bridge {
+            http: PinnedHttps::new("127.0.0.1", wire.port, Some("00".repeat(32))).unwrap(),
+            key: Some("fixture-key".into()),
+            synthetic: Some(wire),
+        })
+    }
 
     #[test]
     fn sse_parsing_across_chunks() {
