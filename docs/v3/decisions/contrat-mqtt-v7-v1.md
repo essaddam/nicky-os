@@ -219,7 +219,7 @@ Les trames échangées entre module et Hub (`in/`, `cmd/`, `control/`, `res/<mod
 
 ```json
 {"v":1,"kind":"describe","module":"ariston_a","generation":"<128 bits hex>","catalogue":1,"index":0,"total":3,"b64":"<au plus 2 048 octets bruts, soit 2 732 caractères base64>"}
-{"v":1,"kind":"observe","module":"ariston_a","generation":"…","catalogue":1,"sequence":88,"point":"ariston_a:velis_1/temperature","value":52.5,"source_ms":1794569811000}
+{"v":1,"kind":"observe","module":"ariston_a","generation":"…","catalogue":1,"sequence":88,"point":"ariston_a:velis_1/temperature","value":52.5,"source_ms":1794569811000,"contact":27,"cached":false}
 {"v":1,"kind":"occur","module":"…","generation":"…","catalogue":1,"sequence":89,"point":"…/bouton","value":"appui_long","source_ms":1794569811020}
 {"v":1,"kind":"seen","module":"…","generation":"…","sequence":89}
 {"v":1,"kind":"synced","module":"…","generation":"…","id":"<nonce>","first":90,"last":112}
@@ -229,9 +229,72 @@ Les trames échangées entre module et Hub (`in/`, `cmd/`, `control/`, `res/<mod
 - **`describe`** : la concaténation des morceaux, dans l'ordre d'`index`, forme le JSON `{"devices":[…],"catalogues":[…]}` du module, de 64 Kio au plus. Le code envoie aujourd'hui le morceau sous la forme `"bytes":[123,34,…]`, un tableau JSON de nombres, environ 3,5 fois plus gros que l'original. La v1 retient **`"b64"`**, du base64 standard avec remplissage, soit 1,33 fois l'original. Un morceau peut alors passer de 768 à 2 048 octets bruts, ce qui donne 2 732 caractères et laisse de la marge sous la limite de 4 096 octets (§ 12, E9).
 - **`observe`** : la valeur au canon du point déclaré. Elle peut valoir `null`, qui signifie « inconnu ». `source_ms` est l'instant de la source, en heure murale.
 - **`occur`** (à ajouter) : une occurrence sur un point déclaré comme tel dans la description. Elle n'est jamais fusionnée avec la précédente, n'est jamais une valeur présente et ne figure jamais dans l'état servi.
-- **`seen`** : le témoin du module, qui porte le dernier `sequence` produit (à ajouter, § 6.1). C'est le `$vu` de la V7. La liste des points rafraîchis appartient au ticket santé #145.
+- **`seen`** : le témoin du module, qui porte le dernier `sequence` produit, sans l'incrémenter (§ 6.1). Sans `points`, il prouve seulement la vie de l'hôte. L'extension santé #145 ci-dessous permet de déclarer un contact appareil explicite.
 - **`synced`** (à ajouter) : la fin d'une réponse à `resync` (§ 6.3).
 - **`lost`** : la fin d'une génération, annoncée par le module ou par le courtier.
+
+#### Extension santé #145 — rythme et preuve de contact
+
+La description contient `health`, au même niveau que `devices` et `catalogues` :
+
+```json
+{"heartbeat_ms":10000,"devices":{"sample:device":{"period_ms":300000,"missed_reports":2}}}
+```
+
+`health.devices` associe chaque appareil déclaré à son rythme. Sans déclaration,
+le repli explicite est **60 000 ms, deux pertes tolérées**, soit 180 s. Le kit
+matérialise ces valeurs dans sa description. Le délai maximal sans contact est
+`period_ms × (missed_reports + 1)` ; à l'échéance exacte, l'appareil devient `muet`.
+La période doit être comprise entre 1 ms et sept jours, la tolérance entre 0 et 100.
+`period_ms:null` déclare explicitement un appareil événementiel ou en veille :
+il ne devient pas muet par silence. Sans premier contact attesté, aucune valeur
+conservée ou description ne suffit à le déclarer en ligne.
+
+`heartbeat_ms` règle séparément le témoin d'hôte : défaut **10 s**, minimum 1 s,
+maximum 30 s. L'hôte l'émet indépendamment de ses relevés. Le Hub perd la génération
+après trois périodes sans trame valide de cet hôte ; cette échéance ne dépend pas
+du rythme d'un appareil. Un appareil muet n'arrête ni son module ni ses voisins.
+
+`observe.contact` est une preuve entière `u64`, strictement positive, produite par
+le module. Pour chaque point, elle progresse seulement lors d'un contact appareil
+réel et nouveau ; elle est locale à la génération authentifiée. Un cache, une
+restauration ou une réponse `resync` reprend la preuve du relevé original, jamais
+un numéro neuf du seul fait de la retransmission. `sequence` continue de compter
+les trames : ces deux compteurs ont des fonctions différentes. Une preuve ancienne
+ou identique ne repousse aucune échéance et ne remplace pas une valeur plus récente.
+Les occurrences, qui ne sont jamais rejouées par `resync`, attestent leur contact
+par leur `sequence` neuf.
+
+Un contact sans changement de valeur peut être déclaré par :
+
+```json
+{"v":1,"kind":"seen","module":"sample","generation":"…","sequence":89,"points":[{"point":"sample:device/on","contact":28}]}
+```
+
+`points` contient au plus 16 points lisibles, sans occurrence ni doublon. Un
+`seen` vide ne rafraîchit aucun appareil. Une preuve ne vaut que pour son point,
+son propriétaire et sa génération. Les `observe` retransmis pendant `resync` peuvent compléter le présent sans
+inventer un contact. Une preuve nouvelle explicitement attestée par `seen.points`
+ou une occurrence vivante conserve en revanche son instant de réception, même
+pendant l'attente : elle relance l'échéance de l'appareil, sans rouvrir sa
+disponibilité avant l'achèvement cohérent de la réparation. `observe.cached` est obligatoire : `false` atteste une lecture nouvelle ; `true`
+identifie une retransmission (cache fournisseur identique ou réponse `resync`).
+Le kit publie toujours `cached:true` dans sa réponse de réparation. Même une
+preuve découverte pour la première fois dans un cache ne relance pas l'échéance.
+Elle n'efface pas non plus un vrai contact reçu avant elle. Une observation
+vivante, une occurrence ou un `seen.points` neuf garde immédiatement son Instant,
+y compris entre les tentatives de réparation ; seule la disponibilité attend
+l'achèvement cohérent. Aucune réserve de contacts par tentative n'est nécessaire.
+
+Un adaptateur qui relit un cache fournisseur doit en conserver la révision
+(`Observation::revision`), ou ne rendre aucune observation nouvelle. Une
+réponse HTTP réussie et inchangée ne fabrique donc pas de contact.
+
+Le Hub mesure ces durées avec ses `Instant` de réception. `source_ms` reste une
+date descriptive : ni son âge, ni le futur, ni un recul d'horloge murale ne
+prononcent une perte. Les transitions de disponibilité passent par `avail/` ;
+la perte conserve la dernière valeur et son `stamp` sans republier `val/`.
+L'apprentissage et la proposition humaine d'un rythme restent ultérieurs.
 
 ### 7.2 `val/<module>` : la valeur officielle
 

@@ -13,6 +13,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+struct CachedObservation {
+    value: Value,
+    source_ms: u64,
+    contact: u64,
+}
+
 pub struct ModuleContext {
     pub spec: Module,
     pub generation: String,
@@ -21,7 +27,10 @@ pub struct ModuleContext {
     services: Services,
     catalogue: u32,
     in_flight: BTreeMap<String, Command>,
-    observed: BTreeMap<PointId, (Value, u64)>,
+    observed: BTreeMap<PointId, CachedObservation>,
+    source_revisions: BTreeMap<PointId, u64>,
+    contact: u64,
+    health: crate::health::Health,
     pool: Pool,
     enums: BTreeMap<PointId, CatalogRef>,
     sequence: u64,
@@ -65,6 +74,7 @@ impl ModuleContext {
         let mut pool = Pool::default();
         let enums =
             Self::encode_enums(&mut devices, &mut pool, &BTreeMap::new(), adapter.as_ref())?;
+        let health = adapter.health().resolve(&devices)?;
         Ok(Self {
             spec,
             generation,
@@ -74,6 +84,9 @@ impl ModuleContext {
             catalogue: 1,
             in_flight: BTreeMap::new(),
             observed: BTreeMap::new(),
+            source_revisions: BTreeMap::new(),
+            contact: 0,
+            health,
             pool,
             enums,
             sequence: 0,
@@ -146,6 +159,7 @@ impl ModuleContext {
     }
     pub fn description(&self) -> Result<Description> {
         Ok(Description {
+            health: self.health.clone(),
             devices: self.devices.clone(),
             catalogues: self
                 .enums
@@ -209,7 +223,6 @@ impl ModuleContext {
             Vec::new()
         };
         frames.extend(self.encode_observations(poll.observations, poll.source_ms)?);
-        frames.push(self.seen());
         Ok(frames)
     }
     pub fn has_admitted(&self, id: &str) -> bool {
@@ -241,9 +254,10 @@ impl ModuleContext {
         );
         let mut frames = Vec::new();
         for observation in observations {
+            let mut source_ms = source_ms;
             let spec = self.point(&observation.point).context("undeclared point")?;
             ensure!(spec.access.read, "command-only observation");
-            let value = if let Some(reference) = self.enums.get(&observation.point) {
+            let mut value = if let Some(reference) = self.enums.get(&observation.point) {
                 match &observation.value {
                     Value::Text(native) => self
                         .pool
@@ -257,9 +271,31 @@ impl ModuleContext {
                 validate(&spec.kind, &observation.value)?
             };
             let occurrence = spec.kind.is_occurrence();
+            let revision = observation.revision;
+            let (contact, cached) = if revision.is_some_and(|revision| {
+                self.source_revisions.get(&observation.point) == Some(&revision)
+            }) && let Some(cached) =
+                self.observed.get(&observation.point)
+            {
+                value = cached.value.clone();
+                source_ms = cached.source_ms;
+                (cached.contact, true)
+            } else {
+                (self.next_contact()?, false)
+            };
+            if let Some(revision) = revision {
+                self.source_revisions
+                    .insert(observation.point.clone(), revision);
+            }
             if !occurrence {
-                self.observed
-                    .insert(observation.point.clone(), (value.clone(), source_ms));
+                self.observed.insert(
+                    observation.point.clone(),
+                    CachedObservation {
+                        value: value.clone(),
+                        source_ms,
+                        contact,
+                    },
+                );
             }
             self.sequence = self.sequence.checked_add(1).context("sequence exhausted")?;
             let frame = Frame::Observe {
@@ -271,6 +307,8 @@ impl ModuleContext {
                 point: observation.point,
                 value,
                 source_ms,
+                contact,
+                cached,
             };
             frames.push(if occurrence {
                 let Frame::Observe {
@@ -282,6 +320,7 @@ impl ModuleContext {
                     point,
                     value,
                     source_ms,
+                    ..
                 } = frame
                 else {
                     unreachable!()
@@ -482,7 +521,9 @@ impl ModuleContext {
         let mut pool = self.pool.clone();
         let enums =
             Self::encode_enums(&mut devices, &mut pool, &self.enums, self.adapter.as_ref())?;
+        let health = self.adapter.health().resolve(&devices)?;
         let description = Description {
+            health: health.clone(),
             devices: devices.clone(),
             catalogues: enums
                 .values()
@@ -515,6 +556,9 @@ impl ModuleContext {
         self.catalogue = catalogue;
         self.generation = next_generation;
         self.devices = devices;
+        self.health = health;
+        self.contact = 0;
+        self.source_revisions.clear();
         self.observed.clear();
         self.pool = pool;
         self.enums = enums;
@@ -544,11 +588,7 @@ impl ModuleContext {
         // Rebuilding state must never consume an upstream event stream. Keep
         // the source timestamp: re-serving a value is not a physical reread.
         tokio::task::yield_now().await;
-        let now = now_ms();
-        for (point, (value, source_ms)) in &self.observed {
-            if *source_ms > now || now.saturating_sub(*source_ms) > wire::MAX_SOURCE_AGE_MS {
-                continue;
-            }
+        for (point, cached) in &self.observed {
             self.sequence = self.sequence.checked_add(1).context("sequence exhausted")?;
             frames.push(Frame::Observe {
                 v: 1,
@@ -557,8 +597,10 @@ impl ModuleContext {
                 catalogue: self.catalogue,
                 sequence: self.sequence,
                 point: point.clone(),
-                value: value.clone(),
-                source_ms: *source_ms,
+                value: cached.value.clone(),
+                source_ms: cached.source_ms,
+                contact: cached.contact,
+                cached: true,
             });
         }
         ensure!(
@@ -575,12 +617,49 @@ impl ModuleContext {
         });
         Ok(frames)
     }
+    fn next_contact(&mut self) -> Result<u64> {
+        self.contact = self.contact.checked_add(1).context("contact exhausted")?;
+        Ok(self.contact)
+    }
+    pub fn heartbeat_period(&self) -> Duration {
+        Duration::from_millis(self.health.heartbeat_ms)
+    }
+    /// Only call after a real, fresh contact. Polling a provider cache is not one.
+    pub fn confirm_points(&mut self, points: &[PointId]) -> Result<Frame> {
+        ensure!(points.len() <= 16, "contact batch bound");
+        let unique = points.iter().collect::<BTreeSet<_>>();
+        ensure!(
+            unique.len() == points.len()
+                && points.iter().all(|point| self
+                    .point(point)
+                    .is_some_and(|spec| spec.access.read && !spec.kind.is_occurrence())),
+            "invalid contact points"
+        );
+        let mut contacts = Vec::new();
+        for point in points {
+            let contact = self.next_contact()?;
+            if let Some(cached) = self.observed.get_mut(point) {
+                cached.contact = contact;
+            }
+            contacts.push(wire::Contact {
+                point: point.clone(),
+                contact,
+            });
+        }
+        let mut frame = self.seen();
+        if let Frame::Seen { points, .. } = &mut frame {
+            *points = contacts;
+        }
+        frame.encode()?;
+        Ok(frame)
+    }
     pub fn seen(&self) -> Frame {
         Frame::Seen {
             v: 1,
             module: self.spec.id.clone(),
             generation: self.generation.clone(),
             sequence: self.sequence,
+            points: Vec::new(),
         }
     }
 }

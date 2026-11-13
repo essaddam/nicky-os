@@ -68,6 +68,7 @@ impl Adapter for HttpModule {
     fn observe(&self, _: u64) -> BoxFuture<'_, Result<Vec<Observation>>> {
         Box::pin(async move {
             Ok(vec![Observation {
+                revision: None,
                 point: PointId::from(if self.changed.load(Ordering::Acquire) {
                     "fixture_one:next/on"
                 } else {

@@ -2319,11 +2319,6 @@ impl Hub {
             model.module_stamps.get(point)?.clone(),
         ))
     }
-    pub(crate) fn module_unavailable(&self, point: &PointId) {
-        if let Some(stamp) = self.write().module_stamps.get_mut(point) {
-            stamp.quality = "unavailable".into();
-        }
-    }
 
     // ---- writing (drivers, via DriverCtx) -----------------------------------
 

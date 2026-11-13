@@ -3,6 +3,7 @@ pub mod adapter;
 pub mod context;
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
+pub mod health;
 pub mod host;
 pub mod link;
 pub mod plan;

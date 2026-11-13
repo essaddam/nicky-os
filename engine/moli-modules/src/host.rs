@@ -6,8 +6,8 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use egress::emit;
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
@@ -31,18 +31,11 @@ pub async fn run_report(
         !modules.is_empty() && modules.len() <= 32,
         "host module bound"
     );
-    for module in &mut modules {
-        link.subscribe(&topic("cmd", &module.spec.id)).await?;
-        link.subscribe(&topic("control", &module.spec.id)).await?;
-    }
     let mut inbox = VecDeque::new();
-    for index in 0..modules.len() {
-        let id = modules[index].spec.id.clone();
-        let frames = modules[index].declarations()?;
-        emit(&mut link, &id, frames, &stop, &mut modules, &mut inbox).await?;
-    }
+    declare_modules(&mut link, &mut modules, &stop, &mut inbox).await?;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_heartbeat = BTreeMap::new();
     let observation_step = 0u64;
     let mut executions = tokio::task::JoinSet::new();
     let mut polls = tokio::task::JoinSet::new();
@@ -50,6 +43,9 @@ pub async fn run_report(
     let result=async {
         loop {tokio::select!{biased;
             ()=stop.cancelled()=>break,
+            ()=tokio::time::sleep_until(next_heartbeat(&modules, &mut last_heartbeat))=>{
+                for (id, frame) in heartbeats(&modules, &mut last_heartbeat) { emit(&mut link, &id, vec![frame], &stop, &mut modules, &mut inbox).await?; }
+            }
             _=interval.tick()=>{
                 for module in &modules {
                     if polling.insert(module.spec.id.clone()) {
@@ -126,4 +122,55 @@ pub async fn run_report(
     };
     let flushed = link.flush_disconnect().await;
     result.and(flushed).map(|()| report)
+}
+
+fn heartbeats(
+    modules: &[ModuleContext],
+    last_heartbeat: &mut BTreeMap<String, Instant>,
+) -> Vec<(String, Frame)> {
+    let now = Instant::now();
+    modules
+        .iter()
+        .filter_map(|module| {
+            let last = last_heartbeat.entry(module.spec.id.clone()).or_insert(now);
+            if last.elapsed() < module.heartbeat_period() {
+                return None;
+            }
+            *last = now;
+            Some((module.spec.id.clone(), module.seen()))
+        })
+        .collect()
+}
+
+fn next_heartbeat(
+    modules: &[ModuleContext],
+    last: &mut BTreeMap<String, Instant>,
+) -> tokio::time::Instant {
+    let now = Instant::now();
+    let next = modules
+        .iter()
+        .map(|module| {
+            *last.entry(module.spec.id.clone()).or_insert(now) + module.heartbeat_period()
+        })
+        .min()
+        .unwrap_or(now);
+    tokio::time::Instant::from_std(next)
+}
+
+async fn declare_modules(
+    link: &mut ModuleLink,
+    modules: &mut [ModuleContext],
+    stop: &CancellationToken,
+    inbox: &mut VecDeque<moli_courtier::Message>,
+) -> Result<()> {
+    for module in &*modules {
+        link.subscribe(&topic("cmd", &module.spec.id)).await?;
+        link.subscribe(&topic("control", &module.spec.id)).await?;
+    }
+    for index in 0..modules.len() {
+        let id = modules[index].spec.id.clone();
+        let frames = modules[index].declarations()?;
+        emit(link, &id, frames, stop, modules, inbox).await?;
+    }
+    Ok(())
 }

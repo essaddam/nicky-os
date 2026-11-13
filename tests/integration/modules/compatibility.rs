@@ -249,6 +249,7 @@ fn publish_ported_description(writer: &moli_courtier::Publisher, generation: &st
     // Neutral wire-boundary fixture, NOT an energy point invented in Ariston's
     // adapter/model. It supplies an explicit synthetic cumulative measurement.
     let description = Description {
+        health: moli_modules::health::Health::default(),
         catalogues: vec![],
         devices: vec![Device {
             id: "ported:meter".into(),
@@ -322,6 +323,8 @@ async fn publish_measurements(
             sequence: u64::try_from(index + 1).unwrap(),
             point: "ported:meter/index".into(),
             value: Value::Float(quantity),
+            contact: u64::try_from(index + 1).unwrap(),
+            cached: false,
             source_ms: moli_core::now_ms(),
         };
         writer

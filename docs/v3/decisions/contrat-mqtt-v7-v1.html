@@ -444,7 +444,7 @@ Elle amende la <a href="../architecture/mqtt-modules.html">V7</a> (§ 6.2, § 7,
 <p>Les trames échangées entre module et Hub (<code>in/</code>, <code>cmd/</code>, <code>control/</code>, <code>res/&lt;module&gt;</code>) sont <strong>fermées</strong> : un champ inconnu fait refuser la trame (<code>deny_unknown_fields</code>). En v1, le Hub, le courtier et les hôtes viennent du même build. Les messages du Hub vers les observateurs (<code>session</code>, <code>val/</code>, <code>evt/</code>, <code>avail/</code>, <code>sys/</code>, <code>meta/</code>, <code>res/$observer_&lt;n&gt;</code>) sont <strong>ouverts</strong> : un observateur ignore un champ qu'il ne connaît pas, et traite une valeur de <code>status</code> inconnue comme « incertain ».</p>
 <h3 id="71-in--du-module-vers-le-hub">7.1 <code>in/&lt;module&gt;</code> : du module vers le Hub</h3>
 <pre><code class="language-json">{"v":1,"kind":"describe","module":"ariston_a","generation":"&lt;128 bits hex&gt;","catalogue":1,"index":0,"total":3,"b64":"&lt;au plus 2 048 octets bruts, soit 2 732 caractères base64&gt;"}
-{"v":1,"kind":"observe","module":"ariston_a","generation":"…","catalogue":1,"sequence":88,"point":"ariston_a:velis_1/temperature","value":52.5,"source_ms":1794569811000}
+{"v":1,"kind":"observe","module":"ariston_a","generation":"…","catalogue":1,"sequence":88,"point":"ariston_a:velis_1/temperature","value":52.5,"source_ms":1794569811000,"contact":27,"cached":false}
 {"v":1,"kind":"occur","module":"…","generation":"…","catalogue":1,"sequence":89,"point":"…/bouton","value":"appui_long","source_ms":1794569811020}
 {"v":1,"kind":"seen","module":"…","generation":"…","sequence":89}
 {"v":1,"kind":"synced","module":"…","generation":"…","id":"&lt;nonce&gt;","first":90,"last":112}
@@ -454,10 +454,60 @@ Elle amende la <a href="../architecture/mqtt-modules.html">V7</a> (§ 6.2, § 7,
 <li><strong><code>describe</code></strong> : la concaténation des morceaux, dans l'ordre d'<code>index</code>, forme le JSON <code>{"devices":[…],"catalogues":[…]}</code> du module, de 64 Kio au plus. Le code envoie aujourd'hui le morceau sous la forme <code>"bytes":[123,34,…]</code>, un tableau JSON de nombres, environ 3,5 fois plus gros que l'original. La v1 retient <strong><code>"b64"</code></strong>, du base64 standard avec remplissage, soit 1,33 fois l'original. Un morceau peut alors passer de 768 à 2 048 octets bruts, ce qui donne 2 732 caractères et laisse de la marge sous la limite de 4 096 octets (§ 12, E9).</li>
 <li><strong><code>observe</code></strong> : la valeur au canon du point déclaré. Elle peut valoir <code>null</code>, qui signifie « inconnu ». <code>source_ms</code> est l'instant de la source, en heure murale.</li>
 <li><strong><code>occur</code></strong> (à ajouter) : une occurrence sur un point déclaré comme tel dans la description. Elle n'est jamais fusionnée avec la précédente, n'est jamais une valeur présente et ne figure jamais dans l'état servi.</li>
-<li><strong><code>seen</code></strong> : le témoin du module, qui porte le dernier <code>sequence</code> produit (à ajouter, § 6.1). C'est le <code>$vu</code> de la V7. La liste des points rafraîchis appartient au ticket santé #145.</li>
+<li><strong><code>seen</code></strong> : le témoin du module, qui porte le dernier <code>sequence</code> produit, sans l'incrémenter (§ 6.1). Sans <code>points</code>, il prouve seulement la vie de l'hôte. L'extension santé #145 ci-dessous permet de déclarer un contact appareil explicite.</li>
 <li><strong><code>synced</code></strong> (à ajouter) : la fin d'une réponse à <code>resync</code> (§ 6.3).</li>
 <li><strong><code>lost</code></strong> : la fin d'une génération, annoncée par le module ou par le courtier.</li>
 </ul>
+<h4 id="extension-santé-145--rythme-et-preuve-de-contact">Extension santé #145 — rythme et preuve de contact</h4>
+<p>La description contient <code>health</code>, au même niveau que <code>devices</code> et <code>catalogues</code> :</p>
+<pre><code class="language-json">{"heartbeat_ms":10000,"devices":{"sample:device":{"period_ms":300000,"missed_reports":2}}}
+</code></pre>
+<p><code>health.devices</code> associe chaque appareil déclaré à son rythme. Sans déclaration,
+le repli explicite est <strong>60 000 ms, deux pertes tolérées</strong>, soit 180 s. Le kit
+matérialise ces valeurs dans sa description. Le délai maximal sans contact est
+<code>period_ms × (missed_reports + 1)</code> ; à l'échéance exacte, l'appareil devient <code>muet</code>.
+La période doit être comprise entre 1 ms et sept jours, la tolérance entre 0 et 100.
+<code>period_ms:null</code> déclare explicitement un appareil événementiel ou en veille :
+il ne devient pas muet par silence. Sans premier contact attesté, aucune valeur
+conservée ou description ne suffit à le déclarer en ligne.</p>
+<p><code>heartbeat_ms</code> règle séparément le témoin d'hôte : défaut <strong>10 s</strong>, minimum 1 s,
+maximum 30 s. L'hôte l'émet indépendamment de ses relevés. Le Hub perd la génération
+après trois périodes sans trame valide de cet hôte ; cette échéance ne dépend pas
+du rythme d'un appareil. Un appareil muet n'arrête ni son module ni ses voisins.</p>
+<p><code>observe.contact</code> est une preuve entière <code>u64</code>, strictement positive, produite par
+le module. Pour chaque point, elle progresse seulement lors d'un contact appareil
+réel et nouveau ; elle est locale à la génération authentifiée. Un cache, une
+restauration ou une réponse <code>resync</code> reprend la preuve du relevé original, jamais
+un numéro neuf du seul fait de la retransmission. <code>sequence</code> continue de compter
+les trames : ces deux compteurs ont des fonctions différentes. Une preuve ancienne
+ou identique ne repousse aucune échéance et ne remplace pas une valeur plus récente.
+Les occurrences, qui ne sont jamais rejouées par <code>resync</code>, attestent leur contact
+par leur <code>sequence</code> neuf.</p>
+<p>Un contact sans changement de valeur peut être déclaré par :</p>
+<pre><code class="language-json">{"v":1,"kind":"seen","module":"sample","generation":"…","sequence":89,"points":[{"point":"sample:device/on","contact":28}]}
+</code></pre>
+<p><code>points</code> contient au plus 16 points lisibles, sans occurrence ni doublon. Un
+<code>seen</code> vide ne rafraîchit aucun appareil. Une preuve ne vaut que pour son point,
+son propriétaire et sa génération. Les <code>observe</code> retransmis pendant <code>resync</code> peuvent compléter le présent sans
+inventer un contact. Une preuve nouvelle explicitement attestée par <code>seen.points</code>
+ou une occurrence vivante conserve en revanche son instant de réception, même
+pendant l'attente : elle relance l'échéance de l'appareil, sans rouvrir sa
+disponibilité avant l'achèvement cohérent de la réparation. <code>observe.cached</code> est obligatoire : <code>false</code> atteste une lecture nouvelle ; <code>true</code>
+identifie une retransmission (cache fournisseur identique ou réponse <code>resync</code>).
+Le kit publie toujours <code>cached:true</code> dans sa réponse de réparation. Même une
+preuve découverte pour la première fois dans un cache ne relance pas l'échéance.
+Elle n'efface pas non plus un vrai contact reçu avant elle. Une observation
+vivante, une occurrence ou un <code>seen.points</code> neuf garde immédiatement son Instant,
+y compris entre les tentatives de réparation ; seule la disponibilité attend
+l'achèvement cohérent. Aucune réserve de contacts par tentative n'est nécessaire.</p>
+<p>Un adaptateur qui relit un cache fournisseur doit en conserver la révision
+(<code>Observation::revision</code>), ou ne rendre aucune observation nouvelle. Une
+réponse HTTP réussie et inchangée ne fabrique donc pas de contact.</p>
+<p>Le Hub mesure ces durées avec ses <code>Instant</code> de réception. <code>source_ms</code> reste une
+date descriptive : ni son âge, ni le futur, ni un recul d'horloge murale ne
+prononcent une perte. Les transitions de disponibilité passent par <code>avail/</code> ;
+la perte conserve la dernière valeur et son <code>stamp</code> sans republier <code>val/</code>.
+L'apprentissage et la proposition humaine d'un rythme restent ultérieurs.</p>
 <h3 id="72-val--la-valeur-officielle">7.2 <code>val/&lt;module&gt;</code> : la valeur officielle</h3>
 <p>Forme v1, celle du code plus <code>hub_epoch</code>, avec un <code>rank</code> propre au module :</p>
 <pre><code class="language-json">{"v":1,"hub_epoch":"&lt;128 bits hex&gt;","rank":4127,"point":"ariston_a:velis_1/temperature","value":52.5,"available":true,

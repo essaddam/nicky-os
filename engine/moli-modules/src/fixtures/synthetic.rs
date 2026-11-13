@@ -81,14 +81,17 @@ impl Adapter for Synthetic {
             let device = DeviceId::new(&self.instance, "device");
             Ok(vec![
                 Observation {
+                    revision: None,
                     point: PointId::new(&device, "on"),
                     value: Value::Bool(self.on.load(Ordering::Acquire)),
                 },
                 Observation {
+                    revision: None,
                     point: PointId::new(&device, "color.x"),
                     value: Value::Float(0.5),
                 },
                 Observation {
+                    revision: None,
                     point: PointId::new(&device, "press"),
                     value: Value::Null,
                 },

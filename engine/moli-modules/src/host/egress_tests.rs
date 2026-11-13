@@ -181,6 +181,7 @@ async fn exercise(tcp: bool, already_prepared: bool) {
             module: "one".into(),
             generation: modules[0].generation.clone(),
             sequence: 0,
+            points: Vec::new(),
         })
         .collect();
     let mut inbox = VecDeque::new();

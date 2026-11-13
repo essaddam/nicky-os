@@ -350,14 +350,11 @@ async fn unanswered_resync_has_three_attempts_then_visible_failure() {
     }
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let point = PointId::new(
-                &rig.module.description().unwrap().devices[0].id,
-                "temperature",
-            );
             if rig
-                .hub
-                .module_present(&point)
-                .is_some_and(|(_, stamp)| stamp.quality == "unavailable")
+                .gateway
+                .owners()
+                .iter()
+                .any(|owner| owner.state == "perdu")
             {
                 break;
             }
@@ -366,6 +363,13 @@ async fn unanswered_resync_has_three_attempts_then_visible_failure() {
     })
     .await
     .unwrap();
+    assert!(
+        rig.hub
+            .snapshot()
+            .devices
+            .iter()
+            .all(|device| device.online == Some(false))
+    );
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
@@ -639,7 +643,28 @@ async fn a_new_incarnation_with_its_entire_declaration_lost_requests_redescripti
 
 #[tokio::test]
 async fn an_early_new_prefix_cannot_displace_a_live_owner_but_recovers_after_loss() {
-    let mut rig = Rig::new(Mode::Merged).await;
+    let mut rig = Rig::unseeded(Mode::Merged).await;
+    let heartbeat_ms = moli_modules::health::MIN_HEARTBEAT_MS;
+    let mut description = rig.module.description().unwrap();
+    description.health.heartbeat_ms = heartbeat_ms;
+    let bytes = serde_json::to_vec(&description).unwrap();
+    let total = u16::try_from(bytes.len().div_ceil(moli_modules::wire::CHUNK)).unwrap();
+    for (index, part) in bytes.chunks(moli_modules::wire::CHUNK).enumerate() {
+        rig.send(Frame::Describe {
+            v: 1,
+            module: "fixture_one".into(),
+            generation: rig.module.generation.clone(),
+            catalogue: 1,
+            index: u16::try_from(index).unwrap(),
+            total,
+            bytes: part.to_vec(),
+        })
+        .await;
+    }
+    for frame in rig.module.observations(0).await.unwrap() {
+        rig.send(frame).await;
+    }
+    rig.wait_active(true).await;
     let previous = rig.module.generation.clone();
     let mut next = ModuleContext::new(rig.module.spec.clone(), nonce().unwrap()).unwrap();
     let _ = next.observations(0).await.unwrap();
@@ -651,7 +676,7 @@ async fn an_early_new_prefix_cannot_displace_a_live_owner_but_recovers_after_los
     assert!(rig.gateway.owners()[0].available);
     // This is the race where the old disconnect witness was lost and the new
     // host's declaration arrived before the old heartbeat lease expired.
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_millis(heartbeat_ms * 3 + 1000), async {
         loop {
             if !rig.gateway.owners()[0].available {
                 break;

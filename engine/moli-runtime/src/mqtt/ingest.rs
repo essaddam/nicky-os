@@ -30,32 +30,7 @@ pub(super) fn lost(hub: &Hub, owner: &mut Owner, publisher: &LinkPublisher, rank
         owner.parts.clear();
         owner.next_part = 0;
     }
-    if let Some(description) = &owner.description {
-        for device in &description.devices {
-            hub.set_availability(&device.id, false);
-            for spec in &device.points {
-                let point = PointId::new(&device.id, &spec.key);
-                hub.module_unavailable(&point);
-                if let Some((value, stamp)) = hub.module_present(&point)
-                    && let Ok(position) = next_rank(rank)
-                {
-                    let _ = publish(
-                        publisher,
-                        "val",
-                        &owner.spec.id,
-                        &Official {
-                            v: 1,
-                            rank: position,
-                            point,
-                            value,
-                            stamp,
-                            available: false,
-                        },
-                    );
-                }
-            }
-        }
-    }
+    let _ = super::health::reconcile(hub, owner, publisher, rank, Instant::now());
     hub.set_driver_status(
         &InstanceId::from(owner.spec.id.as_str()),
         DriverStatus::Stopped,
@@ -78,6 +53,7 @@ pub(super) fn apply(
             module,
             generation: incoming,
             sequence,
+            points,
             ..
         } => {
             ensure!(
@@ -86,6 +62,31 @@ pub(super) fn apply(
             );
             if sequence < owner.sequence {
                 return Ok(());
+            }
+            ensure!(
+                points.len() <= 16
+                    && points.iter().all(|proof| proof.contact > 0
+                        && owner.description.as_ref().is_some_and(|description| {
+                            proof.point.split().is_some_and(|(id, key)| {
+                                description
+                                    .devices
+                                    .iter()
+                                    .find(|device| device.id == id)
+                                    .and_then(|device| device.point(key))
+                                    .is_some_and(|spec| {
+                                        spec.access.read && !spec.kind.is_occurrence()
+                                    })
+                            })
+                        })),
+                "invalid seen contacts"
+            );
+            let unique = points
+                .iter()
+                .map(|proof| &proof.point)
+                .collect::<std::collections::BTreeSet<_>>();
+            ensure!(unique.len() == points.len(), "duplicate seen contact");
+            for proof in points {
+                super::health::report(owner, &proof.point, proof.contact, Instant::now())?;
             }
             if sequence > owner.sequence {
                 owner.sequence = sequence;
@@ -250,7 +251,8 @@ fn install_description(
 ) -> Result<()> {
     let cold = owner.parts.concat();
     ensure!(cold.len() <= wire::MAX_COLD, "description byte bound");
-    let description: Description = serde_json::from_slice(&cold)?;
+    let mut description: Description = serde_json::from_slice(&cold)?;
+    description.health = description.health.resolve(&description.devices)?;
     ensure!(
         description.devices.len() <= wire::MAX_DEVICES
             && description
@@ -284,7 +286,8 @@ fn install_description(
         && let Some(previous) = &owner.description
     {
         ensure!(
-            owner.identities == identities
+            previous.health == description.health
+                && owner.identities == identities
                 && previous
                     .devices
                     .iter()
@@ -298,6 +301,7 @@ fn install_description(
     owner.commands.install(identities.clone());
     owner.identities = identities;
     hub.module_install(&InstanceId::from(module), &description.devices)?;
+    super::health::install(owner, &description, owner.resync.is_none());
     if let Some(candidate) = owner.candidate.take() {
         *owner
             .generation
@@ -407,7 +411,6 @@ fn observe(
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
     let gap = *sequence != expected;
-    validate_source(*source_ms)?;
     let (device, key) = point
         .split()
         .ok_or_else(|| anyhow::anyhow!("invalid point"))?;
@@ -426,15 +429,25 @@ fn observe(
     } else {
         validate(&spec.kind, value)?
     };
+    let (contact, cached) = match frame {
+        Frame::Observe {
+            contact, cached, ..
+        } => (*contact, *cached),
+        _ => (*sequence, false),
+    };
+    let fresh = super::health::sample(owner, point, contact, cached, Instant::now())?;
     let stamp = sample_stamp(
         module, incoming, *catalogue, *sequence, *source_ms, &canonical,
     );
     if occurrence {
         hub.module_occur(point, &canonical)?;
-    } else {
+    } else if fresh || hub.module_present(point).is_none() {
         hub.module_observe(point, canonical.clone(), stamp.clone());
     }
-    hub.set_availability(&device, owner.active.load(Ordering::Acquire));
+    hub.set_availability(
+        &device,
+        super::health::available(owner, &device, Instant::now()),
+    );
     owner.sequence = *sequence;
     if gap {
         recovery::request(hub, owner, false, publisher, rank);
@@ -450,20 +463,33 @@ fn observe(
             &serde_json::json!({"v":1,"rank":next_rank(rank)?,"point":point,"value":canonical,"stamp":stamp}),
         );
     }
+    publish_value(hub, owner, point, publisher, rank)
+}
+
+fn publish_value(
+    hub: &Hub,
+    owner: &Owner,
+    point: &PointId,
+    publisher: &LinkPublisher,
+    rank: &AtomicU64,
+) -> Result<()> {
+    let (device, _) = point
+        .split()
+        .ok_or_else(|| anyhow::anyhow!("invalid point"))?;
     let (value, stamp) = hub
         .module_present(point)
         .ok_or_else(|| anyhow::anyhow!("official observation absent"))?;
     publish(
         publisher,
         "val",
-        module,
+        &owner.spec.id,
         &Official {
             v: 1,
             rank: next_rank(rank)?,
             point: point.clone(),
             value,
             stamp,
-            available: owner.active.load(Ordering::Acquire),
+            available: super::health::available(owner, &device, Instant::now()),
         },
     )
 }
@@ -492,14 +518,6 @@ fn wait_for_description(owner: &mut Owner, incoming: &str, frame: &Frame) -> Res
     }
     owner.waiting.push(frame.clone());
     Ok(true)
-}
-fn validate_source(source_ms: u64) -> Result<()> {
-    let now = moli_core::now_ms();
-    ensure!(
-        source_ms <= now && now.saturating_sub(source_ms) <= wire::MAX_SOURCE_AGE_MS,
-        "stale/future observation"
-    );
-    Ok(())
 }
 fn sample_stamp(
     module: &str,

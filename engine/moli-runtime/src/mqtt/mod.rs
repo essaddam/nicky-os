@@ -1,6 +1,9 @@
 //! Official RAM ingress and guarded dispatch for the explicit fixture vertical.
 mod discontinuity;
 mod endpoint;
+mod health;
+#[cfg(test)]
+mod health_tests;
 mod http_services;
 mod incarnation;
 mod ingest;
@@ -130,9 +133,11 @@ struct Owner {
     resync_window: std::time::Instant,
     description_started: Option<std::time::Instant>,
     last_rank: u64,
+    hub_epoch: String,
+    health: health::Health,
 }
 impl Owner {
-    fn new(spec: Module) -> Self {
+    fn new(spec: Module, hub_epoch: &str) -> Self {
         let active = Arc::new(AtomicBool::new(false));
         let admission = Arc::new(AtomicU64::new(0));
         let commands = crate::hub::ModuleAdmission::new(active.clone(), admission.clone());
@@ -161,6 +166,8 @@ impl Owner {
             resync_window: std::time::Instant::now(),
             description_started: None,
             last_rank: 0,
+            hub_epoch: hub_epoch.to_owned(),
+            health: health::Health::default(),
         }
     }
 }
@@ -180,10 +187,14 @@ impl HubMqtt {
             groups: vec![],
         }
         .plan()?;
+        let hub_epoch = moli_modules::wire::nonce()?;
         let mut owners = BTreeMap::new();
         for spec in specs {
             ensure!(
-                spec.enabled && owners.insert(spec.id.clone(), Owner::new(spec)).is_none(),
+                spec.enabled
+                    && owners
+                        .insert(spec.id.clone(), Owner::new(spec, &hub_epoch))
+                        .is_none(),
                 "duplicate/inactive owner"
             );
         }
@@ -191,7 +202,6 @@ impl HubMqtt {
             link.subscribe(&format!("moli/v1/{filter}/+")).await?;
         }
         link.subscribe("moli/v1/sys/$hub").await?;
-        let hub_epoch = moli_modules::wire::nonce()?;
         let publisher = link.publisher();
         let (events, _) = broadcast::channel(64);
         let pending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -275,6 +285,9 @@ impl Actor {
     fn lose_sources(&mut self) {
         for owner in self.owners.values_mut() {
             let before = self.rank.load(Ordering::Acquire);
+            if !owner.terminal {
+                owner.health.lost_reason = Some(if self.link_live { "arret" } else { "courtier" });
+            }
             ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
             let after = self.rank.load(Ordering::Acquire);
             if after != before {
@@ -297,11 +310,13 @@ impl Actor {
             } else {
                 recovery::tick(&self.hub, owner, &self.publisher, &self.rank);
             }
-            if owner.active.load(Ordering::Acquire)
-                && owner.last_seen.elapsed() > std::time::Duration::from_secs(3)
-            {
-                ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
-            }
+            health::tick(
+                &self.hub,
+                owner,
+                &self.publisher,
+                &self.rank,
+                std::time::Instant::now(),
+            );
             changed |= before != recovery::state(owner);
             let rank_after = self.rank.load(Ordering::Acquire);
             if rank_after != rank_before {
@@ -431,6 +446,13 @@ impl Actor {
                         recovery::request(&self.hub, owner, true, &self.publisher, &self.rank);
                     }
                 }
+                let _ = health::reconcile(
+                    &self.hub,
+                    owner,
+                    &self.publisher,
+                    &self.rank,
+                    std::time::Instant::now(),
+                );
                 let rank_after = self.rank.load(Ordering::Acquire);
                 if rank_after != rank_before {
                     owner.last_rank = rank_after;

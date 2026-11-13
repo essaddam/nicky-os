@@ -9,13 +9,14 @@ pub const MAX_COLD: usize = 65536;
 pub const CHUNK: usize = 2048;
 pub const MAX_DEVICES: usize = 1024;
 pub const MAX_POINTS: usize = 16384;
-/// Compatibility bound until device health supplies its declared cadence.
-pub const MAX_SOURCE_AGE_MS: u64 = 3000;
+pub use crate::health::{Contact, Health};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
     pub devices: Vec<Device>,
     pub catalogues: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub health: Health,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -39,12 +40,16 @@ pub enum Frame {
         point: PointId,
         value: Value,
         source_ms: u64,
+        contact: u64,
+        cached: bool,
     },
     Seen {
         v: u8,
         module: String,
         generation: String,
         sequence: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<Contact>,
     },
     Occur {
         v: u8,

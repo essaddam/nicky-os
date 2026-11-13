@@ -145,11 +145,6 @@ pub(super) fn synced(
     owner.resync = None;
     owner.active.store(true, Ordering::Release);
     owner.last_seen = Instant::now();
-    if let Some(description) = &owner.description {
-        for device in &description.devices {
-            hub.set_availability(&device.id, true);
-        }
-    }
     hub.set_driver_status(
         &super::InstanceId::from(owner.spec.id.as_str()),
         moli_core::DriverStatus::Running,

@@ -17,6 +17,54 @@ struct Rig {
     stop: CancellationToken,
     task: JoinHandle<Result<()>>,
 }
+
+#[tokio::test]
+async fn v7_health_wall_dates_do_not_reject_contacts() {
+    let mut rig = Rig::new(false).await;
+    let point = rig.point("temperature");
+    let mut accepted = true;
+    for source in [u64::MAX - 1, 1] {
+        let frames = rig.module.observations(0).await.unwrap();
+        let mut target = 0;
+        for mut frame in frames {
+            if let Frame::Observe {
+                source_ms,
+                sequence,
+                point: id,
+                ..
+            } = &mut frame
+            {
+                *source_ms = source;
+                if *id == point {
+                    target = *sequence;
+                }
+            }
+            rig.source
+                .publish(&topic("in", "fixture_one"), &frame.encode().unwrap())
+                .unwrap();
+        }
+        accepted &=
+            tokio::time::timeout(Duration::from_millis(200), async {
+                loop {
+                    if rig.hub.module_present(&point).is_some_and(|(_, stamp)| {
+                        stamp.sequence == target && stamp.source_ms == source
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+    }
+    let active = rig.gateway.owners().iter().all(|owner| owner.available);
+    rig.close().await;
+    assert!(
+        accepted,
+        "wall dates must never reject an authenticated new contact"
+    );
+    assert!(active);
+}
 impl Rig {
     async fn new(protected: bool) -> Self {
         let mut rig = Self::unseeded(protected).await;
@@ -285,7 +333,12 @@ async fn v7_t07_t11_loss_marks_only_the_owned_points_unavailable_without_refresh
     let lost = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let present = rig.hub.module_present(&point).unwrap();
-            if present.1.quality == "unavailable" {
+            if rig
+                .gateway
+                .owners()
+                .iter()
+                .any(|owner| owner.state == "perdu")
+            {
                 break present;
             }
             tokio::task::yield_now().await;
@@ -302,7 +355,7 @@ async fn v7_t07_t11_loss_marks_only_the_owned_points_unavailable_without_refresh
     rig.close().await;
     assert_eq!(lost.0, value);
     assert_eq!(lost.1.received_ms, stamp.received_ms);
-    assert_eq!(lost.1.quality, "unavailable");
+    assert_eq!(lost.1.quality, stamp.quality);
 }
 #[tokio::test]
 async fn v7_t08_catalogue_wait_is_bounded_and_old_incarnation_cannot_halt_current() {
@@ -315,6 +368,8 @@ async fn v7_t08_catalogue_wait_is_bounded_and_old_incarnation_cannot_halt_curren
         generation: "old_generation".into(),
         catalogue: 1,
         sequence: 999,
+        contact: 999,
+        cached: false,
         point: point.clone(),
         value: Value::Float(999.0),
         source_ms: moli_core::now_ms(),
@@ -410,7 +465,7 @@ async fn v7_t14_owned_business_file_is_not_cancelled_by_module_shutdown() {
 }
 
 #[tokio::test]
-async fn v7_t02_null_and_stale_samples_never_become_zero_or_fresh() {
+async fn v7_t02_null_is_unknown_and_source_age_does_not_suspend_the_module() {
     let mut rig = Rig::new(false).await;
     let point = rig.point("temperature");
     let mut frames = rig.module.observations(0).await.unwrap();
@@ -447,23 +502,23 @@ async fn v7_t02_null_and_stale_samples_never_become_zero_or_fresh() {
             .publish(&topic("in", "fixture_one"), &frame.encode().unwrap())
             .unwrap();
     }
-    let stale = tokio::time::timeout(Duration::from_secs(2), async {
+    let received = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if rig.gateway.owners().iter().any(|owner| {
-                !owner.available && matches!(owner.state.as_str(), "resynchronisation" | "perdu")
-            }) {
-                break rig.hub.module_present(&point).unwrap();
+            let present = rig.hub.module_present(&point).unwrap();
+            if present.1.sequence > unknown.1.sequence {
+                break present;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+    let active = rig.gateway.owners().iter().all(|owner| owner.available);
     rig.close().await;
     assert_eq!(unknown.0, Value::Null);
     assert_eq!(unknown.1.quality, "unknown");
-    assert_eq!(stale.0, Value::Null);
-    assert_eq!(stale.1.received_ms, unknown.1.received_ms);
+    assert_ne!(received.0, Value::Null);
+    assert!(active);
 }
 #[tokio::test]
 async fn v7_t07_new_incarnation_rejects_a_pre_restart_request() {
@@ -479,13 +534,11 @@ async fn v7_t07_new_incarnation_rejects_a_pre_restart_request() {
         .publish(&topic("in", "fixture_one"), &lost.encode().unwrap())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while rig
-            .hub
-            .module_present(&rig.point("temperature"))
-            .unwrap()
-            .1
-            .quality
-            != "unavailable"
+        while !rig
+            .gateway
+            .owners()
+            .iter()
+            .any(|owner| owner.state == "perdu")
         {
             tokio::task::yield_now().await;
         }

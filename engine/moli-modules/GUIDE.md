@@ -159,3 +159,32 @@ et après émission, réponse conservée après annulation, absence de rejeu, é
 absolue et bornes. Vérifier que les lectures seules changent le présent. Exécuter
 le même module dans les trois topologies, puis `sh scripts/check.sh` dans l'image
 de développement. Ces tests ne qualifient aucun appareil physique.
+
+
+## Déclarer la santé
+
+`Adapter::health()` fournit un `health::Health` : `heartbeat_ms` pour la vie
+hôte et `devices[id] = Cadence { period_ms, missed_reports }` pour les appareils.
+Le kit publie les replis explicites : hôte 10 s, appareil 60 s et deux pertes
+admises. Le délai est période × (pertes + 1). La période hôte est bornée à
+1–30 s ; celle d'un appareil à 1 ms–7 jours, avec 0–100 pertes. Une période
+appareil `None` signifie explicitement événementiel ou veille, sans échéance
+de silence. La première lecture reste nécessaire pour établir la disponibilité.
+
+Une `Observation` doit attester une nouvelle lecture de l'appareil, même si la
+valeur n'a pas changé. Pour une API qui ressert des mesures en cache, renseigner
+`Observation::revision` avec la valeur, dans la même lecture : une réponse inchangée conserve la même révision.
+Le kit conserve alors la preuve `contact` du relevé précédent. Ne jamais faire
+progresser la révision du seul fait du poll ou de la publication MQTT. Sans
+révision, chaque observation rendue est une attestation de contact nouveau.
+
+`ModuleContext::seen()` prouve uniquement la vie de l'hôte. Après un vrai contact
+sans valeur nouvelle, `confirm_points(&[point])` construit un `seen.points`
+(16 points lisibles au plus), sans consommer de `sequence`. Les réponses de
+resynchronisation conservent les preuves et les dates originales du cache et
+portent `cached:true`. Une lecture nouvelle porte `cached:false` ; le Hub peut
+ainsi conserver son contact même pendant une réparation, sans prendre un cache
+pour une lecture physique.
+Les contacts sont monotones dans la génération ; les dates sources ne règlent
+jamais les échéances de disponibilité du Hub. Une génération nouvelle repart
+avec ses propres preuves. Le détail des charges figure au §7.1 de D-V3-19.

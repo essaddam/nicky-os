@@ -1,6 +1,6 @@
 use super::*;
-use crate::{CommandError, HubOptions};
-use moli_core::{InstanceId, Origin, Value};
+use crate::{CommandError, Hub, HubOptions};
+use moli_core::{InstanceId, Origin, PointId, Value};
 use moli_courtier::{Credentials, Link, MqttBus, Peer, Role};
 use moli_modules::{
     ModuleContext, ModuleLink,
@@ -48,7 +48,8 @@ impl Fixture {
             enabled: true,
             source_ref: "synthetic".into(),
         };
-        let owner = Owner::new(spec.clone());
+        let hub_epoch = nonce().unwrap();
+        let owner = Owner::new(spec.clone(), &hub_epoch);
         let receiver = hub
             .module_receiver(&InstanceId::from("one"), &spec.kind, owner.commands.clone())
             .unwrap();
@@ -63,7 +64,7 @@ impl Fixture {
             requests: JoinSet::new(),
             rank: AtomicU64::new(0),
             sys_rank: AtomicU64::new(0),
-            hub_epoch: nonce().unwrap(),
+            hub_epoch,
             last_beat: Instant::now(),
             stop,
             link_live: true,

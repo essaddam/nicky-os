@@ -443,11 +443,13 @@ impl Adapter for ResyncPoll {
                 self.release.notified().await;
             }
             let mut observations = vec![Observation {
+                revision: None,
                 point: PointId::from("sample:device/on"),
                 value: Value::Bool(false),
             }];
             if call == 1 {
                 observations.push(Observation {
+                    revision: None,
                     point: PointId::from("sample:device/press"),
                     value: Value::Null,
                 });
@@ -536,7 +538,7 @@ async fn resync_does_not_consume_or_discard_fresh_occurrences_from_a_concurrent_
 }
 
 #[tokio::test]
-async fn resync_omits_expired_cache_without_refreshing_or_consuming_its_source() {
+async fn resync_preserves_cached_contact_and_source_without_consuming_occurrences() {
     // Use the second public fixture as a source with a value and an occurrence.
     let mut context = ModuleContext::new(spec("synthetic"), wire::nonce().unwrap()).unwrap();
     let initial = context.observations(0).await.unwrap();
@@ -548,17 +550,36 @@ async fn resync_omits_expired_cache_without_refreshing_or_consuming_its_source()
         })
         .max()
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(
-        wire::MAX_SOURCE_AGE_MS + 50,
-    ))
-    .await;
+    let proofs = initial
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Observe {
+                point,
+                contact,
+                source_ms,
+                ..
+            } => Some((point.clone(), (*contact, *source_ms))),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
     let frames = context
-        .resynchronize("stale_cache".into(), false, moli_core::now_ms() + 2000)
+        .resynchronize("same_cache".into(), false, moli_core::now_ms() + 2000)
         .await
         .unwrap();
-    assert_eq!(frames.len(), 1);
+    for frame in &frames {
+        if let Frame::Observe {
+            point,
+            contact,
+            source_ms,
+            ..
+        } = frame
+        {
+            assert_eq!(proofs.get(point), Some(&(*contact, *source_ms)));
+        }
+    }
+    assert_eq!(frames.len(), proofs.len() + 1);
     assert!(
-        matches!(frames[0],Frame::Synced{first,last:sequence,..} if first==last+1 && sequence==last)
+        matches!(frames.last(),Some(Frame::Synced{first,last:sequence,..}) if *first==last+1 && *sequence==last+u64::try_from(proofs.len()).unwrap())
     );
 }
 

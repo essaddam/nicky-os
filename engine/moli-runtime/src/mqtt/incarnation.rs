@@ -60,6 +60,7 @@ pub(super) fn recover_prefix(
     owner.catalogue.store(catalogue, Ordering::Release);
     owner.terminal = false;
     owner.description = None;
+    owner.health = super::health::Health::default();
     super::discontinuity::discard_waiting(owner);
     owner.sequence = if numbered { sequence - 1 } else { sequence };
     owner.resync_attempts = 0;

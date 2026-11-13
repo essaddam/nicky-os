@@ -68,6 +68,7 @@ impl Adapter for AristonAdapter {
             for heater in &self.heaters {
                 let device = DeviceId::new(&self.instance, &heater.gateway);
                 observations.extend(values.iter().map(|(key, value)| Observation {
+                    revision: None,
                     point: PointId::new(&device, key),
                     value: value.clone(),
                 }));

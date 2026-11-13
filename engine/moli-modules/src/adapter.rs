@@ -19,6 +19,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct Observation {
     pub point: PointId,
     pub value: Value,
+    /// An unchanged provider record keeps its revision. None attests a real
+    /// new contact. Capture this together with the value, never after polling.
+    pub revision: Option<u64>,
 }
 
 /// Single-use physical send boundary. Recheck after every await before emission.
@@ -111,6 +114,9 @@ impl Command {
 
 pub trait Adapter: Send + Sync + 'static {
     fn take_description(&mut self) -> Vec<Device>;
+    fn health(&self) -> crate::health::Health {
+        crate::health::Health::default()
+    }
     /// Return a complete replacement schema when the inventory changes.
     fn description_update(&self) -> BoxFuture<'_, Result<Option<Vec<Device>>>> {
         Box::pin(async { Ok(None) })

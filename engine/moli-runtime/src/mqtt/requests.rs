@@ -323,7 +323,11 @@ fn snapshot(
                                 point,
                                 value,
                                 stamp,
-                                available: owner.active.load(Ordering::Acquire),
+                                available: super::health::available(
+                                    owner,
+                                    &device.id,
+                                    std::time::Instant::now(),
+                                ),
                             },
                         )?;
                     }

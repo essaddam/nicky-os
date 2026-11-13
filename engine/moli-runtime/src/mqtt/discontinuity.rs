@@ -1,5 +1,5 @@
 //! Never erase a received occurrence without retaining a bounded loss witness.
-use super::{Actor, Frame, Hub, Ordering, Owner, PointId, next_rank, publish};
+use super::{Actor, Frame, Ordering, Owner, next_rank, publish};
 
 pub(super) fn record(owner: &mut Owner, frame: &Frame) {
     if let Frame::Occur {
@@ -46,7 +46,15 @@ pub(super) fn flush(actor: &mut Actor) {
                 break;
             }
         }
-        if !actor.stop.is_cancelled() && activate(owner, &actor.hub) {
+        if !actor.stop.is_cancelled() && activate(owner) {
+            let _ = super::health::reconcile(
+                &actor.hub,
+                owner,
+                &actor.publisher,
+                &actor.rank,
+                std::time::Instant::now(),
+            );
+            owner.last_rank = actor.rank.load(Ordering::Acquire);
             actor.gateway.record(owner, owner.last_rank);
             activated = true;
         }
@@ -59,7 +67,7 @@ pub(super) fn flush(actor: &mut Actor) {
     }
 }
 
-fn activate(owner: &mut Owner, hub: &Hub) -> bool {
+fn activate(owner: &mut Owner) -> bool {
     if !owner.resume_after_signal
         || !owner.discontinuities.is_empty()
         || owner.terminal
@@ -71,19 +79,6 @@ fn activate(owner: &mut Owner, hub: &Hub) -> bool {
     }
     owner.resume_after_signal = false;
     owner.active.store(true, Ordering::Release);
-    let generation = owner.generation.lock().ok().and_then(|value| value.clone());
-    if let Some(description) = &owner.description {
-        for device in &description.devices {
-            let known = device.points.iter().any(|spec| {
-                hub.module_present(&PointId::new(&device.id, &spec.key))
-                    .is_some_and(|(_, stamp)| {
-                        Some(&stamp.generation) == generation.as_ref()
-                            && stamp.catalogue == owner.catalogue.load(Ordering::Acquire)
-                    })
-            });
-            hub.set_availability(&device.id, known);
-        }
-    }
     true
 }
 
