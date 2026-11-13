@@ -4,6 +4,9 @@
 //! Their Android side ([`android`]) opens apps and says what plays.
 
 mod android;
+#[cfg(test)]
+mod order_tests;
+mod orders;
 
 use std::time::Duration;
 
@@ -11,7 +14,7 @@ use anyhow::{Context as _, bail};
 use md5::{Digest as _, Md5};
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};
 use moli_net::{Method, PIN_MISMATCH, PinnedHttps};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, SendPermit};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use tokio::sync::Mutex;
@@ -21,8 +24,7 @@ const PASSWORD: &str = "password";
 const CERT: &str = "cert";
 const PORT: u16 = 1926;
 const POLL: Duration = Duration::from_secs(5);
-/// After « switch on » from deep standby: how long the packet is sent
-/// again (each poll) while waiting for the TV to answer.
+/// Passive observation after a bounded wake request; never a new mandate.
 const WAKING: Duration = Duration::from_secs(45);
 
 /// Remote keys the JointSpace API accepts (a press each, never repeated).
@@ -62,6 +64,9 @@ pub struct Config {
     pub mac: Option<String>,
     #[serde(default = "default_api")]
     pub api_version: u8,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) wake: Option<std::sync::Arc<order_tests::WakeHarness>>,
 }
 
 fn default_api() -> u8 {
@@ -176,6 +181,31 @@ struct Tv {
     password: String,
     /// Last challenge and request counter.
     auth: Mutex<(Option<Challenge>, u32)>,
+    #[cfg(test)]
+    synthetic: Option<std::sync::Arc<order_tests::Wire>>,
+}
+
+#[derive(Debug)]
+enum WriteFault {
+    NotSent,
+    Uncertain,
+    Refused(u16),
+}
+type WriteAnswer = (u16, moli_net::Body, Option<String>);
+impl WriteFault {
+    fn stage(stage: moli_net::OnceError) -> Self {
+        match stage {
+            moli_net::OnceError::BeforeSend => Self::NotSent,
+            moli_net::OnceError::AfterSend => Self::Uncertain,
+        }
+    }
+    fn message(self) -> String {
+        match self {
+            Self::NotSent => moli_i18n::tr!("pilotes.ordres.non_envoye"),
+            Self::Uncertain => moli_i18n::tr!("pilotes.ordres.sans_reponse"),
+            Self::Refused(status) => moli_i18n::tr!("pilotes.philips.tele_repond", status = status),
+        }
+    }
 }
 
 impl Tv {
@@ -189,15 +219,108 @@ impl Tv {
         self.call(method, path, body, false).await
     }
 
-    /// A key press: sent at most once (a replay would toggle back).
-    async fn press(&self, key: &str) -> anyhow::Result<Json> {
-        self.call(
-            Method::POST,
-            "input/key",
-            Some(&json!({ "key": key })),
-            true,
-        )
-        .await
+    async fn press(&self, key: &str, permit: &SendPermit) -> Result<Json, WriteFault> {
+        self.write("input/key", &json!({"key":key}), permit).await
+    }
+
+    async fn header(&self, method: &Method, uri: &str) -> Option<String> {
+        let mut auth = self.auth.lock().await;
+        let challenge = auth.0.clone()?;
+        auth.1 += 1;
+        let cnonce = format!(
+            "{:016x}",
+            moli_core::now_ms() ^ u64::from(auth.1).rotate_left(32)
+        );
+        Some(authorization(
+            &challenge,
+            &self.username,
+            &self.password,
+            method.as_str(),
+            uri,
+            auth.1,
+            &cnonce,
+        ))
+    }
+
+    async fn write(
+        &self,
+        path: &str,
+        body: &Json,
+        permit: &SendPermit,
+    ) -> Result<Json, WriteFault> {
+        self.write_if(path, body, permit, &|| true).await
+    }
+
+    async fn write_if(
+        &self,
+        path: &str,
+        body: &Json,
+        permit: &SendPermit,
+        live: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Json, WriteFault> {
+        let exchange = async {
+            if !permit.wanted() {
+                return Err(WriteFault::NotSent);
+            }
+            let uri = format!("/{}/{path}", self.api);
+            for attempt in 0..2 {
+                if !permit.wanted() {
+                    return Err(WriteFault::NotSent);
+                }
+                let header = self.header(&Method::POST, &uri).await;
+                let mut builder = self.http.request(Method::POST, &uri);
+                if let Some(header) = &header {
+                    builder = builder.header("authorization", header);
+                }
+                let request =
+                    moli_net::json_body(builder, body).map_err(|_| WriteFault::NotSent)?;
+                let synthetic: Option<Result<WriteAnswer, WriteFault>> = None;
+                #[cfg(test)]
+                let synthetic = if let Some(wire) = &self.synthetic {
+                    Some(wire.write(&uri, body, header, permit, live).await)
+                } else {
+                    synthetic
+                };
+                let (status, bytes, challenge) = match synthetic {
+                    Some(result) => result?,
+                    None => self
+                        .http
+                        .send_once_guarded_with_challenge(request, permit.deadline(), || {
+                            live() && permit.begin_send()
+                        })
+                        .await
+                        .map(|(status, bytes, challenge)| (status.as_u16(), bytes, challenge))
+                        .map_err(WriteFault::stage)?,
+                };
+                // Only an explicit authentication rejection permits renewal.
+                // An ambiguous transport failure never reaches another attempt.
+                if status == 401 && attempt == 0 && permit.wanted() {
+                    let challenge = challenge
+                        .as_deref()
+                        .and_then(parse_challenge)
+                        .ok_or(WriteFault::Refused(401))?;
+                    *self.auth.lock().await = (Some(challenge), 0);
+                    continue;
+                }
+                if !(200..300).contains(&status) {
+                    return Err(WriteFault::Refused(status));
+                }
+                if bytes.is_empty() {
+                    return Ok(Json::Null);
+                }
+                return serde_json::from_slice(&bytes).map_err(|_| WriteFault::Uncertain);
+            }
+            Err(WriteFault::Refused(401))
+        };
+        tokio::time::timeout_at(permit.deadline().into(), exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(if permit.emitted() {
+                    WriteFault::Uncertain
+                } else {
+                    WriteFault::NotSent
+                })
+            })
     }
 
     async fn call(
@@ -210,39 +333,46 @@ impl Tv {
         let uri = format!("/{}/{path}", self.api);
         for attempt in 0..2 {
             let mut builder = self.http.request(method.clone(), &uri);
-            {
-                let mut auth = self.auth.lock().await;
-                if let (Some(challenge), _) = &*auth {
-                    let challenge = challenge.clone();
-                    auth.1 += 1;
-                    let cnonce = format!(
-                        "{:016x}",
-                        moli_core::now_ms() ^ u64::from(auth.1).rotate_left(32)
-                    );
-                    builder = builder.header(
-                        "authorization",
-                        authorization(
-                            &challenge,
-                            &self.username,
-                            &self.password,
-                            method.as_str(),
-                            &uri,
-                            auth.1,
-                            &cnonce,
-                        ),
-                    );
-                }
+            if let Some(header) = self.header(&method, &uri).await {
+                builder = builder.header("authorization", header);
             }
             let request = match body {
                 Some(body) => moli_net::json_body(builder, body)?,
                 None => moli_net::empty(builder)?,
             };
-            let (status, bytes, challenge) = if once {
-                self.http.send_once_with_challenge(request).await?
+            let synthetic: Option<(u16, moli_net::Body, Option<String>)> = None;
+            #[cfg(test)]
+            let synthetic = if let Some(wire) = &self.synthetic {
+                Some(
+                    wire.send(
+                        method.clone(),
+                        &uri,
+                        body,
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                    )
+                    .await?,
+                )
             } else {
-                self.http.send_with_challenge(request).await?
+                synthetic
             };
-            if status.as_u16() == 401 && attempt == 0 {
+            let (status, bytes, challenge) = if let Some(answer) = synthetic {
+                answer
+            } else if once {
+                self.http
+                    .send_once_with_challenge(request)
+                    .await
+                    .map(|(status, bytes, challenge)| (status.as_u16(), bytes, challenge))?
+            } else {
+                self.http
+                    .send_with_challenge(request)
+                    .await
+                    .map(|(status, bytes, challenge)| (status.as_u16(), bytes, challenge))?
+            };
+            if status == 401 && attempt == 0 {
                 let challenge = challenge
                     .as_deref()
                     .and_then(parse_challenge)
@@ -250,7 +380,7 @@ impl Tv {
                 *self.auth.lock().await = (Some(challenge), 0);
                 continue;
             }
-            if !status.is_success() {
+            if !(200..300).contains(&status) {
                 bail!(moli_i18n::tr!(
                     "pilotes.philips.tele_repond",
                     status = status
@@ -432,65 +562,79 @@ fn seconds(key: &str, label: &str) -> PointSpec {
     }
 }
 
-/// « Switch on » from deep standby: the TV's API is off with it, so the
-/// Wake-on-LAN packet goes, the order is answered at once (the hub waits
-/// 5 s, a TV takes longer), and the packet goes again at each poll until
-/// the TV answers or [`WAKING`] has passed.
-#[derive(Debug, Default)]
-struct Waking(Option<tokio::time::Instant>);
-
-impl Waking {
-    async fn ask(&mut self, config: &Config, ctx: &DriverCtx) -> Result<(), String> {
-        let Some(mac) = &config.mac else {
-            return Err(moli_i18n::tr!("pilotes.philips.sans_mac"));
-        };
-        wake(mac, &config.host)
-            .await
-            .map_err(|e| moli_i18n::tr!("pilotes.philips.reveil", error = format!("{e:#}")))?;
-        tracing::info!(instance = %ctx.instance(), "tv asleep: wake-on-lan sent, waiting for it");
-        self.0 = Some(tokio::time::Instant::now() + WAKING);
-        Ok(())
+/// One wake request, invalidated immediately when a later Off is received.
+struct WakePermit {
+    permit: SendPermit,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected: u64,
+}
+impl WakePermit {
+    fn wanted(&self) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::Acquire) == self.expected
+            && self.permit.wanted()
     }
-
-    fn active(&self) -> bool {
-        self.0.is_some()
+    fn begin_send(&self) -> bool {
+        self.wanted() && self.permit.begin_send()
     }
-
-    async fn tick(&mut self, config: &Config, ctx: &DriverCtx) {
-        let Some(until) = self.0 else { return };
-        if tokio::time::Instant::now() >= until {
-            self.0 = None;
-            tracing::warn!(instance = %ctx.instance(), "tv did not wake: is « wake on LAN / WoWLAN » enabled on it?");
-        } else if let Some(mac) = &config.mac {
-            let _ = wake(mac, &config.host).await;
+}
+async fn bounded_wake(config: &Config, tv: &Tv, guard: &WakePermit) -> Result<(), String> {
+    let action = async {
+        let mac = config
+            .mac
+            .as_deref()
+            .ok_or_else(|| moli_i18n::tr!("pilotes.philips.sans_mac"))?;
+        wake(
+            mac,
+            &config.host,
+            guard,
+            #[cfg(test)]
+            config.wake.as_deref(),
+        )
+        .await
+        .map_err(|e| moli_i18n::tr!("pilotes.philips.reveil", error = format!("{e:#}")))?;
+        loop {
+            if !guard.wanted() {
+                return Err(WriteFault::NotSent.message());
+            }
+            if let Ok(state) = tv.request(Method::GET, "powerstate", None).await {
+                if state["powerstate"].as_str() == Some("On") {
+                    return Ok(());
+                }
+                return tv
+                    .write_if(
+                        "powerstate",
+                        &json!({"powerstate":"On"}),
+                        &guard.permit,
+                        &|| guard.wanted(),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(WriteFault::message);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
-    }
-
-    /// The TV answers again: switch the screen on if it is still off.
-    async fn woke(&mut self, tv: &Tv, values: &[(&str, Value)], ctx: &DriverCtx) {
-        if self.0.take().is_none() {
-            return;
+    };
+    let answer = tokio::time::timeout_at(guard.permit.deadline().into(), action)
+        .await
+        .unwrap_or_else(|_| Err(WriteFault::Uncertain.message()));
+    answer.map_err(|error| {
+        if guard.permit.emitted() {
+            moli_i18n::tr!("pilotes.philips.reveil_non_confirme")
+        } else {
+            error
         }
-        tracing::info!(instance = %ctx.instance(), "tv woke up");
-        let on = values
-            .iter()
-            .any(|(k, v)| *k == "power" && *v == Value::Bool(true));
-        if !on {
-            let _ = tv
-                .request(
-                    Method::POST,
-                    "powerstate",
-                    Some(&json!({"powerstate": "On"})),
-                )
-                .await;
-        }
-    }
+    })
 }
 
 /// Wake-on-LAN: six 0xFF then the MAC sixteen times, broadcast on the
 /// whole network and on the TV's own (/24): a host with several interfaces
 /// (Docker bridges) may not route the first one to the TV.
-async fn wake(mac: &str, host: &str) -> anyhow::Result<()> {
+async fn wake(
+    mac: &str,
+    host: &str,
+    guard: &WakePermit,
+    #[cfg(test)] test: Option<&order_tests::WakeHarness>,
+) -> anyhow::Result<()> {
     let bytes: Vec<u8> = mac
         .split([':', '-'])
         .map(|b| u8::from_str_radix(b, 16))
@@ -503,13 +647,12 @@ async fn wake(mac: &str, host: &str) -> anyhow::Result<()> {
     for _ in 0..16 {
         packet.extend_from_slice(&bytes);
     }
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-    socket.set_broadcast(true)?;
-    let mut targets = vec![std::net::Ipv4Addr::BROADCAST];
-    if let Ok(std::net::IpAddr::V4(ip)) = host.parse::<std::net::IpAddr>() {
-        let [a, b, c, _] = ip.octets();
-        targets.push(std::net::Ipv4Addr::new(a, b, c, 255));
-    }
+    let (socket, targets) = wake_endpoint(
+        host,
+        #[cfg(test)]
+        test,
+    )
+    .await?;
     // A few times, on the two usual ports: a sleeping Wi-Fi card can miss
     // one packet.
     for round in 0..3 {
@@ -517,55 +660,74 @@ async fn wake(mac: &str, host: &str) -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         for target in &targets {
-            for port in [9, 7] {
-                socket.send_to(&packet, (*target, port)).await?;
+            std::future::poll_fn(|cx| {
+                if !guard.wanted() {
+                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::PermissionDenied,
+                    )));
+                }
+                #[cfg(test)]
+                if let Some(test) = test
+                    && test.poll_ready(cx).is_pending()
+                {
+                    return std::task::Poll::Pending;
+                }
+                match socket.poll_send_ready(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        if !guard.begin_send() {
+                            return std::task::Poll::Ready(Err(std::io::Error::from(
+                                std::io::ErrorKind::PermissionDenied,
+                            )));
+                        }
+                        socket.poll_send_to(cx, &packet, *target)
+                    }
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await?;
+            #[cfg(test)]
+            if let Some(test) = test {
+                test.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
     }
     Ok(())
 }
 
-/// One order. « Switch on » with the TV unreachable wakes it; an app asked
-/// for with the TV asleep wakes it too (kept until the remote is there), and
-/// an app is answered when the TV takes it or refuses it.
-async fn order(
-    command: CommandRequest,
-    tv: &Tv,
-    android: &mut android::Android,
-    waking: &mut Waking,
-    online: Option<bool>,
-    config: &Config,
-    ctx: &DriverCtx,
-) {
-    if matches!(
-        (&*command.key, &command.value),
-        ("power", Value::Bool(true))
-    ) && online != Some(true)
+fn wake_targets(host: &str) -> Vec<std::net::SocketAddr> {
+    let mut targets = vec![std::net::Ipv4Addr::BROADCAST];
+    if let Ok(std::net::IpAddr::V4(ip)) = host.parse::<std::net::IpAddr>() {
+        let [a, b, c, _] = ip.octets();
+        targets.push(std::net::Ipv4Addr::new(a, b, c, 255));
+    }
+    targets
+        .into_iter()
+        .flat_map(|ip| {
+            [
+                std::net::SocketAddr::from((ip, 9)),
+                std::net::SocketAddr::from((ip, 7)),
+            ]
+        })
+        .collect()
+}
+
+async fn wake_endpoint(
+    host: &str,
+    #[cfg(test)] test: Option<&order_tests::WakeHarness>,
+) -> anyhow::Result<(tokio::net::UdpSocket, Vec<std::net::SocketAddr>)> {
+    #[cfg(test)]
     {
-        command.reply(waking.ask(config, ctx).await);
-        return;
+        test.context("synthetic WoL route required in tests")?
+            .endpoint(host)
+            .await
     }
-    // Only a real app with a paired remote: never the TV on for nothing.
-    let real_app = matches!(&command.value, Value::Text(t) if !t.trim().is_empty());
-    if &*command.key == "app"
-        && real_app
-        && android.can_launch()
-        && online != Some(true)
-        && !waking.active()
-        && let Err(e) = waking.ask(config, ctx).await
+    #[cfg(not(test))]
     {
-        command.reply(Err(e));
-        return;
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        socket.set_broadcast(true)?;
+        Ok((socket, wake_targets(host)))
     }
-    if let ("app", Value::Text(target)) = (&*command.key, &command.value) {
-        let target = target.to_string();
-        android.launch(&target, android::Waiting::order(command));
-        return;
-    }
-    let result = apply(tv, android, &command)
-        .await
-        .map_err(|e| format!("{e:#}"));
-    command.reply(result);
 }
 
 /// Until `at`; forever without one (a `select!` branch that never fires).
@@ -576,78 +738,98 @@ async fn until(at: Option<tokio::time::Instant>) {
     }
 }
 
-async fn apply(
-    tv: &Tv,
-    android: &mut android::Android,
-    command: &CommandRequest,
-) -> anyhow::Result<()> {
-    match (&*command.key, &command.value) {
-        ("media_control", Value::Text(word)) => android.control(word)?,
-        ("power", Value::Bool(true)) => {
-            // Awake enough to answer (network standby): its API switches
-            // the screen on. Deep standby is the run loop's (Wake-on-LAN).
-            tv.request(
-                Method::POST,
-                "powerstate",
-                Some(&json!({"powerstate": "On"})),
-            )
-            .await?;
+async fn apply_joint(tv: &Tv, key: &str, value: &Value, permit: &SendPermit) -> Result<(), String> {
+    let action = async {
+        if !permit.wanted() {
+            return Err(WriteFault::NotSent.message());
         }
-        ("power", Value::Bool(false)) => {
-            // The Standby key toggles: only press it when the TV is on.
-            let state = tv.request(Method::GET, "powerstate", None).await?;
-            if state["powerstate"].as_str() == Some("On") {
-                let absolute = tv
-                    .request(
-                        Method::POST,
-                        "powerstate",
-                        Some(&json!({"powerstate": "Standby"})),
-                    )
-                    .await;
-                if absolute.is_err() {
-                    tv.press("Standby").await?;
+        match (key, value) {
+            ("power", Value::Bool(true)) => {
+                tv.write("powerstate", &json!({"powerstate":"On"}), permit)
+                    .await
+                    .map_err(WriteFault::message)?;
+            }
+            ("power", Value::Bool(false)) => {
+                let state = tv
+                    .request(Method::GET, "powerstate", None)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                if state["powerstate"].as_str() == Some("On") {
+                    match tv
+                        .write("powerstate", &json!({"powerstate":"Standby"}), permit)
+                        .await
+                    {
+                        Err(WriteFault::Refused(404 | 405 | 501)) => {
+                            tv.press("Standby", permit)
+                                .await
+                                .map_err(WriteFault::message)?;
+                        }
+                        answer => {
+                            answer.map_err(WriteFault::message)?;
+                        }
+                    }
                 }
             }
+            ("volume", value) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let level = value
+                    .as_f64()
+                    .ok_or_else(|| moli_i18n::tr!("pilotes.ordres.non_envoye"))?
+                    .round() as i64;
+                tv.write(
+                    "audio/volume",
+                    &json!({"muted":false,"current":level}),
+                    permit,
+                )
+                .await
+                .map_err(WriteFault::message)?;
+            }
+            ("mute", Value::Bool(muted)) => {
+                let current = tv
+                    .request(Method::GET, "audio/volume", None)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?["current"]
+                    .as_i64()
+                    .unwrap_or(0);
+                tv.write(
+                    "audio/volume",
+                    &json!({"muted":muted,"current":current}),
+                    permit,
+                )
+                .await
+                .map_err(WriteFault::message)?;
+            }
+            ("key", Value::Text(key)) if KEYS.contains(&&**key) => {
+                tv.press(key, permit).await.map_err(WriteFault::message)?;
+            }
+            ("ambilight", Value::Bool(on)) => {
+                tv.write(
+                    "ambilight/power",
+                    &json!({"power":if *on {"On"}else{"Off"}}),
+                    permit,
+                )
+                .await
+                .map_err(WriteFault::message)?;
+            }
+            (key, _) => {
+                return Err(moli_i18n::tr!(
+                    "pilotes.philips.ne_se_regle_pas",
+                    point = key
+                ));
+            }
         }
-        ("volume", v) => {
-            #[allow(clippy::cast_possible_truncation)]
-            let level = v.as_f64().context("volume")?.round() as i64;
-            tv.request(
-                Method::POST,
-                "audio/volume",
-                Some(&json!({"muted": false, "current": level})),
-            )
-            .await?;
-        }
-        ("key", Value::Text(key)) if KEYS.contains(&&**key) => {
-            tv.press(key).await?;
-        }
-        ("text", Value::Text(text)) => android.write(text)?,
-        ("ambilight", Value::Bool(on)) => {
-            tv.request(
-                Method::POST,
-                "ambilight/power",
-                Some(&json!({"power": if *on { "On" } else { "Off" }})),
-            )
-            .await?;
-        }
-        ("mute", Value::Bool(muted)) => {
-            let current = tv.request(Method::GET, "audio/volume", None).await?["current"]
-                .as_i64()
-                .unwrap_or(0);
-            tv.request(
-                Method::POST,
-                "audio/volume",
-                Some(&json!({"muted": muted, "current": current})),
-            )
-            .await?;
-        }
-        (key, _) => bail!(moli_i18n::tr!(
-            "pilotes.philips.ne_se_regle_pas",
-            point = key
-        )),
-    }
-    Ok(())
+        Ok(())
+    };
+    tokio::time::timeout_at(permit.deadline().into(), action)
+        .await
+        .unwrap_or_else(|_| {
+            Err(if permit.emitted() {
+                WriteFault::Uncertain
+            } else {
+                WriteFault::NotSent
+            }
+            .message())
+        })
 }
 
 async fn poll(tv: &Tv) -> anyhow::Result<(Vec<(&'static str, Value)>, f64)> {
@@ -711,6 +893,8 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         username,
         password,
         auth: Mutex::new((None, 0)),
+        #[cfg(test)]
+        synthetic: None,
     };
     let id = ctx.device_id(&config.host);
     let system = tv.request(Method::GET, "system", None).await.ok();
@@ -718,68 +902,7 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|s| s["name"].as_str())
         .map_or_else(|| moli_i18n::tr!("pilotes.philips.tele"), str::to_owned);
-    let mut max = 60.0;
-    ctx.upsert_device(device(ctx, &id, &name, max));
-    let (mut android, mut ups) = android::Android::start(ctx, &config.host);
-    ctx.ready();
-    let mut tick = tokio::time::interval(POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut online = None;
-    // « Switch on » from deep standby: until when the packet is sent again.
-    let mut waking = Waking::default();
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                order(command, &tv, &mut android, &mut waking, online, config, ctx).await;
-            }
-            Some(up) = ups.recv() => android.on(up, ctx, &id).await,
-            () = until(android.due()) => android.settle(),
-            _ = tick.tick() => {
-                waking.tick(config, ctx).await;
-                let polled = poll(&tv).await;
-                android.tick(polled.is_ok());
-                match polled {
-                Ok((values, seen_max)) => {
-                    waking.woke(&tv, &values, ctx).await;
-                    if (seen_max - max).abs() > f64::EPSILON {
-                        max = seen_max;
-                        ctx.upsert_device(device(ctx, &id, &name, max));
-                    }
-                    if online != Some(true) {
-                        online = Some(true);
-                        ctx.set_availability(&id, true);
-                    }
-                    for (key, value) in values {
-                        // On a Google TV, JointSpace never knows the app.
-                        if key == "app" && android.knows_the_app() {
-                            continue;
-                        }
-                        ctx.set_state(&id, key, value);
-                    }
-                }
-                Err(e) => {
-                    if format!("{e:#}").contains(PIN_MISMATCH) {
-                        ctx.wait_for(moli_i18n::tr!(
-                            "pilotes.philips.certificat_change",
-                            instance = ctx.instance(),
-                            key = CERT
-                        ));
-                        ctx.cancelled().await;
-                        return Ok(());
-                    }
-                    if online != Some(false) {
-                        online = Some(false);
-                        // Deep standby: the API sleeps with the TV.
-                        ctx.set_availability(&id, false);
-                        ctx.set_state(&id, "power", Value::Bool(false));
-                        tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "tv unreachable");
-                    }
-                }
-                }
-            },
-        }
-    }
+    orders::run(config, ctx, tv, &id, &name).await
 }
 
 #[cfg(test)]

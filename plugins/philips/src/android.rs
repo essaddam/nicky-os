@@ -1,18 +1,20 @@
-//! The TV's Android side, beside JointSpace: the app on screen and launching
-//! apps (Android TV Remote, with the pairing Home Assistant made: secrets
-//! `atv_cert` / `atv_key`, PEM), what plays (Google Cast, nothing to pair).
-//! Both certificates are pinned on first contact, like the TV's own.
-
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Duration;
-
-use anyhow::{Context as _, bail};
-use moli_androidtv::{cast, remote};
+//! Philips Remote commands retain their live caller to the final write.
+//! Cast media and Remote share one bounded caller line, with owned connections.
+#[cfg(test)]
+use anyhow::Context as _;
+use moli_androidtv::{
+    cast, remote,
+    tracked::{Delivery, TrackedOrder},
+};
 use moli_core::{DeviceId, Value};
 use moli_net::PinnedTls;
-use moli_runtime::{CommandRequest, DriverCtx};
-use tokio::sync::{Notify, mpsc};
+use moli_runtime::{BoxFuture, CommandRequest, DriverCtx, SendPermit, orders::OrderLine};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::Instant;
 
 pub(crate) const ATV_CERT: &str = "atv_cert";
@@ -20,141 +22,126 @@ pub(crate) const ATV_KEY: &str = "atv_key";
 const ATV_PIN: &str = "atv_pin";
 const CAST_PIN: &str = "cast_pin";
 const RETRY_MIN: Duration = Duration::from_secs(5);
-/// Deep standby closes both ports: no need to knock often (the TV coming
-/// back says so at once: [`Android::tick`]).
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// An app asked for while the remote cannot take it (the TV waking up, the
-/// remote reconnecting) is kept this long.
-const HOLD: Duration = Duration::from_secs(60);
-/// A TV just back may refuse an app while it starts: tried once more, later.
-const RETRY_LAUNCH: Duration = Duration::from_secs(4);
-/// A refusal this soon after the remote came up is the TV still starting.
-const STARTING: Duration = Duration::from_secs(90);
-/// No refusal this long after a link: the app opened (the TV refuses within
-/// a fraction of a second; it does not always say which app came up, an app
-/// woken from the screensaver can take seconds to show).
+/// Silence after transport delivery means no explicit refusal, not an app observation.
 const SETTLE: Duration = Duration::from_secs(1);
-/// The hub's patience ends at the order's deadline: answered a little before.
-const BEFORE_DEADLINE: Duration = Duration::from_millis(300);
 
-/// One app link to the TV.
-fn send_link(side: Option<&Side<remote::Order>>, link: &str) -> anyhow::Result<()> {
-    let side = side.with_context(|| moli_i18n::tr!("pilotes.philips.pas_de_telecommande"))?;
-    side.orders
-        .try_send(remote::Order::Launch(link.to_owned()))
-        .map_err(|_| anyhow::anyhow!(moli_i18n::tr!("pilotes.philips.telecommande_ne_suit_pas")))
-}
-
-/// News from either side.
 pub(crate) enum Up {
-    Remote(remote::Event),
-    Cast(cast::Event),
+    Remote(u64, remote::Event),
+    Cast(u64, cast::Event),
 }
-
-/// One side: its orders, its TLS settings (for the pin), whether it is up,
-/// whether its pin is stored.
-struct Side<O> {
-    orders: mpsc::Sender<O>,
+#[derive(Default)]
+struct RemoteState {
+    epoch: AtomicU64,
+    ready: AtomicBool,
+    closed: AtomicBool,
+    stop: Notify,
+    #[cfg(test)]
+    admitted: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    before_packet: std::sync::Mutex<Option<Arc<order_tests::BeforePacket>>>,
+}
+impl RemoteState {
+    fn current(&self, epoch: u64) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self.ready.load(Ordering::Acquire)
+            && self.epoch.load(Ordering::Acquire) == epoch
+    }
+    fn invalidate(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.invalidate();
+        self.stop.notify_one();
+    }
+}
+#[derive(Clone)]
+struct RemoteEvent {
+    epoch: u64,
+    event: remote::Event,
+}
+struct RemoteSide {
+    orders: mpsc::Sender<TrackedOrder<remote::Order>>,
     tls: PinnedTls,
-    up: bool,
     pinned: bool,
-    /// Cuts the wait before the next connection (the TV is back).
+    pin_needed: bool,
+    state: Arc<RemoteState>,
+    events: broadcast::Sender<RemoteEvent>,
     nudge: Arc<Notify>,
+    parent: Option<BoxFuture<'static, ()>>,
+    #[cfg(test)]
+    pin_probe: Option<BoxFuture<'static, (u64, bool)>>,
 }
-
-/// An app not sent yet: from `not_before` (a retry waits a little), until
-/// `until`; `retry` when it is already the second try.
-struct Pending {
-    target: String,
-    not_before: Instant,
-    until: Instant,
-    retry: bool,
+struct CastSide {
+    orders: mpsc::Sender<TrackedOrder<cast::ReceiverOrder>>,
+    tls: PinnedTls,
+    pinned: bool,
+    pin_needed: bool,
+    state: Arc<RemoteState>,
+    media: Arc<AtomicU64>,
+    nudge: Arc<Notify>,
+    parent: Option<BoxFuture<'static, ()>>,
+    #[cfg(test)]
+    pin_probe: Option<BoxFuture<'static, (u64, bool)>>,
 }
-
-/// The app being opened: the link sent last, the ones left if the TV refuses
-/// it, and the order waiting for the TV's word.
-struct Sent {
-    target: String,
-    link: String,
-    at: Instant,
-    rest: VecDeque<String>,
-    /// Whether it is already the second try (a TV that was starting).
-    retry: bool,
-    /// Answered once the TV takes the app or refuses every link: a refusal
-    /// reaches whoever asked (the family, Moli) instead of a silent « ok ».
-    waiting: Option<Waiting>,
+enum Action {
+    Launch(String),
+    Text(String),
+    Media(cast::Order, u64),
 }
-
-/// Who waits for an app's outcome, and until when (the hub's patience).
+struct Request {
+    action: Action,
+    epoch: u64,
+}
 pub(crate) struct Waiting {
-    pub(crate) answer: Box<dyn FnOnce(Result<(), String>) + Send>,
-    pub(crate) deadline: std::time::Instant,
+    command: CommandRequest,
+    prior: Option<SendPermit>,
 }
-
 impl Waiting {
-    /// An order of the hub's.
-    pub(crate) fn order(order: CommandRequest) -> Self {
-        let deadline = order.deadline;
+    pub(crate) fn order(command: CommandRequest) -> Self {
         Self {
-            answer: Box::new(move |result| order.reply(result)),
-            deadline,
+            command,
+            prior: None,
         }
     }
-
-    fn reply(self, result: Result<(), String>) {
-        (self.answer)(result);
-    }
-}
-
-impl Sent {
-    fn answer(&mut self, result: Result<(), String>) {
-        if let Some(waiting) = self.waiting.take() {
-            waiting.reply(result);
+    /// Only the owner of the completed previous step supplies this pair.
+    pub(crate) fn continued(command: CommandRequest, permit: SendPermit) -> Self {
+        Self {
+            command,
+            prior: Some(permit),
         }
+    }
+    fn refuse(self, reason: String) {
+        let reason = if self.prior.as_ref().is_some_and(SendPermit::emitted) {
+            moli_i18n::tr!("pilotes.ordres.sans_reponse")
+        } else {
+            reason
+        };
+        self.command.reply(Err(reason));
     }
 }
 
 pub(crate) struct Android {
-    remote: Option<Side<remote::Order>>,
-    cast: Option<Side<cast::Order>>,
+    remote: Option<RemoteSide>,
+    cast: Option<CastSide>,
     playing: Option<cast::Playing>,
-    pending: Option<Pending>,
-    /// The last app sent.
-    sent: Option<Sent>,
-    /// When the remote last came up.
-    ready_at: Option<Instant>,
-    /// The TV answered JointSpace at the last poll; when the connections were
-    /// last nudged (once on the TV's return, then once a minute at most: a
-    /// remote that keeps failing must keep its slower pace).
+    line: OrderLine<Request>,
+    sending_deadline: Option<std::time::Instant>,
     tv_was_online: bool,
     nudged: Option<Instant>,
 }
-
 impl Android {
-    /// Starts both connections (the remote only when paired).
     pub(crate) fn start(ctx: &DriverCtx, host: &str) -> (Self, mpsc::Receiver<Up>) {
         let (up, ups) = mpsc::channel(32);
         let remote = match (ctx.secret(ATV_CERT), ctx.secret(ATV_KEY)) {
             (Some(cert), Some(key)) => {
                 let pin = ctx.secret(ATV_PIN);
                 match PinnedTls::with_client_cert(pin.clone(), &cert, &key) {
-                    Ok(tls) => {
-                        let nudge = Arc::new(Notify::new());
-                        Some(Side {
-                            orders: keep_remote(
-                                host.to_owned(),
-                                tls.clone(),
-                                up.clone(),
-                                nudge.clone(),
-                            ),
-                            tls,
-                            up: false,
-                            pinned: pin.is_some(),
-                            nudge,
-                        })
-                    }
-                    Err(e) => {
-                        tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "android tv pairing unusable");
+                    Ok(tls) => Some(remote_side(host, tls, up.clone(), pin.is_some())),
+                    Err(error) => {
+                        tracing::warn!(error=%format!("{error:#}"),"android tv pairing unusable");
                         None
                     }
                 }
@@ -163,18 +150,9 @@ impl Android {
         };
         let pin = ctx.secret(CAST_PIN);
         let cast = match PinnedTls::new(pin.clone()) {
-            Ok(tls) => {
-                let nudge = Arc::new(Notify::new());
-                Some(Side {
-                    orders: keep_cast(host.to_owned(), tls.clone(), up, nudge.clone()),
-                    tls,
-                    up: false,
-                    pinned: pin.is_some(),
-                    nudge,
-                })
-            }
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "cast unusable");
+            Ok(tls) => Some(cast_side(host, tls, up, pin.is_some())),
+            Err(error) => {
+                tracing::warn!(error=%format!("{error:#}"),"cast unusable");
                 None
             }
         };
@@ -183,115 +161,193 @@ impl Android {
                 remote,
                 cast,
                 playing: None,
-                pending: None,
-                sent: None,
-                ready_at: None,
+                line: OrderLine::new(4),
+                sending_deadline: None,
                 tv_was_online: false,
                 nudged: None,
             },
             ups,
         )
     }
-
-    /// The remote says which app is on screen: JointSpace's word is not needed.
     pub(crate) fn knows_the_app(&self) -> bool {
         self.remote.is_some()
     }
-
-    /// Paired: an app can be opened (worth waking the TV for).
     pub(crate) fn can_launch(&self) -> bool {
         self.remote.is_some()
     }
-
-    /// Opens an app (its name, its Android package) or a link. The remote up:
-    /// sent now, and `waiting` is answered when the TV takes it or has
-    /// refused every way to open it. The remote not ready yet (the TV waking
-    /// up, the remote reconnecting): kept, sent as soon as it is, for
-    /// [`HOLD`], and answered now (the TV may take a while).
     pub(crate) fn launch(&mut self, target: &str, waiting: Waiting) {
-        let Some(side) = self.remote.as_ref() else {
-            return waiting.reply(Err(moli_i18n::tr!("pilotes.philips.appairage")));
-        };
-        let target = target.trim().to_owned();
-        if target.is_empty() {
-            return waiting.reply(Err(moli_i18n::tr!("pilotes.philips.quelle_appli")));
-        }
-        if side.up {
-            // The last word wins: an app still waiting must not come after.
-            self.pending = None;
-            match self.send(target, false) {
-                Ok(()) => {
-                    if let Some(sent) = &mut self.sent {
-                        sent.waiting = Some(waiting);
-                    }
-                }
-                Err(e) => waiting.reply(Err(format!("{e:#}"))),
-            }
+        if target.trim().is_empty() {
+            waiting.refuse(moli_i18n::tr!("pilotes.philips.quelle_appli"));
             return;
         }
-        side.nudge.notify_one();
-        let now = Instant::now();
-        self.pending = Some(Pending {
-            target,
-            not_before: now,
-            until: now + HOLD,
-            retry: false,
-        });
-        waiting.reply(Ok(()));
+        self.admit(waiting, Action::Launch(target.trim().to_owned()));
     }
-
-    fn send(&mut self, target: String, retry: bool) -> anyhow::Result<()> {
-        let mut rest: VecDeque<String> = remote::app_links(&target).into();
-        let link = rest.pop_front().context("no way to open it")?;
-        send_link(self.remote.as_ref(), &link)?;
-        // An app asked for before this one: its order is not kept waiting.
-        if let Some(mut before) = self.sent.take() {
-            before.answer(Ok(()));
+    pub(crate) fn write_order(&mut self, command: CommandRequest) {
+        let Value::Text(text) = &command.value else {
+            command.reply(Err(moli_i18n::tr!(
+                "pilotes.philips.ne_se_regle_pas",
+                point = "text"
+            )));
+            return;
+        };
+        let text = text.to_string();
+        self.admit(Waiting::order(command), Action::Text(text));
+    }
+    fn admit(&mut self, waiting: Waiting, action: Action) {
+        self.line.due();
+        let Some(side) = &self.remote else {
+            waiting.refuse(moli_i18n::tr!("pilotes.philips.appairage"));
+            return;
+        };
+        let epoch = side.state.epoch.load(Ordering::Acquire);
+        if !side.state.current(epoch) {
+            waiting.refuse(moli_i18n::tr!("pilotes.philips.pas_de_telecommande"));
+            return;
         }
-        self.sent = Some(Sent {
-            target,
-            link,
-            at: Instant::now(),
-            rest,
-            retry,
-            waiting: None,
-        });
-        Ok(())
+        let state = Arc::clone(&side.state);
+        self.enqueue(waiting, action, epoch, &state);
     }
-
-    /// When an order waiting for the TV's word is answered anyway: no
-    /// refusal for [`SETTLE`], and never past the hub's patience.
-    pub(crate) fn due(&self) -> Option<Instant> {
-        let sent = self.sent.as_ref()?;
-        let waiting = sent.waiting.as_ref()?;
-        let deadline = Instant::from_std(waiting.deadline)
-            .checked_sub(BEFORE_DEADLINE)
-            .unwrap_or_else(Instant::now);
-        Some((sent.at + SETTLE).min(deadline))
+    fn enqueue(&mut self, waiting: Waiting, action: Action, epoch: u64, state: &Arc<RemoteState>) {
+        if !state.current(epoch) {
+            waiting.refuse(moli_i18n::tr!("pilotes.ordres.non_envoye"));
+            return;
+        }
+        // An expired sending slot still owns its Delivery receiver and counts.
+        let retained = usize::from(
+            self.line.sending()
+                && self
+                    .sending_deadline
+                    .is_some_and(|at| std::time::Instant::now() >= at),
+        );
+        if self.line.len() + retained >= 4 {
+            waiting.refuse(moli_i18n::tr!("pilotes.ordres.trop"));
+            return;
+        }
+        #[cfg(test)]
+        let before = self.line.len();
+        let Waiting { command, prior } = waiting;
+        let request = Request { action, epoch };
+        if let Some(permit) = prior {
+            if let Err(rejected) = self.line.push_continued(command, request, permit) {
+                let (command, _, _) = *rejected;
+                // Never use a foreign permit's effect to classify this request.
+                command.reply(Err(moli_i18n::tr!("pilotes.philips.pas_de_telecommande")));
+            }
+        } else {
+            self.line.push(command, request);
+        }
+        #[cfg(test)]
+        if self.line.len() > before {
+            state.admitted.fetch_add(1, Ordering::AcqRel);
+        }
     }
-
-    /// The TV did not refuse in time: the app opened.
+    pub(crate) fn due(&mut self) -> Option<Instant> {
+        self.line.due().map(Into::into)
+    }
     pub(crate) fn settle(&mut self) {
-        if self.due().is_some_and(|due| Instant::now() >= due)
-            && let Some(sent) = &mut self.sent
-        {
-            sent.answer(Ok(()));
+        self.line.due();
+    }
+    pub(crate) fn take_parent(&mut self) -> Option<BoxFuture<'static, ()>> {
+        self.remote.as_mut()?.parent.take()
+    }
+    pub(crate) fn take_work(&mut self) -> Option<BoxFuture<'static, Result<(), String>>> {
+        let (request, permit) = self.line.to_send()?;
+        self.sending_deadline = Some(permit.deadline());
+        if let Action::Media(operation, generation) = request.action {
+            return Some(if let Some(side) = &self.cast {
+                Box::pin(media_packet(
+                    operation,
+                    generation,
+                    request.epoch,
+                    permit,
+                    side.orders.clone(),
+                    Arc::clone(&side.state),
+                    Arc::clone(&side.media),
+                ))
+            } else {
+                Box::pin(async move { Err(issue(&permit)) })
+            });
+        }
+        let Some(side) = self.remote.as_ref() else {
+            return Some(Box::pin(async move { Err(issue(&permit)) }));
+        };
+        let orders = side.orders.clone();
+        let state = Arc::clone(&side.state);
+        let events = side.events.subscribe();
+        Some(Box::pin(execute(request, permit, orders, state, events)))
+    }
+    pub(crate) fn complete(&mut self, answer: Result<(), String>, ctx: &DriverCtx) {
+        self.sending_deadline = None;
+        if let Some(command) = self.line.sent() {
+            if command.abandoned()
+                && let Err(error) = &answer
+            {
+                ctx.media_publisher().tell("philips", error.clone());
+            }
+            command.reply(answer);
+        } else if let Err(error) = answer {
+            ctx.media_publisher().tell("philips", error);
         }
     }
-
-    /// At each poll of the TV: back on the network, the connections that are
-    /// down try again now (not after their wait), and a kept app goes.
+    pub(crate) fn close_admission(&mut self) {
+        if let Some(side) = &self.remote {
+            side.state.close();
+            side.nudge.notify_one();
+        }
+        if let Some(side) = &self.cast {
+            side.state.close();
+            side.nudge.notify_one();
+        }
+        self.line.close();
+    }
+    pub(crate) fn drop_sender(&mut self) {
+        self.remote = None;
+        self.cast = None;
+    }
+    pub(crate) fn pin_work(&mut self, ctx: &DriverCtx) -> Option<BoxFuture<'static, (u64, bool)>> {
+        let side = self.remote.as_mut()?;
+        #[cfg(test)]
+        if let Some(probe) = side.pin_probe.take() {
+            return Some(probe);
+        }
+        if !side.pin_needed || side.pinned {
+            return None;
+        }
+        side.pin_needed = false;
+        let fingerprint = side.tls.pinned_fingerprint()?;
+        let secrets = ctx.scoped_secrets();
+        let epoch = side.state.epoch.load(Ordering::Acquire);
+        Some(Box::pin(async move {
+            let ok =
+                tokio::time::timeout(Duration::from_secs(4), secrets.store(ATV_PIN, &fingerprint))
+                    .await
+                    .is_ok_and(|answer| answer.is_ok());
+            (epoch, ok)
+        }))
+    }
+    pub(crate) fn pin_finished(&mut self, (epoch, ok): (u64, bool)) {
+        if let Some(side) = &mut self.remote
+            && side.state.epoch.load(Ordering::Acquire) == epoch
+        {
+            side.pinned |= ok;
+        }
+    }
     pub(crate) fn tick(&mut self, tv_online: bool) {
         let back = tv_online && !self.tv_was_online;
         self.tv_was_online = tv_online;
-        let due = back || self.nudged.is_none_or(|at| at.elapsed() >= RETRY_MAX);
-        if tv_online && due {
+        if tv_online && (back || self.nudged.is_none_or(|at| at.elapsed() >= RETRY_MAX)) {
             let mut nudged = false;
-            if let Some(side) = self.remote.as_ref().filter(|s| !s.up) {
+            if let Some(side) = &self.remote
+                && !side.state.ready.load(Ordering::Acquire)
+            {
                 side.nudge.notify_one();
                 nudged = true;
             }
-            if let Some(side) = self.cast.as_ref().filter(|s| !s.up) {
+            if let Some(side) = self
+                .cast
+                .as_ref()
+                .filter(|s| !s.state.ready.load(Ordering::Acquire))
+            {
                 side.nudge.notify_one();
                 nudged = true;
             }
@@ -299,170 +355,107 @@ impl Android {
                 self.nudged = Some(Instant::now());
             }
         }
-        self.flush();
     }
-
-    /// Sends the kept app when the remote can take it; drops it when too old.
-    fn flush(&mut self) {
-        let Some(p) = &self.pending else { return };
-        let now = Instant::now();
-        if now >= p.until {
-            tracing::warn!(app = %p.target, "android tv remote: app not opened, the remote did not come back");
-            self.pending = None;
-            return;
-        }
-        if now < p.not_before || !self.remote.as_ref().is_some_and(|s| s.up) {
-            return;
-        }
-        let Some(p) = self.pending.take() else { return };
-        if let Err(e) = self.send(p.target, p.retry) {
-            tracing::warn!(error = %format!("{e:#}"), "android tv remote: app not sent");
-        }
-    }
-
-    /// The TV refused an order. The app link just sent: the next way to open
-    /// the same app goes at once (a Google TV may refuse the store link and
-    /// take the web one). Every way refused: a TV still starting gets the app
-    /// once more a little later; otherwise whoever asked is told.
-    fn refused(&mut self, what: &str) {
-        // Only the very app link sent (not a key, not the configuration).
-        let Some(sent) = self
-            .sent
-            .as_mut()
-            .filter(|s| what.contains(s.link.as_str()))
-        else {
-            tracing::warn!(refused = %what, "android tv remote: the TV refused an order");
-            return;
-        };
-        while let Some(next) = sent.rest.pop_front() {
-            if send_link(self.remote.as_ref(), &next).is_ok() {
-                tracing::info!(refused = %what, next = %next, "android tv remote: link refused, trying the next one");
-                sent.link = next;
-                sent.at = Instant::now();
+    pub(crate) fn control_order(&mut self, command: CommandRequest) {
+        let operation = match &command.value {
+            Value::Text(word) if &**word == "play" => cast::Order::Play,
+            Value::Text(word) if &**word == "pause" => cast::Order::Pause,
+            Value::Text(word) if &**word == "stop" => cast::Order::Stop,
+            _ => {
+                let error = moli_i18n::tr!(
+                    "pilotes.philips.play_pause_stop",
+                    word = format!("{:?}", command.value)
+                );
+                command.reply(Err(error));
                 return;
             }
-        }
-        let starting = self.ready_at.is_some_and(|at| at.elapsed() < STARTING);
-        let again = starting && !sent.retry && sent.at.elapsed() < Duration::from_secs(3);
-        tracing::warn!(refused = %what, retry = again, "android tv remote: the TV refused an order");
-        let Some(mut sent) = self.sent.take() else {
+        };
+        self.line.due();
+        let waiting = Waiting::order(command);
+        let Some(side) = &self.cast else {
+            waiting.refuse(moli_i18n::tr!("pilotes.philips.cast_indisponible"));
             return;
         };
-        if again {
-            sent.answer(Ok(()));
-            let now = Instant::now();
-            self.pending = Some(Pending {
-                target: sent.target,
-                not_before: now + RETRY_LAUNCH,
-                until: now + HOLD,
-                retry: true,
-            });
-        } else {
-            let app = sent.target.clone();
-            sent.answer(Err(moli_i18n::tr!(
-                "pilotes.philips.appli_refusee",
-                app = app
-            )));
+        let epoch = side.state.epoch.load(Ordering::Acquire);
+        if !side.state.current(epoch) || self.playing.as_ref().is_none_or(|p| p.state.is_none()) {
+            waiting.refuse(moli_i18n::tr!("pilotes.philips.rien_ne_joue"));
+            return;
         }
+        let generation = side.media.load(Ordering::Acquire);
+        let state = Arc::clone(&side.state);
+        self.enqueue(waiting, Action::Media(operation, generation), epoch, &state);
     }
-
-    /// The app on screen is the one being opened: its order is answered now.
-    fn opened(&mut self, app: &str) {
-        if let Some(sent) = &mut self.sent
-            && (sent.target == app || remote::package_of(&sent.target) == Some(app))
+    pub(crate) fn take_cast_parent(&mut self) -> Option<BoxFuture<'static, ()>> {
+        self.cast.as_mut()?.parent.take()
+    }
+    pub(crate) fn cast_pin_work(
+        &mut self,
+        ctx: &DriverCtx,
+    ) -> Option<BoxFuture<'static, (u64, bool)>> {
+        let side = self.cast.as_mut()?;
+        #[cfg(test)]
+        if let Some(probe) = side.pin_probe.take() {
+            return Some(probe);
+        }
+        if side.pinned || !side.pin_needed {
+            return None;
+        }
+        side.pin_needed = false;
+        let fingerprint = side.tls.pinned_fingerprint()?;
+        let secrets = ctx.scoped_secrets();
+        let epoch = side.state.epoch.load(Ordering::Acquire);
+        Some(Box::pin(async move {
+            let ok = tokio::time::timeout(
+                Duration::from_secs(4),
+                secrets.store(CAST_PIN, &fingerprint),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+            (epoch, ok)
+        }))
+    }
+    pub(crate) fn cast_pin_finished(&mut self, (epoch, ok): (u64, bool)) {
+        if let Some(side) = &mut self.cast
+            && side.state.epoch.load(Ordering::Acquire) == epoch
         {
-            sent.answer(Ok(()));
+            side.pinned |= ok;
         }
     }
 
-    /// Play, pause or stop what Cast sees playing.
-    /// `text` into the text field open on the TV (a search box); a final
-    /// line break presses Enter, which starts the search.
-    pub(crate) fn write(&self, text: &str) -> anyhow::Result<()> {
-        let side = self
-            .remote
-            .as_ref()
-            .filter(|s| s.up)
-            .with_context(|| moli_i18n::tr!("pilotes.philips.pas_de_telecommande"))?;
-        let (line, enter) = match text.strip_suffix('\n') {
-            Some(line) => (line, true),
-            None => (text, false),
-        };
-        let mut orders = Vec::new();
-        if !line.is_empty() {
-            orders.push(remote::Order::Text(line.to_owned()));
-        }
-        if enter {
-            orders.push(remote::Order::Key(remote::ENTER));
-        }
-        for order in orders {
-            side.orders.try_send(order).map_err(|_| {
-                anyhow::anyhow!(moli_i18n::tr!("pilotes.philips.telecommande_ne_suit_pas"))
-            })?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn control(&self, word: &str) -> anyhow::Result<()> {
-        let order = match word {
-            "play" => cast::Order::Play,
-            "pause" => cast::Order::Pause,
-            "stop" => cast::Order::Stop,
-            other => bail!(moli_i18n::tr!(
-                "pilotes.philips.play_pause_stop",
-                word = format!("{other:?}")
-            )),
-        };
-        let side = self
-            .cast
-            .as_ref()
-            .with_context(|| moli_i18n::tr!("pilotes.philips.cast_indisponible"))?;
-        if !side.up || self.playing.as_ref().is_none_or(|p| p.state.is_none()) {
-            bail!(moli_i18n::tr!("pilotes.philips.rien_ne_joue"));
-        }
-        side.orders
-            .try_send(order)
-            .map_err(|_| anyhow::anyhow!(moli_i18n::tr!("pilotes.philips.cast_ne_suit_pas")))
-    }
-
-    pub(crate) async fn on(&mut self, up: Up, ctx: &DriverCtx, id: &DeviceId) {
+    pub(crate) fn on(&mut self, up: Up, ctx: &DriverCtx, id: &DeviceId) {
         match up {
-            Up::Remote(event) => {
-                let Some(side) = self.remote.as_mut() else {
+            Up::Remote(epoch, event) => {
+                let Some(side) = &mut self.remote else {
                     return;
                 };
+                if side.state.epoch.load(Ordering::Acquire) != epoch {
+                    return;
+                }
                 match event {
                     remote::Event::Ready => {
-                        side.up = true;
-                        pin(ctx, side, ATV_PIN).await;
-                        self.ready_at = Some(Instant::now());
-                        self.flush();
+                        side.pin_needed = !side.pinned;
                     }
-                    remote::Event::Lost => side.up = false,
-                    remote::Event::Refused(what) => self.refused(&what),
-                    remote::Event::App(app) => {
-                        self.opened(&app);
-                        ctx.set_state(id, "app", Value::Text(app.into()));
-                    }
+                    remote::Event::App(app) => ctx.set_state(id, "app", Value::Text(app.into())),
                     remote::Event::Power(false) => ctx.set_state(id, "app", Value::Null),
-                    // JointSpace says these already.
-                    remote::Event::Power(true) | remote::Event::Volume { .. } => {}
+                    remote::Event::Lost
+                    | remote::Event::Refused(_)
+                    | remote::Event::Power(true)
+                    | remote::Event::Volume { .. } => {}
                 }
             }
-            Up::Cast(event) => {
+            Up::Cast(epoch, event) => {
                 let Some(side) = self.cast.as_mut() else {
                     return;
                 };
+                if side.state.epoch.load(Ordering::Acquire) != epoch {
+                    return;
+                }
                 let playing = match event {
                     cast::Event::Playing(playing) => {
-                        side.up = true;
-                        pin(ctx, side, CAST_PIN).await;
+                        side.pin_needed = !side.pinned;
                         playing
                     }
-                    cast::Event::Lost => {
-                        side.up = false;
-                        cast::Playing::default()
-                    }
+                    cast::Event::Lost => cast::Playing::default(),
                 };
                 if self.playing.as_ref() == Some(&playing) {
                     return;
@@ -473,18 +466,6 @@ impl Android {
                 self.playing = Some(playing);
             }
         }
-    }
-}
-
-/// The certificate seen first, kept: from now on, only it.
-async fn pin<O>(ctx: &DriverCtx, side: &mut Side<O>, name: &str) {
-    if side.pinned {
-        return;
-    }
-    if let Some(seen) = side.tls.pinned_fingerprint()
-        && ctx.store_secret(name, &seen).await.is_ok()
-    {
-        side.pinned = true;
     }
 }
 
@@ -517,88 +498,6 @@ async fn wait(pause: &mut Duration, nudge: &Notify) {
     }
 }
 
-/// The remote's connection, again and again while the driver lives.
-fn keep_remote(
-    host: String,
-    tls: PinnedTls,
-    up: mpsc::Sender<Up>,
-    nudge: Arc<Notify>,
-) -> mpsc::Sender<remote::Order> {
-    let (orders_tx, mut orders) = mpsc::channel(8);
-    tokio::spawn(async move {
-        let (events_tx, mut events) = mpsc::channel(16);
-        let forward = {
-            let up = up.clone();
-            tokio::spawn(async move {
-                while let Some(e) = events.recv().await {
-                    if up.send(Up::Remote(e)).await.is_err() {
-                        return;
-                    }
-                }
-            })
-        };
-        let mut pause = RETRY_MIN;
-        loop {
-            let started = Instant::now();
-            let result = remote::session(&tls, &host, &mut orders, &events_tx).await;
-            // Through the same channel as its news: never ahead of them.
-            if up.is_closed()
-                || result.is_ok()
-                || events_tx.send(remote::Event::Lost).await.is_err()
-            {
-                break;
-            }
-            if let Err(e) = result {
-                tracing::debug!(error = %format!("{e:#}"), "android tv remote: reconnecting");
-            }
-            pause = next_pause(pause, started);
-            wait(&mut pause, &nudge).await;
-        }
-        forward.abort();
-    });
-    orders_tx
-}
-
-/// Cast's connection, the same way.
-fn keep_cast(
-    host: String,
-    tls: PinnedTls,
-    up: mpsc::Sender<Up>,
-    nudge: Arc<Notify>,
-) -> mpsc::Sender<cast::Order> {
-    let (orders_tx, mut orders) = mpsc::channel(8);
-    tokio::spawn(async move {
-        let (events_tx, mut events) = mpsc::channel(16);
-        let forward = {
-            let up = up.clone();
-            tokio::spawn(async move {
-                while let Some(e) = events.recv().await {
-                    if up.send(Up::Cast(e)).await.is_err() {
-                        return;
-                    }
-                }
-            })
-        };
-        let mut pause = RETRY_MIN;
-        loop {
-            let started = Instant::now();
-            let result = cast::session(&tls, &host, &mut orders, &events_tx).await;
-            // Through the same channel as its news: never ahead of them.
-            if up.is_closed() || result.is_ok() || events_tx.send(cast::Event::Lost).await.is_err()
-            {
-                break;
-            }
-            if let Err(e) = result {
-                tracing::debug!(error = %format!("{e:#}"), "cast: reconnecting");
-            }
-            pause = next_pause(pause, started);
-            wait(&mut pause, &nudge).await;
-        }
-        forward.abort();
-    });
-    orders_tx
-}
-
 /// A connection that lasted starts again quickly; one that keeps failing
 /// waits longer and longer.
 fn next_pause(pause: Duration, started: Instant) -> Duration {
@@ -610,105 +509,387 @@ fn next_pause(pause: Duration, started: Instant) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use remote::Order;
-    use tokio::sync::oneshot;
+#[path = "android_order_tests.rs"]
+mod order_tests;
 
-    /// A remote that is up, its orders readable by the test.
-    fn paired(orders: mpsc::Sender<Order>) -> Android {
-        Android {
-            remote: Some(Side {
-                orders,
-                tls: PinnedTls::new(None).unwrap(),
-                up: true,
-                pinned: true,
-                nudge: Arc::new(Notify::new()),
-            }),
-            cast: None,
-            playing: None,
-            pending: None,
-            sent: None,
-            ready_at: None,
-            tv_was_online: true,
-            nudged: None,
+fn issue(permit: &SendPermit) -> String {
+    if permit.emitted() {
+        moli_i18n::tr!("pilotes.ordres.sans_reponse")
+    } else {
+        moli_i18n::tr!("pilotes.ordres.non_envoye")
+    }
+}
+async fn packet(
+    payload: remote::Order,
+    permit: &SendPermit,
+    orders: &mpsc::Sender<TrackedOrder<remote::Order>>,
+    state: &Arc<RemoteState>,
+    epoch: u64,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let barrier = { state.before_packet.lock().unwrap().take() };
+        if let Some(barrier) = barrier {
+            barrier
+                .prior_effect
+                .store(permit.emitted(), Ordering::Release);
+            barrier.entered.add_permits(1);
+            barrier.release.acquire().await.unwrap().forget();
         }
     }
+    let abandoned = permit.clone();
+    let live = permit.clone();
+    let gate = Arc::clone(state);
+    let (order, result) = TrackedOrder::new_guarded(
+        payload,
+        permit.deadline().into(),
+        Arc::new(move || !abandoned.wanted()),
+        Arc::new(move || gate.current(epoch) && live.begin_send()),
+    );
+    orders.try_send(order).map_err(|_| issue(permit))?;
+    // Keep this receiver even when its caller leaves after the first byte.
+    match tokio::time::timeout_at(permit.deadline().into(), result).await {
+        Ok(Ok(Delivery::Sent | Delivery::Acknowledged)) => Ok(()),
+        _ => Err(issue(permit)),
+    }
+}
+async fn execute(
+    request: Request,
+    permit: SendPermit,
+    orders: mpsc::Sender<TrackedOrder<remote::Order>>,
+    state: Arc<RemoteState>,
+    mut events: broadcast::Receiver<RemoteEvent>,
+) -> Result<(), String> {
+    match request.action {
+        Action::Media(_, _) => Err(issue(&permit)),
+        Action::Text(text) => {
+            let (text, enter) = text
+                .strip_suffix('\n')
+                .map_or((text.as_str(), false), |text| (text, true));
+            if !text.is_empty() {
+                packet(
+                    remote::Order::Text(text.to_owned()),
+                    &permit,
+                    &orders,
+                    &state,
+                    request.epoch,
+                )
+                .await?;
+            }
+            if enter {
+                packet(
+                    remote::Order::Key(remote::ENTER),
+                    &permit,
+                    &orders,
+                    &state,
+                    request.epoch,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        Action::Launch(target) => {
+            let mut links = remote::app_links(&target).into_iter();
+            let mut link = links.next().ok_or_else(|| issue(&permit))?;
+            loop {
+                packet(
+                    remote::Order::Launch(link.clone()),
+                    &permit,
+                    &orders,
+                    &state,
+                    request.epoch,
+                )
+                .await?;
+                let settle = Instant::now() + SETTLE;
+                loop {
+                    tokio::select! {
+                        ()=tokio::time::sleep_until(permit.deadline().into())=>return Err(issue(&permit)),
+                        ()=tokio::time::sleep_until(settle)=>return if state.current(request.epoch){Ok(())}else{Err(issue(&permit))},
+                        event=events.recv()=>{
+                            let event=event.map_err(|_|issue(&permit))?;
+                            if event.epoch!=request.epoch{continue;}
+                            match event.event {
+                                remote::Event::Lost=>return Err(issue(&permit)),
+                                remote::Event::Refused(what) if what=="an order (not said which)"||what=="an order"=>return Err(issue(&permit)),
+                                remote::Event::App(app) if target==app||remote::package_of(&target)==Some(app.as_str())=>return Ok(()),
+                                remote::Event::Refused(what) if what.strip_prefix("app link ")==Some(link.as_str())=>{
+                                    if !permit.wanted()||!state.current(request.epoch){return Err(issue(&permit));}
+                                    let Some(next)=links.next() else{return Err(moli_i18n::tr!("pilotes.philips.appli_refusee",app=target));};
+                                    link=next;break;
+                                }
+                                _=>{},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
-    fn waiting() -> (Waiting, oneshot::Receiver<Result<(), String>>) {
-        let (tx, rx) = oneshot::channel();
-        let waiting = Waiting {
-            answer: Box::new(move |result| {
-                let _ = tx.send(result);
-            }),
-            deadline: std::time::Instant::now() + Duration::from_secs(5),
+trait RemoteStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RemoteStream for S {}
+type Connector =
+    Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Box<dyn RemoteStream>>> + Send + Sync>;
+fn remote_side(host: &str, tls: PinnedTls, up: mpsc::Sender<Up>, pinned: bool) -> RemoteSide {
+    let host = host.to_owned();
+    let connection_tls = tls.clone();
+    let connect: Connector = Arc::new(move || {
+        let host = host.clone();
+        let tls = connection_tls.clone();
+        Box::pin(async move {
+            Ok(Box::new(tls.connect(&host, remote::PORT).await?) as Box<dyn RemoteStream>)
+        })
+    });
+    connected_side(tls, up, pinned, connect)
+}
+fn connected_side(
+    tls: PinnedTls,
+    up: mpsc::Sender<Up>,
+    pinned: bool,
+    connect: Connector,
+) -> RemoteSide {
+    let (orders, rx) = mpsc::channel(1);
+    let (events, _) = broadcast::channel(32);
+    let state = Arc::new(RemoteState::default());
+    let nudge = Arc::new(Notify::new());
+    let parent = Box::pin(remote_parent(
+        connect,
+        rx,
+        up,
+        events.clone(),
+        Arc::clone(&state),
+        Arc::clone(&nudge),
+    ));
+    RemoteSide {
+        orders,
+        tls,
+        pinned,
+        pin_needed: false,
+        state,
+        events,
+        nudge,
+        parent: Some(parent),
+        #[cfg(test)]
+        pin_probe: None,
+    }
+}
+fn reject(orders: &mut mpsc::Receiver<TrackedOrder<remote::Order>>) {
+    // No private complete API: dropping resolves the retained receiver as unavailable.
+    while orders.try_recv().is_ok() {}
+}
+async fn publish(up: &mpsc::Sender<Up>, epoch: u64, event: remote::Event, state: &RemoteState) {
+    if state.closed.load(Ordering::Acquire) {
+        return;
+    }
+    tokio::select! { _=up.send(Up::Remote(epoch,event))=>{},()=state.stop.notified()=>{} }
+}
+async fn remote_parent(
+    connect: Connector,
+    mut orders: mpsc::Receiver<TrackedOrder<remote::Order>>,
+    up: mpsc::Sender<Up>,
+    broadcast: broadcast::Sender<RemoteEvent>,
+    state: Arc<RemoteState>,
+    nudge: Arc<Notify>,
+) {
+    let mut pause = RETRY_MIN;
+    while !state.closed.load(Ordering::Acquire) && !orders.is_closed() {
+        state.invalidate();
+        let epoch = state.epoch.load(Ordering::Acquire);
+        reject(&mut orders);
+        let started = Instant::now();
+        let connected = tokio::select! {
+            result=connect()=>result,
+            ()=state.stop.notified()=>break,
         };
-        (waiting, rx)
+        reject(&mut orders);
+        if let Ok(stream) = connected {
+            let (events, mut received) = mpsc::channel(16);
+            let session = remote::tracked_stream(stream, &mut orders, &events);
+            tokio::pin!(session);
+            loop {
+                tokio::select! {
+                    _=&mut session=>break,
+                    Some(event)=received.recv()=>{
+                        if matches!(event,remote::Event::Ready)&&!state.closed.load(Ordering::Acquire){state.ready.store(true,Ordering::Release);}
+                        let _=broadcast.send(RemoteEvent{epoch,event:event.clone()});
+                        publish(&up,epoch,event,&state).await;
+                    }
+                }
+            }
+            // Session returned normally: ReaderTask::close has awaited its reader.
+        }
+        state.invalidate();
+        let _ = broadcast.send(RemoteEvent {
+            epoch,
+            event: remote::Event::Lost,
+        });
+        publish(
+            &up,
+            state.epoch.load(Ordering::Acquire),
+            remote::Event::Lost,
+            &state,
+        )
+        .await;
+        if state.closed.load(Ordering::Acquire) || orders.is_closed() {
+            break;
+        }
+        pause = next_pause(pause, started);
+        tokio::select! { ()=wait(&mut pause,&nudge)=>{},()=state.stop.notified()=>break }
     }
+    state.invalidate();
+    reject(&mut orders);
+}
 
-    fn link(order: Option<Order>) -> String {
-        match order {
-            Some(Order::Launch(link)) => link,
-            other => panic!("{other:?}"),
+impl Drop for Android {
+    fn drop(&mut self) {
+        self.close_admission();
+    }
+}
+
+#[cfg(test)]
+#[path = "cast_order_tests.rs"]
+mod cast_order_tests;
+
+async fn media_packet(
+    operation: cast::Order,
+    generation: u64,
+    epoch: u64,
+    permit: SendPermit,
+    orders: mpsc::Sender<TrackedOrder<cast::ReceiverOrder>>,
+    state: Arc<RemoteState>,
+    media: Arc<AtomicU64>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let barrier = { state.before_packet.lock().unwrap().take() };
+        if let Some(barrier) = barrier {
+            barrier
+                .prior_effect
+                .store(permit.emitted(), Ordering::Release);
+            barrier.entered.add_permits(1);
+            barrier.release.acquire().await.unwrap().forget();
         }
     }
-
-    #[tokio::test]
-    async fn a_refused_link_tries_the_next_and_a_refusal_of_all_is_said() {
-        let (tx, mut orders) = mpsc::channel(8);
-        let mut android = paired(tx);
-        let (answer, mut outcome) = waiting();
-        android.launch("YouTube", answer);
-        assert_eq!(link(orders.recv().await), "https://www.youtube.com");
-        android.refused("app link https://www.youtube.com");
-        let store = link(orders.recv().await);
-        assert_eq!(store, "market://launch?id=com.google.android.youtube.tv");
-        assert!(outcome.try_recv().is_err(), "still waiting for the TV");
-        android.refused(&format!("app link {store}"));
-        assert_eq!(
-            outcome.await.unwrap(),
-            Err("la télé a refusé d'ouvrir YouTube".into())
-        );
+    let abandoned = permit.clone();
+    let live = permit.clone();
+    let (order, result) = TrackedOrder::new_guarded(
+        cast::ReceiverOrder::Media(operation),
+        permit.deadline().into(),
+        Arc::new(move || !abandoned.wanted()),
+        Arc::new(move || {
+            state.current(epoch) && media.load(Ordering::Acquire) == generation && live.begin_send()
+        }),
+    );
+    orders.try_send(order).map_err(|_| issue(&permit))?;
+    match tokio::time::timeout_at(permit.deadline().into(), result).await {
+        Ok(Ok(Delivery::Acknowledged)) => Ok(()),
+        Ok(Ok(Delivery::Refused)) => Err(moli_i18n::tr!("pilotes.androidtv.refusee")),
+        _ => Err(issue(&permit)),
     }
-
-    #[tokio::test]
-    async fn the_app_on_screen_answers_at_once() {
-        let (tx, mut orders) = mpsc::channel(8);
-        let mut android = paired(tx);
-        let (answer, outcome) = waiting();
-        android.launch("netflix", answer);
-        assert_eq!(link(orders.recv().await), "https://www.netflix.com/title");
-        android.opened("com.netflix.ninja");
-        assert_eq!(outcome.await.unwrap(), Ok(()));
+}
+fn cast_side(host: &str, tls: PinnedTls, up: mpsc::Sender<Up>, pinned: bool) -> CastSide {
+    let host = host.to_owned();
+    let connection_tls = tls.clone();
+    let connect: Connector = Arc::new(move || {
+        let host = host.clone();
+        let tls = connection_tls.clone();
+        Box::pin(async move {
+            Ok(Box::new(tls.connect(&host, cast::PORT).await?) as Box<dyn RemoteStream>)
+        })
+    });
+    connected_cast_side(tls, up, pinned, connect)
+}
+fn connected_cast_side(
+    tls: PinnedTls,
+    up: mpsc::Sender<Up>,
+    pinned: bool,
+    connect: Connector,
+) -> CastSide {
+    let (orders, rx) = mpsc::channel(1);
+    let state = Arc::new(RemoteState::default());
+    let media = Arc::new(AtomicU64::new(0));
+    let nudge = Arc::new(Notify::new());
+    let parent = Box::pin(cast_parent(
+        connect,
+        rx,
+        up,
+        Arc::clone(&state),
+        Arc::clone(&media),
+        Arc::clone(&nudge),
+    ));
+    CastSide {
+        orders,
+        tls,
+        pinned,
+        pin_needed: false,
+        state,
+        media,
+        nudge,
+        parent: Some(parent),
+        #[cfg(test)]
+        pin_probe: None,
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn no_refusal_means_it_opened() {
-        let (tx, mut orders) = mpsc::channel(8);
-        let mut android = paired(tx);
-        let (answer, mut outcome) = waiting();
-        android.launch("com.limelight", answer);
-        assert_eq!(
-            link(orders.recv().await),
-            "market://launch?id=com.limelight"
-        );
-        android.settle();
-        assert!(outcome.try_recv().is_err(), "too soon");
-        tokio::time::advance(SETTLE).await;
-        android.settle();
-        assert_eq!(outcome.await.unwrap(), Ok(()));
-        assert!(android.due().is_none());
+}
+async fn cast_publish(up: &mpsc::Sender<Up>, epoch: u64, event: cast::Event, state: &RemoteState) {
+    if state.closed.load(Ordering::Acquire) {
+        return;
     }
-
-    #[tokio::test]
-    async fn another_order_refused_is_not_this_app() {
-        let (tx, mut orders) = mpsc::channel(8);
-        let mut android = paired(tx);
-        let (answer, mut outcome) = waiting();
-        android.launch("YouTube", answer);
-        let _ = orders.recv().await;
-        android.refused("key 3");
-        assert!(orders.try_recv().is_err(), "no next link for a key");
-        assert!(outcome.try_recv().is_err());
+    tokio::select! {_=up.send(Up::Cast(epoch,event))=>{},()=state.stop.notified()=>{}}
+}
+async fn cast_parent(
+    connect: Connector,
+    mut orders: mpsc::Receiver<TrackedOrder<cast::ReceiverOrder>>,
+    up: mpsc::Sender<Up>,
+    state: Arc<RemoteState>,
+    media: Arc<AtomicU64>,
+    nudge: Arc<Notify>,
+) {
+    let mut pause = RETRY_MIN;
+    while !state.closed.load(Ordering::Acquire) && !orders.is_closed() {
+        state.invalidate();
+        let epoch = state.epoch.load(Ordering::Acquire);
+        while orders.try_recv().is_ok() {}
+        let started = Instant::now();
+        let connected = tokio::select! {result=connect()=>result,()=state.stop.notified()=>break};
+        while orders.try_recv().is_ok() {}
+        if let Ok(stream) = connected {
+            let (events, mut incoming) = mpsc::channel(16);
+            let (volumes, mut observations) = mpsc::channel(8);
+            let session = cast::tracked_receiver_stream(
+                stream,
+                &mut orders,
+                &events,
+                &volumes,
+                Arc::clone(&media),
+            );
+            tokio::pin!(session);
+            loop {
+                tokio::select! {
+                    _=&mut session=>break,
+                    Some(_)=observations.recv()=>{}, // drain only: JointSpace owns volume/mute
+                    Some(event)=incoming.recv()=>{
+                        if matches!(event,cast::Event::Playing(_))&&!state.closed.load(Ordering::Acquire){state.ready.store(true,Ordering::Release);}
+                        cast_publish(&up,epoch,event,&state).await;
+                    }
+                }
+            }
+            // The native session returned and awaited ReaderTask::close.
+        }
+        state.invalidate();
+        cast_publish(
+            &up,
+            state.epoch.load(Ordering::Acquire),
+            cast::Event::Lost,
+            &state,
+        )
+        .await;
+        if state.closed.load(Ordering::Acquire) || orders.is_closed() {
+            break;
+        }
+        pause = next_pause(pause, started);
+        tokio::select! {()=wait(&mut pause,&nudge)=>{},()=state.stop.notified()=>break}
     }
+    state.invalidate();
+    while orders.try_recv().is_ok() {}
 }
