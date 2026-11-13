@@ -6,8 +6,10 @@
 //! the public key every local client uses): the household id, then the group
 //! list to find this player, then `loadAudioClip`.
 
+use moli_runtime::SendPermit;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
 use moli_net::PinnedTls;
@@ -61,10 +63,10 @@ pub struct Announcer {
     /// The speaker's certificate, pinned at first contact.
     pin: Option<String>,
     publisher: MediaPublisher,
-    /// One announcement at a time, in order.
-    turn: tokio::sync::Mutex<()>,
-    /// Announcements waiting or playing.
-    waiting: std::sync::atomic::AtomicUsize,
+    epoch: AtomicU64,
+    active: AtomicBool,
+    #[cfg(test)]
+    wire: Option<Arc<super::announce_tests::Wire>>,
 }
 
 /// Announcements waiting at most: past it, a new one is refused (a burst
@@ -88,69 +90,98 @@ impl Announcer {
             config,
             pin,
             publisher,
-            turn: tokio::sync::Mutex::new(()),
-            waiting: std::sync::atomic::AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+            active: AtomicBool::new(true),
+            #[cfg(test)]
+            wire: None,
         })
     }
 
-    /// Queues `text` and answers at once: the announcement itself takes
-    /// seconds (speech, then the clip). Refused when too many are waiting;
-    /// dropped if it could not start in time; the house is told of a failure.
-    pub fn enqueue(self: &Arc<Self>, text: String) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
-            return Err(moli_i18n::tr!(
-                "pilotes.sonos.file_pleine",
-                count = MAX_WAITING
-            ));
-        }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let since = tokio::time::Instant::now();
-            let outcome = {
-                let _turn = this.turn.lock().await;
-                if since.elapsed() > STALE_AFTER {
-                    Err(anyhow::anyhow!(moli_i18n::tr!(
-                        "pilotes.sonos.trop_tard",
-                        seconds = STALE_AFTER.as_secs()
-                    )))
-                } else {
-                    this.announce(&text).await
-                }
-            };
-            this.waiting.fetch_sub(1, Ordering::SeqCst);
-            if let Err(e) = outcome {
-                tracing::warn!(error = %format!("{e:#}"), "announcement not played");
-                this.publisher.tell(
-                    &moli_i18n::tr!("pilotes.sonos.annonce_vocale"),
-                    moli_i18n::tr!(
-                        "pilotes.sonos.non_annoncee",
-                        text = short(&text),
-                        error = format!("{e:#}")
-                    ),
-                );
-            }
-        });
-        Ok(())
+    #[cfg(test)]
+    pub(super) fn with_wire(
+        mut announcer: Arc<Self>,
+        wire: Arc<super::announce_tests::Wire>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut announcer)
+            .expect("new fixture announcer must have one owner")
+            .wire = Some(wire);
+        announcer
     }
-
-    /// Says `text` on this speaker (the caller holds the turn).
-    async fn announce(&self, text: &str) -> anyhow::Result<()> {
+    #[cfg(test)]
+    pub(super) fn admitted(&self) {
+        if let Some(wire) = &self.wire {
+            wire.admitted.add_permits(1);
+        }
+    }
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+    pub(super) fn silence(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(super) fn stop(&self) {
+        self.active.store(false, Ordering::Release);
+        self.silence();
+    }
+    fn wanted(&self, live: &Live) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self.epoch() == live.epoch
+            && live.started.elapsed() < STALE_AFTER
+            && live.permit.wanted()
+    }
+    async fn before<T>(
+        &self,
+        live: &Live,
+        limit: Duration,
+        work: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        ensure!(
+            self.wanted(live),
+            moli_i18n::tr!("pilotes.ordres.non_envoye")
+        );
+        let until = live
+            .permit
+            .deadline()
+            .min(live.started + STALE_AFTER)
+            .min(Instant::now() + limit);
+        let result = tokio::time::timeout_at(until.into(), work)
+            .await
+            .map_err(|_| anyhow::anyhow!(moli_i18n::tr!("pilotes.ordres.non_envoye")))??;
+        ensure!(
+            self.wanted(live),
+            moli_i18n::tr!("pilotes.ordres.non_envoye")
+        );
+        Ok(result)
+    }
+    pub(super) async fn execute(&self, text: &str, live: &Live) -> Result<(), String> {
+        self.announce(text, live)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    async fn announce(&self, text: &str, live: &Live) -> anyhow::Result<()> {
         let (tts_host, tts_port) = self
             .config
             .tts
             .rsplit_once(':')
             .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
             .context("tts must be host:port")?;
-        let wav = moli_net::wyoming::synthesize(
-            tts_host,
-            tts_port,
-            self.config.voice.as_deref(),
-            text,
-            Duration::from_secs(30),
-        )
-        .await?;
+        let wav = self
+            .before(
+                live,
+                Duration::from_secs(30),
+                self.synthesize(
+                    tts_host,
+                    tts_port,
+                    self.config.voice.as_deref(),
+                    text,
+                    Duration::from_secs(30),
+                ),
+            )
+            .await?;
+        ensure!(
+            self.wanted(live),
+            moli_i18n::tr!("pilotes.ordres.non_envoye")
+        );
         let name = self
             .publisher
             .publish(
@@ -165,77 +196,173 @@ impl Announcer {
             "{}/api/media/{name}",
             self.config.media_base.trim_end_matches('/')
         );
-        self.play(&url).await
+        let mut ws = self
+            .before(live, Duration::from_secs(12), self.connect())
+            .await?;
+        self.play_on(&mut ws, &url, live).await
     }
 
-    async fn play(&self, url: &str) -> anyhow::Result<()> {
+    async fn connect(&self) -> anyhow::Result<Socket> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return Ok(Socket::Synthetic(wire.connect().await));
+        }
+        #[cfg(test)]
+        ensure!(
+            self.host != "127.0.0.1",
+            "synthetic owner has no WS transport"
+        );
         let tls = PinnedTls::new(self.pin.clone())?;
-        let mut ws = WebSocket::connect(
-            &self.host,
-            WS_PORT,
-            WS_PATH,
-            &[
-                ("X-Sonos-Api-Key", API_KEY),
-                ("Sec-WebSocket-Protocol", PROTOCOL),
-            ],
-            &tls,
-        )
-        .await?;
+        Ok(Socket::Network(Box::new(
+            WebSocket::connect(
+                &self.host,
+                WS_PORT,
+                WS_PATH,
+                &[
+                    ("X-Sonos-Api-Key", API_KEY),
+                    ("Sec-WebSocket-Protocol", PROTOCOL),
+                ],
+                &tls,
+            )
+            .await?,
+        )))
+    }
+
+    async fn synthesize(
+        &self,
+        host: &str,
+        port: u16,
+        voice: Option<&str>,
+        text: &str,
+        limit: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.synthesize(text).await;
+        }
+        moli_net::wyoming::synthesize(host, port, voice, text, limit).await
+    }
+
+    async fn play_on(&self, ws: &mut Socket, url: &str, live: &Live) -> anyhow::Result<()> {
         // An empty request: the speaker answers with an error, but its
         // header carries the household id (what sonos-websocket does too).
-        let (header, _) = exchange(&mut ws, json!([{}, {}])).await?;
+        let (header, _) = self
+            .before(live, Duration::from_secs(10), exchange(ws, json!([{}, {}])))
+            .await?;
         let household = header
             .get("householdId")
             .and_then(Value::as_str)
             .context("no household id")?
             .to_owned();
-        let (_, groups) = ask(
-            &mut ws,
-            json!([{ "namespace": "groups:1", "command": "getGroups", "householdId": household }, {}]),
-        )
-        .await?;
+        let (_,groups)=self.before(live,Duration::from_secs(10),ask(ws,json!([{ "namespace":"groups:1","command":"getGroups","householdId":household},{}]))).await?;
         let player = player_id(&groups, &self.player, &self.host)
             .context("this speaker is not in its household's player list")?;
-        // The clip's fate (fetched, played, failed) comes as events.
-        if let Err(e) = ask(
-            &mut ws,
-            json!([{ "namespace": "audioClip:1", "command": "subscribe", "playerId": player }, {}]),
+        // Subscription stays best effort, but permission is checked again at load.
+        let (subscription_header,subscription_body)=self.before(live,Duration::from_secs(10),exchange(ws,json!([{ "namespace":"audioClip:1","command":"subscribe","playerId":player},{}]))).await?;
+        // An attributed refusal is best effort. Transport/shape failures leave an
+        // unresolved command: close this socket before a load can ever be sent.
+        if let Err(error) = refused(&subscription_header, &subscription_body) {
+            tracing::debug!(error=%error,"audio clip events not subscribed");
+        }
+        let request = json!([
+            {"namespace":"audioClip:1","command":"loadAudioClip","playerId":player},
+            {"name":"Moli","appId":"local.moli.os","streamUrl":url,"volume":self.config.volume.min(100)}
+        ]);
+        let request_text = request.to_string();
+        let allowed = || self.wanted(live) && live.permit.begin_send();
+        let sent = tokio::time::timeout_at(
+            live.permit.deadline().into(),
+            ws.send_text_if(&request_text, allowed),
         )
         .await
-        {
-            tracing::debug!(error = %format!("{e:#}"), "audio clip events not subscribed");
-        }
-        let (header, body) = ask(
-            &mut ws,
-            json!([
-                { "namespace": "audioClip:1", "command": "loadAudioClip", "playerId": player },
-                {
-                    "name": "Moli",
-                    "appId": "local.moli.os",
-                    "streamUrl": url,
-                    "volume": self.config.volume.min(100),
-                }
-            ]),
-        )
-        .await?;
+        .map_err(|_| anyhow::anyhow!(issue(&live.permit)))?
+        .map_err(|_| anyhow::anyhow!(issue(&live.permit)))?;
+        ensure!(sent, moli_i18n::tr!("pilotes.ordres.non_envoye"));
+        // After handoff retain the bounded answer, even if caller/policy leaves.
+        let (header, body) = response(ws, &request[0])
+            .await
+            .map_err(|_| anyhow::anyhow!(issue(&live.permit)))?;
         refused(&header, &body)?;
-        tracing::info!(clip = %body, "announcement accepted by the speaker");
-        follow(&mut ws).await
+        live.progress.accepted.store(true, Ordering::Release);
+        live.progress.changed.notify_one();
+        tracing::info!("announcement accepted by the speaker; playback not yet confirmed");
+        let clip = body
+            .get("audioClipId")
+            .or_else(|| body.get("id"))
+            .and_then(Value::as_str);
+        follow(ws, clip).await
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Progress {
+    pub accepted: AtomicBool,
+    pub changed: tokio::sync::Notify,
+}
+pub(super) struct Live {
+    pub permit: SendPermit,
+    pub epoch: u64,
+    pub started: Instant,
+    pub progress: Arc<Progress>,
+}
+pub(super) fn issue(permit: &SendPermit) -> String {
+    if permit.emitted() {
+        moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")
+    } else {
+        moli_i18n::tr!("pilotes.ordres.non_envoye")
+    }
+}
+
+enum Socket {
+    Network(Box<WebSocket>),
+    #[cfg(test)]
+    Synthetic(super::announce_tests::Session),
+}
+impl Socket {
+    async fn send_text(&mut self, text: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Network(ws) => ws.send_text(text).await,
+            #[cfg(test)]
+            Self::Synthetic(ws) => {
+                ws.send(text, || true).await?;
+                Ok(())
+            }
+        }
+    }
+    async fn send_text_if(
+        &mut self,
+        text: &str,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Network(ws) => ws.send_text_if(text, allowed).await,
+            #[cfg(test)]
+            Self::Synthetic(ws) => ws.send(text, allowed).await,
+        }
+    }
+    async fn recv_text(&mut self, limit: Duration) -> anyhow::Result<String> {
+        match self {
+            Self::Network(ws) => Box::pin(ws.recv_text(limit)).await,
+            #[cfg(test)]
+            Self::Synthetic(ws) => ws.recv(limit).await,
+        }
     }
 }
 
 /// Listens to the clip a little: a speaker that cannot fetch or play the
 /// sound says so only there.
-async fn follow(ws: &mut WebSocket) -> anyhow::Result<()> {
+async fn follow(ws: &mut Socket, clip_id: Option<&str>) -> anyhow::Result<()> {
+    let clip_id = clip_id.context(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee"))?;
     let until = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
-            return Ok(());
+            bail!(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee"));
         }
-        let Ok(text) = ws.recv_text(left).await else {
-            return Ok(());
-        };
+        let text = ws
+            .recv_text(left)
+            .await
+            .map_err(|_| anyhow::anyhow!(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")))?;
         let event: Value = serde_json::from_str(&text).unwrap_or_default();
         let clips = event
             .get(1)
@@ -244,6 +371,14 @@ async fn follow(ws: &mut WebSocket) -> anyhow::Result<()> {
             .cloned()
             .unwrap_or_default();
         for clip in &clips {
+            if clip
+                .get("id")
+                .or_else(|| clip.get("audioClipId"))
+                .and_then(Value::as_str)
+                != Some(clip_id)
+            {
+                continue;
+            }
             let status = clip.get("status").and_then(Value::as_str).unwrap_or("");
             tracing::info!(status, clip = %clip, "announcement status");
             match status {
@@ -254,7 +389,8 @@ async fn follow(ws: &mut WebSocket) -> anyhow::Result<()> {
                         str::to_owned
                     )
                 )),
-                "DONE" | "DISMISSED" => return Ok(()),
+                "DONE" => return Ok(()),
+                "DISMISSED" => bail!(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")),
                 _ => {}
             }
         }
@@ -262,20 +398,82 @@ async fn follow(ws: &mut WebSocket) -> anyhow::Result<()> {
 }
 
 /// One request, one answer: `[header, body]`, a refusal being an error.
-async fn ask(ws: &mut WebSocket, request: Value) -> anyhow::Result<(Value, Value)> {
+async fn ask(ws: &mut Socket, request: Value) -> anyhow::Result<(Value, Value)> {
     let (header, body) = exchange(ws, request).await?;
     refused(&header, &body)?;
     Ok((header, body))
 }
 
 /// One request, one answer, whatever it says.
-async fn exchange(ws: &mut WebSocket, request: Value) -> anyhow::Result<(Value, Value)> {
+async fn exchange(ws: &mut Socket, request: Value) -> anyhow::Result<(Value, Value)> {
     ws.send_text(&request.to_string()).await?;
-    let answer: Value = serde_json::from_str(&ws.recv_text(Duration::from_secs(10)).await?)
-        .context("the speaker's answer is not JSON")?;
-    let header = answer.get(0).cloned().unwrap_or_default();
-    let body = answer.get(1).cloned().unwrap_or_default();
-    Ok((header, body))
+    response(ws, &request[0]).await
+}
+async fn response(ws: &mut Socket, expected: &Value) -> anyhow::Result<(Value, Value)> {
+    let reading = async {
+        loop {
+            let answer: Value = serde_json::from_str(&ws.recv_text(Duration::from_secs(10)).await?)
+                .context("the speaker's answer is not JSON")?;
+            let invalid = || anyhow::anyhow!(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee"));
+            let packet = answer
+                .as_array()
+                .filter(|packet| packet.len() == 2)
+                .ok_or_else(invalid)?;
+            ensure!(
+                packet[0].is_object() && packet[1].is_object(),
+                moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")
+            );
+            let header = packet[0].clone();
+            let body = packet[1].clone();
+            if header.get("type").and_then(Value::as_str) == Some("event")
+                || body.get("audioClips").is_some()
+            {
+                continue;
+            }
+            // Local WS permits bare ACKs. Attribution also relies on exactly one
+            // outstanding command; an ambiguous preparation never reuses a socket.
+            let global_refusal = header.get("success") == Some(&Value::Bool(false))
+                && body.get("_objectType").and_then(Value::as_str) == Some("globalError");
+            if ["namespace", "command", "playerId", "householdId"]
+                .into_iter()
+                .any(|key| {
+                    if key == "namespace" && global_refusal {
+                        return false;
+                    }
+                    header
+                        .get(key)
+                        .zip(expected.get(key))
+                        .is_some_and(|(actual, wanted)| actual != wanted)
+                })
+            {
+                continue;
+            }
+            if expected.as_object().is_some_and(serde_json::Map::is_empty) {
+                ensure!(
+                    header
+                        .get("householdId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.is_empty()),
+                    moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")
+                );
+            } else {
+                let success = header
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(invalid)?;
+                if success && expected.get("command").and_then(Value::as_str) == Some("getGroups") {
+                    ensure!(
+                        body.get("players").and_then(Value::as_array).is_some(),
+                        moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee")
+                    );
+                }
+            }
+            return Ok((header, body));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), reading)
+        .await
+        .context(moli_i18n::tr!("pilotes.sonos.annonce_non_confirmee"))?
 }
 
 /// The speaker's way of saying no.
@@ -312,16 +510,6 @@ fn player_id(groups: &Value, udn: &str, host: &str) -> Option<String> {
         })
         .and_then(|p| p.get("id").and_then(Value::as_str))
         .map(str::to_owned)
-}
-
-/// What an announcement may say.
-/// The start of an announcement, for a message about it.
-fn short(text: &str) -> String {
-    let mut s: String = text.chars().take(60).collect();
-    if text.chars().count() > 60 {
-        s.push('…');
-    }
-    s
 }
 
 pub fn check_text(text: &str) -> anyhow::Result<&str> {

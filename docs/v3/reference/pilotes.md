@@ -370,8 +370,19 @@ host = "192.168.1.x"
   **clip audio** par l'API locale du Sonos (WebSocket TLS sur 1443, `moli-net::ws`) : la
   musique baisse, l'annonce passe, la musique revient d'elle-même, comme le script HA
   `announce_sonos`. Le certificat du Sonos est épinglé au premier contact (secret
-  `sonos/ws_cert`). Une annonce à la fois, dans l'ordre ; la commande répond tout de suite,
-  un échec est journalisé dans les logs.
+  `sonos/ws_cert`). **Choix « Commande bornée » du29octobre2026, candidat à qualifier** :
+  trois annonces au total (travail actif et résultat retenu compris), une à la fois
+  dans l’ordre reçu. La demande et son délai existant restent vivants jusqu’à
+  `loadAudioClip` : une file, synthèse ou préparation trop lente entraîne un refus,
+  sans prolongation implicite de30s ni acquittement immédiat de mise en file.
+  Le reply positif atteste l’acceptation RPC ; un DONE corrélé et une lecture
+  physique sont des faits distincts. Silence, identifiant absent, événement étranger
+  ou perte de réponse ne prouvent pas la lecture ; aucun rejeu. Les issues tardives
+  restent suivies sous borne et les erreurs deviennent des notices. Quiet activé
+  après admission empêche l’ancien clip encore non remis, même après sa levée.
+  Après remise, annulation/arrêt ne promettent ni arrêt du clip ni restauration
+  physique. Ce candidat est limité aux simulations ; aucun fonctionnement réel
+  nouveau ou join global du pilote n’est déduit de ces preuves.
 - **Pièges** : description injoignable au démarrage = échec du pilote, relancé par le superviseur. Pas de gestion des groupes Sonos.
 - **Tests** : lecture du SOAP et du DIDL doublement échappé.
 

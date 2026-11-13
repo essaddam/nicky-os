@@ -5,14 +5,19 @@
 //! is switched off or [`QUIET_FOR`] has passed (a silence forgotten on).
 
 mod announce;
+#[cfg(test)]
+mod announce_tests;
+#[cfg(test)]
+mod order_tests;
+mod orders;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};
 use moli_net::upnp::{tag, unescape};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, Driver, DriverCtx};
 use serde::Deserialize;
 
 const PORT: u16 = 1400;
@@ -62,13 +67,38 @@ impl Driver for Sonos {
     }
 }
 
+/// Private transport address; tests inject the loopback port before any dial.
+#[derive(Clone, Debug)]
+struct Speaker {
+    host: Arc<str>,
+    port: u16,
+    #[cfg(test)]
+    wire: Option<Arc<order_tests::Wire>>,
+}
+impl Speaker {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: Arc::from(host),
+            port,
+            #[cfg(test)]
+            wire: None,
+        }
+    }
+}
+
 async fn soap(
-    host: &str,
+    host: &Speaker,
     (path, service): (&str, &str),
     action: &str,
     args: &[(&str, &str)],
 ) -> anyhow::Result<String> {
-    moli_net::upnp::soap(host, PORT, path, service, action, args).await
+    #[cfg(test)]
+    if let Some(wire) = &host.wire
+        && matches!(action, "Play" | "Pause" | "SetVolume" | "SetMute")
+    {
+        wire.before_send().await;
+    }
+    moli_net::upnp::soap(&host.host, host.port, path, service, action, args).await
 }
 
 fn point(
@@ -208,8 +238,8 @@ fn device(ctx: &DriverCtx, id: &DeviceId, room: &str, model: &str, speaks: bool)
     device
 }
 
-async fn describe(host: &str) -> anyhow::Result<(String, String, String)> {
-    let xml = moli_net::upnp::fetch(host, PORT, "/xml/device_description.xml").await?;
+async fn describe(host: &Speaker) -> anyhow::Result<(String, String, String)> {
+    let xml = moli_net::upnp::fetch(&host.host, host.port, "/xml/device_description.xml").await?;
     let udn = tag(&xml, "UDN")
         .context("no UDN")?
         .trim_start_matches("uuid:")
@@ -240,7 +270,7 @@ fn source(uri: &str) -> &'static str {
     }
 }
 
-async fn poll(host: &str) -> anyhow::Result<Vec<(&'static str, Value)>> {
+async fn poll(host: &Speaker) -> anyhow::Result<Vec<(&'static str, Value)>> {
     let transport = soap(host, AV, "GetTransportInfo", &[("InstanceID", "0")]).await?;
     let state = tag(&transport, "CurrentTransportState")
         .unwrap_or("UNKNOWN")
@@ -289,128 +319,11 @@ async fn poll(host: &str) -> anyhow::Result<Vec<(&'static str, Value)>> {
     Ok(values)
 }
 
-async fn apply(host: &str, command: &CommandRequest) -> anyhow::Result<()> {
-    match (&*command.key, &command.value) {
-        ("playing", Value::Bool(true)) => {
-            soap(host, AV, "Play", &[("InstanceID", "0"), ("Speed", "1")]).await?
-        }
-        ("playing", Value::Bool(false)) => soap(host, AV, "Pause", &[("InstanceID", "0")]).await?,
-        ("mute", Value::Bool(m)) => {
-            soap(
-                host,
-                RENDERING,
-                "SetMute",
-                &[
-                    ("InstanceID", "0"),
-                    ("Channel", "Master"),
-                    ("DesiredMute", if *m { "1" } else { "0" }),
-                ],
-            )
-            .await?
-        }
-        ("volume", v) => {
-            #[allow(clippy::cast_possible_truncation)]
-            let level = v.as_f64().context("volume")?.round().clamp(0.0, 100.0) as i64;
-            soap(
-                host,
-                RENDERING,
-                "SetVolume",
-                &[
-                    ("InstanceID", "0"),
-                    ("Channel", "Master"),
-                    ("DesiredVolume", &level.to_string()),
-                ],
-            )
-            .await?
-        }
-        (key, _) => bail!(moli_i18n::tr!("pilotes.sonos.ne_se_regle_pas", point = key)),
-    };
-    Ok(())
-}
-
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let host = config.host.as_str();
-    let (udn, room, model) = describe(host)
-        .await
-        .with_context(|| format!("sonos {host}"))?;
-    let id = ctx.device_id(&udn);
-    let announcer = match &config.announce {
-        Some(settings) => Some(announce::Announcer::new(
-            host,
-            &udn,
-            settings.clone(),
-            speaker_pin(host, ctx).await,
-            ctx.media_publisher(),
-        )),
-        None => None,
-    };
-    ctx.upsert_device(device(ctx, &id, &room, &model, announcer.is_some()));
-    ctx.ready();
-    let mut tick = tokio::time::interval(POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut online = None;
-    // A silence survives a restart (the hub keeps the last values).
-    let mut quiet_until = match (ctx.current(&id, "quiet"), ctx.current(&id, "quiet_until")) {
-        (Some(Value::Bool(true)), Some(Value::Int(until))) => u64::try_from(until).ok(),
-        _ => None,
-    }
-    .filter(|u| *u > moli_core::now_ms());
-    set_quiet(ctx, &id, quiet_until);
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                if &*command.key == "announce" {
-                    let result = if quiet_until.is_some_and(|u| u > moli_core::now_ms()) {
-                        // Silenced: nothing said, nobody bothered with an error.
-                        tracing::info!("announcement not said: announcements are silenced");
-                        Ok(())
-                    } else {
-                        speak(announcer.as_ref(), &command.value)
-                    };
-                    command.reply(result);
-                    continue;
-                }
-                if &*command.key == "quiet" {
-                    let on = matches!(command.value, Value::Bool(true));
-                    quiet_until = on.then(|| moli_core::now_ms() + u64::try_from(QUIET_FOR.as_millis()).unwrap_or(u64::MAX));
-                    set_quiet(ctx, &id, quiet_until);
-                    command.reply(Ok(()));
-                    continue;
-                }
-                let result = apply(host, &command).await.map_err(|e| format!("{e:#}"));
-                if result.is_ok() {
-                    ctx.set_state(&id, &command.key, command.value.clone());
-                }
-                command.reply(result);
-            }
-            _ = tick.tick() => {
-                if quiet_until.is_some_and(|u| u <= moli_core::now_ms()) {
-                    // Forgotten on: the house speaks again.
-                    quiet_until = None;
-                    set_quiet(ctx, &id, None);
-                }
-                match poll(host).await {
-                Ok(values) => {
-                    if online != Some(true) {
-                        online = Some(true);
-                        ctx.set_availability(&id, true);
-                    }
-                    for (key, value) in values {
-                        ctx.set_state(&id, key, value);
-                    }
-                }
-                Err(e) => {
-                    if online != Some(false) {
-                        online = Some(false);
-                        ctx.set_availability(&id, false);
-                        tracing::debug!(host, error = %e, "sonos unreachable");
-                    }
-                }
-                }
-            }
-        }
-    }
+    run_at(config, ctx, Speaker::new(&config.host, PORT)).await
+}
+async fn run_at(config: &Config, ctx: &mut DriverCtx, speaker: Speaker) -> anyhow::Result<()> {
+    orders::run(config, ctx, speaker).await
 }
 
 /// The silence's two points (until: ms since epoch, 0 when not silenced).
@@ -420,38 +333,49 @@ fn set_quiet(ctx: &DriverCtx, id: &DeviceId, until: Option<u64>) {
     ctx.set_state(id, "quiet_until", Value::Int(until));
 }
 
-/// Queues an announcement (it takes seconds: speech, then the clip) and
-/// answers at once; a failure later is told to the house.
-fn speak(announcer: Option<&Arc<announce::Announcer>>, value: &Value) -> Result<(), String> {
-    let announcer =
-        announcer.ok_or_else(|| moli_i18n::tr!("pilotes.sonos.annonces_non_configurees"))?;
+/// Validate the sentence before its live command enters the bounded owner.
+fn speak(announcer: Option<&Arc<announce::Announcer>>, value: &Value) -> Result<String, String> {
+    announcer.ok_or_else(|| moli_i18n::tr!("pilotes.sonos.annonces_non_configurees"))?;
     let Value::Text(text) = value else {
         return Err(moli_i18n::tr!("pilotes.sonos.annonce_texte"));
     };
     let text = announce::check_text(text)
         .map_err(|e| e.to_string())?
         .to_owned();
-    announcer.enqueue(text)
+    Ok(text)
 }
 
 /// The fingerprint of the speaker's local API certificate: pinned at first
 /// contact, then required. Without it, announcements still work, unpinned.
-async fn speaker_pin(host: &str, ctx: &DriverCtx) -> Option<String> {
-    if let Some(pin) = ctx.secret(WS_CERT) {
-        return Some(pin);
-    }
-    let probe = moli_net::PinnedHttps::new(host, 1443, None).ok()?;
-    if let Err(e) = probe.handshake().await {
-        tracing::warn!(host, error = %format!("{e:#}"), "sonos local API unreachable: announcements unpinned");
-        return None;
-    }
-    let seen = probe.seen_fingerprint()?;
-    if ctx.can_store_secrets()
-        && let Err(e) = ctx.store_secret(WS_CERT, &seen).await
-    {
-        tracing::warn!(error = %e, "sonos certificate not stored");
-    }
-    Some(seen)
+fn speaker_pin(host: Speaker, ctx: &DriverCtx) -> BoxFuture<'static, Option<String>> {
+    let secrets = ctx.scoped_secrets();
+    Box::pin(async move {
+        #[cfg(test)]
+        if let Some(wire) = &host.wire {
+            wire.pin_entered.add_permits(1);
+            wire.pin_release.acquire().await.ok()?.forget();
+            return None;
+        }
+        #[cfg(test)]
+        if host.host.as_ref() == "127.0.0.1" && host.wire.is_none() {
+            return None;
+        } // Private fixtures never probe a real TLS endpoint.
+        if let Some(pin) = secrets.get(WS_CERT) {
+            return Some(pin);
+        }
+        let probe = moli_net::PinnedHttps::new(&host.host, 1443, None).ok()?;
+        if let Err(e) = probe.handshake().await {
+            tracing::warn!(host=%host.host, error = %format!("{e:#}"), "sonos local API unreachable: announcements unpinned");
+            return None;
+        }
+        let seen = probe.seen_fingerprint()?;
+        if secrets.available()
+            && let Err(e) = secrets.store(WS_CERT, &seen).await
+        {
+            tracing::warn!(error = %e, "sonos certificate not stored");
+        }
+        Some(seen)
+    })
 }
 
 #[cfg(test)]
