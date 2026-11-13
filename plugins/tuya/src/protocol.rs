@@ -442,6 +442,93 @@ impl Codec {
     }
 }
 
+// Additive metadata from the codec itself, never reparsed from wire headers.
+impl Codec {
+    pub(crate) fn sequence(&self) -> u32 {
+        self.seqno
+    }
+    pub(crate) fn tracked(&mut self, command: u32, payload: &[u8]) -> (Vec<u8>, u32) {
+        let sequence = self.seqno;
+        (self.encode(command, payload), sequence)
+    }
+}
+
+// Synthetic peer adapters reuse the existing codec/crypto unchanged.
+#[cfg(test)]
+impl Codec {
+    pub(crate) fn fixture_sequence(&mut self, sequence: u32) {
+        self.seqno = sequence;
+    }
+    pub(crate) fn fixture_outgoing(
+        &self,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<Frame>, ProtocolError> {
+        let Some(mut frame) = self.decode(buf)? else {
+            return Ok(None);
+        };
+        // decode() consumes a peer return word; client traffic has no such word.
+        if let Some(word) = frame.retcode.take() {
+            let mut payload = word.to_be_bytes().to_vec();
+            payload.extend_from_slice(&frame.payload);
+            frame.payload = payload;
+        }
+        Ok(Some(frame))
+    }
+    fn fixture_binary(
+        &self,
+        seq: u32,
+        command: u32,
+        retcode: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut body = retcode.map_or_else(Vec::new, |r| r.to_be_bytes().to_vec());
+        body.extend_from_slice(payload);
+        if self.version == Version::V35 {
+            frame_6699(seq, command, &body, &self.key, random::<12>())
+        } else {
+            frame_55aa(
+                seq,
+                command,
+                &body,
+                (self.version == Version::V34).then_some(&self.key),
+            )
+        }
+    }
+    pub(crate) fn fixture_reply(
+        &self,
+        seq: u32,
+        command: u32,
+        retcode: Option<u32>,
+        json: Option<&serde_json::Value>,
+    ) -> Vec<u8> {
+        let Some(json) = json else {
+            return self.fixture_binary(seq, command, retcode, &[]);
+        };
+        if self.version == Version::V35 {
+            let mut payload = self.version.header().to_vec();
+            payload.extend_from_slice(json.to_string().as_bytes());
+            return self.fixture_binary(seq, command, retcode, &payload);
+        }
+        let mut encoder = Codec::new(self.version, self.key);
+        encoder.seqno = seq;
+        let packet = encoder.encode(command, json.to_string().as_bytes());
+        let trailer = if self.version == Version::V33 { 8 } else { 36 };
+        self.fixture_binary(seq, command, retcode, &packet[16..packet.len() - trailer])
+    }
+    pub(crate) fn fixture_handshake(&self, seq: u32, local: [u8; 16], remote: [u8; 16]) -> Vec<u8> {
+        let proof = [&remote[..], &hmac_sha256(&self.real_key, &local)].concat();
+        let payload = if self.version == Version::V34 {
+            ecb_encrypt(&self.real_key, &proof, true)
+        } else {
+            proof
+        };
+        self.fixture_binary(seq, cmd::SESS_KEY_NEG_RESP, Some(0), &payload)
+    }
+    pub(crate) fn fixture_establish(&mut self, local: [u8; 16], remote: [u8; 16]) {
+        self.key = session_key(self.version, &self.real_key, &local, &remote);
+    }
+}
+
 fn session_key(version: Version, real: &[u8; 16], local: &[u8; 16], remote: &[u8; 16]) -> [u8; 16] {
     let mut x = [0u8; 16];
     for (i, b) in x.iter_mut().enumerate() {

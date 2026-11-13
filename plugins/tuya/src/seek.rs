@@ -1,42 +1,23 @@
-//! Finding the devices broadcasts do not reveal (their ports held by another
-//! program, as Home Assistant's localtuya does, or a device that keeps
-//! quiet): who listens on 6668 on the home network, then which device each
-//! one is. Only a device's own local key opens a conversation with it: the
-//! key is the proof, no address is ever guessed. What `tinytuya scan
-//! --force` does.
-//!
-//! One connection at a time per address, a few seconds each; done at start,
-//! then every 15 minutes for the devices still missing (a battery sensor
-//! never listens: it is never found, and costs nothing once tried).
-
+//! Address discovery shares socket ownership with the device actors.
+use crate::device::Address;
+use crate::orders::Endpoints;
+use crate::protocol::{Codec, Frame, Version, cmd};
+use serde_json::json;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-
-use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::net::{TcpStream, tcp::OwnedReadHalf};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-
-use crate::device::Address;
-use crate::protocol::{Codec, Frame, Version, cmd};
-
 const PORT: u16 = 6668;
-/// Long enough for a device on the home Wi-Fi to accept a connection.
 const KNOCK: Duration = Duration::from_millis(800);
-/// One identification attempt, all included.
 const ATTEMPT: Duration = Duration::from_secs(3);
-/// A new look for the devices still missing.
 const AGAIN: Duration = Duration::from_secs(15 * 60);
-/// Addresses knocked on at once, and addresses questioned at once.
 const KNOCKS_AT_ONCE: usize = 64;
 const QUESTIONS_AT_ONCE: usize = 16;
-
-/// A device without an address, and where to put the one found.
 #[derive(Clone)]
 pub struct Wanted {
     pub id: String,
@@ -44,213 +25,331 @@ pub struct Wanted {
     pub key: [u8; 16],
     pub address: Arc<watch::Sender<Address>>,
 }
-
 impl std::fmt::Debug for Wanted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the key.
         f.debug_struct("Wanted")
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
-
-/// `192.168.0.17` → the 254 host addresses of `192.168.0.0/24`.
 #[must_use]
 pub fn neighbours(ip: Ipv4Addr) -> Vec<Ipv4Addr> {
     let [a, b, c, _] = ip.octets();
     (1..=254).map(|d| Ipv4Addr::new(a, b, c, d)).collect()
 }
-
-/// Runs until the driver stops. `taken`: addresses already known to be
-/// some device's (never questioned).
-pub async fn seek(network: Vec<Ipv4Addr>, wanted: Vec<Wanted>, taken: HashSet<Ipv4Addr>) {
-    // (address, device) pairs that did not match: never asked twice.
-    let mut tried: HashSet<(Ipv4Addr, String)> = HashSet::new();
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow() {
+        if stop.changed().await.is_err() {
+            break;
+        }
+    }
+}
+pub async fn seek(
+    network: Vec<Ipv4Addr>,
+    wanted: Vec<Wanted>,
+    taken: HashSet<Ipv4Addr>,
+    endpoints: Arc<Endpoints>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut tried = HashSet::new();
     loop {
-        let missing: Vec<Wanted> = wanted
+        if *stop.borrow() {
+            return;
+        }
+        let missing: Vec<_> = wanted
             .iter()
-            .filter(|w| w.address.borrow().is_none())
+            .filter(|w| w.address.borrow().endpoint.is_none())
             .cloned()
             .collect();
+        let mut busy = taken.clone();
+        busy.extend(wanted.iter().filter_map(|w| {
+            w.address
+                .borrow()
+                .endpoint
+                .as_ref()
+                .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok())
+        }));
         if !missing.is_empty() {
-            let mut busy = taken.clone();
-            busy.extend(wanted.iter().filter_map(|w| {
-                w.address
-                    .borrow()
-                    .as_ref()
-                    .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok())
-            }));
-            let found = round(&network, &missing, &busy, &mut tried).await;
-            let still = missing.len() - found;
-            tracing::info!(
-                found,
-                still_missing = still,
-                "tuya devices looked for by their key"
-            );
+            round(&network, &missing, &busy, &mut tried, &endpoints, &stop).await;
         }
-        tokio::time::sleep(AGAIN).await;
+        tokio::select! {()=stopped(&mut stop)=>return,()=tokio::time::sleep(AGAIN)=>{}}
     }
 }
-
-/// One look: knock, then question each listener with the missing devices'
-/// keys. Returns how many were found.
-async fn round(
+async fn listeners(
     network: &[Ipv4Addr],
-    missing: &[Wanted],
     busy: &HashSet<Ipv4Addr>,
-    tried: &mut HashSet<(Ipv4Addr, String)>,
-) -> usize {
-    let listening = listeners(network.iter().filter(|ip| !busy.contains(ip)).copied()).await;
-    let mut questions = JoinSet::new();
-    let mut found = 0;
-    let mut claimed: HashSet<String> = HashSet::new();
-    let mut queue = listening
-        .into_iter()
-        .filter_map(|ip| {
-            let candidates: Vec<Wanted> = missing
-                .iter()
-                .filter(|w| !tried.contains(&(ip, w.id.clone())))
-                .cloned()
-                .collect();
-            (!candidates.is_empty()).then_some((ip, candidates))
-        })
-        .collect::<Vec<_>>()
-        .into_iter();
-    let mut collect = |result: (Ipv4Addr, Vec<String>, Option<(Wanted, Version)>),
-                       tried: &mut HashSet<(Ipv4Addr, String)>| {
-        let (ip, asked, matched) = result;
-        for id in asked {
-            tried.insert((ip, id));
-        }
-        if let Some((w, version)) = matched
-            && claimed.insert(w.id.clone())
-        {
-            found += 1;
-            tracing::info!(device = w.name, %ip, ?version, "tuya device found by its key");
-            let ip = ip.to_string();
-            w.address.send_if_modified(|current| {
-                let next = Some((ip.clone(), version));
-                let changed = *current != next;
-                *current = next;
-                changed
-            });
-        }
-    };
+    endpoints: &Arc<Endpoints>,
+    stop: &watch::Receiver<bool>,
+) -> Vec<Ipv4Addr> {
+    let mut tasks = JoinSet::new();
+    let mut queue = network.iter().filter(|ip| !busy.contains(ip)).copied();
+    let mut open = Vec::new();
+    let mut stopping = stop.clone();
     loop {
-        while questions.len() < QUESTIONS_AT_ONCE {
-            let Some((ip, candidates)) = queue.next() else {
+        while tasks.len() < KNOCKS_AT_ONCE {
+            let Some(ip) = queue.next() else {
                 break;
             };
-            questions.spawn(question(ip, candidates));
-        }
-        let Some(done) = questions.join_next().await else {
-            break;
-        };
-        if let Ok(result) = done {
-            collect(result, &mut *tried);
-        }
-    }
-    found
-}
-
-/// The addresses accepting a connection on 6668.
-async fn listeners(addresses: impl Iterator<Item = Ipv4Addr>) -> Vec<Ipv4Addr> {
-    let addresses: Vec<Ipv4Addr> = addresses.collect();
-    let mut open = Vec::new();
-    for chunk in addresses.chunks(KNOCKS_AT_ONCE) {
-        let mut knocks = JoinSet::new();
-        for &ip in chunk {
-            knocks.spawn(async move {
-                matches!(
-                    timeout(KNOCK, TcpStream::connect((ip, PORT))).await,
-                    Ok(Ok(_))
-                )
-                .then_some(ip)
+            let endpoints = Arc::clone(endpoints);
+            let mut stop = stop.clone();
+            tasks.spawn(async move {
+                let attempt=async{let(lease,mut cancel)=endpoints.probe((ip,PORT).into()).await?;
+                    let connected=tokio::select!{stream=TcpStream::connect((ip,PORT))=>stream.ok(),_=cancel.changed()=>None};
+                    let accepted=connected.is_some();drop(connected);drop(lease);accepted.then_some(ip)};
+                tokio::select!{value=timeout(KNOCK,attempt)=>value.ok().flatten(),()=stopped(&mut stop)=>None}
             });
         }
-        while let Some(knock) = knocks.join_next().await {
-            if let Ok(Some(ip)) = knock {
-                open.push(ip);
-            }
+        if tasks.is_empty() {
+            break;
+        }
+        tokio::select! {
+            result=tasks.join_next()=>{if let Some(Ok(Some(ip)))=result{open.push(ip);}},
+            ()=stopped(&mut stopping)=>{tasks.abort_all();while tasks.join_next().await.is_some(){}return open;}
         }
     }
     open.sort_unstable();
     open
 }
-
-/// Which of `candidates` answers at `ip`, and in which version. Returns the
-/// devices asked, for the record.
+async fn round(
+    network: &[Ipv4Addr],
+    missing: &[Wanted],
+    busy: &HashSet<Ipv4Addr>,
+    tried: &mut HashSet<(Ipv4Addr, String)>,
+    endpoints: &Arc<Endpoints>,
+    stop: &watch::Receiver<bool>,
+) {
+    let listening = listeners(network, busy, endpoints, stop).await;
+    if *stop.borrow() {
+        return;
+    }
+    let mut queue = listening.into_iter();
+    let mut questions = JoinSet::new();
+    let mut stopping = stop.clone();
+    let mut claimed = HashSet::new();
+    loop {
+        while questions.len() < QUESTIONS_AT_ONCE {
+            let Some(ip) = queue.next() else {
+                break;
+            };
+            let candidates: Vec<_> = missing
+                .iter()
+                .filter(|w| {
+                    w.address.borrow().endpoint.is_none() && !tried.contains(&(ip, w.id.clone()))
+                })
+                .cloned()
+                .collect();
+            let endpoints = Arc::clone(endpoints);
+            let stop = stop.clone();
+            questions.spawn(question(ip, candidates, endpoints, stop));
+        }
+        if questions.is_empty() {
+            break;
+        }
+        tokio::select! {
+            result=questions.join_next()=>if let Some(Ok((ip,asked,matched)))=result{
+                for id in asked{tried.insert((ip,id));}
+                if let Some((w,version))=matched && claimed.insert(w.id.clone()){
+                    tracing::info!(device=w.name, %ip, ?version, "tuya device found by its key");
+                    w.address.send_if_modified(|current|if current.endpoint.is_none(){current.set(Some((ip.to_string(),version)))}else{false});
+                }
+            },
+            ()=stopped(&mut stopping)=>{questions.abort_all();while questions.join_next().await.is_some(){}return;}
+        }
+    }
+}
 async fn question(
     ip: Ipv4Addr,
     candidates: Vec<Wanted>,
+    endpoints: Arc<Endpoints>,
+    stop: watch::Receiver<bool>,
 ) -> (Ipv4Addr, Vec<String>, Option<(Wanted, Version)>) {
     let mut asked = Vec::new();
     for w in candidates {
+        if w.address.borrow().endpoint.is_some() || *stop.borrow() {
+            break;
+        }
         for version in [Version::V33, Version::V34, Version::V35] {
-            if identify((ip, PORT).into(), &w.id, w.key, version).await {
-                return (ip, asked, Some((w, version)));
+            let probe = Probe {
+                endpoints: Arc::clone(&endpoints),
+                address: Some(w.address.subscribe()),
+                stop: Some(stop.clone()),
+                #[cfg(test)]
+                wire: None,
+            };
+            match inspect((ip, PORT).into(), &w.id, w.key, version, &probe).await {
+                ProbeResult::Match => return (ip, asked, Some((w, version))),
+                ProbeResult::Cancelled => return (ip, asked, None),
+                ProbeResult::No => {}
             }
         }
         asked.push(w.id);
     }
     (ip, asked, None)
 }
-
-/// Whether the device at `ip` is `id`: it answers sensibly only to its own
-/// key (3.3: a status it encrypted; 3.4/3.5: the proof of the handshake).
-async fn identify(at: SocketAddr, id: &str, key: [u8; 16], version: Version) -> bool {
+#[derive(Default)]
+struct Probe {
+    endpoints: Arc<Endpoints>,
+    address: Option<watch::Receiver<Address>>,
+    stop: Option<watch::Receiver<bool>>,
+    #[cfg(test)]
+    wire: Option<Arc<crate::order_tests::Node>>,
+}
+impl Probe {
+    #[cfg(test)]
+    fn endpoint(&self, at: SocketAddr) -> Option<SocketAddr> {
+        #[cfg(test)]
+        {
+            if let Some(wire) = &self.wire {
+                return Some(wire.at);
+            }
+            if !at.ip().is_loopback() || at.port() == PORT {
+                return None;
+            }
+        }
+        Some(at)
+    }
+    fn current(&self) -> bool {
+        self.address
+            .as_ref()
+            .is_none_or(|a| a.borrow().endpoint.is_none())
+            && self.stop.as_ref().is_none_or(|s| !*s.borrow())
+    }
+    async fn changed(&self) {
+        let address = async {
+            if let Some(mut address) = self.address.clone() {
+                loop {
+                    if address.borrow().endpoint.is_some() || address.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let stop = async {
+            if let Some(mut stop) = self.stop.clone() {
+                stopped(&mut stop).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {()=address=>{},()=stop=>{}}
+    }
+}
+enum ProbeResult {
+    Match,
+    No,
+    Cancelled,
+}
+async fn inspect(
+    at: SocketAddr,
+    id: &str,
+    key: [u8; 16],
+    version: Version,
+    probe: &Probe,
+) -> ProbeResult {
+    #[cfg(test)]
+    let Some(at) = probe.endpoint(at) else {
+        return ProbeResult::No;
+    };
+    if !probe.current() {
+        return ProbeResult::Cancelled;
+    }
+    let acquired = tokio::select! {lease=probe.endpoints.probe(at)=>lease,()=probe.changed()=>return ProbeResult::Cancelled};
+    let Some((lease, mut cancelled)) = acquired else {
+        return ProbeResult::Cancelled;
+    };
+    if !probe.current() {
+        return ProbeResult::Cancelled;
+    }
     let attempt = async {
         let stream = TcpStream::connect(at).await.ok()?;
+        #[cfg(test)]
+        if let Some(wire) = &probe.wire {
+            wire.probe_connected.add_permits(1);
+        }
+        #[cfg(test)]
+        let _socket_lifetime = probe.wire.as_ref().map(crate::order_tests::Node::socket);
         let (mut reader, mut writer) = stream.into_split();
         let mut codec = Codec::new(version, key);
-        let mut buf = Vec::with_capacity(512);
+        let mut buffer = Vec::with_capacity(512);
         if version.negotiates() {
             let (start, local) = codec.session_start();
+            #[cfg(test)]
+            if let Some(wire) = &probe.wire {
+                wire.handshake_local(local);
+            }
             writer.write_all(&start).await.ok()?;
-            let answer = next_frame(&codec, &mut reader, &mut buf).await?;
+            let answer = next_frame(&codec, &mut reader, &mut buffer).await?;
             return Some(codec.session_finish(local, &answer).is_ok());
         }
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-            .to_string();
-        let query = codec.encode(
-            cmd::DP_QUERY,
-            json!({"gwId": id, "devId": id, "uid": id, "t": t})
-                .to_string()
-                .as_bytes(),
-        );
-        writer.write_all(&query).await.ok()?;
+        let t = (moli_core::now_ms() / 1000).to_string();
+        writer
+            .write_all(
+                &codec.encode(
+                    cmd::DP_QUERY,
+                    json!({"gwId":id,"devId":id,"uid":id,"t":t})
+                        .to_string()
+                        .as_bytes(),
+                ),
+            )
+            .await
+            .ok()?;
         loop {
-            let frame = next_frame(&codec, &mut reader, &mut buf).await?;
+            let frame = next_frame(&codec, &mut reader, &mut buffer).await?;
             match codec.open_json(&frame.payload) {
-                // Only a status decrypted with this key counts.
                 Ok(Some(json)) => return Some(json.get("dps").is_some()),
                 Ok(None) => {}
                 Err(_) => return Some(false),
             }
         }
     };
-    timeout(ATTEMPT, attempt)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+    let answer = tokio::select! {answer=timeout(ATTEMPT,attempt)=>if answer.ok().flatten()==Some(true){ProbeResult::Match}else{ProbeResult::No},_=cancelled.changed()=>ProbeResult::Cancelled,()=probe.changed()=>ProbeResult::Cancelled};
+    drop(lease);
+    answer
 }
-
-/// The next whole frame; `None` on a closed connection or a corrupt one.
-async fn next_frame(codec: &Codec, reader: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> Option<Frame> {
+async fn next_frame(
+    codec: &Codec,
+    reader: &mut OwnedReadHalf,
+    buffer: &mut Vec<u8>,
+) -> Option<Frame> {
     loop {
-        if let Some(frame) = codec.decode(buf).ok()? {
+        if let Some(frame) = codec.decode(buffer).ok()? {
             return Some(frame);
         }
-        let mut chunk = [0u8; 1024];
+        let mut chunk = [0; 1024];
         let n = reader.read(&mut chunk).await.ok()?;
         if n == 0 {
             return None;
         }
-        buf.extend_from_slice(&chunk[..n]);
+        buffer.extend_from_slice(&chunk[..n]);
     }
+}
+#[cfg(test)]
+async fn identify(at: SocketAddr, id: &str, key: [u8; 16], version: Version) -> bool {
+    matches!(
+        inspect(at, id, key, version, &Probe::default()).await,
+        ProbeResult::Match
+    )
+}
+#[cfg(test)]
+pub(super) async fn probe_fixture(
+    at: SocketAddr,
+    id: &str,
+    key: [u8; 16],
+    version: Version,
+    wire: Arc<crate::order_tests::Node>,
+) -> bool {
+    let endpoints = wire.endpoints();
+    let probe = Probe {
+        endpoints,
+        address: None,
+        stop: None,
+        wire: Some(wire),
+    };
+    matches!(
+        inspect(at, id, key, version, &probe).await,
+        ProbeResult::Match
+    )
 }
 
 #[cfg(test)]
