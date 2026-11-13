@@ -6,6 +6,9 @@
 //! queued at once, a worker sends it (an inkjet takes it as it prints: a
 //! minute or more), and its progress shows in the `job` point.
 
+#[cfg(test)]
+mod order_tests;
+mod orders;
 mod proto;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -95,7 +98,7 @@ impl Driver for Ipp {
     }
 
     fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(run(&self.config, ctx))
+        Box::pin(orders::run(&self.config, ctx))
     }
 }
 
@@ -131,14 +134,29 @@ impl Printer {
         document: &[u8],
         limit: Duration,
     ) -> anyhow::Result<Response> {
+        self.call_guarded(request, document, limit, None).await
+    }
+
+    async fn call_guarded(
+        &self,
+        request: &Request,
+        document: &[u8],
+        limit: Duration,
+        guard: Option<moli_net::WebGuard<'_>>,
+    ) -> anyhow::Result<Response> {
         let body = request.encode(document);
         let http = http::Request::builder()
             .method(Method::POST)
             .uri(&self.path)
             .header("content-type", "application/ipp")
             .body(Full::new(moli_net::Body::from(body)))?;
-        let (status, bytes) =
-            moli_net::web(&self.host, self.port, false, http, limit, MAX_ANSWER).await?;
+        let (status, bytes) = match guard {
+            Some(guard) => {
+                moli_net::web_if(&self.host, self.port, false, http, limit, MAX_ANSWER, guard)
+                    .await?
+            }
+            None => moli_net::web(&self.host, self.port, false, http, limit, MAX_ANSWER).await?,
+        };
         if !status.is_success() {
             bail!(moli_i18n::tr!("pilotes.ipp.http", status = status));
         }
@@ -165,7 +183,13 @@ impl Printer {
     }
 
     /// Sends one document; the printer's job id.
-    async fn print(&self, doc: &Document, sides: bool) -> anyhow::Result<i32> {
+    async fn print(
+        &self,
+        doc: &Document,
+        sides: bool,
+        spool: &Spool,
+        epoch: u64,
+    ) -> anyhow::Result<i32> {
         let mut request = self
             .request(proto::PRINT_JOB)
             .name("requesting-user-name", USER)
@@ -188,7 +212,22 @@ impl Printer {
                 },
             );
         }
-        let answer = self.call(&request, &doc.bytes, SEND).await?;
+        // Documents have already been accepted by the business queue. They
+        // have no CommandRequest deadline; cancellation and shutdown still
+        // invalidate them after connection waits and at the emission boundary.
+        let wanted =
+            || spool.online.load(Ordering::Relaxed) && spool.epoch.load(Ordering::Relaxed) == epoch;
+        let answer = self
+            .call_guarded(
+                &request,
+                &doc.bytes,
+                SEND,
+                Some(moli_net::WebGuard {
+                    wanted: &wanted,
+                    begin_send: &wanted,
+                }),
+            )
+            .await?;
         answer
             .int("job-id")
             .with_context(|| moli_i18n::tr!("pilotes.ipp.sans_numero"))
@@ -210,12 +249,41 @@ impl Printer {
         self.call(&request, &[], ASK).await.map(|_| ())
     }
 
-    async fn identify(&self) -> anyhow::Result<()> {
-        let request = self
-            .request(proto::IDENTIFY_PRINTER)
-            .keywords("identify-actions", &["flash"])
-            .name("requesting-user-name", USER);
-        self.call(&request, &[], ASK).await.map(|_| ())
+    async fn order(
+        &self,
+        job: Option<i32>,
+        permit: &moli_runtime::SendPermit,
+    ) -> Result<(), String> {
+        let request = match job {
+            Some(job) => self.request(proto::CANCEL_JOB).integer("job-id", job),
+            None => self
+                .request(proto::IDENTIFY_PRINTER)
+                .keywords("identify-actions", &["flash"]),
+        }
+        .name("requesting-user-name", USER);
+        let wanted = || permit.wanted();
+        let begin_send = || permit.begin_send();
+        let left = permit
+            .deadline()
+            .saturating_duration_since(std::time::Instant::now());
+        self.call_guarded(
+            &request,
+            &[],
+            ASK.min(left),
+            Some(moli_net::WebGuard {
+                wanted: &wanted,
+                begin_send: &begin_send,
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            if error.is::<moli_net::NotSent>() {
+                moli_i18n::tr!("pilotes.ordres.non_envoye")
+            } else {
+                format!("{error:#}")
+            }
+        })
     }
 }
 
@@ -422,6 +490,8 @@ struct Spool {
     /// What waits in the queue (Moli lives in 128 MB: bounded in bytes).
     bytes: AtomicUsize,
     waiting: AtomicUsize,
+    /// The worker may have consumed a page but still be waiting for paper.
+    active: AtomicBool,
     /// What the printer said it takes (empty: not known yet).
     formats: Mutex<Vec<String>>,
 }
@@ -469,14 +539,17 @@ impl PrintSink for Sink {
                 bail!(moli_i18n::tr!("pilotes.ipp.file_pleine"));
             }
             let epoch = spool.epoch.load(Ordering::Relaxed);
-            self.queue
-                .try_send(Queued {
-                    doc: document,
-                    epoch,
-                })
+            // Reserve capacity before publishing the item to the worker.
+            let slot = self
+                .queue
+                .try_reserve()
                 .map_err(|_| anyhow::anyhow!(moli_i18n::tr!("pilotes.ipp.file_pleine")))?;
             spool.bytes.fetch_add(size, Ordering::Relaxed);
             spool.waiting.fetch_add(1, Ordering::Relaxed);
+            slot.send(Queued {
+                doc: document,
+                epoch,
+            });
             Ok(())
         })
     }
@@ -489,51 +562,66 @@ enum Sent {
     /// Taken by the printer: its job id.
     Taken(String, i32),
     Failed(String, String),
+    /// Cancel-Job was refused after an upload: retain the accepted job id.
+    CancelFailed(String, i32, String),
     /// Cancelled while it was being sent (the printer's job is cancelled).
     Dropped(String),
 }
 
 /// Sends the queued documents one after the other.
-fn worker(
+async fn worker(
     printer: Arc<Printer>,
     spool: Arc<Spool>,
     mut queue: mpsc::Receiver<Queued>,
     news: mpsc::Sender<Sent>,
+    #[cfg(test)] pause: Option<Arc<order_tests::NewsPause>>,
 ) {
-    tokio::spawn(async move {
-        while let Some(Queued { doc, epoch }) = queue.recv().await {
-            spool.bytes.fetch_sub(doc.bytes.len(), Ordering::Relaxed);
-            spool.waiting.fetch_sub(1, Ordering::Relaxed);
-            let cancelled = || spool.epoch.load(Ordering::Relaxed) != epoch;
-            // Out of paper: wait for a person (or a cancel).
-            while spool.stopped.load(Ordering::Relaxed) && !cancelled() {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            if cancelled() {
-                continue;
-            }
-            let behind = spool.waiting.load(Ordering::Relaxed);
-            let _ = news.send(Sent::Sending(doc.name.clone(), behind)).await;
-            tracing::info!(document = ?doc, "printing");
-            let sent = match printer
-                .print(&doc, spool.two_sided.load(Ordering::Relaxed))
-                .await
-            {
-                Ok(job) if cancelled() => {
-                    let _ = printer.cancel(job).await;
-                    Sent::Dropped(doc.name)
-                }
-                Ok(job) => Sent::Taken(doc.name, job),
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), name = %doc.name, "print failed");
-                    Sent::Failed(doc.name, format!("{e:#}"))
-                }
-            };
-            if news.send(sent).await.is_err() {
-                return;
-            }
+    while let Some(Queued { doc, epoch }) = queue.recv().await {
+        spool.active.store(true, Ordering::Relaxed);
+        spool.bytes.fetch_sub(doc.bytes.len(), Ordering::Relaxed);
+        spool.waiting.fetch_sub(1, Ordering::Relaxed);
+        let cancelled = || spool.epoch.load(Ordering::Relaxed) != epoch;
+        // Out of paper: wait for a person (or a cancel).
+        while spool.stopped.load(Ordering::Relaxed) && !cancelled() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
-    });
+        if cancelled() {
+            spool.active.store(false, Ordering::Relaxed);
+            continue;
+        }
+        let behind = spool.waiting.load(Ordering::Relaxed);
+        let _ = news.send(Sent::Sending(doc.name.clone(), behind)).await;
+        // Reserve the completion slot before IO. Acceptance/epoch decision
+        // and publishing Taken must not be separated by a channel wait.
+        let Ok(completion) = news.reserve().await else {
+            return;
+        };
+        tracing::info!(document = ?doc, "printing");
+        let sent = match printer
+            .print(&doc, spool.two_sided.load(Ordering::Relaxed), &spool, epoch)
+            .await
+        {
+            Ok(job) if cancelled() => match printer.cancel(job).await {
+                Ok(()) => Sent::Dropped(doc.name),
+                Err(error) => Sent::CancelFailed(doc.name, job, format!("{error:#}")),
+            },
+            Ok(job) => Sent::Taken(doc.name, job),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), name = %doc.name, "print failed");
+                Sent::Failed(doc.name, format!("{e:#}"))
+            }
+        };
+        #[cfg(test)]
+        let taken = matches!(&sent, Sent::Taken(..));
+        completion.send(sent);
+        #[cfg(test)]
+        if taken && let Some(pause) = &pause {
+            pause.queued.store(true, Ordering::SeqCst);
+            pause.release.acquire().await.unwrap().forget();
+            pause.resumed.store(true, Ordering::SeqCst);
+        }
+        spool.active.store(false, Ordering::Relaxed);
+    }
 }
 
 // ---- the run loop ------------------------------------------------------------------------------
@@ -557,144 +645,19 @@ impl Printing {
     fn busy(&self, spool: &Spool) -> bool {
         self.sending.is_some()
             || self.current.is_some()
+            || spool.active.load(Ordering::Relaxed)
             || spool.waiting.load(Ordering::Relaxed) > 0
     }
 }
 
-/// « Cancel »: the queue and the page being sent are dropped, the job the
-/// printer has is cancelled.
-async fn cancel(printer: &Printer, spool: &Spool, printing: &mut Printing) -> Result<(), String> {
-    if !printing.busy(spool) {
-        return Err(moli_i18n::tr!("pilotes.ipp.rien_en_cours"));
-    }
-    spool.epoch.fetch_add(1, Ordering::Relaxed);
-    if let Some((job, _)) = printing.current.take() {
-        // Already printed: nothing to say about it.
-        let _ = printer.cancel(job).await;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_lines)] // the run loop, one arm per source of news
-async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let printer = Arc::new(Printer::new(config));
-    let id = ctx.device_id(&config.host);
-    ctx.upsert_device(device(ctx, &id, None, &[]));
-    let spool = Arc::new(Spool::default());
-    let (queue, queued) = mpsc::channel(QUEUE);
-    let (news_tx, mut news) = mpsc::channel(16);
-    worker(Arc::clone(&printer), Arc::clone(&spool), queued, news_tx);
-    ctx.provide_printing(
-        &id,
-        Arc::new(Sink {
-            queue,
-            spool: Arc::clone(&spool),
-        }),
-    );
-    ctx.ready();
-
-    let mut seen = Seen::default();
-    let mut printing = Printing::default();
-    let mut next = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                let result = match (&*command.key, &command.value) {
-                    ("identify", Value::Bool(true)) => printer.identify().await.map_err(|e| format!("{e:#}")),
-                    ("cancel", Value::Bool(true)) => {
-                        let done = cancel(&printer, &spool, &mut printing).await;
-                        if done.is_ok() {
-                            ctx.set_state(
-                                &id,
-                                "job",
-                                Value::Text(moli_i18n::tr!("pilotes.ipp.impression_annulee").into()),
-                            );
-                            next = tokio::time::Instant::now();
-                        }
-                        done
-                    }
-                    // Buttons: releasing them does nothing.
-                    ("identify" | "cancel", Value::Bool(false)) => Ok(()),
-                    (key, _) => Err(moli_i18n::tr!("pilotes.ipp.lecture_seule", point = key)),
-                };
-                command.reply(result);
-            }
-            Some(sent) = news.recv() => {
-                let line = match sent {
-                    Sent::Sending(name, behind) => {
-                        let line = if behind > 0 {
-                            moli_i18n::tr!("pilotes.ipp.envoi_encore", name = name, behind = behind)
-                        } else {
-                            moli_i18n::tr!("pilotes.ipp.envoi", name = name)
-                        };
-                        printing.sending = Some(name);
-                        line
-                    }
-                    Sent::Taken(name, job) => {
-                        printing.sending = None;
-                        printing.current = Some((job, name.clone()));
-                        next = tokio::time::Instant::now() + POLL_BUSY;
-                        moli_i18n::tr!(
-                            "pilotes.ipp.job_ligne",
-                            name = name,
-                            state = job_words(3, &[])
-                        )
-                    }
-                    Sent::Failed(name, error) => {
-                        printing.sending = None;
-                        moli_i18n::tr!("pilotes.ipp.job_echec", name = name, error = error)
-                    }
-                    Sent::Dropped(name) => {
-                        printing.sending = None;
-                        moli_i18n::tr!(
-                            "pilotes.ipp.job_ligne",
-                            name = name,
-                            state = job_words(7, &[])
-                        )
-                    }
-                };
-                ctx.set_state(&id, "job", Value::Text(line.into()));
-            }
-            () = tokio::time::sleep_until(next) => {
-                poll(&printer, ctx, &id, &mut seen, &spool).await;
-                if let Some((job, name)) = printing.current.clone() {
-                    match printer.job(job).await {
-                        Ok(answer) => {
-                            let state = answer.int("job-state").unwrap_or(5);
-                            // While the next page is being sent, that is the news.
-                            if printing.sending.is_none() {
-                                let words = job_words(state, &answer.texts("job-state-reasons"));
-                                ctx.set_state(
-                                    &id,
-                                    "job",
-                                    Value::Text(
-                                        moli_i18n::tr!(
-                                            "pilotes.ipp.job_ligne",
-                                            name = name,
-                                            state = words
-                                        )
-                                        .into(),
-                                    ),
-                                );
-                            }
-                            if state >= 7 {
-                                printing.current = None;
-                            }
-                        }
-                        // Gone from the printer's memory: it printed long ago.
-                        Err(_) if seen.online == Some(true) => printing.current = None,
-                        Err(_) => {}
-                    }
-                }
-                next = tokio::time::Instant::now() + if printing.busy(&spool) { POLL_BUSY } else { POLL };
-            }
-        }
-    }
-}
-
-async fn poll(printer: &Printer, ctx: &DriverCtx, id: &DeviceId, seen: &mut Seen, spool: &Spool) {
-    let answer = match printer.status().await {
+fn apply_status(
+    result: anyhow::Result<Response>,
+    ctx: &DriverCtx,
+    id: &DeviceId,
+    seen: &mut Seen,
+    spool: &Spool,
+) {
+    let answer = match result {
         Ok(answer) => answer,
         Err(e) => {
             if seen.online != Some(false) {
@@ -854,22 +817,6 @@ mod tests {
         assert!(too_much.to_string().contains(QUEUE_FULL));
         spool.online.store(false, Ordering::Relaxed);
         assert!(sink.print(doc("image/jpeg", 1, 3)).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn cancel_drops_the_queue_and_needs_something_to_cancel() {
-        let printer = Printer::new(&Config {
-            host: "192.0.2.1".into(),
-            port: 631,
-            path: "/ipp/print".into(),
-        });
-        let spool = Spool::default();
-        let mut printing = Printing::default();
-        assert!(cancel(&printer, &spool, &mut printing).await.is_err());
-        spool.waiting.store(3, Ordering::Relaxed);
-        cancel(&printer, &spool, &mut printing).await.unwrap();
-        // Every page queued before is now of an old epoch: the worker drops it.
-        assert_eq!(spool.epoch.load(Ordering::Relaxed), 1);
     }
 
     #[test]
