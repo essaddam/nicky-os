@@ -5,6 +5,10 @@
 //! sha1(password))` — never the password itself; it lives in the encrypted
 //! store as base64 (`auth_hash`), exactly as Home Assistant keeps it.
 
+#[cfg(test)]
+mod order_tests;
+mod orders;
+
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -16,7 +20,7 @@ use anyhow::{Context as _, bail};
 use http::Method;
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};
 use moli_net::lan::{self, Looked, Pace};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, KnownAddress};
+use moli_runtime::{BoxFuture, Driver, DriverCtx, KnownAddress, SendPermit};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Deserialize;
@@ -46,6 +50,8 @@ pub struct Tapo {
     config: Config,
     /// When the bulb may next be looked for elsewhere (kept across restarts).
     pace: Mutex<Pace>,
+    #[cfg(test)]
+    test_look: Option<std::sync::Arc<order_tests::LookBarrier>>,
 }
 
 impl Tapo {
@@ -54,6 +60,8 @@ impl Tapo {
         Self {
             config,
             pace: Mutex::new(Pace::default()),
+            #[cfg(test)]
+            test_look: None,
         }
     }
 }
@@ -169,6 +177,16 @@ async fn post(
     cookie: Option<&str>,
     body: Vec<u8>,
 ) -> anyhow::Result<(http::StatusCode, http::HeaderMap, moli_net::Body)> {
+    moli_net::plain_with_headers(host, port, request(host, port, path, cookie, body)?).await
+}
+
+fn request(
+    host: &str,
+    port: u16,
+    path: &str,
+    cookie: Option<&str>,
+    body: Vec<u8>,
+) -> anyhow::Result<http::Request<http_body_util::Full<moli_net::Body>>> {
     let mut builder = http::Request::builder()
         .method(Method::POST)
         .uri(path)
@@ -184,8 +202,7 @@ async fn post(
     if let Some(cookie) = cookie {
         builder = builder.header("cookie", cookie);
     }
-    let request = builder.body(http_body_util::Full::new(moli_net::Body::from(body)))?;
-    moli_net::plain_with_headers(host, port, request).await
+    Ok(builder.body(http_body_util::Full::new(moli_net::Body::from(body)))?)
 }
 
 async fn handshake(host: &str, port: u16, auth: &[u8; 32]) -> anyhow::Result<Session> {
@@ -232,6 +249,79 @@ struct Bulb {
 }
 
 impl Bulb {
+    /// An explicit physical order is sent at most once. Handshake may prepare
+    /// a session; no error after handoff may replay this order on a new one.
+    async fn order(&mut self, value: &Json, permit: &SendPermit) -> Result<Json, String> {
+        if !permit.wanted() {
+            return Err(moli_i18n::tr!("pilotes.ordres.non_envoye"));
+        }
+        if self.session.is_none() {
+            let session = tokio::time::timeout_at(
+                permit.deadline().into(),
+                handshake(&self.host, self.port, &self.auth),
+            )
+            .await
+            .map_err(|_| moli_i18n::tr!("pilotes.ordres.non_envoye"))?
+            .map_err(|error| format!("{error:#}"))?;
+            self.session = Some(session);
+        }
+        if !permit.wanted() {
+            return Err(moli_i18n::tr!("pilotes.ordres.non_envoye"));
+        }
+        let session = self.session.as_mut().expect("just ensured");
+        let (body, seq) = session.encrypt(value.to_string().as_bytes());
+        let request = request(
+            &self.host,
+            self.port,
+            &format!("/app/request?seq={seq}"),
+            Some(&session.cookie),
+            body,
+        )
+        .map_err(|error| format!("{error:#}"))?;
+        let result = moli_net::web_once_guarded(
+            &self.host,
+            self.port,
+            false,
+            request,
+            permit
+                .deadline()
+                .saturating_duration_since(std::time::Instant::now()),
+            moli_net::MAX_BODY,
+            || permit.begin_send(),
+        )
+        .await;
+        let (status, _, bytes) = match result {
+            Ok(answer) => answer,
+            Err(stage) => {
+                self.session = None;
+                return Err(match stage {
+                    moli_net::OnceError::BeforeSend => moli_i18n::tr!("pilotes.ordres.non_envoye"),
+                    moli_net::OnceError::AfterSend => moli_i18n::tr!("pilotes.ordres.sans_reponse"),
+                });
+            }
+        };
+        // After emission, retain the observed outcome even if its caller left.
+        let answer = (|| -> anyhow::Result<Json> {
+            if !status.is_success() {
+                bail!(moli_i18n::tr!(
+                    "pilotes.tapo.ampoule_repond",
+                    status = status
+                ));
+            }
+            let session = self.session.as_ref().expect("just ensured");
+            let reply: Json = serde_json::from_slice(&session.decrypt(&bytes)?)?;
+            let code = reply["error_code"].as_i64().unwrap_or(0);
+            if code != 0 {
+                bail!(moli_i18n::tr!("pilotes.tapo.ampoule_refuse", code = code));
+            }
+            Ok(reply["result"].clone())
+        })();
+        if answer.is_err() {
+            self.session = None;
+        }
+        answer.map_err(|error| format!("{error:#}"))
+    }
+
     async fn call(&mut self, request: &Json) -> anyhow::Result<Json> {
         let mut last = None;
         for _ in 0..2 {
@@ -392,8 +482,8 @@ fn values(info: &Json) -> Vec<(&'static str, Value)> {
     out
 }
 
-async fn apply(bulb: &mut Bulb, command: &CommandRequest) -> anyhow::Result<()> {
-    let params = match (&*command.key, &command.value) {
+fn encode(key: &str, value: &Value) -> anyhow::Result<Json> {
+    let params = match (key, value) {
         ("on", Value::Bool(on)) => json!({ "device_on": on }),
         (key @ ("brightness" | "color_temp" | "hue" | "saturation"), v) => {
             #[allow(clippy::cast_possible_truncation)]
@@ -408,9 +498,7 @@ async fn apply(bulb: &mut Bulb, command: &CommandRequest) -> anyhow::Result<()> 
         }
         (key, _) => bail!(moli_i18n::tr!("pilotes.tapo.ne_se_regle_pas", point = key)),
     };
-    bulb.call(&json!({ "method": "set_device_info", "params": params }))
-        .await?;
-    Ok(())
+    Ok(json!({ "method": "set_device_info", "params": params }))
 }
 
 /// What a bulb says it is.
@@ -426,19 +514,19 @@ impl Tapo {
     /// is taken only if it completes the handshake with the account's key
     /// and says it is `expected`. Found: journaled, remembered, and `bulb`
     /// talks to it there.
-    async fn look(
-        &self,
-        ctx: &DriverCtx,
-        bulb: &mut Bulb,
-        configured: &str,
-        (expected, mac): (Option<&str>, Option<&str>),
-    ) -> Looked {
+    async fn locate(&self, bulb: &Bulb, (expected, mac): (Option<&str>, Option<&str>)) -> Looked {
+        #[cfg(test)]
+        if let Some(gate) = &self.test_look {
+            gate.entered.add_permits(1);
+            gate.release.acquire().await.unwrap().forget();
+            return Looked::Nowhere;
+        }
         let (Ok(old), Some(expected), Some(mac)) = (bulb.host.parse::<Ipv4Addr>(), expected, mac)
         else {
             return Looked::Nowhere;
         };
         let (port, auth) = (bulb.port, bulb.auth);
-        let looked = lan::relocate(&self.pace, mac, old, |ip| async move {
+        lan::relocate(&self.pace, mac, old, |ip| async move {
             let mut there = Bulb {
                 host: ip.to_string(),
                 port,
@@ -453,27 +541,48 @@ impl Tapo {
                 .and_then(device_id)
                 .is_some_and(|found| found == expected)
         })
-        .await;
-        if let Looked::Found(ip) = looked {
-            let host = ip.to_string();
-            let address = KnownAddress {
-                configured: configured.to_owned(),
-                host: host.clone(),
-                mac: Some(mac.to_owned()),
-                identity: Some(expected.to_owned()),
-            };
-            let known = ctx
-                .known_address()
-                .is_some_and(|k| k.configured == configured && k.host == host);
-            if known {
-                ctx.remember_address(address).await;
-            } else {
-                tracing::info!(instance = %ctx.instance(), old = %bulb.host, new = %host, "tapo found at a new address");
-                ctx.moved(Some(ctx.device_id(expected)), &bulb.host, address)
-                    .await;
-            }
-            bulb.host = host;
-            bulb.session = None;
+        .await
+    }
+
+    async fn adopt_location(
+        ctx: &DriverCtx,
+        bulb: &mut Bulb,
+        configured: &str,
+        expected: &str,
+        mac: &str,
+        ip: Ipv4Addr,
+    ) {
+        let host = ip.to_string();
+        let address = KnownAddress {
+            configured: configured.to_owned(),
+            host: host.clone(),
+            mac: Some(mac.to_owned()),
+            identity: Some(expected.to_owned()),
+        };
+        let known = ctx
+            .known_address()
+            .is_some_and(|k| k.configured == configured && k.host == host);
+        if known {
+            ctx.remember_address(address).await;
+        } else {
+            tracing::info!(instance = %ctx.instance(), old = %bulb.host, new = %host, "tapo found at a new address");
+            ctx.moved(Some(ctx.device_id(expected)), &bulb.host, address)
+                .await;
+        }
+        bulb.host = host;
+        bulb.session = None;
+    }
+
+    async fn look(
+        &self,
+        ctx: &DriverCtx,
+        bulb: &mut Bulb,
+        configured: &str,
+        (expected, mac): (Option<&str>, Option<&str>),
+    ) -> Looked {
+        let looked = self.locate(bulb, (expected, mac)).await;
+        if let (Looked::Found(ip), Some(expected), Some(mac)) = (looked, expected, mac) {
+            Self::adopt_location(ctx, bulb, configured, expected, mac, ip).await;
         }
         looked
     }
@@ -659,57 +768,21 @@ async fn run(tapo: &Tapo, ctx: &mut DriverCtx) -> anyhow::Result<()> {
     if follow {
         mac = learn(ctx, &configured, &bulb, &info, mac).await;
     }
-    tapo.pace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .reset();
-    let mut tick = tokio::time::interval(POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut online = None;
-    let mut failures = 0u32;
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                let result = apply(&mut bulb, &command).await.map_err(|e| format!("{e:#}"));
-                if result.is_ok() {
-                    ctx.set_state(&id, &command.key, command.value.clone());
-                }
-                command.reply(result);
-            }
-            _ = tick.tick() => match bulb.call(&json!({ "method": "get_device_info" })).await {
-                Ok(info) => {
-                    if device_id(&info).is_some_and(|found| found != native) {
-                        // Another bulb answers at this address now.
-                        anyhow::bail!(moli_i18n::tr!("pilotes.tapo.une_autre"));
-                    }
-                    if failures > 0 {
-                        failures = 0;
-                        tapo.pace.lock().unwrap_or_else(PoisonError::into_inner).reset();
-                    }
-                    if online != Some(true) {
-                        online = Some(true);
-                        ctx.set_availability(&id, true);
-                    }
-                    for (key, value) in values(&info) {
-                        ctx.set_state(&id, key, value);
-                    }
-                }
-                Err(e) => {
-                    failures += 1;
-                    if online != Some(false) {
-                        online = Some(false);
-                        ctx.set_availability(&id, false);
-                        tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "tapo unreachable");
-                    }
-                    if follow && failures >= LOOK_AFTER {
-                        let wanted = (Some(native.as_str()), mac.as_deref());
-                        tapo.look(ctx, &mut bulb, &configured, wanted).await;
-                    }
-                }
-            },
-        }
-    }
+    orders::run(
+        tapo,
+        ctx,
+        orders::Connected {
+            bulb,
+            id,
+            native,
+            configured,
+            follow,
+            mac,
+            #[cfg(test)]
+            wire: None,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
