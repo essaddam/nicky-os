@@ -44,6 +44,34 @@ const observed = (overrides = {}) => ({
 });
 const words = (language) => JSON.parse(readFileSync(new URL(`../../../../../shared/locales/${language}/energie.json`, import.meta.url)));
 
+test('owned periodic delta zero and explicit gap never fall back to an index', () => {
+  const at = Date.parse('2026-11-09T12:00:00Z');
+  const zero = periodic.periodicObservation({ source: 'delta', last_delta_kwh: 0, source_kwh: 100, consumed_at: at });
+  assert.equal(zero.value, 0);
+  assert.equal(zero.labelKey, 'energie.periodic.source_delta');
+  assert.equal(zero.timestamp, at);
+  const gap = periodic.periodicObservation({ source: 'delta', last_delta_kwh: null, source_kwh: 100, consumed_at: at });
+  assert.equal(gap.value, null, 'an old cumulative cache cannot fill a delta gap');
+  assert.equal(periodic.periodicObservation({ source: 'unknown', source_kwh: 100 }).value, null);
+  assert.equal(periodic.periodicObservation({ source: null, source_kwh: 100 }).value, null);
+});
+
+test('owned periodic legacy observation and adjusted net remain separate facts', () => {
+  const counter = { source_kwh: 100.5, consumed_at: Date.parse('2026-11-09T12:00:00Z') };
+  const last = periodic.periodicObservation(counter);
+  assert.equal(last.value, 100.5);
+  assert.equal(last.labelKey, 'energie.periodic.source_cumulative');
+  const window = observed({ consumed_kwh: 0.5, correction_kwh: 0.1, kwh: 0.6, adjusted: true, cost: null, cost_status: 'unknown' });
+  assert.equal(periodic.periodicQuantity(window), 0.6, 'the displayed quantity is the server net, not its source index');
+  assert.equal(periodic.periodicCost(window, pricing()), null);
+  for (const language of ['fr', 'en']) {
+    for (const key of [last.labelKey, 'energie.periodic.source_delta', 'energie.periodic.source_unknown', 'energie.periodic.adjusted']) {
+      assert.equal(typeof words(language)[key], 'string');
+      assert.ok(words(language)[key].length > 0);
+    }
+  }
+});
+
 test('monetary statuses stay separate from source errors', () => {
   assert.equal(periodicStatus('pending', 'pricing'), 'energie.periodic.pricing.status.pending');
   assert.equal(periodicStatus('overflow', 'pricing'), 'energie.periodic.pricing.status.overflow');

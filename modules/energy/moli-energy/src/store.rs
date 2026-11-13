@@ -85,6 +85,7 @@ const SCHEMA: &str = "
         correction REAL NOT NULL,
         cost REAL,
         estimated INTEGER NOT NULL,
+        quality INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (meter, cycle, tariff)
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS periodic_source (
@@ -113,16 +114,65 @@ fn unms(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
+/// Metadata-only additive migration. No new CHECK that scans old balances.
+fn periodic_quality_schema(conn: &mut Connection) -> Result<(), EnergyError> {
+    let previous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let result = (|| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let column = {
+            let mut stmt = tx.prepare("PRAGMA table_info(periodic_balance)")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            let mut column = None;
+            for row in rows {
+                let row = row?;
+                if row.0 == "quality" {
+                    column = Some(row);
+                }
+            }
+            column
+        };
+        if let Some((_, kind, required, default)) = column {
+            if !kind.eq_ignore_ascii_case("INTEGER")
+                || required != 1
+                || default.as_deref() != Some("0")
+            {
+                return Err(EnergyError::Invalid(
+                    "periodic.invalid_quality_schema".into(),
+                ));
+            }
+        } else {
+            tx.execute_batch(
+                "ALTER TABLE periodic_balance ADD COLUMN quality INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    let restored = conn
+        .pragma_update(None, "synchronous", previous)
+        .map_err(EnergyError::from);
+    result.and(restored)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, EnergyError> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| EnergyError::Internal(format!("{}: {e}", dir.display())))?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // The import tool writes while the hub runs.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(SCHEMA)?;
+        periodic_quality_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             writes: Writes::default(),
@@ -132,8 +182,9 @@ impl Store {
 
     #[cfg(test)]
     pub fn memory() -> Self {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        periodic_quality_schema(&mut conn).unwrap();
         Self {
             conn: Mutex::new(conn),
             writes: Writes::default(),

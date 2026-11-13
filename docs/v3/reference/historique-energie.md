@@ -306,7 +306,8 @@ laisser un état durable avancé malgré l'erreur, sans garantir le retour à NO
 Doublons, conflits à timestamp identique, désordre et futur sont filtrés avant le
 normaliseur. Les baisses suspectes restent confirmables (100→99→101 peut reprendre).
 Un Rebase confirmé ou une liaison remplacée suspend ce compteur sans Reset implicite,
-sans perte de ses balances et sans mécanisme de réinitialisation dans cette tranche.
+sans perte de ses balances et sans mécanisme de réinitialisation dans la tranche C8.
+Le raccord explicite post-C8 préparé est décrit plus bas, avec contrôles NOT_RUN.
 Le bus ne garantit pas les deltas exactement une fois ; une remise à zéro cachée pendant
 une absence ne peut être déduite d'un index resté croissant au retour.
 
@@ -315,8 +316,9 @@ une mutation manuelle par l'entrée bibliothèque. Les identités autonomes rest
 utilisables séparément. Un rattrapage dépassant 512 fragments reste refusé explicitement.
 Les quantités de ces vues ne sont ajoutées ni aux totaux mesurés, ni au reste, ni aux
 estimations Powercalc. Leur répartition temporelle peut différer du lissage horaire.
-Les prix variables, corrections signées et droits/journal, deltas, resets métier,
-reprise après remplacement, CLI et publication de points Hub restent des suites de #42.
+Les prix variables, CLI et publication de points Hub restent hors de ce raccord.
+Delta/reset/correction et le reliage de descripteur explicite sont préparés dans
+l’incrément post-C8 ci-dessous ; aucun contrôle n’est déduit de cette préparation.
 
 <a id="periodic-fixed-costs"></a>
 
@@ -403,6 +405,78 @@ résultat perdu après COMMIT sont des simulations, pas un ancien binaire exécu
 une panne PRAGMA injectée. La traversée DST est prouvée au Store, pas par un essai
 physique du Recorder. Les profils privés insuffisants et autres suites de #42 restent
 indépendants de ce raccord fixe.
+
+<a id="periodic-owned-operations"></a>
+
+### Delta, resets et corrections explicites — préparation post-C8
+
+Les sept phases sont intégrées localement en C8 (8d697907, arbre9ce10651), avec
+R2 canonique29a18d30 et G8 acceptés ; ces acquis ne sont pas repris. L’incrément
+ci-dessous est du **code préparé, non compilé/non exécuté** à ce stade. #42 reste
+ouvert jusqu’aux contrôles/revue de cet incrément. Aucun navigateur ou terrain
+n’est qualifié par ce texte.
+
+`[[energy.periodic]]` choisit exactement un `meter` cumulatif existant OU un
+flux delta explicite, sans faux meter horaire :
+
+```toml
+[[energy.periodic]]
+id = "delta_day"
+name = "Daily delta inputs"
+cycle = "day"
+delta = { producer = "synthetic_source", price = 0.20 } # prix fixe facultatif
+```
+
+Les anciens TOML restent valides. Le client propriétaire pousse ses kWh, date et
+séquence par la [ressource REST owned](api.md#periodic-operations), garde son outbox
+et réessaie à l’identique après réponse perdue. Un Gap est explicite ; le silence
+seul ne permet ni quantité0 ni détection de perte amont. Ce n’est pas une alimentation
+automatique par pilote ni un contrat exactement-une-fois du bus. Le premier delta
+compte en entier, au cycle de son instant ; il n’est pas une ancre cumulative.
+
+Reset est une opération propriétaire, sur candidat R1 recapturé puis comparé
+au durable : nouveau Tracker/ancrage au vrai Sample.ts, suspect/arrêt levés, pas
+de consommation inventée. Un descripteur nouveau exige accord explicite ; pas de
+migration de point/meter/cycle/fuseau. Le segment non prouvé est marqué partiel
+sur les cycles observés concernés, sans fabriquer une ligne0. Les vieux Events
+restent de simples réveils ; aucune garantie « dernière valeur physique au COMMIT »
+n’est introduite. Un paquet que le pilote redaterait à tort reste indétectable.
+
+Correction± vise un compartiment d’un cycle déjà observé ; consommé brut et
+correction restent séparés, le net est exposé. Input.ts reste la borne durable,
+pas now : la prochaine observation en transit n’est pas dépassée artificiellement.
+Coût signé explicite et monnaie du registre, ou coût absent=inconnu. Une correction
+n’utilise jamais le prix courant pour revaloriser l’ancien. Le zéro explicite
+conserve sa signification ; un coût déjà inconnu ne redevient pas connu par simple
+delta ultérieur. Net et coût final connus>=0 sont les limites de ce registre de
+consommation, pas un registre d’export/crédit négatif.
+
+Les deux derniers reçus distincts livraison/contrôle, leurs séquences/révisions,
+operations.version1 permanente, State, balances et qualité partagent la transaction
+FULL existante. Pas de journal exhaustif nouveau. Récupération du tuple original
+avant contrôles mutables ; refus des anciens rejoués au-delà du reçu conservé.
+L’ancienne entrée bibliothèque continue à refuser owned. Un ancien writer C8
+strict refuse operations avant mutation ; null/version future/corruption ne sont
+pas des historiques à réinitialiser. Err postCOMMIT peut néanmoins avoir écrit ;
+les bornes et l’incertitude PRAGMA restent celles du contrat acquis.
+
+La migration additive locale ajoute quality, entier0 par défaut : bit1 ajustement,
+bit2 couverture partielle, aucune autre valeur admise. La ligne est validée sous
+ses anciens flags/version **avant** de lever le bit d’ajustement : un ancien coût
+configuredNULL/correction sans marqueur n’est jamais blanchi, même sur un autre
+cycle. Un type interne porte la qualité sans changer Balance/Input/Change publics.
+Le lecteur conserve deux noms et trois lignes sentinelles. Les inconnus volontaires
+restent inconnus après de nouveaux Samples ; les sommes consumed/correction/net et
+coûts connus sont contrôlées séparément par ligne et agrégat. Seul un nouvel overflow
+monétaire sélectionne le repli acquis, jamais quantité/SQL/Limit.
+
+Gap ouvert borné, puis qualité persistée sur512cycles observés au plus, sans
+parcours des jours vides ni limite arbitraire de toute l’histoire SQL. 4096 reste
+la borne du lecteur existant. Checkpoint8Kio, State128Kio et128identités restent
+inchangés ; pas d’éviction muette pour faire tenir un reçu. La page existante reste
+en lecture : observation index/delta, net et badge ajusté, partiel/allocation/coût
+inconnu séparés. Aucun formulaire, CLI, MCP écrivain, nouveau worker/point Hub ou
+ajout aux totaux/reste/estimations. Les17profils insuffisants restent indépendants.
 
 ## Service d’archive indépendant (C1)
 

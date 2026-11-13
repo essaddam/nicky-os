@@ -484,16 +484,19 @@ meters:[{id, name, role:"grid"|"total"|"circuit", point, power?, power_w?, power
 periodic?:[PeriodicInfo], live?:{point, max, warn, unit?, value?, ts?}, today, yesterday, month, last_month, month_projection?, monthly_fee?, budget_point?}` ; chaque période =
 `{from, to, total:{kwh, cost?}, meters:{<id>:{kwh, cost?}}, unmeasured?}`.
 
-`periodic` est omis sans compteur périodique déclaré. Ces vues du même index ne sont
+`periodic` est omis sans compteur périodique déclaré. Ces vues périodiques ne sont
 ajoutées ni à `total`, ni à `unmeasured`, ni aux estimations. GET `/api/energy` et MCP
 `energy` sans `step` sérialisent le même DTO, sous les droits existants ; aucune
-nouvelle route ou mutation de tarif n'est ajoutée.
+mutation de tarif n'est ajoutée par ces lectures. Le raccord owned post-C8 ci-dessous
+reste du code préparé, sans contrôles exécutés dans cette tranche.
 
-**`PeriodicInfo`** (jour/mois cumulatif mesuré, raccord Rust/API accepté de phase
-le 7 novembre 2026) :
+**`PeriodicInfo`** (jour/mois mesuré ; C8 cumulatif intégré, extension delta/contrôle
+post-C8 préparée et non exécutée) :
 
 ```text
-{id, name, meter, point, cycle:"day"|"month", timezone, basis:"measured",
+{id, name, meter:string|null, point:string|null, source:"cumulative"|"delta",
+ producer:string|null, delivery_sequence:u64|null, last_delta_kwh:number|null,
+ cycle:"day"|"month", timezone, basis:"measured",
  status, source_available, activated_at:u64|null, sequence:u64,
  consumed_at:u64|null, source_kwh:number|null,
  pricing:{currency:string|null, configured_price:number|null,
@@ -506,12 +509,16 @@ Les timestamps sont des millisecondes UTC. `timezone` est le fuseau IANA durable
 compteur ; les bornes de fenêtres viennent du serveur. `sequence` compte tous les
 Inputs, transitions tarifaires comprises : ce n'est pas le nombre de publications
 du capteur. `consumed_at` est la date durable du réducteur, pas l'heure du dernier GET.
-`status` et `source_available` décrivent la source physique, séparément de `pricing`.
+`status` et `source_available` sont séparés de `pricing`. Pour Delta, ils décrivent
+le dernier Sample/Gap explicite et non la santé physique du producteur. meter/point
+et source_kwh sont nuls ; last_delta_kwh est nul après Gap. Pour Cumulative,
+les chaînes meter/point et le dernier index gardent leur contrat C8.
 
 **`PeriodicWindow`** :
 
 ```text
-{from:u64, to:u64, kwh:number|null, cost:number|null,
+{from:u64, to:u64, kwh:number|null, consumed_kwh:number|null,
+ correction_kwh:number|null, adjusted:boolean, cost:number|null,
  cost_status:"absent"|"unknown"|"known"|"invalid",
  partial:boolean, allocation_estimated:boolean}
 ```
@@ -523,7 +530,8 @@ du capteur. `consumed_at` est la date durable du réducteur, pas l'heure du dern
 | `cost_status:"unknown"` | Quantité observée mais coût non prouvé pour toute cette quantité ; `cost:null`, même si une part possède un montant connu |
 | `cost_status:"known"` | Coût calculé fini de toute la quantité observée, dans `pricing.currency` ; zéro est une valeur valide |
 | `cost_status:"invalid"` | Fenêtre ou montant incohérent ; aucun coût publié. Une anomalie physique/structurelle rend aussi `kwh:null` ; une anomalie monétaire seule peut laisser les kWh connus |
-| `partial` | Première période observée partiellement ; un coût connu ne certifie pas la couverture du cycle entier |
+| `partial` | Activation partielle ou trou explicite/reset ; un coût connu ne certifie pas la couverture du cycle entier |
+| `consumed_kwh`, `correction_kwh`, `adjusted` | Mesures originales, ajustement signé et présence durable d’un ajustement ; kwh est leur net, sans addition aux totaux horaires |
 | `allocation_estimated` | Répartition temporelle approximative de l'index cumulatif ; ce n'est ni une énergie Powercalc ni un prix estimé par le client |
 
 `pricing.currency` est la monnaie conservée du registre, distincte de
@@ -558,6 +566,66 @@ Un ancien serveur peut omettre `pricing`, `cost` ou `cost_status` : le client co
 la quantité disponible et présente le coût comme inconnu, sans prix ou monnaie devinés.
 Les limites, la frontière « après le prochain relevé » et la compatibilité durable
 sont détaillées dans [historique et énergie](historique-energie.md#periodic-fixed-costs).
+
+<a id="periodic-operations"></a>
+
+### Opérations périodiques owned — code post-C8 préparé, contrôles NOT_RUN
+
+Une seule ressource `GET|POST /api/energy/periodic/{id}` ; le compteur doit être
+configuré. Droit propriétaire existant (People/Access, ou session PIN de la maison
+sans propriétaire) vérifié avant le corps JSON. LAN/loopback ou header ui seuls ne
+suffisent pas ; invités, visiteurs, étrangers et cross-site restent refusés.
+Aucun formulaire, CLI, outil MCP écrivain ou commande physique n’est ajouté.
+Corps8192octets, classe de30écritures/10s par Caller sans majoration dashboard.
+
+GET est sans écriture : `{id,source,activated_at,halted,control_revision,
+delivery_sequence,next_delivery_sequence,last_delivery,last_control,state,
+currency,reset_candidate,balances}`. Les deux derniers reçus comprennent requête
+canonique et résultat ; aucune liste historique exhaustive. `?cycle_start=<ms>`
+donne les deux compartiments au plus d’un cycle observé, avec consumed_kwh,
+correction_kwh/net kwh, coût nullable et qualité. Le candidat reset est capturé
+par une DeviceView cohérente ; GET ne fige pas le capteur.
+
+POST reçoit un objet strict, sans Definition/Tariff/acteur/rôle arbitraire :
+
+| kind | Données |
+| --- | --- |
+| delta_sample | producer configuré, delivery_sequence entière>=1, ts UTCms, kwh fini>=0 |
+| delta_gap | Même identité/séquence/date, sans quantité ; absence explicite, pas zéro |
+| reset | request_id, expected_revision, candidate:{descriptor,ts,kwh}, accept_replacement explicite si le descripteur a changé |
+| correction | request_id, expected_revision, cycle_start exact, bucket:unpriced/configured, delta_kwh signé, delta_cost signé ou null/omis, currency si montant explicite |
+
+Delta est livré directement à l’application : client propriétaire responsable de
+l’outbox, d’un envoi en vol par compteur et du retry identique. Numéro attendu
+strictement contigu ; dernier doublon exact rend le reçu original. Conflit de
+contenu, trou ou ancien rejeu hors reçu conservé refusent sans nouveau comptage.
+La première quantité entière compte ; aucun delta n’est déduit du bus/cache.
+Jour/mois sont deux livraisons indépendantes. Le producteur n’est pas un jeton
+et Measured reste une provenance déclarée, pas une certification de mesure.
+
+Les contrôles ont leur propre révision/reçu. Le tuple attendu est retrouvé avant
+horloge/candidat mutable, même si une observation a suivi ou si l’horloge a reculé.
+Un autre contrôle rend l’ancienne révision périmée. Reset compare au snapshot
+recapturé hors SQL, ré-ancre au Sample.ts sans consommation ; il ne migre ni
+point/meter/Definition/fuseau. Correction porte sur une balance existante à
+State.snapshot.ts, sans changer l’ancre. Quantités/coûts connus doivent rester
+finis et nets>=0, par compartiment et agrégat. Une monnaie différente du registre
+ne convertit rien. Coût omis signifie inconnu, zéro monétaire explicite est distinct ;
+une fois inconnu, un delta monétaire ultérieur ne reconstitue pas le total.
+
+Le succès200 suit le commit durable et sa restauration de politique. 409 indique
+conflit/trou/périmé et peut fournir curseur/révision ;422 entrée invalide,403 droits,
+413 corps trop grand,429 débit,503 Busy,500 résultat d’écriture incertain. Un Err
+postCOMMIT peut avoir écrit : relire ou retry du même tuple, pas de rollback promis.
+Après échec d’activation initiale, un POST peut seulement rétablir la borne de
+configuration et rendre409 sans ACK de quantité ; GET permet de reprendre avec
+une nouvelle observation postactivation, sans backfill. GET lui-même n’active rien.
+
+Prix optionA conservé : seul un prochain Sample admissible postarmement promeut
+le prix après son propre comptage inconnu. Reset/Correction/Gap ne le font pas.
+Les garanties, qualité/version et limites sont détaillées dans
+[le raccord post-C8](historique-energie.md#periodic-owned-operations).
+
 L'acceptation Rust/API ne constitue pas une validation du rendu web, d'un bundle
 reconstruit ultérieurement ou d'une livraison intégrée.
 

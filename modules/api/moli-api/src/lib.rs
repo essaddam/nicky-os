@@ -25,6 +25,7 @@ mod automations;
 mod caller;
 mod cast;
 mod dependencies;
+mod energy_periodic;
 mod guard;
 mod home_assistant;
 mod integrations;
@@ -345,6 +346,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .route("/api/system", get(system::system))
         .route("/api/energy", get(rest::energy))
         .route("/api/energy/series", get(rest::energy_series))
+        .merge(energy_periodic::routes())
         .merge(assistant_routes())
         .route(
             "/api/automations",

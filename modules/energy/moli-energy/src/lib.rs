@@ -10,6 +10,7 @@ pub mod config;
 mod estimate;
 pub mod meter;
 pub mod periodic;
+pub mod periodic_operations;
 mod periodic_source;
 pub use periodic_source::{PeriodicInfo, PricingInfo, Window as PeriodicWindow};
 pub mod points;
@@ -155,6 +156,96 @@ pub struct Report {
 }
 
 impl Energy {
+    /// Trusted application entry; the HTTP surface establishes owner authority.
+    /// The permit remains with the blocking write after a caller disconnects.
+    pub async fn periodic_operation(
+        &self,
+        id: String,
+        request: periodic_operations::OperationRequest,
+    ) -> Result<periodic_operations::OperationReceipt, EnergyError> {
+        request.check()?;
+        let entry = self
+            .inner
+            .config
+            .periodic
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| EnergyError::Invalid("periodic.unknown_counter".into()))?;
+        let declaration = periodic_source::Declaration::of(&self.inner.config, entry)?;
+        let price = periodic_source::PriceRequest::new(
+            self.inner.config.periodic_price(entry),
+            &self.inner.config.currency,
+        )?;
+        let permit = Arc::clone(&self.inner.periodic_slot)
+            .try_acquire_owned()
+            .map_err(|_| periodic::Rejected::Busy)?;
+        // Capture before the SQL lock, never from an event payload. A retry is
+        // recovered by Store before it considers this mutable observation.
+        let observation = declaration
+            .point
+            .as_deref()
+            .map(|point| periodic_source::observation(&self.inner.hub, point));
+        let store = Arc::clone(&self.inner.store);
+        let reset = matches!(
+            &request,
+            periodic_operations::OperationRequest::Reset { .. }
+        );
+        let delta = request.delivery().is_some();
+        let result = blocking(move || {
+            let _permit = permit;
+            store.source_operation(
+                &declaration,
+                &request,
+                observation.as_ref(),
+                price,
+                now_ms(),
+            )
+        })
+        .await;
+        if let Ok(receipt) = &result
+            && (reset || delta)
+        {
+            self.inner.store.source_status(
+                &id,
+                if receipt.state.available {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+            );
+        }
+        result
+    }
+
+    /// Recovery and one-cycle inspection only: this never activates or writes.
+    pub async fn periodic_control(
+        &self,
+        id: String,
+        cycle_start: Option<u64>,
+    ) -> Result<periodic_operations::ControlView, EnergyError> {
+        let entry = self
+            .inner
+            .config
+            .periodic
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| EnergyError::Invalid("periodic.unknown_counter".into()))?;
+        let declaration = periodic_source::Declaration::of(&self.inner.config, entry)?;
+        let permit = Arc::clone(&self.inner.periodic_slot)
+            .try_acquire_owned()
+            .map_err(|_| periodic::Rejected::Busy)?;
+        let observation = declaration
+            .point
+            .as_deref()
+            .map(|point| periodic_source::observation(&self.inner.hub, point));
+        let store = Arc::clone(&self.inner.store);
+        blocking(move || {
+            let _permit = permit;
+            store.source_control(&declaration, observation.as_ref(), cycle_start)
+        })
+        .await
+    }
+
     /// Apply one explicitly sequenced periodic input. No input is acknowledged
     /// before its balances and receipt commit together. This library entry does
     /// not authorize callers, subscribe to the bus or activate a definition.
@@ -223,11 +314,7 @@ impl Energy {
         let events = hub.subscribe();
         for entry in &config.periodic {
             let declaration = periodic_source::Declaration::of(&config, entry)?;
-            let price = config
-                .meters
-                .iter()
-                .find(|meter| meter.id == entry.meter)
-                .and_then(|meter| meter.price);
+            let price = config.periodic_price(entry);
             if let Err(error) =
                 store.source_activate_pricing(&declaration, price, &config.currency, now_ms())
             {
@@ -357,6 +444,9 @@ impl Energy {
             .await?
         };
         for (info, entry) in periodic.iter_mut().zip(&config.periodic) {
+            if info.source == periodic::Source::Delta {
+                continue;
+            }
             let mut declaration = periodic_source::Declaration::of(config, entry)?;
             declaration.point.clone_from(&info.point);
             info.source_available = periodic_source::available(&self.inner.hub, &declaration);
@@ -656,8 +746,11 @@ impl Recorder {
             HashMap::new();
         for entry in &config.periodic {
             if let Ok(declaration) = periodic_source::Declaration::of(&config, entry) {
+                let Some(point) = declaration.point.clone() else {
+                    continue;
+                };
                 periodic_by_point
-                    .entry(declaration.point.clone())
+                    .entry(point)
                     .or_default()
                     .push(declaration);
             }
@@ -900,11 +993,36 @@ impl Recorder {
         let Some(declarations) = self.periodic_by_point.get(point) else {
             return;
         };
+        let capture_declarations = declarations.clone();
+        let store = Arc::clone(&self.store);
+        let fences = match blocking(move || {
+            store.source_capture_fences_by_id(&capture_declarations)
+        })
+        .await
+        {
+            Ok(fences) => fences,
+            Err(error) => {
+                for declaration in declarations {
+                    self.store
+                        .source_status(&declaration.definition.id, source_error(&error));
+                }
+                return;
+            }
+        };
         // One coherent view for the source, shared by day/month definitions.
         // The event payload may precede a unit change, so it is only a wakeup.
+        // Every fence precedes this view; no SQL lock is held across the Hub.
         let observation = periodic_source::observation(&self.hub, point);
-        for declaration in declarations {
-            let descriptor = observation.descriptor.clone();
+        for (declaration, fence) in declarations.iter().zip(fences) {
+            let fence = match fence {
+                Ok(fence) => fence,
+                Err(error) => {
+                    self.store
+                        .source_status(&declaration.definition.id, source_error(&error));
+                    continue;
+                }
+            };
+            let captured = observation.clone();
             let available = observation.available;
             let sample = observation.sample;
             let store = Arc::clone(&self.store);
@@ -912,16 +1030,19 @@ impl Recorder {
             let id = declaration.definition.id.clone();
             let price = self
                 .config
-                .meters
+                .periodic
                 .iter()
-                .find(|meter| meter.id == declaration.meter)
-                .and_then(|meter| meter.price);
+                .find(|entry| entry.id == id)
+                .and_then(|entry| self.config.periodic_price(entry));
             let pricing = periodic_source::PriceRequest::new(price, &self.config.currency);
             let result = blocking(move || {
-                store.source_update_pricing(&declaration, descriptor, sample, pricing?, now_ms())
+                store.source_update_captured(&declaration, captured, pricing?, &fence, now_ms())
             })
             .await;
             let status = match &result {
+                // Keep the status installed by the completed control. A tick
+                // or later event will capture again under its new revision.
+                Ok("stale_capture") => continue,
                 Ok(code) => *code,
                 Err(error) => source_error(error),
             };
@@ -1564,6 +1685,84 @@ mod periodic_source_r1 {
         assert_eq!(f.amount(), Some(0.0));
         f.close().await;
     }
+    #[tokio::test]
+    async fn periodic_source_r1_retained_capture_cannot_halt_a_completed_reset() {
+        let mut f = Fixture::new().await;
+        let first = f.publish(100.0).await;
+        f.deliver(&first).await;
+        let second = f.publish(100.5).await;
+        f.deliver(&second).await;
+        let fence = f
+            .recorder
+            .store
+            .source_capture_fences(std::slice::from_ref(&f.declaration))
+            .unwrap()
+            .remove(0);
+        let retained = periodic_source::observation(&f.recorder.hub, "synthetic:meter/index");
+        f.update(Update::Unit(Unit::WattHour)).await;
+        let _replacement = f.publish(50_000.0).await;
+        let current = periodic_source::observation(&f.recorder.hub, "synthetic:meter/index");
+        let reading = current.sample.unwrap();
+        let reset = periodic_operations::OperationRequest::Reset {
+            request_id: "capture_reset".into(),
+            expected_revision: 0,
+            candidate: periodic_operations::ResetCandidate {
+                descriptor: current.descriptor.clone().unwrap(),
+                ts: reading.ts,
+                kwh: reading.kwh,
+            },
+            accept_replacement: true,
+        };
+        let pricing = periodic_source::PriceRequest::new(None, "EUR").unwrap();
+        let receipt = f
+            .recorder
+            .store
+            .source_operation(
+                &f.declaration,
+                &reset,
+                Some(&current),
+                pricing.clone(),
+                now_ms(),
+            )
+            .unwrap();
+        let before = serde_json::to_value(
+            f.recorder
+                .store
+                .source_control(&f.declaration, None, None)
+                .unwrap(),
+        )
+        .unwrap();
+        let retained_status = f
+            .recorder
+            .store
+            .source_update_captured(&f.declaration, retained, pricing.clone(), &fence, now_ms())
+            .unwrap();
+        let after = serde_json::to_value(
+            f.recorder
+                .store
+                .source_control(&f.declaration, None, None)
+                .unwrap(),
+        )
+        .unwrap();
+        let fresh = f.publish(50_200.0).await;
+        f.deliver(&fresh).await;
+        let quantity = f.amount();
+        let retry = f
+            .recorder
+            .store
+            .source_operation(&f.declaration, &reset, None, pricing, 1)
+            .unwrap();
+        f.close().await;
+        assert_eq!(
+            after, before,
+            "retained capture must not undo a completed reset"
+        );
+        assert_ne!(retained_status, "discontinuity");
+        assert!((quantity.unwrap() - 0.7).abs() < 1e-9);
+        assert!(retry.duplicate);
+        assert_eq!(retry.state, receipt.state);
+    }
+
     #[tokio::test]
     async fn periodic_source_r1_rebase_requires_three_consumed_coherent_observations() {
         let mut f = Fixture::new().await;

@@ -6,13 +6,58 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use super::{EnergyError, Store, periodic};
 use crate::meter::Reading;
 use crate::periodic::{
-    Balance, Change, Definition, Input, MAX_FRAGMENTS, MAX_METERS, Rejected, State, Tariff,
+    Balance, Change, Definition, Input, MAX_FRAGMENTS, MAX_METERS, Rejected, Source, State, Tariff,
 };
+#[cfg(test)]
+use crate::periodic_source::Descriptor;
 use crate::periodic_source::{
-    CONFIGURED_TARIFF, Checkpoint, Declaration, Descriptor, PeriodicInfo, PriceRequest, Pricing,
-    Window, same_index, step,
+    CONFIGURED_TARIFF, CaptureFence, Checkpoint, Declaration, Observation, PeriodicInfo,
+    PriceRequest, Pricing, Window, same_index, step,
 };
 use crate::report;
+
+mod operations;
+
+const ADJUSTED: i64 = 1;
+const PARTIAL: i64 = 2;
+
+#[derive(Clone, Debug)]
+struct OwnedBalance {
+    balance: Balance,
+    quality: i64,
+}
+impl std::ops::Deref for OwnedBalance {
+    type Target = Balance;
+    fn deref(&self) -> &Balance {
+        &self.balance
+    }
+}
+
+struct Totals {
+    consumed: f64,
+    correction: f64,
+    net: f64,
+    known_cost: f64,
+}
+fn totals(rows: &[OwnedBalance]) -> Result<Totals, EnergyError> {
+    let consumed: f64 = rows.iter().map(|r| r.consumed_kwh).sum();
+    let correction: f64 = rows.iter().map(|r| r.correction_kwh).sum();
+    let net = consumed + correction;
+    if !consumed.is_finite()
+        || consumed < 0.0
+        || !correction.is_finite()
+        || !net.is_finite()
+        || net < 0.0
+    {
+        return Err(Rejected::InvalidInput.into());
+    }
+    Ok(Totals {
+        consumed,
+        correction,
+        net,
+        known_cost: rows.iter().filter_map(|r| r.cost).sum(),
+    })
+}
 
 const MAX_CHECKPOINT_BYTES: usize = 8192;
 const MAX_REDUCER_BYTES: usize = 128 * 1024;
@@ -86,11 +131,21 @@ fn physical(balance: &Balance) -> bool {
         && (balance.consumed_kwh + balance.correction_kwh).is_finite()
 }
 
-fn stored_cost(balance: &Balance) -> bool {
+fn adjusted_physical(balance: &Balance) -> bool {
+    balance.consumed_kwh.is_finite()
+        && balance.consumed_kwh >= 0.0
+        && balance.correction_kwh.is_finite()
+        && (balance.consumed_kwh + balance.correction_kwh).is_finite()
+        && balance.consumed_kwh + balance.correction_kwh >= 0.0
+}
+
+fn stored_cost(balance: &OwnedBalance) -> bool {
     if balance.tariff.is_some() {
         balance
             .cost
-            .is_some_and(|cost| cost.is_finite() && cost >= 0.0)
+            .map_or(balance.quality & ADJUSTED != 0, |cost| {
+                cost.is_finite() && cost >= 0.0
+            })
     } else {
         balance.cost.is_none_or(|cost| same_index(cost, 0.0))
     }
@@ -102,10 +157,11 @@ fn compartments(
     conn: &Connection,
     definition: &Definition,
     cycle: u64,
-) -> Result<Option<Vec<Balance>>, EnergyError> {
+) -> Result<Option<Vec<OwnedBalance>>, EnergyError> {
+    let extended = load(conn, &definition.id)?.is_some_and(|c| c.operations.is_some());
     let mut stmt = conn.prepare(
         "SELECT CASE WHEN length(CAST(tariff AS BLOB))<=64 THEN tariff ELSE '!' END,
-                consumed,correction,cost,estimated FROM periodic_balance
+                consumed,correction,cost,estimated,quality FROM periodic_balance
          WHERE meter=?1 AND cycle=?2 ORDER BY tariff LIMIT 3",
     )?;
     let rows = stmt
@@ -116,21 +172,30 @@ fn compartments(
             ],
             |row| {
                 let name: String = row.get(0)?;
-                Ok(Balance {
-                    cycle_start: cycle,
-                    tariff: (!name.is_empty()).then_some(name),
-                    consumed_kwh: row.get(1)?,
-                    correction_kwh: row.get(2)?,
-                    cost: row.get(3)?,
-                    allocation_estimated: row.get(4)?,
-                    basis: definition.basis,
+                Ok(OwnedBalance {
+                    balance: Balance {
+                        cycle_start: cycle,
+                        tariff: (!name.is_empty()).then_some(name),
+                        consumed_kwh: row.get(1)?,
+                        correction_kwh: row.get(2)?,
+                        cost: row.get(3)?,
+                        allocation_estimated: row.get(4)?,
+                        basis: definition.basis,
+                    },
+                    quality: row.get(5)?,
                 })
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     if rows.len() > 2
         || rows.iter().any(|b| {
-            !physical(b)
+            !(0..=3).contains(&b.quality)
+                || (b.quality != 0 && !extended)
+                || (if b.quality & ADJUSTED == 0 {
+                    !physical(b)
+                } else {
+                    !adjusted_physical(b)
+                })
                 || b.tariff
                     .as_deref()
                     .is_some_and(|name| name != CONFIGURED_TARIFF)
@@ -146,7 +211,21 @@ fn pricing_matches(checkpoint: &Checkpoint, state: Option<&State>) -> Result<(),
         .pricing
         .as_ref()
         .map_or_else(Tariff::default, Pricing::tariff);
-    if state.is_some() != checkpoint.first_anchor.is_some()
+    let has_state = match checkpoint.declaration.definition.source {
+        Source::Cumulative => checkpoint.first_anchor.is_some(),
+        Source::Delta => checkpoint
+            .operations
+            .as_ref()
+            .is_some_and(|o| o.delivery.is_some()),
+    };
+    let invalid_receipt = checkpoint.operations.as_ref().is_some_and(|o| {
+        [o.delivery.as_ref(), o.control.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|r| state.is_none_or(|s| r.receipt.state.sequence > s.snapshot.sequence))
+    });
+    if state.is_some() != has_state
+        || invalid_receipt
         || state.is_some_and(|s| {
             s.snapshot.tariff != expected
                 || checkpoint
@@ -298,7 +377,7 @@ fn monetary_overflow(
     definition: &Definition,
     plan: &SamplePlan,
 ) -> Result<bool, EnergyError> {
-    let mut cycles: BTreeMap<u64, Vec<Balance>> = BTreeMap::new();
+    let mut cycles: BTreeMap<u64, Vec<OwnedBalance>> = BTreeMap::new();
     let mut overflow = false;
     for change in &plan.changes {
         if !physical(change)
@@ -314,6 +393,7 @@ fn monetary_overflow(
             let rows = compartments(conn, definition, change.cycle_start)?
                 .ok_or(Rejected::InvalidInput)?;
             if rows.iter().any(|row| !stored_cost(row))
+                || !totals(&rows)?.known_cost.is_finite()
                 || rows.iter().any(|row| row.tariff.is_some())
                     && plan
                         .pricing
@@ -328,6 +408,7 @@ fn monetary_overflow(
             .get_mut(&change.cycle_start)
             .ok_or(Rejected::InvalidInput)?;
         let previous = rows.iter().position(|b| b.tariff == change.tariff);
+        let quality = previous.map_or(0, |i| rows[i].quality);
         let mut total = change.clone();
         if let Some(index) = previous {
             let was = &rows[index];
@@ -337,10 +418,12 @@ fn monetary_overflow(
             total.allocation_estimated |= was.allocation_estimated;
         }
         // Physical arithmetic is classified before any monetary outcome.
-        if !physical(&total) {
+        if !adjusted_physical(&total) {
             return Err(Rejected::InvalidInput.into());
         }
-        if change.tariff.is_some() && (change.cost.is_none() || total.cost.is_none()) {
+        if change.tariff.is_some()
+            && (change.cost.is_none() || (total.cost.is_none() && quality & ADJUSTED == 0))
+        {
             return Err(Rejected::InvalidInput.into());
         }
         overflow |= change.cost.is_some_and(|v| !v.is_finite())
@@ -349,18 +432,14 @@ fn monetary_overflow(
             return Err(Rejected::InvalidInput.into());
         }
         if let Some(index) = previous {
-            rows[index] = total;
+            rows[index].balance = total;
         } else {
-            rows.push(total);
+            rows.push(OwnedBalance {
+                balance: total,
+                quality: 0,
+            });
         }
-        if !rows
-            .iter()
-            .map(|row| row.consumed_kwh)
-            .sum::<f64>()
-            .is_finite()
-        {
-            return Err(Rejected::InvalidInput.into());
-        }
+        overflow |= !totals(rows)?.known_cost.is_finite();
         if rows.len() > 2 || cycles.len() > MAX_FRAGMENTS {
             return Err(Rejected::Limit.into());
         }
@@ -378,6 +457,9 @@ fn source_window(
         from,
         to,
         kwh: None,
+        consumed_kwh: None,
+        correction_kwh: None,
+        adjusted: false,
         cost: None,
         cost_status: "absent",
         partial: checkpoint.first_anchor.is_none_or(|a| a >= from),
@@ -387,17 +469,24 @@ fn source_window(
         window.cost_status = "invalid";
         return Ok(window);
     };
+    let gap = checkpoint.operations.as_ref().and_then(|o| o.gap_since);
+    window.partial |= gap.is_some_and(|at| at < to);
     if rows.is_empty() {
+        window.partial |= checkpoint.declaration.definition.source == Source::Delta;
         return Ok(window);
     }
-    let kwh: f64 = rows.iter().map(|b| b.consumed_kwh).sum();
-    if !kwh.is_finite() {
+    let Ok(sum) = totals(&rows) else {
         window.cost_status = "invalid";
         return Ok(window);
-    }
-    window.kwh = Some(kwh);
+    };
+    window.kwh = Some(sum.net);
+    window.consumed_kwh = Some(sum.consumed);
+    window.correction_kwh = Some(sum.correction);
+    window.adjusted = rows.iter().any(|r| r.quality & ADJUSTED != 0);
+    window.partial |= rows.iter().any(|r| r.quality & PARTIAL != 0);
     window.allocation_estimated = rows.iter().any(|b| b.allocation_estimated);
     if rows.iter().any(|b| !stored_cost(b))
+        || !sum.known_cost.is_finite()
         || rows.iter().any(|b| b.tariff.is_some())
             && checkpoint
                 .pricing
@@ -405,11 +494,11 @@ fn source_window(
                 .is_none_or(|p| p.registry_currency.is_none())
     {
         window.cost_status = "invalid";
-    } else if rows.iter().any(|b| b.tariff.is_none()) {
+    } else if rows.iter().any(|b| b.tariff.is_none() || b.cost.is_none()) {
         // Includes an old unknown-price delta-zero line with Some(0).
         window.cost_status = "unknown";
     } else {
-        let cost: f64 = rows.iter().filter_map(|b| b.cost).sum();
+        let cost = sum.known_cost;
         if cost.is_finite() {
             window.cost = Some(cost);
             window.cost_status = "known";
@@ -502,31 +591,118 @@ impl Store {
     pub(crate) fn source_update(
         &self,
         declaration: &Declaration,
-        descriptor: Result<Descriptor, &str>,
+        descriptor: Result<Descriptor, &'static str>,
         sample: Option<Reading>,
         now: u64,
     ) -> Result<&'static str, EnergyError> {
-        self.source_ingest(declaration, descriptor, sample, None, now)
+        self.source_ingest(
+            declaration,
+            Observation {
+                descriptor,
+                available: sample.is_some(),
+                sample,
+            },
+            None,
+            None,
+            now,
+        )
     }
+    /// Snapshot all control revisions before the shared Hub capture. A refused
+    /// checkpoint stays local to its ID; shared admission/schema failure is
+    /// distinct. Release the connection before DeviceView or any await.
+    pub(crate) fn source_capture_fences_by_id(
+        &self,
+        declarations: &[Declaration],
+    ) -> Result<Vec<Result<CaptureFence, EnergyError>>, EnergyError> {
+        if declarations.len() > MAX_METERS {
+            return Err(Rejected::Limit.into());
+        }
+        let conn = self.conn();
+        // A missing/unreadable shared schema can fail the whole capture. An
+        // individual row's version, size or decoding error must not do so.
+        drop(conn.prepare("SELECT checkpoint FROM periodic_source WHERE meter=?1")?);
+        Ok(declarations
+            .iter()
+            .map(|declaration| {
+                load(&conn, &declaration.definition.id).map(|checkpoint| CaptureFence {
+                    id: declaration.definition.id.clone(),
+                    revision: checkpoint
+                        .as_ref()
+                        .and_then(|c| c.operations.as_ref())
+                        .map_or(0, |o| o.revision),
+                })
+            })
+            .collect())
+    }
+
+    // Keep the original single-source F1 oracles unchanged. The production
+    // fanout consumes each result separately through the by-ID entry above.
+    #[cfg(test)]
+    pub(crate) fn source_capture_fences(
+        &self,
+        declarations: &[Declaration],
+    ) -> Result<Vec<CaptureFence>, EnergyError> {
+        self.source_capture_fences_by_id(declarations)?
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn source_update_captured(
+        &self,
+        declaration: &Declaration,
+        observation: Observation,
+        pricing: PriceRequest,
+        fence: &CaptureFence,
+        now: u64,
+    ) -> Result<&'static str, EnergyError> {
+        self.source_ingest(declaration, observation, Some(pricing), Some(fence), now)
+    }
+
+    #[cfg(test)]
     pub(crate) fn source_update_pricing(
         &self,
         declaration: &Declaration,
-        descriptor: Result<Descriptor, &str>,
+        descriptor: Result<Descriptor, &'static str>,
         sample: Option<Reading>,
         pricing: PriceRequest,
         now: u64,
     ) -> Result<&'static str, EnergyError> {
-        self.source_ingest(declaration, descriptor, sample, Some(pricing), now)
+        self.source_ingest(
+            declaration,
+            Observation {
+                descriptor,
+                available: sample.is_some(),
+                sample,
+            },
+            Some(pricing),
+            None,
+            now,
+        )
     }
     fn source_ingest(
         &self,
         declaration: &Declaration,
-        descriptor: Result<Descriptor, &str>,
-        sample: Option<Reading>,
+        observation: Observation,
         pricing: Option<PriceRequest>,
+        fence: Option<&CaptureFence>,
         now: u64,
     ) -> Result<&'static str, EnergyError> {
+        let Observation {
+            descriptor, sample, ..
+        } = observation;
         self.source_transaction(|conn| {
+            if let Some(fence) = fence {
+                let checkpoint = load(conn, &declaration.definition.id)?;
+                let revision = checkpoint
+                    .as_ref()
+                    .and_then(|c| c.operations.as_ref())
+                    .map_or(0, |o| o.revision);
+                if fence.id != declaration.definition.id || fence.revision != revision {
+                    // No enrollment, pricing sync, descriptor halt or sample
+                    // mutation from an observation taken before this control.
+                    return Ok("stale_capture");
+                }
+            }
             let mut checkpoint = enrolled(conn, declaration, now)?;
             if checkpoint.declaration != *declaration {
                 checkpoint.halted = true;
@@ -634,6 +810,19 @@ impl Store {
             // tries to reassign it. No reinterpretation of acquired balances.
             info.point.clone_from(&checkpoint.declaration.point);
             info.meter.clone_from(&checkpoint.declaration.meter);
+            info.source = definition.source;
+            info.producer.clone_from(&checkpoint.declaration.producer);
+            if definition.source == Source::Delta {
+                let delivery = checkpoint
+                    .operations
+                    .as_ref()
+                    .and_then(|o| o.delivery.as_ref());
+                info.delivery_sequence =
+                    delivery.and_then(|r| r.request.delivery().map(|(_, s, _, _)| s));
+                info.last_delta_kwh =
+                    delivery.and_then(|r| r.request.delivery().and_then(|(_, _, _, kwh)| kwh));
+                info.source_available = state.as_ref().is_some_and(|s| s.snapshot.available);
+            }
             info.cycle = definition.cycle;
             info.timezone.clone_from(&definition.timezone);
             info.activated_at = Some(checkpoint.activated_at);
@@ -666,6 +855,8 @@ impl Store {
                 "discontinuity"
             } else if info.sequence == 0 {
                 "initializing"
+            } else if definition.source == Source::Delta && !info.source_available {
+                "unavailable"
             } else if checkpoint.last_seen.is_some_and(|r| {
                 checkpoint
                     .tracker
@@ -712,10 +903,11 @@ mod tests {
                 source: Source::Cumulative,
                 basis: Basis::Measured,
             },
-            meter: "index".into(),
-            point: "synthetic:meter/index".into(),
-            max_power_kw: 36.0,
+            meter: Some("index".into()),
+            point: Some("synthetic:meter/index".into()),
+            max_power_kw: Some(36.0),
             normalization: "tracker-v1/never/unfiltered".into(),
+            producer: None,
         }
     }
     fn descriptor() -> Descriptor {
@@ -877,7 +1069,7 @@ mod tests {
                 .is_err()
         );
         let mut changed = d.clone();
-        changed.point = "synthetic:other/index".into();
+        changed.point = Some("synthetic:other/index".into());
         assert_eq!(
             sample(&store, &changed, 3 * H, 101.0).unwrap(),
             "binding_changed"
@@ -1255,6 +1447,168 @@ mod tests {
         );
         stop.cancel();
         driver.await.unwrap();
+    }
+
+    mod periodic_source_r1 {
+        use super::*;
+
+        fn retained_rows(store: &Store, id: &str) -> serde_json::Value {
+            serde_json::Value::Array(
+                tables(store)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|table| {
+                        serde_json::Value::Array(
+                            table
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter(|row| row[0].as_str() == Some(id))
+                                .cloned()
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+
+        fn future_month_checkpoint(
+            store: &Store,
+            declaration: &Declaration,
+            observation: &Observation,
+        ) {
+            let reading = observation.sample.unwrap();
+            let reset = crate::periodic_operations::OperationRequest::Reset {
+                request_id: "month_setup".into(),
+                expected_revision: 0,
+                candidate: crate::periodic_operations::ResetCandidate {
+                    descriptor: observation.descriptor.clone().unwrap(),
+                    ts: reading.ts,
+                    kwh: reading.kwh,
+                },
+                accept_replacement: false,
+            };
+            store
+                .source_operation(
+                    declaration,
+                    &reset,
+                    Some(observation),
+                    PriceRequest::new(None, "EUR").unwrap(),
+                    moli_core::now_ms(),
+                )
+                .unwrap();
+            let mut future = serde_json::to_value(checkpoint(store, declaration)).unwrap();
+            future["operations"]["version"] = serde_json::json!(2);
+            let encoded = serde_json::to_string(&future).unwrap();
+            store
+                .conn()
+                .execute(
+                    "UPDATE periodic_source SET checkpoint=?2 WHERE meter=?1",
+                    params!["month", encoded],
+                )
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn future_checkpoint_only_blocks_its_own_fanout() {
+            use moli_core::Value;
+            use std::sync::Arc;
+            use std::time::Duration;
+            let (hub, stop, mut driver, updates) = metadata_hub().await;
+            let mut work = tokio::spawn(async move {
+                let config: crate::Config = serde_json::from_value(serde_json::json!({
+                    "max_power_kw":1e9,
+                    "meter":[{"id":"index","name":"Index","point":"synthetic:meter/index","role":"total","reset":"never"}],
+                    "periodic":[{"id":"day","name":"Day","meter":"index","cycle":"day"},
+                        {"id":"month","name":"Month","meter":"index","cycle":"month"}]
+                })).unwrap();
+                config.check().unwrap();
+                let declarations: Vec<_> = config
+                    .periodic
+                    .iter()
+                    .map(|entry| Declaration::of(&config, entry).unwrap())
+                    .collect();
+                let store = Arc::new(Store::memory());
+                for declaration in &declarations {
+                    store
+                        .source_activate_pricing(declaration, None, "EUR", moli_core::now_ms())
+                        .unwrap();
+                }
+                let mut recorder = crate::Recorder::new(
+                    hub,
+                    config,
+                    std::collections::HashMap::new(),
+                    Arc::clone(&store),
+                );
+                publish_fixture_state(&mut recorder, &updates, "index", Value::Float(100.0)).await;
+                // First create a valid operations-v1 checkpoint. Only its
+                // version is then changed to a future format on the month ID.
+                let observation =
+                    crate::periodic_source::observation(&recorder.hub, "synthetic:meter/index");
+                future_month_checkpoint(&store, &declarations[1], &observation);
+                let before = retained_rows(&store, "month");
+                publish_fixture_state(&mut recorder, &updates, "index", Value::Float(100.2)).await;
+                let after_event = store.source_info(&declarations[0], "Day", moli_core::now_ms());
+                recorder.read_periodic().await;
+                let after_tick = store.source_info(&declarations[0], "Day", moli_core::now_ms());
+                publish_fixture_state(&mut recorder, &updates, "index", Value::Float(100.4)).await;
+                let day = store.source_info(&declarations[0], "Day", moli_core::now_ms());
+                let month = store.source_info(&declarations[1], "Month", moli_core::now_ms());
+                let quantity: f64 = balances(&store, &declarations[0])
+                    .iter()
+                    .map(|row| row.consumed_kwh)
+                    .sum();
+                (
+                    before,
+                    retained_rows(&store, "month"),
+                    after_event,
+                    after_tick,
+                    day,
+                    month,
+                    quantity,
+                )
+            });
+            let result = tokio::time::timeout(Duration::from_secs(20), &mut work).await;
+            if result.is_err() {
+                work.abort();
+                let _ = work.await;
+            }
+            stop.cancel();
+            let collected = if let Ok(result) =
+                tokio::time::timeout(Duration::from_secs(5), &mut driver).await
+            {
+                result.is_ok()
+            } else {
+                driver.abort();
+                let _ = driver.await;
+                false
+            };
+            assert!(
+                collected,
+                "synthetic driver must be harvested before the oracle"
+            );
+            let (before, after, event, tick, day, month, quantity) = result.unwrap().unwrap();
+            assert_eq!(
+                after, before,
+                "future checkpoint, reducer and rows must stay untouched"
+            );
+            assert_eq!(month.status, "storage_error");
+            assert_eq!(
+                event.sequence, 2,
+                "a refused month must not block a valid day"
+            );
+            assert_eq!(event.status, "ready");
+            assert_eq!(
+                tick.sequence, event.sequence,
+                "equal reread must not double count"
+            );
+            assert_eq!(tick.status, "ready");
+            assert_eq!(day.sequence, 3);
+            assert_eq!(day.status, "ready");
+            assert!((day.source_kwh.unwrap() - 100.4).abs() < 1e-9);
+            assert!((quantity - 0.4).abs() < 1e-9);
+        }
     }
 
     mod pricing_tests {
@@ -1968,7 +2322,7 @@ mod tests {
         fn source_pricing_physical_sum_error_is_never_a_monetary_fallback() {
             let store = Store::memory();
             let mut d = declaration("day", Cycle::Day);
-            d.max_power_kw = 1e308;
+            d.max_power_kw = Some(1e308);
             activate(&store, &d, Some(1e308), "EUR", H);
             sample(&store, &d, 2 * H, 0.0, Some(1e308), "EUR").unwrap();
             let cycle = periodic::load(&store.conn(), &d.definition)

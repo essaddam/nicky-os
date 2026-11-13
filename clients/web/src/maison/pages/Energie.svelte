@@ -4,7 +4,7 @@
   import { energy, useEnergy, euros, kwh, watts, power, liveLook, billOf } from '../lib/energy-live.svelte.js';
   import { offPeak, nextChange, clockText, minutesText, windowText, baseload, typicalDay, todayByHour, prices, advise } from '../lib/energy-advice.js';
   import { t, locale } from '../../lib/i18n.svelte.js';
-  import { periodicStatus, periodicQuantity, periodicDate, periodicCost, periodicCostStatus, periodicPricing, periodicMoney, periodicPrice } from '../lib/periodic-energy.js';
+  import { periodicStatus, periodicQuantity, periodicObservation, periodicDate, periodicCost, periodicCostStatus, periodicPricing, periodicMoney, periodicPrice } from '../lib/periodic-energy.js';
   import { liveBreakdown, historyBreakdown } from '../lib/energy-breakdown.js';
   import Icon from '../ui/Icon.svelte';
   import EnergyChart from '../ui/EnergyChart.svelte';
@@ -373,8 +373,9 @@
             <tbody>
               {#each s.periodic as counter (counter.id)}
                 {@const pricing = periodicPricing(counter)}
+                {@const observation = periodicObservation(counter)}
                 <tr>
-                  <th scope="row">{counter.name}<small>{counter.cycle === 'day' ? t('energie.periodic.day') : t('energie.periodic.month')}</small></th>
+                  <th scope="row">{counter.name}<small>{counter.cycle === 'day' ? t('energie.periodic.day') : t('energie.periodic.month')}</small><small>{t(observation.labelKey)}</small></th>
                   {#each [counter.current, counter.previous] as window}
                     {@const cost = periodicCost(window, counter.pricing)}
                     <td>
@@ -394,10 +395,11 @@
                         <small>{t('energie.periodic.window', { from: periodicDate(window.from, counter.timezone, locale()), to: periodicDate(window.to, counter.timezone, locale()) })}</small>
                         {#if window.partial}<small>{t('energie.periodic.partial')}</small>{/if}
                         {#if window.allocation_estimated}<small>{t('energie.periodic.allocation')}</small>{/if}
+                        {#if window.adjusted}<small>{t('energie.periodic.adjusted')}</small>{/if}
                       {/if}
                     </td>
                   {/each}
-                  <td>{kwh(counter.source_kwh)} kWh<small>{periodicDate(counter.consumed_at, counter.timezone, locale())}</small></td>
+                  <td>{observation.value == null ? t('energie.periodic.absent') : `${kwh(observation.value)} kWh`}<small>{periodicDate(observation.timestamp, counter.timezone, locale())}</small></td>
                   <td>{t(periodicStatus(counter.status))}
                     {#if !counter.source_available && counter.status !== 'unavailable'}<small>{t('energie.periodic.offline')}</small>{/if}
                     {#if pricing.statusKey !== 'energie.periodic.pricing.status.ready'}

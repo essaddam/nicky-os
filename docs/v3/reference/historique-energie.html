@@ -2,7 +2,7 @@
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Historique et énergie · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
 <body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
 <header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="historique-energie.md">Lire en Markdown</a></header>
-<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#historique-moduleshistorymoli-history">Historique (modules/history/moli-history)</a><a class="h2" href="#politiques-de-conservation-storage-moduleshistorymoli-historysrcpolicyrs">Politiques de conservation ([storage], modules/history/moli-history/src/policy.rs)</a><a class="h2" href="#croissance-visible-apisystem-page-système">Croissance visible (/api/system, page Système)</a><a class="h2" href="#énergie-modulesenergymoli-energy">Énergie (modules/energy/moli-energy)</a><a class="h2" href="#service-darchive-indépendant-c1">Service d’archive indépendant (C1)</a></details></aside>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="../decisions/README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#historique-moduleshistorymoli-history">Historique (modules/history/moli-history)</a><a class="h2" href="#politiques-de-conservation-storage-moduleshistorymoli-historysrcpolicyrs">Politiques de conservation ([storage], modules/history/moli-history/src/policy.rs)</a><a class="h2" href="#croissance-visible-apisystem-page-système">Croissance visible (/api/system, page Système)</a><a class="h2" href="#énergie-modulesenergymoli-energy">Énergie (modules/energy/moli-energy)</a><a class="h3" href="#compteurs-périodiques-jourmois--candidat-de-raccord-du-29-octobre-2026">Compteurs périodiques jour/mois — candidat de raccord du 29 octobre 2026</a><a class="h3" href="#coûts-périodiques-fixes">Coûts périodiques fixes</a><a class="h3" href="#delta-resets-et-corrections-explicites--préparation-post-c8">Delta, resets et corrections explicites — préparation post-C8</a><a class="h2" href="#service-darchive-indépendant-c1">Service d’archive indépendant (C1)</a></details></aside>
 <main id="contenu" tabindex="-1"><h1 id="historique-et-énergie">Historique et énergie</h1>
 <blockquote>
 <p>Référence fonctionnelle reprise et raccordée à la V3. Les limites de qualification sont conservées.
@@ -279,6 +279,183 @@ part non mesurée), <code>/api/energy/series?step=hour|day|month</code>, outil M
 Énergie, carte Accueil ; la ligne « Électricité en direct » du prompt de Moli.</li>
 <li><strong>Brique future : production</strong> (panneaux solaires, injection, batterie).</li>
 </ul>
+<h3 id="compteurs-périodiques-jourmois--candidat-de-raccord-du-29-octobre-2026">Compteurs périodiques jour/mois — candidat de raccord du 29 octobre 2026</h3>
+<p>Le candidat ajoute une configuration optionnelle, l'ingestion sous le recorder énergie
+et une lecture dans <code>Summary.periodic</code>, donc dans GET <code>/api/energy</code>, MCP <code>energy</code> sans
+<code>step</code> et une section en lecture seule de la page Énergie. Les preuves du lot
+rapportent séparément les contrôles exécutés et leurs limites ; cette description
+du candidat ne vaut ni livraison ni clôture de #42.</p>
+<pre><code class="language-toml">[[energy.periodic]]
+id = "main_day"
+name = "Daily counter"
+meter = "main_index"
+cycle = "day" # ou "month"
+</code></pre>
+<p><code>meter</code> référence un <code>[[energy.meter]]</code> cumulatif mesuré existant, avec <code>reset = "never"</code>,
+sans <code>period</code>, <code>integrate</code> ou <code>estimate</code>. Le descripteur doit être numérique, lisible,
+non inscriptible, de sémantique énergie, en Wh/kWh ; les points calculés sont refusés.
+Cette admissibilité repose sur le contrat du pilote qui publie la mesure ; elle ne
+transforme pas une estimation externe mal déclarée en preuve physique.</p>
+<p>L'activation est persistée une seule fois. Le premier relevé valide strictement
+postérieur devient l'ancre ; aucune donnée antérieure n'est importée. Cette première
+période est partielle. Une ancre seule ne donne aucune quantité ; une seconde observation
+valide égale peut donner un vrai zéro. Une source indisponible reste distincte de zéro,
+sans effacer ses consommations acquises. Les fenêtres courante et précédente sont
+calculées côté serveur au fuseau IANA de la liaison, avec les jours de 23/25 heures.</p>
+<p>Liaison (source, provenance, unité/facteur, normalisation, cycle/fuseau), activation,
+normaliseur/suspect, dernier relevé vu, séquence, état et balances partagent une
+transaction FULL sous le même verrou. L'ingestion périodique est indépendante des
+prix inconnus et du commit horaire. Chaque essai relit le durable : un refus SQL/COMMIT
+n'avance pas le checkpoint ; un échec de restauration PRAGMA après un commit peut
+laisser un état durable avancé malgré l'erreur, sans garantir le retour à NORMAL.</p>
+<p>Doublons, conflits à timestamp identique, désordre et futur sont filtrés avant le
+normaliseur. Les baisses suspectes restent confirmables (100→99→101 peut reprendre).
+Un Rebase confirmé ou une liaison remplacée suspend ce compteur sans Reset implicite,
+sans perte de ses balances et sans mécanisme de réinitialisation dans la tranche C8.
+Le raccord explicite post-C8 préparé est décrit plus bas, avec contrôles NOT_RUN.
+Le bus ne garantit pas les deltas exactement une fois ; une remise à zéro cachée pendant
+une absence ne peut être déduite d'un index resté croissant au retour.</p>
+<p>Au plus 128 identités durables, dormantes comprises ; aucun identifiant lié n'accepte
+une mutation manuelle par l'entrée bibliothèque. Les identités autonomes restent
+utilisables séparément. Un rattrapage dépassant 512 fragments reste refusé explicitement.
+Les quantités de ces vues ne sont ajoutées ni aux totaux mesurés, ni au reste, ni aux
+estimations Powercalc. Leur répartition temporelle peut différer du lissage horaire.
+Les prix variables, CLI et publication de points Hub restent hors de ce raccord.
+Delta/reset/correction et le reliage de descripteur explicite sont préparés dans
+l’incrément post-C8 ci-dessous ; aucun contrôle n’est déduit de cette préparation.</p>
+<p><a id="periodic-fixed-costs"></a></p>
+<h3 id="coûts-périodiques-fixes">Coûts périodiques fixes</h3>
+<p>Le raccord Rust/API du prix fixe est accepté <strong>de phase</strong> le 7 novembre 2026
+(candidat <code>78254935</code>, 40 tests ciblés et contre-revue indépendante). Il relie le
+<code>price</code> optionnel déjà présent sur le <code>[[energy.meter]]</code> référencé au compteur
+périodique, sans nouveau champ TOML, moteur de prix ou route. Son affichage web et
+sa livraison intégrée ont leurs contrôles distincts ; cette description ne clôture
+pas #42 et ne qualifie ni navigateur vivant, ni Linux/#119, ni binaire portant un
+bundle reconstruit plus tard.</p>
+<p>Un prix absent laisse la quantité connue et le coût inconnu ; un prix explicitement
+égal à zéro est valide. La table globale HC/HP n'est pas raccordée à ces coûts
+périodiques : aucun prix courant, voisin, moyen ou horaire n'est utilisé en repli.
+L'abonnement mensuel n'est pas ventilé dans ces fenêtres. Il s'agit d'un coût calculé
+sur la consommation observée, pas d'une facture fournisseur certifiée.</p>
+<p><strong>Effet après le prochain relevé.</strong> Une première configuration, révision, suppression
+ou remise d'un prix arme une intention durable, séparée de la liaison physique.
+Le segment encore ouvert n'a pas de prix prouvé. Le prochain Sample admissible
+strictement postérieur à l'armement compte ce segment au coût inconnu, puis installe
+le nouveau prix pour les intervalles suivants. Exemple : index 100 à 10 h, prix révisé
+à 11 h, index 102 à 12 h puis 103 à 13 h : 2 kWh inconnus, puis 1 kWh au nouveau prix.
+Les montants déjà acquis avant 10 h ne changent pas.</p>
+<p>Le point de départ du pont est le <code>State.snapshot.ts</code> durable, même après un index
+égal dont le normaliseur a conservé une date plus ancienne. Un Sample admissible
+antérieur ou égal à l'armement peut encore compter son énergie dans l'inconnu, mais
+ne promeut pas le prix. Doublon, rejet ou suspect n'activent pas l'intention.
+P0→P1→P0 sans observation conserve le pont inconnu ; le retour à P0 ne prouve pas
+le prix du segment ouvert. Une requête identique après redémarrage ne réarme pas
+la date. Le prix fixe n'a pas de TTL de capteur inventé ; un tick ne redâte ni prix
+ni relevé. Les configurations intermédiaires jamais vues restent non prouvables.</p>
+<p>Intention, version monétaire, normaliseur/Tracker, séquences, Inputs et balances
+partagent la transaction FULL et sa connexion empruntée. Une activation SQL échouée
+est resynchronisée avant ingestion avec la requête explicite de la configuration.
+Une erreur SQL/COMMIT garde le refus/retry ; une erreur de restauration PRAGMA après
+COMMIT peut laisser le durable avancé malgré Err : relire avant réessai, sans promettre
+un rollback universel ou le retour à NORMAL.</p>
+<p>La valorisation prépare les vrais fragments du réducteur avant écriture. Un produit
+ou une addition monétaire nouvellement non finis seuls permettent un repli de tout
+le nouvel intervalle dans le compartiment inconnu, sans perdre ses kWh ni les coûts
+acquis. La requête fautive reste bloquée monétairement après redémarrage jusqu'à
+révision. Une vraie panne SQL, une limite, une quantité non finie ou un coût acquis
+corrompu ne deviennent pas ce repli ; leur erreur est conservée.</p>
+<p>Deux compartiments owned sont admis : nom vide pour l'inconnu, <code>configured</code> pour
+les coûts calculés dans la monnaie durable. Les changements de coefficient additionnent
+les coûts calculés sans réévaluer les anciennes quantités. La lecture de chaque
+fenêtre cherche trois lignes sentinelles sans filtre de noms ; troisième ligne ou
+nom étranger rend la fenêtre invalide, jamais une somme partielle affichée comme
+complète. Une ancienne ligne inconnue reste inconnue même si un delta nul y porte
+Some(0) dans la bibliothèque. Une ancre sans balance reste une absence de quantité.</p>
+<p>La monnaie du registre est durable. Une nouvelle monnaie incompatible ne convertit
+ni ne réétiquette les anciens chiffres et n'arrête pas l'énergie : seule la nouvelle
+valorisation devient indisponible. Le DTO donne cette monnaie historique et distingue
+prix configuré, dernier prix appliqué/date, intention pendante et état monétaire.
+Il n'expose pas une monnaie désirée séparée : le client ne peut pas affecter la monnaie
+historique à un nouveau coefficient incompatible. Le schéma exact est dans
+<a href="api.html#periodic-summary">Summary.periodic</a>.</p>
+<p><code>cost_status</code> distingue absent, inconnu, connu et invalide. Un coût connu peut porter
+sur une quantité partielle ; <code>partial</code> et <code>allocation_estimated</code> restent deux faits
+indépendants. Les fenêtres serveur courante/précédente sont conservées au fuseau
+du compteur. Aucune somme ou part de ces vues n'est ajoutée aux totaux mesurés,
+au reste ou aux estimations. Ancien DTO sans coût/pricing : quantité conservée,
+coût présenté inconnu, sans multiplication client prix×kWh ni repli sur le cache Hub.</p>
+<p>Le checkpoint ancien sans champ monétaire est lu comme historique non valorisé,
+jamais revalorisé au prix actuel. Le nouveau writer conserve <code>pricing.version=1</code>
+même après retrait du prix ; l'ancien writer strict refuse alors le checkpoint
+avant mutation. Version future, champ présent nul/invalide ou état incohérent : refus
+fermé, sans effacement ni réinitialisation. La monnaie n'est pas réétiquetée au retour
+d'une ancienne configuration. Les identifiants owned refusent les mutations manuelles.</p>
+<p>Plafonds conservés : 128 identités durables/dormantes/standalone, 128 tarifs pendants ancre
+comprise, 512 fragments, checkpoint 8 Kio et State 128 Kio. Les preuves de legacy et de
+résultat perdu après COMMIT sont des simulations, pas un ancien binaire exécuté ou
+une panne PRAGMA injectée. La traversée DST est prouvée au Store, pas par un essai
+physique du Recorder. Les profils privés insuffisants et autres suites de #42 restent
+indépendants de ce raccord fixe.</p>
+<p><a id="periodic-owned-operations"></a></p>
+<h3 id="delta-resets-et-corrections-explicites--préparation-post-c8">Delta, resets et corrections explicites — préparation post-C8</h3>
+<p>Les sept phases sont intégrées localement en C8 (8d697907, arbre9ce10651), avec
+R2 canonique29a18d30 et G8 acceptés ; ces acquis ne sont pas repris. L’incrément
+ci-dessous est du <strong>code préparé, non compilé/non exécuté</strong> à ce stade. #42 reste
+ouvert jusqu’aux contrôles/revue de cet incrément. Aucun navigateur ou terrain
+n’est qualifié par ce texte.</p>
+<p><code>[[energy.periodic]]</code> choisit exactement un <code>meter</code> cumulatif existant OU un
+flux delta explicite, sans faux meter horaire :</p>
+<pre><code class="language-toml">[[energy.periodic]]
+id = "delta_day"
+name = "Daily delta inputs"
+cycle = "day"
+delta = { producer = "synthetic_source", price = 0.20 } # prix fixe facultatif
+</code></pre>
+<p>Les anciens TOML restent valides. Le client propriétaire pousse ses kWh, date et
+séquence par la <a href="api.html#periodic-operations">ressource REST owned</a>, garde son outbox
+et réessaie à l’identique après réponse perdue. Un Gap est explicite ; le silence
+seul ne permet ni quantité0 ni détection de perte amont. Ce n’est pas une alimentation
+automatique par pilote ni un contrat exactement-une-fois du bus. Le premier delta
+compte en entier, au cycle de son instant ; il n’est pas une ancre cumulative.</p>
+<p>Reset est une opération propriétaire, sur candidat R1 recapturé puis comparé
+au durable : nouveau Tracker/ancrage au vrai Sample.ts, suspect/arrêt levés, pas
+de consommation inventée. Un descripteur nouveau exige accord explicite ; pas de
+migration de point/meter/cycle/fuseau. Le segment non prouvé est marqué partiel
+sur les cycles observés concernés, sans fabriquer une ligne0. Les vieux Events
+restent de simples réveils ; aucune garantie « dernière valeur physique au COMMIT »
+n’est introduite. Un paquet que le pilote redaterait à tort reste indétectable.</p>
+<p>Correction± vise un compartiment d’un cycle déjà observé ; consommé brut et
+correction restent séparés, le net est exposé. Input.ts reste la borne durable,
+pas now : la prochaine observation en transit n’est pas dépassée artificiellement.
+Coût signé explicite et monnaie du registre, ou coût absent=inconnu. Une correction
+n’utilise jamais le prix courant pour revaloriser l’ancien. Le zéro explicite
+conserve sa signification ; un coût déjà inconnu ne redevient pas connu par simple
+delta ultérieur. Net et coût final connus&gt;=0 sont les limites de ce registre de
+consommation, pas un registre d’export/crédit négatif.</p>
+<p>Les deux derniers reçus distincts livraison/contrôle, leurs séquences/révisions,
+operations.version1 permanente, State, balances et qualité partagent la transaction
+FULL existante. Pas de journal exhaustif nouveau. Récupération du tuple original
+avant contrôles mutables ; refus des anciens rejoués au-delà du reçu conservé.
+L’ancienne entrée bibliothèque continue à refuser owned. Un ancien writer C8
+strict refuse operations avant mutation ; null/version future/corruption ne sont
+pas des historiques à réinitialiser. Err postCOMMIT peut néanmoins avoir écrit ;
+les bornes et l’incertitude PRAGMA restent celles du contrat acquis.</p>
+<p>La migration additive locale ajoute quality, entier0 par défaut : bit1 ajustement,
+bit2 couverture partielle, aucune autre valeur admise. La ligne est validée sous
+ses anciens flags/version <strong>avant</strong> de lever le bit d’ajustement : un ancien coût
+configuredNULL/correction sans marqueur n’est jamais blanchi, même sur un autre
+cycle. Un type interne porte la qualité sans changer Balance/Input/Change publics.
+Le lecteur conserve deux noms et trois lignes sentinelles. Les inconnus volontaires
+restent inconnus après de nouveaux Samples ; les sommes consumed/correction/net et
+coûts connus sont contrôlées séparément par ligne et agrégat. Seul un nouvel overflow
+monétaire sélectionne le repli acquis, jamais quantité/SQL/Limit.</p>
+<p>Gap ouvert borné, puis qualité persistée sur512cycles observés au plus, sans
+parcours des jours vides ni limite arbitraire de toute l’histoire SQL. 4096 reste
+la borne du lecteur existant. Checkpoint8Kio, State128Kio et128identités restent
+inchangés ; pas d’éviction muette pour faire tenir un reçu. La page existante reste
+en lecture : observation index/delta, net et badge ajusté, partiel/allocation/coût
+inconnu séparés. Aucun formulaire, CLI, MCP écrivain, nouveau worker/point Hub ou
+ajout aux totaux/reste/estimations. Les17profils insuffisants restent indépendants.</p>
 <h2 id="service-darchive-indépendant-c1">Service d’archive indépendant (C1)</h2>
 <p><code>moli-archive</code> reçoit le journal immuable par HTTP, même sur la même machine. Il ne
 monte jamais le volume du cœur. Son volume contient les lots encore non publiés,

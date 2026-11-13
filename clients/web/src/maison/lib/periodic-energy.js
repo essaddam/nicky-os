@@ -8,6 +8,17 @@ export function periodicStatus(status, kind = 'source') {
 export function periodicQuantity(window) {
   return typeof window?.kwh === 'number' && Number.isFinite(window.kwh) ? window.kwh : null;
 }
+// Source kind is explicit. Only a legacy DTO without the field means index.
+export function periodicObservation(counter) {
+  const source = counter?.source === undefined ? 'cumulative' : counter.source;
+  const supported = source === 'cumulative' || source === 'delta';
+  const value = source === 'delta' ? counter?.last_delta_kwh : counter?.source_kwh;
+  return {
+    value: supported && typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null,
+    labelKey: `energie.periodic.source_${supported ? source : 'unknown'}`,
+    timestamp: supported && Number.isSafeInteger(counter?.consumed_at) && counter.consumed_at >= 0 ? counter.consumed_at : null,
+  };
+}
 export function periodicDate(timestamp, timezone, language) {
   if (!Number.isFinite(timestamp)) return '—';
   try {

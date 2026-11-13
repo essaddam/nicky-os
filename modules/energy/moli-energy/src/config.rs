@@ -34,7 +34,7 @@ pub struct Config {
     pub live: Option<Live>,
     #[serde(default, rename = "meter")]
     pub meters: Vec<MeterConfig>,
-    /// Read-only day/month views of a declared measured cumulative index.
+    /// Day/month views of a measured index or an explicit sequenced delta feed.
     #[serde(default)]
     pub periodic: Vec<PeriodicConfig>,
 }
@@ -44,8 +44,19 @@ pub struct Config {
 pub struct PeriodicConfig {
     pub id: String,
     pub name: String,
-    pub meter: String,
+    #[serde(default)]
+    pub meter: Option<String>,
     pub cycle: crate::periodic::Cycle,
+    #[serde(default)]
+    pub delta: Option<DeltaConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaConfig {
+    pub producer: String,
+    #[serde(default)]
+    pub price: Option<f64>,
 }
 
 fn default_timezone() -> String {
@@ -173,6 +184,17 @@ pub enum Reset {
 }
 
 impl Config {
+    pub(crate) fn periodic_price(&self, entry: &PeriodicConfig) -> Option<f64> {
+        if let Some(delta) = &entry.delta {
+            delta.price
+        } else {
+            entry
+                .meter
+                .as_ref()
+                .and_then(|id| self.meters.iter().find(|m| &m.id == id))
+                .and_then(|m| m.price)
+        }
+    }
     pub fn check(&self) -> Result<(), String> {
         TimeZone::get(&self.timezone).map_err(|e| format!("timezone {:?}: {e}", self.timezone))?;
         let mut ids = HashSet::new();

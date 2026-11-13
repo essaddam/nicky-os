@@ -37,6 +37,9 @@ fn budget(method: &Method, path: &str, from_dashboard: bool) -> Option<(&'static
     if !writes {
         return None;
     }
+    if path.starts_with("/api/energy/periodic/") {
+        return Some(("periodic", 30));
+    }
     if path == "/api/command" || path.starts_with("/api/labels/") {
         return Some(if from_dashboard {
             ("dashboard", 100)
@@ -148,6 +151,14 @@ mod tests {
 
     #[test]
     fn writes_have_a_budget_per_caller() {
+        assert_eq!(
+            budget(&Method::POST, "/api/energy/periodic/day", false),
+            Some(("periodic", 30))
+        );
+        assert_eq!(
+            budget(&Method::POST, "/api/energy/periodic/day", true),
+            Some(("periodic", 30))
+        );
         let limits = Limits::default();
         for _ in 0..30 {
             assert!(limits.allow("192.168.0.30", "command", 30));

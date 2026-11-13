@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::PeriodicConfig;
 use crate::meter::{Outcome, Reading, Tracker};
 use crate::periodic::{Basis, Cycle, Definition, Source, Tariff};
+use crate::periodic_operations::Operations;
+pub(crate) use crate::periodic_operations::SourceDescriptor as Descriptor;
 use crate::{Config, EnergyError, Step};
 
 // Exact finite values define observation identity. A tolerance would silently
@@ -188,18 +190,55 @@ impl PricingInfo {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Declaration {
     pub definition: Definition,
-    pub meter: String,
-    pub point: String,
-    pub max_power_kw: f64,
+    pub meter: Option<String>,
+    pub point: Option<String>,
+    pub max_power_kw: Option<f64>,
     // Explicit normalizer contract; changing it cannot silently adopt a row.
     pub normalization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<String>,
 }
 impl Declaration {
     pub fn of(config: &Config, entry: &PeriodicConfig) -> Result<Self, EnergyError> {
+        if entry.meter.is_some() == entry.delta.is_some() {
+            return Err(EnergyError::Invalid("periodic.source_xor".into()));
+        }
+        if entry.name.is_empty()
+            || entry.name.len() > 256
+            || entry.name.chars().any(char::is_control)
+        {
+            return Err(EnergyError::Invalid("periodic.invalid_name".into()));
+        }
+        if !config.max_power_kw.is_finite() || config.max_power_kw <= 0.0 {
+            return Err(EnergyError::Invalid("periodic.invalid_power".into()));
+        }
+        if let Some(delta) = &entry.delta {
+            if !crate::periodic_operations::identifier(&delta.producer)
+                || delta.price.is_some_and(|p| !p.is_finite() || p < 0.0)
+            {
+                return Err(EnergyError::Invalid("periodic.invalid_delta".into()));
+            }
+            let definition = Definition {
+                id: entry.id.clone(),
+                cycle: entry.cycle,
+                timezone: config.timezone.clone(),
+                source: Source::Delta,
+                basis: Basis::Measured,
+            };
+            definition.zone()?;
+            return Ok(Self {
+                definition,
+                meter: None,
+                point: None,
+                max_power_kw: None,
+                normalization: "explicit-seq-v1".into(),
+                producer: Some(delta.producer.clone()),
+            });
+        }
         let meter = config
             .meters
             .iter()
-            .find(|m| m.id == entry.meter)
+            .find(|m| Some(&m.id) == entry.meter.as_ref())
             .ok_or_else(|| EnergyError::Invalid("periodic.unknown_meter".into()))?;
         if meter.integrate
             || meter.estimate
@@ -207,15 +246,6 @@ impl Declaration {
             || meter.period.is_some()
         {
             return Err(EnergyError::Invalid("periodic.unsupported_source".into()));
-        }
-        if !config.max_power_kw.is_finite() || config.max_power_kw <= 0.0 {
-            return Err(EnergyError::Invalid("periodic.invalid_power".into()));
-        }
-        if entry.name.is_empty()
-            || entry.name.len() > 256
-            || entry.name.chars().any(char::is_control)
-        {
-            return Err(EnergyError::Invalid("periodic.invalid_name".into()));
         }
         let definition = Definition {
             id: entry.id.clone(),
@@ -227,31 +257,20 @@ impl Declaration {
         definition.zone()?;
         Ok(Self {
             definition,
-            meter: meter.id.clone(),
-            point: meter.point.clone(),
-            max_power_kw: config.max_power_kw,
+            meter: Some(meter.id.clone()),
+            point: Some(meter.point.clone()),
+            max_power_kw: Some(config.max_power_kw),
             normalization: "tracker-v1/never/unfiltered".into(),
+            producer: None,
         })
     }
-}
-
-/// Driver descriptor is part of the binding. Labels/names are deliberately not.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Descriptor {
-    pub instance: String,
-    pub manufacturer: Option<String>,
-    pub model: Option<String>,
-    pub unit: String,
-    pub factor: f64,
-    pub basis: Basis,
 }
 
 /// Conservative proof available in the current Hub: a read-only numeric Energy
 /// point in Wh/kWh, published by a driver, excluding computed/virtual controls.
 /// Driver-declared measurements remain subject to that driver's contract.
 pub(crate) fn descriptor(hub: &Hub, declaration: &Declaration) -> Result<Descriptor, &'static str> {
-    let point = PointId::from(declaration.point.clone());
+    let point = PointId::from(declaration.point.clone().ok_or("invalid_source")?);
     let (id, key) = point.split().ok_or("invalid_source")?;
     let view = hub.device(&id).ok_or("missing")?;
     descriptor_in(&view, key)
@@ -282,9 +301,14 @@ fn descriptor_in(view: &DeviceView, key: &str) -> Result<Descriptor, &'static st
 }
 
 pub(crate) fn available(hub: &Hub, declaration: &Declaration) -> bool {
-    PointId::from(declaration.point.clone())
-        .split()
-        .and_then(|(id, _)| hub.device(&id))
+    declaration
+        .point
+        .as_ref()
+        .and_then(|point| {
+            PointId::from(point.clone())
+                .split()
+                .and_then(|(id, _)| hub.device(&id))
+        })
         .is_some_and(|v| v.online == Some(true))
 }
 
@@ -297,6 +321,16 @@ pub(crate) struct Observation {
     pub available: bool,
     pub sample: Option<Reading>,
 }
+
+/// Read before DeviceView, then compared inside the ingestion transaction.
+/// A control can invalidate an entire retained day/month capture without
+/// changing the driver timestamp or reading the Hub under the SQL lock.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureFence {
+    pub id: String,
+    pub revision: u64,
+}
+
 pub(crate) fn observation(hub: &Hub, point: &str) -> Observation {
     let point = PointId::from(point.to_owned());
     let Some((device, key)) = point.split() else {
@@ -349,9 +383,21 @@ pub(crate) struct Checkpoint {
         deserialize_with = "present_pricing"
     )]
     pub pricing: Option<Pricing>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_operations"
+    )]
+    pub operations: Option<Operations>,
+}
+fn present_operations<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Operations>, D::Error> {
+    Operations::deserialize(d).map(Some)
 }
 impl Checkpoint {
     pub fn new(declaration: Declaration, activated_at: u64) -> Self {
+        let operations = (declaration.definition.source == Source::Delta).then(Operations::default);
         Self {
             declaration,
             activated_at,
@@ -361,6 +407,7 @@ impl Checkpoint {
             first_anchor: None,
             halted: false,
             pricing: None,
+            operations,
         }
     }
     /// A suspect persists without an artificial periodic Input or sequence.
@@ -396,7 +443,11 @@ impl Checkpoint {
             return Ok(true);
         };
         let equal = same_index(next.kwh, tracker.last.kwh);
-        match tracker.observe(next, crate::Reset::Never, self.declaration.max_power_kw) {
+        match tracker.observe(
+            next,
+            crate::Reset::Never,
+            self.declaration.max_power_kw.ok_or("invalid_source")?,
+        ) {
             Outcome::Rebase => {
                 self.halted = true;
                 Ok(false)
@@ -406,17 +457,68 @@ impl Checkpoint {
         }
     }
     pub fn valid(&self) -> bool {
+        let source_valid = match self.declaration.definition.source {
+            Source::Cumulative => {
+                self.declaration.normalization == "tracker-v1/never/unfiltered"
+                    && self.declaration.producer.is_none()
+                    && self.declaration.meter.is_some()
+                    && self.declaration.point.is_some()
+                    && self
+                        .declaration
+                        .max_power_kw
+                        .is_some_and(|p| p.is_finite() && p > 0.0)
+                    && self.tracker.is_some() == self.first_anchor.is_some()
+                    && self.operations.as_ref().is_none_or(|o| {
+                        o.delivery.is_none() && o.gap_since.is_none() && o.control.is_some()
+                    })
+            }
+            Source::Delta => {
+                self.declaration.normalization == "explicit-seq-v1"
+                    && self
+                        .declaration
+                        .producer
+                        .as_deref()
+                        .is_some_and(crate::periodic_operations::identifier)
+                    && self.declaration.meter.is_none()
+                    && self.declaration.point.is_none()
+                    && self.declaration.max_power_kw.is_none()
+                    && self.tracker.is_none()
+                    && self.descriptor.is_none()
+                    && self.operations.is_some()
+                    && self.first_anchor.is_some() == self.last_seen.is_some()
+            }
+        };
         self.declaration.definition.zone().is_ok()
+            && self.declaration.definition.basis == Basis::Measured
+            && source_valid
+            && self.operations.as_ref().is_none_or(Operations::valid)
+            && self.operations.as_ref().is_none_or(|o| {
+                o.delivery.as_ref().is_none_or(|r| {
+                    r.request.delivery().is_some_and(|(producer, _, ts, _)| {
+                        self.declaration.producer.as_deref() == Some(producer)
+                            && ts > self.activated_at
+                            && r.receipt.state.source_kwh.is_none()
+                    })
+                }) && o.gap_since.is_none_or(|at| {
+                    at > self.activated_at
+                        && o.delivery.as_ref().is_some_and(|r| {
+                            r.request.delivery().is_some_and(|(_, _, ts, _)| at <= ts)
+                        })
+                }) && (self.declaration.definition.source != Source::Delta
+                    || o.control.as_ref().is_none_or(|r| {
+                        matches!(
+                            &r.request,
+                            crate::periodic_operations::OperationRequest::Correction { .. }
+                        )
+                    }))
+            })
             && self.pricing.as_ref().is_none_or(Pricing::valid)
             && self.pricing.as_ref().is_none_or(|p| {
                 p.applied_at
                     .is_none_or(|at| self.first_anchor.is_some_and(|first| at >= first))
                     && p.armed_at.is_none_or(|at| at >= self.activated_at)
             })
-            && self.declaration.normalization == "tracker-v1/never/unfiltered"
             && i64::try_from(self.activated_at).is_ok()
-            && self.declaration.max_power_kw.is_finite()
-            && self.declaration.max_power_kw > 0.0
             && self.descriptor.as_ref().is_none_or(|d| {
                 d.basis == Basis::Measured
                     && ((d.unit == "Wh" && same_index(d.factor, 0.001))
@@ -429,7 +531,6 @@ impl Checkpoint {
                     && r.ts > self.activated_at
                     && i64::try_from(r.ts).is_ok()
             })
-            && self.tracker.is_some() == self.first_anchor.is_some()
             && self
                 .tracker
                 .is_none_or(|t| self.last_seen.is_some_and(|r| r.ts >= t.last.ts))
@@ -443,6 +544,9 @@ pub struct Window {
     pub from: u64,
     pub to: u64,
     pub kwh: Option<f64>,
+    pub consumed_kwh: Option<f64>,
+    pub correction_kwh: Option<f64>,
+    pub adjusted: bool,
     pub cost: Option<f64>,
     pub cost_status: &'static str,
     pub partial: bool,
@@ -452,8 +556,12 @@ pub struct Window {
 pub struct PeriodicInfo {
     pub id: String,
     pub name: String,
-    pub meter: String,
-    pub point: String,
+    pub meter: Option<String>,
+    pub point: Option<String>,
+    pub source: Source,
+    pub producer: Option<String>,
+    pub delivery_sequence: Option<u64>,
+    pub last_delta_kwh: Option<f64>,
     pub cycle: Cycle,
     pub timezone: String,
     pub basis: Basis,
@@ -475,6 +583,10 @@ impl PeriodicInfo {
             name: name.into(),
             meter: declaration.meter.clone(),
             point: declaration.point.clone(),
+            source: def.source,
+            producer: declaration.producer.clone(),
+            delivery_sequence: None,
+            last_delta_kwh: None,
             cycle: def.cycle,
             timezone: def.timezone.clone(),
             basis: Basis::Measured,
