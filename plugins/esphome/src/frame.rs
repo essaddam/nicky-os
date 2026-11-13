@@ -2,7 +2,13 @@
 //! [body]`, the Noise handshake, then sealed messages whose plain text is
 //! `[type u16 BE][length u16 BE][protobuf]`.
 
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -12,7 +18,7 @@ use crate::noise::{CipherState, Initiator, MSG1_LEN, PROLOGUE};
 const INDICATOR: u8 = 0x01;
 /// Bodies the device accepts during the handshake, and once encrypted (ESP32).
 const MAX_HANDSHAKE: usize = 128;
-const MAX_DATA: usize = 32_768;
+pub(crate) const MAX_DATA: usize = 32_768;
 /// The device must answer the handshake within this.
 pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -113,10 +119,22 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Test-only observation of a deschedule after inner write and before/after
+/// progress publication. It cannot alter bytes, cipher, guard or wire format.
+#[cfg(test)]
+pub(crate) trait PublicationObserver: Send + Sync {
+    fn before_write(&self, kind: u16);
+    fn before_progress(&self, kind: u16, written: usize);
+    fn after_progress(&self, kind: u16);
+}
+
 /// The writing half: one message at a time, in order (the counter).
 pub struct Sender<W> {
     write: W,
     cipher: CipherState,
+    poisoned: bool,
+    #[cfg(test)]
+    observer: Option<std::sync::Arc<dyn PublicationObserver>>,
 }
 
 impl<W> std::fmt::Debug for Sender<W> {
@@ -127,21 +145,145 @@ impl<W> std::fmt::Debug for Sender<W> {
 
 impl<W: AsyncWrite + Unpin> Sender<W> {
     pub fn new(write: W, cipher: CipherState) -> Self {
-        Self { write, cipher }
+        Self {
+            write,
+            cipher,
+            poisoned: false,
+            #[cfg(test)]
+            observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_publication(
+        &mut self,
+        observer: std::sync::Arc<dyn PublicationObserver>,
+    ) {
+        self.observer = Some(observer);
     }
 
     pub async fn send(&mut self, kind: u16, payload: &[u8]) -> anyhow::Result<()> {
+        self.send_if(kind, payload, || true, &Progress::default())
+            .await
+    }
+
+    /// One nonce, one frame, one epoch. Cancelling this future after sealing
+    /// retires the sender even when the writer only returned Pending/zero.
+    pub(crate) async fn send_if(
+        &mut self,
+        kind: u16,
+        payload: &[u8],
+        mut allowed: impl FnMut() -> bool + Unpin,
+        progress: &Progress,
+    ) -> anyhow::Result<()> {
+        if self.poisoned {
+            bail!("interrupted encrypted frame: connection must close");
+        }
+        if !allowed() {
+            bail!("send permission withdrawn");
+        }
         let len = u16::try_from(payload.len()).context("message too long")?;
+        if payload.len() + 4 + 16 > MAX_DATA {
+            bail!("message too long");
+        }
         let mut plain = Vec::with_capacity(4 + payload.len());
         plain.extend_from_slice(&kind.to_be_bytes());
         plain.extend_from_slice(&len.to_be_bytes());
         plain.extend_from_slice(payload);
+        // Remains set through every suspension/error, including flush.
+        self.poisoned = true;
         let sealed = self.cipher.seal(&plain)?;
         let mut out = Vec::with_capacity(3 + sealed.len());
         frame(&sealed, &mut out)?;
-        self.write.write_all(&out).await?;
-        self.write.flush().await?;
+        let mut writer = Guarded {
+            write: &mut self.write,
+            allowed: &mut allowed,
+            progress,
+            total: out.len(),
+            #[cfg(test)]
+            observer: self.observer.as_deref(),
+            #[cfg(test)]
+            kind,
+        };
+        writer.write_all(&out).await?;
+        writer.flush().await?;
+        self.poisoned = false;
         Ok(())
+    }
+}
+
+/// Actual transport progress, independent of the permit's conservative bit.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    bytes: AtomicUsize,
+    completed: Mutex<Option<Instant>>,
+}
+impl Progress {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Acquire)
+    }
+    pub(crate) fn completed(&self) -> Option<Instant> {
+        *self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+struct Guarded<'a, W, G> {
+    write: &'a mut W,
+    allowed: &'a mut G,
+    progress: &'a Progress,
+    total: usize,
+    #[cfg(test)]
+    observer: Option<&'a dyn PublicationObserver>,
+    #[cfg(test)]
+    kind: u16,
+}
+impl<W: AsyncWrite + Unpin, G: FnMut() -> bool + Unpin> AsyncWrite for Guarded<'_, W, G> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        // The owner checks permission before the first byte and the original
+        // absolute bound during completion. Never rewind a consumed nonce.
+        if !(this.allowed)() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "send permission withdrawn",
+            )));
+        }
+        #[cfg(test)]
+        if let Some(observer) = this.observer {
+            observer.before_write(this.kind);
+        }
+        let result = Pin::new(&mut *this.write).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result {
+            #[cfg(test)]
+            if let Some(observer) = this.observer {
+                observer.before_progress(this.kind, *n);
+            }
+            let written = this.progress.bytes.fetch_add(*n, Ordering::AcqRel) + *n;
+            if written == this.total {
+                *this
+                    .progress
+                    .completed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            }
+            #[cfg(test)]
+            if let Some(observer) = this.observer {
+                observer.after_progress(this.kind);
+            }
+        }
+        result
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().write).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().write).poll_shutdown(cx)
     }
 }
 

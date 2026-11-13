@@ -10,8 +10,10 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
 use tokio::net::TcpStream;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// Long enough for a device on the home Wi-Fi to accept a connection.
@@ -43,7 +45,10 @@ async fn mac_at(at: SocketAddr) -> Option<String> {
         Ok(Err(e)) if format!("{e:#}").contains(crate::IN_CLEAR) => {
             // In clear: a fresh connection, the hello and the device info.
             let mut tcp = timeout(KNOCK, TcpStream::connect(at)).await.ok()?.ok()?;
-            let info = crate::plain_info(&mut tcp).await.ok()?;
+            let info = timeout(crate::frame::HANDSHAKE_LIMIT, crate::plain_info(&mut tcp))
+                .await
+                .ok()?
+                .ok()?;
             Some(crate::mac_hex(&info.mac))
         }
         _ => None,
@@ -54,14 +59,30 @@ async fn mac_at(at: SocketAddr) -> Option<String> {
 pub(crate) async fn find(network: &[Ipv4Addr], port: u16, mac: &str) -> Option<Ipv4Addr> {
     let wanted = crate::mac_hex(mac);
     for chunk in network.chunks(AT_ONCE) {
-        let mut knocks = JoinSet::new();
-        for &ip in chunk {
-            knocks.spawn(async move { (ip, mac_at(SocketAddr::from((ip, port))).await) });
-        }
-        while let Some(knock) = knocks.join_next().await {
-            if let Ok((ip, Some(found))) = knock
-                && found == wanted
-            {
+        type Knock = Pin<Box<dyn Future<Output = (Ipv4Addr, Option<String>)> + Send>>;
+        let mut knocks: Vec<Option<Knock>> = chunk
+            .iter()
+            .map(|&ip| {
+                Some(
+                    Box::pin(async move { (ip, mac_at(SocketAddr::from((ip, port))).await) })
+                        as Knock,
+                )
+            })
+            .collect();
+        while knocks.iter().any(Option::is_some) {
+            let (at, (ip, found)) = poll_fn(|cx| {
+                for (at, knock) in knocks.iter_mut().enumerate() {
+                    if let Some(knock) = knock
+                        && let Poll::Ready(result) = knock.as_mut().poll(cx)
+                    {
+                        return Poll::Ready((at, result));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            knocks[at] = None;
+            if found.as_deref() == Some(wanted.as_str()) {
                 return Some(ip);
             }
         }

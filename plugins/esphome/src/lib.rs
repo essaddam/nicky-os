@@ -12,14 +12,19 @@ mod api;
 mod find;
 mod frame;
 mod noise;
+mod orders;
 mod satellite;
 mod sound;
+
+#[cfg(test)]
+mod order_tests;
 
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Unit, Value};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx, ScopedSecrets};
+use orders::Outbox;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -205,9 +210,30 @@ fn device(
 }
 
 /// Waits for a person: says why, then idles until Moli stops.
-async fn wait_for_person(ctx: &DriverCtx, why: String) {
+async fn wait_for_person(ctx: &mut DriverCtx, why: String) {
     ctx.wait_for(why);
-    ctx.cancelled().await;
+    loop {
+        match ctx.next_command().await {
+            Some(command) => command.reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye"))),
+            None => return,
+        }
+    }
+}
+
+/// Keep receipt/refusal/stop alive during network or storage prerequisites.
+/// These futures own their sockets; destroying an unfinished epoch closes it.
+async fn offline<T>(ctx: &mut DriverCtx, work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            command = ctx.next_command() => match command {
+                Some(command) => command.reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye"))),
+                None => return None,
+            },
+            result = &mut work => return Some(result),
+        }
+    }
 }
 
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
@@ -268,13 +294,23 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
             return Ok(());
         }
         let error = if error.contains(IN_CLEAR) && psk.is_none() {
-            match provision(config, ctx).await {
+            let secrets = ctx.scoped_secrets();
+            let instance = ctx.instance().clone();
+            let Some(result) = offline(ctx, provision(config, &secrets, &instance)).await else {
+                return Ok(());
+            };
+            match result {
                 Ok(new) => {
                     psk = Some(new);
                     provisioned = Some(Instant::now());
                     pause = RETRY_MIN;
                     // The device switches to encryption: a moment, then again.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if offline(ctx, tokio::time::sleep(Duration::from_secs(1)))
+                        .await
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                     continue;
                 }
                 Err(Provision::Person(why)) => {
@@ -288,47 +324,60 @@ async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         };
         if error.contains(NOT_THERE) && searched.is_none_or(|at| at.elapsed() >= SEARCH_EVERY) {
             searched = Some(Instant::now());
-            if let Some(ip) = search(config, ctx).await {
+            let instance = ctx.instance().clone();
+            let Some(found) = offline(ctx, search(config, &instance)).await else {
+                return Ok(());
+            };
+            if let Some(ip) = found {
                 config.host = ip.to_string();
                 pause = RETRY_MIN;
                 continue;
             }
         }
-        // Each new reason once; a device switched off says the same every time.
-        if last_error.as_deref() == Some(error.as_str()) {
-            tracing::debug!(instance = %ctx.instance(), error, "esphome device unreachable");
-        } else {
-            tracing::warn!(instance = %ctx.instance(), error, "esphome device unreachable");
-            last_error = Some(error);
+        pause = retry_after_error(ctx, error, &mut last_error, started, pause);
+        if offline(ctx, tokio::time::sleep(pause)).await.is_none() {
+            return Ok(());
         }
-        // A connection that lasted starts again quickly.
-        pause = if started.elapsed() > RETRY_MAX {
-            RETRY_MIN
-        } else {
-            (pause * 2).min(RETRY_MAX)
-        };
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            () = ctx.cancelled() => return Ok(()),
-        }
+    }
+}
+
+/// Record each new reason once and choose the existing reconnect backoff.
+fn retry_after_error(
+    ctx: &DriverCtx,
+    error: String,
+    last_error: &mut Option<String>,
+    started: Instant,
+    pause: Duration,
+) -> Duration {
+    if last_error.as_deref() == Some(error.as_str()) {
+        tracing::debug!(instance = %ctx.instance(), error, "esphome device unreachable");
+    } else {
+        tracing::warn!(instance = %ctx.instance(), error, "esphome device unreachable");
+        *last_error = Some(error);
+    }
+    // A connection that lasted starts again quickly.
+    if started.elapsed() > RETRY_MAX {
+        RETRY_MIN
+    } else {
+        (pause * 2).min(RETRY_MAX)
     }
 }
 
 /// The device's new address on the home network, found by its MAC (only
 /// with `mac` set and an IPv4 `host`).
-async fn search(config: &Config, ctx: &DriverCtx) -> Option<std::net::Ipv4Addr> {
+async fn search(config: &Config, instance: &moli_core::InstanceId) -> Option<std::net::Ipv4Addr> {
     let mac = config.mac.as_deref()?;
     let old: std::net::Ipv4Addr = config.host.parse().ok()?;
     let found = find::find(&find::neighbours(old), config.port, mac).await;
     match found {
         Some(ip) => tracing::warn!(
-            instance = %ctx.instance(),
+            instance = %instance,
             old = %old,
             new = %ip,
             "esphome device found at a new address (update `host` in the configuration)"
         ),
         None => {
-            tracing::info!(instance = %ctx.instance(), "esphome device not found on the home network");
+            tracing::info!(instance = %instance, "esphome device not found on the home network");
         }
     }
     found
@@ -362,17 +411,22 @@ fn mac_hex(mac: &str) -> String {
 
 /// The next message in clear of type `kind`, the device's pings answered.
 async fn expect_plain(tcp: &mut TcpStream, kind: u16) -> anyhow::Result<Vec<u8>> {
-    loop {
-        let (got, payload) = tokio::time::timeout(frame::HANDSHAKE_LIMIT, frame::read_plain(tcp))
-            .await
-            .context("the device stopped answering")??;
-        match got {
-            k if k == kind => return Ok(payload),
-            api::PING_REQUEST => frame::send_plain(tcp, api::PING_RESPONSE, &[]).await?,
-            api::DISCONNECT_REQUEST => bail!("the device closed the connection"),
-            _ => {}
+    tokio::time::timeout(frame::HANDSHAKE_LIMIT, async {
+        loop {
+            let (got, payload) =
+                tokio::time::timeout(frame::HANDSHAKE_LIMIT, frame::read_plain(tcp))
+                    .await
+                    .context("the device stopped answering")??;
+            match got {
+                k if k == kind => return Ok(payload),
+                api::PING_REQUEST => frame::send_plain(tcp, api::PING_RESPONSE, &[]).await?,
+                api::DISCONNECT_REQUEST => bail!("the device closed the connection"),
+                _ => {}
+            }
         }
-    }
+    })
+    .await
+    .context("the device stopped answering")?
 }
 
 /// The device speaks in clear: it has no key (Home Assistant clears it when
@@ -380,15 +434,22 @@ async fn expect_plain(tcp: &mut TcpStream, kind: u16) -> anyhow::Result<Vec<u8>>
 /// checking it is the expected device, and files it in the vault first: never
 /// a key the device holds and Moli lost. Only while Moli holds none: one it
 /// holds is never replaced this way (see `run`).
-async fn provision(config: &Config, ctx: &DriverCtx) -> Result<[u8; 32], Provision> {
+async fn provision(
+    config: &Config,
+    secrets: &ScopedSecrets,
+    instance: &moli_core::InstanceId,
+) -> Result<[u8; 32], Provision> {
     let mut tcp = connect(config).await?;
-    let info = match plain_info(&mut tcp).await {
+    let info = match tokio::time::timeout(frame::HANDSHAKE_LIMIT, plain_info(&mut tcp))
+        .await
+        .context("device info: no answer")?
+    {
         Ok(info) => info,
         // It holds a key after all, one Moli does not know.
         Err(e) if format!("{e:#}").contains("asks for encryption") => {
             return Err(Provision::Person(moli_i18n::tr!(
                 "pilotes.esphome.cle_manquante",
-                instance = ctx.instance(),
+                instance = instance,
                 key = API_KEY
             )));
         }
@@ -409,8 +470,13 @@ async fn provision(config: &Config, ctx: &DriverCtx) -> Result<[u8; 32], Provisi
         )));
     }
     let key = noise::new_key_base64()?;
-    ctx.store_secret(API_KEY, &key).await?;
-    frame::send_plain(&mut tcp, api::NOISE_SET_KEY_REQUEST, &api::set_key(&key)).await?;
+    secrets.store(API_KEY, &key).await?;
+    tokio::time::timeout(
+        frame::HANDSHAKE_LIMIT,
+        frame::send_plain(&mut tcp, api::NOISE_SET_KEY_REQUEST, &api::set_key(&key)),
+    )
+    .await
+    .context("key write: no answer")??;
     let saved = expect_plain(&mut tcp, api::NOISE_SET_KEY_RESPONSE).await?;
     if !moli_net::proto::parse(&saved).is_some_and(|m| m.bool(1)) {
         return Err(Provision::Retry(anyhow::anyhow!(
@@ -418,7 +484,7 @@ async fn provision(config: &Config, ctx: &DriverCtx) -> Result<[u8; 32], Provisi
         )));
     }
     tracing::warn!(
-        instance = %ctx.instance(),
+        instance = %instance,
         device = %info.friendly_name,
         mac,
         "the device had no API key: Moli gave it its own"
@@ -451,14 +517,37 @@ async fn connect(config: &Config) -> anyhow::Result<TcpStream> {
 
 /// Messages from the device, or why they stopped.
 type Inbox = mpsc::Receiver<anyhow::Result<(u16, Vec<u8>)>>;
-type Outbox = frame::Sender<tokio::net::tcp::OwnedWriteHalf>;
+type WireWrite = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+type WireOutbox = frame::Sender<WireWrite>;
 
 /// Aborts the reading task when the session ends, however it ends.
-struct Reader(tokio::task::JoinHandle<()>);
+struct Reader(Option<tokio::task::JoinHandle<()>>);
+
+impl Reader {
+    async fn close(&mut self) -> anyhow::Result<()> {
+        if let Some(task) = self.0.take() {
+            task.abort();
+            match task.await {
+                Ok(()) => {
+                    #[cfg(test)]
+                    eprintln!("ESPHOME-CHILD reader Complete");
+                }
+                Err(e) if e.is_cancelled() => {
+                    #[cfg(test)]
+                    eprintln!("ESPHOME-CHILD reader CancelledExpected");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
     }
 }
 
@@ -471,44 +560,38 @@ struct Entities {
 
 /// A connection open and introduced: hello said, the device and its entities known.
 struct Opened {
-    tx: Outbox,
+    tx: WireOutbox,
     inbox: Inbox,
     _reader: Reader,
     hello: frame::ServerHello,
     info: api::DeviceInfo,
     entities: Entities,
+    #[cfg(test)]
+    stop: Option<std::sync::Arc<order_tests::Wire>>,
 }
 
-/// Connects, does the handshake, says hello, reads the device and its entities.
+/// Introduction owns both halves until complete: no detached reader during
+/// a cancellable open. Its bounded epoch does not reset on unrelated pushes.
 async fn open(config: &Config, psk: &[u8; 32]) -> anyhow::Result<Opened> {
-    let mut tcp = connect(config).await?;
-    let (hello, send, receive) =
-        tokio::time::timeout(frame::HANDSHAKE_LIMIT, frame::handshake(&mut tcp, psk))
-            .await
-            .context("handshake: no answer")??;
+    let tcp = connect(config).await?;
+    tokio::time::timeout(frame::HANDSHAKE_LIMIT, introduce(tcp, psk))
+        .await
+        .context("introduction: no answer")?
+}
+async fn introduce(mut tcp: TcpStream, psk: &[u8; 32]) -> anyhow::Result<Opened> {
+    let (hello, send, receive) = frame::handshake(&mut tcp, psk).await?;
     let (read, write) = tcp.into_split();
-    let mut tx = frame::Sender::new(write, send);
-    let (inbox_tx, mut inbox) = mpsc::channel(64);
-    let reader = Reader(tokio::spawn(async move {
-        let mut rx = frame::Receiver::new(read, receive);
-        loop {
-            let next = rx.next().await;
-            let failed = next.is_err();
-            if inbox_tx.send(next).await.is_err() || failed {
-                return;
-            }
-        }
-    }));
-
+    let mut tx = frame::Sender::new(Box::new(write) as WireWrite, send);
+    let mut rx = frame::Receiver::new(read, receive);
     tx.send(api::HELLO_REQUEST, &api::hello()).await?;
-    expect(&mut inbox, &mut tx, api::HELLO_RESPONSE).await?;
+    expect(&mut rx, &mut tx, api::HELLO_RESPONSE).await?;
     tx.send(api::DEVICE_INFO_REQUEST, &[]).await?;
-    let info = api::device_info(&expect(&mut inbox, &mut tx, api::DEVICE_INFO_RESPONSE).await?)
+    let info = api::device_info(&expect(&mut rx, &mut tx, api::DEVICE_INFO_RESPONSE).await?)
         .context("unreadable device info")?;
     tx.send(api::LIST_ENTITIES_REQUEST, &[]).await?;
     let mut entities = Entities::default();
     loop {
-        let (kind, payload) = next(&mut inbox, &mut tx).await?;
+        let (kind, payload) = next(&mut rx, &mut tx).await?;
         match kind {
             api::LIST_ENTITIES_DONE => break,
             api::LIST_MEDIA_PLAYER => entities.media_player = api::entity(&payload).map(|e| e.key),
@@ -516,6 +599,16 @@ async fn open(config: &Config, psk: &[u8; 32]) -> anyhow::Result<Opened> {
             _ => {}
         }
     }
+    let (inbox_tx, inbox) = mpsc::channel(64);
+    let reader = Reader(Some(tokio::spawn(async move {
+        loop {
+            let next = rx.next().await;
+            let failed = next.is_err();
+            if inbox_tx.send(next).await.is_err() || failed {
+                return;
+            }
+        }
+    })));
     Ok(Opened {
         tx,
         inbox,
@@ -523,6 +616,8 @@ async fn open(config: &Config, psk: &[u8; 32]) -> anyhow::Result<Opened> {
         hello,
         info,
         entities,
+        #[cfg(test)]
+        stop: None,
     })
 }
 
@@ -533,16 +628,21 @@ async fn session(
     psk: &[u8; 32],
     known: &mut Option<DeviceId>,
 ) -> anyhow::Result<()> {
-    let Opened {
-        mut tx,
-        mut inbox,
-        _reader,
-        hello,
-        info,
-        entities,
-    } = open(config, psk).await?;
+    let Some(opened) = offline(ctx, open(config, psk)).await else {
+        return Ok(());
+    };
+    let opened = opened?;
+    serve(config, ctx, known, opened).await
+}
+
+fn publish_session(
+    ctx: &DriverCtx,
+    known: &mut Option<DeviceId>,
+    hello: &frame::ServerHello,
+    info: &api::DeviceInfo,
+) -> DeviceId {
     let id = ctx.device_id(&hello.mac);
-    ctx.upsert_device(device(&id, ctx, &info, &hello));
+    ctx.upsert_device(device(&id, ctx, info, hello));
     ctx.set_state(&id, "state", Value::Text("idle".into()));
     ctx.set_availability(&id, true);
     *known = Some(id.clone());
@@ -553,6 +653,33 @@ async fn session(
         voice_flags = info.voice_flags,
         "esphome device connected"
     );
+    id
+}
+
+async fn serve(
+    config: &Config,
+    ctx: &mut DriverCtx,
+    known: &mut Option<DeviceId>,
+    opened: Opened,
+) -> anyhow::Result<()> {
+    let Opened {
+        tx: wire,
+        mut inbox,
+        _reader: mut reader,
+        hello,
+        info,
+        entities,
+        #[cfg(test)]
+        stop,
+    } = opened;
+    let (mut tx, mut writer) = orders::Writer::start(wire);
+    let mut orders = orders::Orders::default();
+    let (mut voice, mut thoughts) = satellite::Voice::new(
+        Duration::from_secs(config.window_s),
+        config.media_base.clone(),
+    );
+    let outcome = async {
+    let id = publish_session(ctx, known, &hello, &info);
     tx.send(api::SUBSCRIBE_STATES, &[]).await?;
     if let Some(level) = log_level(&config.logs) {
         tx.send(api::SUBSCRIBE_LOGS, &api::subscribe_logs(level))
@@ -565,17 +692,26 @@ async fn session(
     // the device says it has them (see `wake_words`).
     tx.send(api::VOICE_CONFIGURATION_REQUEST, &[]).await?;
     let mut words_set = false;
-    let (mut voice, mut thoughts) = satellite::Voice::new(
-        Duration::from_secs(config.window_s),
-        config.media_base.clone(),
-    );
+
 
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = Instant::now();
+    #[cfg(test)]
+    if let Some(wire) = &stop { wire.ready.store(true, std::sync::atomic::Ordering::Release); }
     loop {
+        orders.tick(ctx);
+        #[cfg(test)]
+        if let Some(wire) = &stop { wire.owner_tick(&orders); }
+        if orders.must_retire() {
+            bail!("native command reached R before a terminal writer result");
+        }
         let deadline = voice.deadline();
+        let reply_check = orders.next_check();
         tokio::select! {
+            result = writer.ended() => { result?; },
+            () = until(reply_check) => {},
+            result = voice.reap() => { result?; },
             message = inbox.recv() => {
                 let (kind, payload) = message.context("the connection closed")??;
                 heard = Instant::now();
@@ -595,16 +731,79 @@ async fn session(
                 }
                 tx.send(api::PING_REQUEST, &[]).await?;
             }
-            command = ctx.next_command() => {
+            command = session_command(ctx, #[cfg(test)] stop.as_deref()) => {
                 let Some(command) = command else {
                     let _ = tx.send(api::DISCONNECT_REQUEST, &[]).await;
                     return Ok(());
                 };
-                let result = order(ctx, &mut tx, &entities, config.media_base.as_deref(), &command).await;
-                command.reply(result);
+                if command.device.id == id {
+                    orders.admit(ctx, &mut tx, command,
+                        |command| order(ctx, &entities, config.media_base.as_deref(), command));
+                } else {
+                    command.reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye")));
+                }
             }
         }
     }
+    }.await;
+    // Freeze actual progress by collecting the writer before classifying an
+    // unfinished command. No concurrent write may turn a reported Zero into Full.
+    drop(tx);
+    let written = collect_writer(ctx, &mut writer, orders.response_deadline()).await;
+    orders.tick(ctx);
+    orders.close_after_writer_collected(ctx);
+    #[cfg(test)]
+    if let Some(wire) = &stop {
+        wire.owner_closed(&orders);
+    }
+    let read = reader.close().await;
+    let thought = voice.close().await;
+    outcome.and(written).and(read).and(thought)
+}
+
+/// Abort and collect the one native writer while continuing to refuse new
+/// commands. No request/credit is consumed until this returns a terminal join.
+/// D is the original Hub deadline: if scheduling prevents collection by then,
+/// the Hub's existing timeout remains the bounded uncertain answer. We do not
+/// publish Zero or detach ownership just to beat that bound.
+async fn collect_writer(
+    ctx: &mut DriverCtx,
+    writer: &mut orders::Writer,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    let close = writer.close();
+    tokio::pin!(close);
+    let mut intake = true;
+    let mut by = deadline.map(Instant::from_std);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut close => return result,
+            () = until(by) => {
+                tracing::warn!("native writer retirement reached the original command deadline");
+                by = None;
+            }
+            command = ctx.next_command(), if intake => match command {
+                Some(command) => command.reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye"))),
+                None => intake = false,
+            },
+        }
+    }
+}
+
+async fn session_command(
+    ctx: &mut DriverCtx,
+    #[cfg(test)] stop: Option<&order_tests::Wire>,
+) -> Option<CommandRequest> {
+    #[cfg(test)]
+    if let Some(wire) = stop {
+        let command = tokio::select! { biased; () = wire.stop.notified() => None, command = ctx.next_command() => command };
+        if let Some(command) = &command {
+            wire.command_deadline(command.deadline);
+        }
+        return command;
+    }
+    ctx.next_command().await
 }
 
 /// The wake words to set: those of `wanted` the firmware has, unless they
@@ -733,13 +932,12 @@ const MAX_SAY: usize = 500;
 
 /// A command for the device: the volume or mute of its media player, or a
 /// sentence in Moli's voice (an announcement over what it plays).
-async fn order(
+fn order(
     ctx: &DriverCtx,
-    tx: &mut Outbox,
     entities: &Entities,
     media_base: Option<&str>,
     command: &CommandRequest,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let key = entities
         .media_player
         .ok_or_else(|| moli_i18n::tr!("pilotes.esphome.sans_lecteur"))?;
@@ -774,18 +972,16 @@ async fn order(
             ));
         }
     };
-    tx.send(api::MEDIA_PLAYER_COMMAND, &payload)
-        .await
-        .map_err(|e| format!("{e:#}"))
+    Ok(payload)
 }
 
 /// The next message, the device's pings answered on the way.
-async fn next(inbox: &mut Inbox, tx: &mut Outbox) -> anyhow::Result<(u16, Vec<u8>)> {
+async fn next(
+    rx: &mut frame::Receiver<tokio::net::tcp::OwnedReadHalf>,
+    tx: &mut WireOutbox,
+) -> anyhow::Result<(u16, Vec<u8>)> {
     loop {
-        let (kind, payload) = tokio::time::timeout(frame::HANDSHAKE_LIMIT, inbox.recv())
-            .await
-            .context("the device stopped answering")?
-            .context("the connection closed")??;
+        let (kind, payload) = rx.next().await?;
         match kind {
             api::PING_REQUEST => tx.send(api::PING_RESPONSE, &[]).await?,
             api::DISCONNECT_REQUEST => {
@@ -797,10 +993,14 @@ async fn next(inbox: &mut Inbox, tx: &mut Outbox) -> anyhow::Result<(u16, Vec<u8
     }
 }
 
-/// The next message of type `kind` (others in between are skipped).
-async fn expect(inbox: &mut Inbox, tx: &mut Outbox, kind: u16) -> anyhow::Result<Vec<u8>> {
+/// Introduction has one outer absolute technical bound in open.
+async fn expect(
+    rx: &mut frame::Receiver<tokio::net::tcp::OwnedReadHalf>,
+    tx: &mut WireOutbox,
+    kind: u16,
+) -> anyhow::Result<Vec<u8>> {
     loop {
-        let (got, payload) = next(inbox, tx).await?;
+        let (got, payload) = next(rx, tx).await?;
         if got == kind {
             return Ok(payload);
         }

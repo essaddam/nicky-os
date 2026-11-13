@@ -87,6 +87,7 @@ pub(crate) struct Voice {
     /// new request makes the old ones stale).
     generation: u64,
     thoughts_tx: mpsc::Sender<(u64, Thought)>,
+    thinking: tokio::task::JoinSet<()>,
 }
 
 /// Where the thinking task's steps arrive (kept apart: the session waits on it).
@@ -107,6 +108,7 @@ impl Voice {
             closing: false,
             generation: 0,
             thoughts_tx,
+            thinking: tokio::task::JoinSet::new(),
         };
         (voice, thoughts)
     }
@@ -136,6 +138,7 @@ impl Voice {
         tx: &mut Outbox,
         request: &VoiceRequest,
     ) -> Sent {
+        self.close().await?;
         self.generation += 1;
         if !request.start {
             self.forget();
@@ -224,11 +227,11 @@ impl Voice {
 
     /// Hear, then (unless it closes the conversation) answer: in the
     /// background, the device's messages keep flowing meanwhile.
-    fn think(&self, brain: Arc<dyn VoiceBrain>, wav: Vec<u8>) {
+    fn think(&mut self, brain: Arc<dyn VoiceBrain>, wav: Vec<u8>) {
         let generation = self.generation;
         let conversation = self.conversation.clone();
         let tx = self.thoughts_tx.clone();
-        tokio::spawn(async move {
+        self.thinking.spawn(async move {
             let started = Instant::now();
             let text = match brain.hear(wav).await {
                 Ok(text) => text.trim().to_owned(),
@@ -452,7 +455,33 @@ impl Voice {
         Ok(())
     }
 
+    /// The session owns/collects the one thinking task, including cancellation.
+    pub(crate) async fn reap(&mut self) -> anyhow::Result<()> {
+        match self.thinking.join_next().await {
+            Some(Ok(())) => {
+                #[cfg(test)]
+                eprintln!("ESPHOME-CHILD thought Complete");
+                Ok(())
+            }
+            Some(Err(e)) if e.is_cancelled() => {
+                #[cfg(test)]
+                eprintln!("ESPHOME-CHILD thought CancelledExpected");
+                Ok(())
+            }
+            Some(Err(e)) => Err(e.into()),
+            None => std::future::pending().await,
+        }
+    }
+    pub(crate) async fn close(&mut self) -> anyhow::Result<()> {
+        self.thinking.abort_all();
+        while !self.thinking.is_empty() {
+            self.reap().await?;
+        }
+        Ok(())
+    }
+
     fn forget(&mut self) {
+        self.thinking.abort_all();
         self.run = None;
         self.continuing = None;
         self.closing = false;
@@ -469,4 +498,73 @@ fn new_id() -> String {
         let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
         s
     })
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use moli_runtime::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug)]
+    struct Brain {
+        entered: Semaphore,
+        active: Arc<AtomicUsize>,
+    }
+    struct Active(Arc<AtomicUsize>);
+    impl Drop for Active {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    impl VoiceBrain for Brain {
+        fn hear(&self, _: Vec<u8>) -> BoxFuture<'_, Result<String, String>> {
+            Box::pin(async {
+                self.active.fetch_add(1, Ordering::AcqRel);
+                let _active = Active(Arc::clone(&self.active));
+                self.entered.add_permits(1);
+                std::future::pending().await
+            })
+        }
+        fn answer(&self, _: Vec<Said>) -> BoxFuture<'_, Result<Answer, String>> {
+            Box::pin(async { Err("unused synthetic answer".into()) })
+        }
+        fn voice_url(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn is_goodbye(&self, _: &str) -> bool {
+            false
+        }
+    }
+    #[tokio::test]
+    async fn esphome_thought_is_cancelled_and_collected_before_replacement() {
+        let brain = Arc::new(Brain {
+            entered: Semaphore::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
+        });
+        let (mut voice, _thoughts) = Voice::new(Duration::from_secs(8), None);
+        let mut valid = true;
+        let mut empty = true;
+        for _ in 0..3 {
+            voice.think(brain.clone(), Vec::new());
+            let started =
+                tokio::time::timeout(Duration::from_secs(2), brain.entered.acquire()).await;
+            match started {
+                Ok(Ok(permit)) => permit.forget(),
+                _ => valid = false,
+            }
+            valid &= voice.close().await.is_ok();
+            empty &= brain.active.load(Ordering::Acquire) == 0 && voice.thinking.is_empty();
+        }
+        let cleanup = voice.close().await;
+        assert!(
+            valid && cleanup.is_ok(),
+            "FIXTURE INVALID thought collection"
+        );
+        assert!(
+            empty,
+            "each native thinking future must be gone before replacement"
+        );
+    }
 }
