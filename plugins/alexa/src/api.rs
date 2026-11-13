@@ -11,6 +11,7 @@ use moli_net::Body as Bytes;
 use serde_json::{Value as Json, json};
 
 use crate::auth::{self, Jar, USER_AGENT};
+use crate::client::Client;
 use crate::echo::Echo;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -18,7 +19,7 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 /// The routines editor's version, which the music providers' list asks for.
 const ROUTINES_VERSION: &str = "3.0.264101";
 
-/// An answer that says the session is over: refresh it, then try again.
+/// A session is over: renew it separately, never replay the business order.
 #[derive(Debug)]
 pub(crate) enum Failure {
     Expired,
@@ -62,10 +63,15 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     /// Cookies from the refresh token, the CSRF cookie, the account's id.
-    pub(crate) async fn open(refresh: &str, domain: &str, locale: &str) -> anyhow::Result<Self> {
-        let mut jar = auth::cookies(refresh, domain).await?;
+    pub(crate) async fn open(
+        client: &Client,
+        refresh: &str,
+        domain: &str,
+        locale: &str,
+    ) -> anyhow::Result<Self> {
+        let mut jar = auth::cookies(client, refresh, domain).await?;
         let host = format!("alexa.{domain}");
-        let csrf = auth::csrf(&mut jar, &host).await?;
+        let csrf = auth::csrf(client, &mut jar, &host).await?;
         let mut session = Self {
             host,
             locale: locale.to_owned(),
@@ -74,7 +80,7 @@ impl Session {
             customer: String::new(),
         };
         let me = session
-            .get("/api/users/me?platform=ios&version=2.2.651540.0")
+            .get(client, "/api/users/me?platform=ios&version=2.2.651540.0")
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         me["id"]
@@ -89,7 +95,13 @@ impl Session {
         Ok(session)
     }
 
-    async fn send(&self, method: Method, path: &str, body: Option<&Json>) -> Result<Json, Failure> {
+    async fn send(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        body: Option<&Json>,
+    ) -> Result<Json, Failure> {
         let referer = format!("https://{}/spa/index.html", self.host);
         let origin = format!("https://{}", self.host);
         let mut builder = Request::builder()
@@ -110,8 +122,7 @@ impl Session {
                 body.map(Json::to_string).unwrap_or_default().into_bytes(),
             )))
             .map_err(|e| Failure::Other(e.into()))?;
-        let (status, answer) =
-            moli_net::web(&self.host, 443, true, request, LIMIT, MAX_BODY).await?;
+        let (status, answer) = client.web(&self.host, request, LIMIT, MAX_BODY).await?;
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(Failure::Expired);
         }
@@ -127,21 +138,27 @@ impl Session {
         Ok(serde_json::from_slice(&answer).unwrap_or(Json::Null))
     }
 
-    pub(crate) async fn get(&self, path: &str) -> Result<Json, Failure> {
-        self.send(Method::GET, path, None).await
+    pub(crate) async fn get(&self, client: &Client, path: &str) -> Result<Json, Failure> {
+        self.send(client, Method::GET, path, None).await
     }
 
-    pub(crate) async fn post(&self, path: &str, body: &Json) -> Result<Json, Failure> {
-        self.send(Method::POST, path, Some(body)).await
+    pub(crate) async fn post(
+        &self,
+        client: &Client,
+        path: &str,
+        body: &Json,
+    ) -> Result<Json, Failure> {
+        self.send(client, Method::POST, path, Some(body)).await
     }
 
     /// Every device of the account (`devices-v2`).
-    pub(crate) async fn devices(&self) -> Result<Json, Failure> {
-        self.get("/api/devices-v2/device?cached=false").await
+    pub(crate) async fn devices(&self, client: &Client) -> Result<Json, Failure> {
+        self.get(client, "/api/devices-v2/device?cached=false")
+            .await
     }
 
     /// The account's music service by default (`AMAZON_MUSIC`, `SPOTIFY`…).
-    pub(crate) async fn default_music(&self) -> Option<String> {
+    pub(crate) async fn default_music(&self, client: &Client) -> Option<String> {
         let path = "/api/behaviors/entities?skillId=amzn1.ask.1p.music";
         let referer = format!("https://{}/spa/index.html", self.host);
         let request = Request::builder()
@@ -155,15 +172,16 @@ impl Session {
             .header("cookie", self.jar.header())
             .body(Full::new(Bytes::new()))
             .ok()?;
-        let (_, answer) = moli_net::web(&self.host, 443, true, request, LIMIT, MAX_BODY)
+        let (_, answer) = client
+            .web(&self.host, request, LIMIT, MAX_BODY)
             .await
             .ok()?;
         default_provider(&serde_json::from_slice(&answer).ok()?)
     }
 
     /// Runs `start` (one operation, or several side by side).
-    pub(crate) async fn run(&self, start: &Json) -> Result<(), Failure> {
-        self.post("/api/behaviors/preview", &preview(start))
+    pub(crate) async fn run(&self, client: &Client, start: &Json) -> Result<(), Failure> {
+        self.post(client, "/api/behaviors/preview", &preview(start))
             .await
             .map(|_| ())
     }
@@ -173,13 +191,16 @@ impl Session {
     /// error here rather than a silent speaker.
     pub(crate) async fn play(
         &self,
+        client: &Client,
         echo: &Echo,
         phrase: &str,
         provider: &str,
     ) -> Result<(), Failure> {
         let mut node = music(echo, &self.customer, &self.locale, phrase, provider);
+        let validation = client.preparation();
         let answer = self
             .post(
+                &validation,
                 "/api/behaviors/operation/validate",
                 &json!({
                     "type": node["type"],
@@ -188,16 +209,22 @@ impl Session {
             )
             .await?;
         node["operationPayload"] = checked(&answer).map_err(Failure::Other)?;
-        self.run(&node).await
+        self.run(client, &node).await
     }
 
     /// Play, pause, next… (`PlayCommand`, `PauseCommand`, `NextCommand`).
-    pub(crate) async fn player(&self, echo: &Echo, command: &str) -> Result<(), Failure> {
+    pub(crate) async fn player(
+        &self,
+        client: &Client,
+        echo: &Echo,
+        command: &str,
+    ) -> Result<(), Failure> {
         let path = format!(
             "/api/np/command?deviceSerialNumber={}&deviceType={}",
             echo.serial, echo.device_type
         );
         self.post(
+            client,
             &path,
             &json!({ "type": command, "contentFocusClientId": null }),
         )
@@ -207,12 +234,12 @@ impl Session {
 
     /// What `echo` plays now. A speaker with no player at all answers
     /// 400: it plays nothing.
-    pub(crate) async fn playing(&self, echo: &Echo) -> Result<Playing, Failure> {
+    pub(crate) async fn playing(&self, client: &Client, echo: &Echo) -> Result<Playing, Failure> {
         let path = format!(
             "/api/np/player?deviceSerialNumber={}&deviceType={}&screenWidth=1392",
             echo.serial, echo.device_type
         );
-        match self.get(&path).await {
+        match self.get(client, &path).await {
             Ok(answer) => Ok(player_state(&answer)),
             Err(Failure::Other(e)) if format!("{e:#}").contains(": HTTP 400") => {
                 Ok(Playing::idle())
@@ -222,9 +249,12 @@ impl Session {
     }
 
     /// Every speaker's volume: (serial, 0-100).
-    pub(crate) async fn volumes(&self) -> Result<Vec<(String, f64)>, Failure> {
+    pub(crate) async fn volumes(&self, client: &Client) -> Result<Vec<(String, f64)>, Failure> {
         let answer = self
-            .get("/api/devices/deviceType/dsn/audio/v1/allDeviceVolumes")
+            .get(
+                client,
+                "/api/devices/deviceType/dsn/audio/v1/allDeviceVolumes",
+            )
             .await?;
         Ok(volumes(&answer))
     }

@@ -8,8 +8,14 @@
 
 mod api;
 mod auth;
+mod client;
 mod echo;
 mod encode;
+mod owner;
+
+// Historical preparatory model; the real connected-path tests are owned_tests.
+#[cfg(test)]
+mod order_model;
 
 #[cfg(test)]
 mod guard_tests;
@@ -17,13 +23,16 @@ mod guard_tests;
 #[cfg(test)]
 mod privacy_tests;
 
+#[cfg(test)]
+mod owned_tests;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Value};
-use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
+use moli_runtime::{BoxFuture, Driver, DriverCtx};
 use serde::Deserialize;
-use tokio::time::{Instant, MissedTickBehavior};
+use std::sync::Arc;
 
 use crate::api::{Failure, Session};
 use crate::echo::Echo;
@@ -39,9 +48,6 @@ const DEVICES: Duration = Duration::from_secs(30 * 60);
 /// The site's cookies are good two weeks: renewed well before.
 const SESSION: Duration = Duration::from_secs(4 * 24 * 3600);
 const RETRY_MIN: Duration = Duration::from_secs(30);
-/// Why a session ends without a fault: new cookies are due, or Amazon
-/// ended it; a new one starts at once.
-const RENEW: &str = "the Alexa session is renewed";
 const RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 
 fn default_domain() -> String {
@@ -89,6 +95,10 @@ impl Alexa {
 impl Driver for Alexa {
     fn kind(&self) -> &'static str {
         "alexa"
+    }
+
+    fn shutdown_grace(&self) -> Option<Duration> {
+        Some(Duration::from_secs(2))
     }
 
     fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>> {
@@ -143,265 +153,19 @@ fn set_text(ctx: &DriverCtx, id: &DeviceId, key: &str, text: &str) {
 }
 
 async fn run(config: &Config, ctx: &mut DriverCtx) -> anyhow::Result<()> {
-    let account = ctx.device_id("account");
-    ctx.upsert_device(account_device(ctx, &account));
-    ctx.set_availability(&account, true);
-    let mut pause = RETRY_MIN;
-    loop {
-        let Some(refresh) = ctx.secret(REFRESH) else {
-            if !sign_in(config, ctx, &account).await? {
-                return Ok(());
-            }
-            continue;
-        };
-        set_text(ctx, &account, "status", "connecting");
-        let started = Instant::now();
-        match connected(config, ctx, &account, &refresh).await {
-            Ok(()) => return Ok(()),
-            Err(e) if format!("{e:#}").contains(RENEW) => {
-                tracing::info!(instance = %ctx.instance(), "alexa session renewed");
-            }
-            Err(e) if format!("{e:#}").contains(auth::SIGN_IN_AGAIN) => {
-                tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "alexa: sign in again");
-                ctx.forget_secret(REFRESH).await?;
-            }
-            Err(e) => {
-                tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "alexa unreachable");
-                set_text(ctx, &account, "status", "error");
-                if started.elapsed() > RETRY_MAX {
-                    pause = RETRY_MIN;
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(pause) => {}
-                    () = ctx.cancelled() => return Ok(()),
-                }
-                pause = (pause * 2).min(RETRY_MAX);
-            }
-        }
-    }
+    owner::run(config, ctx, Arc::new(client::Web)).await
 }
 
-/// Waits for the person to sign in from the dashboard. `false`: stopped.
-async fn sign_in(config: &Config, ctx: &mut DriverCtx, account: &DeviceId) -> anyhow::Result<bool> {
-    let (_, language) = config.languages();
-    let mut pending = auth::SignIn::new(language)?;
-    set_text(ctx, account, "sign_in_url", &pending.url);
-    set_text(ctx, account, "status", "sign_in");
-    ctx.wait_for(moli_i18n::tr!("pilotes.alexa.a_connecter"));
-    loop {
-        // `None` once Moli stops.
-        let Some(command) = ctx.next_command().await else {
-            return Ok(false);
-        };
-        if command.device.id != *account || &*command.key != "sign_in" {
-            command.reply(Err(moli_i18n::tr!("pilotes.alexa.pas_connecte")));
-            continue;
-        }
-        let Value::Text(pasted) = &command.value else {
-            command.reply(Err(moli_i18n::tr!("pilotes.alexa.adresse_fausse")));
-            continue;
-        };
-        let code = match auth::code_of(pasted) {
-            Ok(code) => code,
-            Err(auth::Pasted::NotTheEnd) => {
-                command.reply(Err(moli_i18n::tr!("pilotes.alexa.adresse_fausse")));
-                continue;
-            }
-            Err(auth::Pasted::NoCode) => {
-                command.reply(Err(moli_i18n::tr!("pilotes.alexa.adresse_sans_code")));
-                continue;
-            }
-        };
-        match auth::register(&pending, &code).await {
-            Ok(registered) => {
-                if let Err(e) = keep(ctx, &registered.refresh_token, &pending.serial).await {
-                    command.reply(Err(moli_i18n::tr!("pilotes.alexa.coffre", why = e)));
-                    return Err(e);
-                }
-                set_text(ctx, account, "sign_in_url", "");
-                command.reply(Ok(()));
-                tracing::info!(instance = %ctx.instance(), "alexa account connected");
-                ctx.ready();
-                return Ok(true);
-            }
-            Err(e) => {
-                tracing::warn!(instance = %ctx.instance(), error = %format!("{e:#}"), "alexa sign-in refused");
-                // A code serves once: a new page for the next try.
-                pending = auth::SignIn::new(language)?;
-                set_text(ctx, account, "sign_in_url", &pending.url);
-                command.reply(Err(moli_i18n::tr!(
-                    "pilotes.alexa.refuse",
-                    why = format!("{e:#}")
-                )));
-            }
-        }
-    }
-}
-
-async fn keep(ctx: &DriverCtx, refresh: &str, serial: &str) -> anyhow::Result<()> {
-    ctx.store_secret(REFRESH, refresh).await?;
-    ctx.store_secret(SERIAL, serial).await?;
-    Ok(())
-}
-
-/// The speakers by Moli device, and the account's session.
+/// Immutable session view captured at admission, bound to its owning epoch.
+#[derive(Clone)]
 struct Home {
-    session: Session,
-    speakers: HashMap<DeviceId, Echo>,
+    session: Arc<Session>,
+    speakers: Arc<HashMap<DeviceId, Echo>>,
     music: String,
-    /// Speakers whose state could not be read, said once per session.
-    unreadable: std::collections::HashSet<String>,
 }
-
 impl Home {
     fn echo(&self, serial: &str) -> Option<&Echo> {
         self.speakers.values().find(|e| e.serial == serial)
-    }
-}
-
-/// Connected: the speakers, then their orders and their state, until stopped.
-async fn connected(
-    config: &Config,
-    ctx: &mut DriverCtx,
-    account: &DeviceId,
-    refresh: &str,
-) -> anyhow::Result<()> {
-    let (locale, _) = config.languages();
-    let session = Session::open(refresh, &config.domain, locale).await?;
-    let music = if config.music.is_empty() {
-        session
-            .default_music()
-            .await
-            .unwrap_or_else(|| "AMAZON_MUSIC".into())
-    } else {
-        config.music.clone()
-    };
-    let mut home = Home {
-        session,
-        speakers: HashMap::new(),
-        music,
-        unreadable: std::collections::HashSet::new(),
-    };
-    discover(ctx, &mut home).await?;
-    set_text(ctx, account, "status", "connected");
-    ctx.ready();
-    tracing::info!(
-        instance = %ctx.instance(),
-        speakers = home.speakers.len(),
-        music = %home.music,
-        "alexa connected"
-    );
-    let mut poll = tokio::time::interval(POLL);
-    let mut volumes = tokio::time::interval(VOLUMES);
-    let mut devices = tokio::time::interval(DEVICES);
-    for timer in [&mut poll, &mut volumes, &mut devices] {
-        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        timer.reset();
-    }
-    let renew_at = Instant::now() + SESSION;
-    loop {
-        tokio::select! {
-            command = ctx.next_command() => {
-                let Some(command) = command else { return Ok(()) };
-                let result = order(config, &mut home, refresh, &command).await;
-                command.reply(result.map_err(|e| moli_i18n::tr!("pilotes.alexa.echec", why = e)));
-                poll.reset_after(Duration::from_secs(3));
-            }
-            _ = poll.tick() => playing(ctx, &mut home).await?,
-            _ = volumes.tick() => match home.session.volumes().await {
-                Ok(all) => {
-                    for (id, e) in &home.speakers {
-                        if let Some((_, v)) = all.iter().find(|(s, _)| *s == e.serial) {
-                            ctx.set_state(id, "volume", Value::Float(*v));
-                        }
-                    }
-                }
-                Err(e) => tracing::warn!(instance = %ctx.instance(), error = %e, "alexa volumes"),
-            },
-            _ = devices.tick() => discover(ctx, &mut home).await?,
-            () = tokio::time::sleep_until(renew_at) => {
-                // New cookies: `connected` starts again.
-                anyhow::bail!("{RENEW}");
-            }
-        }
-    }
-}
-
-/// The account's speakers and groups, shown in the house.
-async fn discover(ctx: &DriverCtx, home: &mut Home) -> anyhow::Result<()> {
-    let answer = home
-        .session
-        .devices()
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    home.speakers.clear();
-    for e in echo::speakers(&answer) {
-        tracing::info!(
-            instance = %ctx.instance(),
-            name = %e.name,
-            family = %e.family,
-            device_type = %e.device_type,
-            group = e.group,
-            online = e.online,
-            "alexa speaker"
-        );
-        let id = ctx.device_id(&e.serial);
-        ctx.upsert_device(echo::device(ctx, &id, &e));
-        ctx.set_availability(&id, e.online);
-        home.speakers.insert(id, e);
-    }
-    Ok(())
-}
-
-/// What each speaker plays (a session over: an error, `connected` starts again).
-async fn playing(ctx: &DriverCtx, home: &mut Home) -> anyhow::Result<()> {
-    let Home {
-        session,
-        speakers,
-        unreadable,
-        ..
-    } = home;
-    for (id, e) in speakers.iter() {
-        if !e.online {
-            continue;
-        }
-        match session.playing(e).await {
-            Ok(p) => {
-                ctx.set_state(id, "playing", Value::Bool(p.state == "PLAYING"));
-                set_text(ctx, id, "state", &p.state.to_lowercase());
-                set_text(ctx, id, "title", &p.title);
-                set_text(ctx, id, "artist", &p.artist);
-                if let (Some(v), false) = (p.volume, e.group) {
-                    ctx.set_state(id, "volume", Value::Float(v));
-                }
-            }
-            Err(Failure::Expired) => anyhow::bail!("{RENEW}"),
-            Err(Failure::Other(err)) => {
-                if unreadable.insert(e.serial.clone()) {
-                    tracing::warn!(speaker = %e.name, error = %format!("{err:#}"), "alexa player state");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// One order; a session that expired is renewed once and the order sent again.
-async fn order(
-    config: &Config,
-    home: &mut Home,
-    refresh: &str,
-    command: &CommandRequest,
-) -> Result<(), String> {
-    match send(home, command).await {
-        Err(Failure::Expired) => {
-            let (locale, _) = config.languages();
-            home.session = Session::open(refresh, &config.domain, locale)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            send(home, command).await.map_err(|e| e.to_string())
-        }
-        other => other.map_err(|e| e.to_string()),
     }
 }
 
@@ -412,11 +176,18 @@ fn text(value: &Value) -> Result<String, Failure> {
     }
 }
 
-async fn send(home: &Home, command: &CommandRequest) -> Result<(), Failure> {
+async fn send(home: &Home, client: &client::Client, command: &owner::Order) -> Result<(), Failure> {
     let e = home
         .speakers
-        .get(&command.device.id)
+        .get(&command.device)
         .ok_or_else(|| Failure::Other(anyhow::anyhow!("unknown speaker")))?;
+    // A request may have waited while device/group metadata changed. Preserve
+    // the group's existing readonly volume rule at this final routing lookup.
+    if e.group && &*command.key == "volume" {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "volume cannot be written for a group"
+        )));
+    }
     let s = &home.session;
     let (customer, locale) = (s.customer.as_str(), s.locale.as_str());
     // A group's members, for what a group cannot do itself.
@@ -430,8 +201,12 @@ async fn send(home: &Home, command: &CommandRequest) -> Result<(), Failure> {
     };
     match (&*command.key, &command.value) {
         ("playing", Value::Bool(play)) => {
-            s.player(e, if *play { "PlayCommand" } else { "PauseCommand" })
-                .await
+            s.player(
+                client,
+                e,
+                if *play { "PlayCommand" } else { "PauseCommand" },
+            )
+            .await
         }
         ("volume", v) => {
             let level = v
@@ -439,27 +214,31 @@ async fn send(home: &Home, command: &CommandRequest) -> Result<(), Failure> {
                 .ok_or_else(|| Failure::Other(anyhow::anyhow!("a number is expected")))?;
             #[allow(clippy::cast_possible_truncation)]
             let level = level.round() as i64;
-            s.run(&api::volume(e, customer, locale, level)).await
+            s.run(client, &api::volume(e, customer, locale, level))
+                .await
         }
         ("play", v) => {
             let phrase = &text(v)?;
-            s.play(e, phrase, &home.music).await
+            s.play(client, e, phrase, &home.music).await
         }
         ("say", v) => {
             let words = &text(v)?;
-            s.run(&each(&|m| api::speak(m, customer, locale, words)))
+            s.run(client, &each(&|m| api::speak(m, customer, locale, words)))
                 .await
         }
         ("announce", v) => {
             let words = &text(v)?;
             let targets: Vec<&Echo> = if e.group { members.clone() } else { vec![e] };
-            s.run(&api::announce(&targets, customer, locale, words))
+            s.run(client, &api::announce(&targets, customer, locale, words))
                 .await
         }
         ("command", v) => {
             let words = &text(v)?;
-            s.run(&each(&|m| api::text_command(m, customer, locale, words)))
-                .await
+            s.run(
+                client,
+                &each(&|m| api::text_command(m, customer, locale, words)),
+            )
+            .await
         }
         (key, _) => Err(Failure::Other(anyhow::anyhow!("{key} cannot be written"))),
     }

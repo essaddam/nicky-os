@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use crate::client::Client;
 use anyhow::{Context as _, bail};
 use http::{HeaderMap, Method, Request};
 use http_body_util::Full;
@@ -175,7 +176,11 @@ impl std::fmt::Debug for Registered {
 }
 
 /// Registers Moli as a device of the account with the pasted code.
-pub(crate) async fn register(sign_in: &SignIn, code: &str) -> anyhow::Result<Registered> {
+pub(crate) async fn register(
+    client: &Client,
+    sign_in: &SignIn,
+    code: &str,
+) -> anyhow::Result<Registered> {
     let frc = encode::base64(&random(313)?)
         .trim_end_matches('=')
         .to_owned();
@@ -226,7 +231,7 @@ pub(crate) async fn register(sign_in: &SignIn, code: &str) -> anyhow::Result<Reg
         ],
         body.to_string().into_bytes(),
     )?;
-    let (status, answer) = moli_net::web(AUTH_HOST, 443, true, request, LIMIT, MAX_BODY).await?;
+    let (status, answer) = client.web(AUTH_HOST, request, LIMIT, MAX_BODY).await?;
     let answer: Json = serde_json::from_slice(&answer).unwrap_or(Json::Null);
     registration_result(status, &answer)
 }
@@ -324,7 +329,7 @@ fn token_fields<'a>(refresh: &'a str, requested: &'a str) -> Vec<(&'a str, &'a s
 pub(crate) const SIGN_IN_AGAIN: &str = "Amazon no longer accepts this sign-in";
 
 /// The account site's cookies, from the refresh token.
-pub(crate) async fn cookies(refresh: &str, domain: &str) -> anyhow::Result<Jar> {
+pub(crate) async fn cookies(client: &Client, refresh: &str, domain: &str) -> anyhow::Result<Jar> {
     let site = format!(".{domain}");
     let mut fields = token_fields(refresh, "auth_cookies");
     fields.push(("domain", &site));
@@ -341,7 +346,7 @@ pub(crate) async fn cookies(refresh: &str, domain: &str) -> anyhow::Result<Jar> 
         encode::form(&fields).into_bytes(),
     )?;
     let host = format!("www.{domain}");
-    let (status, answer) = moli_net::web(&host, 443, true, request, LIMIT, MAX_BODY).await?;
+    let (status, answer) = client.web(&host, request, LIMIT, MAX_BODY).await?;
     let answer: Json = serde_json::from_slice(&answer).unwrap_or(Json::Null);
     if matches!(status.as_u16(), 400 | 401) {
         let error = answer["response"]["error"]["code"]
@@ -381,7 +386,7 @@ const CSRF_PAGES: [&str; 5] = [
 ];
 
 /// The `csrf` cookie of the Alexa API on `host` (`alexa.amazon.fr`), added to `jar`.
-pub(crate) async fn csrf(jar: &mut Jar, host: &str) -> anyhow::Result<String> {
+pub(crate) async fn csrf(client: &Client, jar: &mut Jar, host: &str) -> anyhow::Result<String> {
     let referer = format!("https://{host}/spa/index.html");
     let origin = format!("https://{host}");
     for page in CSRF_PAGES {
@@ -399,8 +404,7 @@ pub(crate) async fn csrf(jar: &mut Jar, host: &str) -> anyhow::Result<String> {
             ],
             Vec::new(),
         )?;
-        let (_, headers, _) =
-            moli_net::web_with_headers(host, 443, true, request, LIMIT, MAX_BODY).await?;
+        let (_, headers, _) = client.web_headers(host, request, LIMIT, MAX_BODY).await?;
         jar.absorb(&headers);
         if let Some(csrf) = jar.get("csrf") {
             return Ok(csrf.to_owned());

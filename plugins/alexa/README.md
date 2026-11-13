@@ -58,3 +58,42 @@ music = ""             # le service par défaut : vide = celui du compte (AMAZON
 - La commande Alexa libre (`command`) porte la sémantique `Control` : un agent
   ou le tableau de bord sans session humaine demande une approbation. Le volume,
   la lecture, les phrases dites et les annonces conservent leur garde habituelle.
+
+## Transport possédé #93 — candidat non exécuté
+
+Le candidat raccorde les appels d’authentification, de session, de relevé et de
+commande à un client HTTP explicite. Les anciennes fonctions web de moli-net
+conservent leur chemin ; aucun contexte ambiant ne les intercepte. Headers,
+cookies/CSRF, PKCE, parsing, formats de groupes et protections #84/#85 restent
+ceux du pilote. Un401/403 renouvelle la session technique sans rejouer l’ordre.
+
+La file métier est FIFO64, actif et résultat non récolté compris (budget
+existant du Hub). Une tâche de commande, une de maintenance et une de cycle de
+compte au plus sont possédées ; les échéances et refus restent servis pendant
+leurs attentes. Les demandes capturent une vue liée à une époque ; une révision
+des appareils/groupes retire l’ancienne époque et ses demandes non terminées.
+Les relevés sont coalescés, servis à tour de rôle et publiés un appareil à la fois.
+Les périodes30s/120s/30min, renouvellement4jours et backoffs existants restent.
+
+La nouvelle opération HTTP garde le socket sous TLS à chaque poll write/flush,
+y compris les émissions depuis la lecture TLS. Hyper reste l’unique codec HTTP.
+Un témoin compte les octets de l’unique frame sortante à corps fixe réellement
+acceptés et ne publie Full qu’après son flush TLS réussi. Il ne confond ni body
+consommé, enqueue, réponse précoce ou timeout avec cette preuve. La connexion et
+la réponse vivent dans la future possédée, sans driver Hyper détaché ni retry.
+La marge R du Hub est absolue ; un Full/une réponse déjà acquis ne sont pas
+supprimés parce que le caller est parti. Full local ne vaut pas effet physique.
+
+La connexion du compte et les écritures/effacements de son coffre restent aussi
+possédés ; une erreur de stockage est conservée, et un effacement absent reste
+Ok(false). Un timeout/Drop ne prouve pas l’annulation d’une écriture déjà engagée.
+La destruction forcée du superviseur ne promet pas de join universel ; les
+connexions natives sont clôturées/fencées, sans prétendre rappeler leurs octets.
+
+Les témoins du vrai chemin passent par le vrai Hub et Hyper sur des pairs duplex
+privés, avec données fictives. Ils ne négocient pas TLS réel et ne qualifient ni
+Amazon, compte/coffre réel, Echo, firmware ou performance terrain. Les huit anciens
+modèles génériques restent historiques, sans remplacer ces témoins raccordés.
+**Aucun nouveau programme n’a été compilé, formaté ou exécuté dans ce mandat.**
+Le candidat attend une allocation groupée de contrôles et une revue indépendante ;
+Alexa n’est pas encore classé comme phase transport acceptée de #93.
