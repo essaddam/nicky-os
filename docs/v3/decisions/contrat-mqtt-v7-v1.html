@@ -1,0 +1,981 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>D-V3-19 — Contrat MQTT V7 v1 : sujets, QoS, charges, rang et époque · Documentation V3</title><link rel="stylesheet" href="../assets/lecture.css"><script defer src="../assets/lecture.js"></script></head>
+<body data-home="../README.html"><a class="skip" href="#contenu">Aller au contenu</a>
+<header class="masthead"><a class="brand" href="../README.html">Sarah Home <span>Documentation V3</span></a><button id="menu" type="button" aria-controls="navigation" aria-expanded="false">Sommaire</button><a class="md-link" href="contrat-mqtt-v7-v1.md">Lire en Markdown</a></header>
+<div class="layout"><aside id="navigation"><form id="recherche" role="search"><label for="q">Chercher dans la V3</label><input id="q" name="q" type="search" placeholder="Un sujet, un contrat, une preuve…"><button type="submit">Rechercher</button></form><div id="resultats" aria-live="polite"></div><nav aria-label="Chapitres"><a href="../README.html">Accueil</a><a href="../synthese.html">État et cible</a><a href="../architecture/README.html">Architecture</a><a href="../domaines/README.html">Domaines</a><a href="README.html">Décisions</a><a href="../tests/README.html">Tests et preuves</a><a href="../reference/README.html">Référence</a><a href="../exploitation/README.html">Exploitation</a><a href="../migration-docs/README.html">Couverture</a></nav><details class="outline" open><summary>Dans cette page</summary><a class="h2" href="#1-contexte">1. Contexte</a><a class="h2" href="#2-la-décision-en-dix-points">2. La décision en dix points</a><a class="h2" href="#3-larbre-des-sujets">3. L&#x27;arbre des sujets</a><a class="h3" href="#31-qui-a-le-droit-décrire-quoi">3.1 Qui a le droit d&#x27;écrire quoi</a><a class="h3" href="#32-la-passerelle-des-observateurs">3.2 La passerelle des observateurs</a><a class="h2" href="#4-les-identifiants">4. Les identifiants</a><a class="h2" href="#5-qos-sessions-et-retenus">5. QoS, sessions et retenus</a><a class="h2" href="#6-rang-époques-pertes-et-resynchronisation">6. Rang, époques, pertes et resynchronisation</a><a class="h3" href="#61-du-module-vers-le-hub--sequence">6.1 Du module vers le Hub : sequence</a><a class="h3" href="#62-du-hub-vers-les-abonnés--hub_epoch-et-rank">6.2 Du Hub vers les abonnés : hubepoch et rank</a><a class="h3" href="#63-la-resynchronisation-dun-module">6.3 La resynchronisation d&#x27;un module</a><a class="h3" href="#64-génération-et-identités">6.4 Génération et identités</a><a class="h2" href="#7-les-charges">7. Les charges</a><a class="h3" href="#71-in--du-module-vers-le-hub">7.1 in/&lt;module&gt; : du module vers le Hub</a><a class="h3" href="#72-val--la-valeur-officielle">7.2 val/&lt;module&gt; : la valeur officielle</a><a class="h3" href="#73-evt--une-occurrence-à-ajouter">7.3 evt/&lt;module&gt; : une occurrence (à ajouter)</a><a class="h3" href="#74-avail--la-disponibilité-à-ajouter">7.4 avail/&lt;module&gt; : la disponibilité (à ajouter)</a><a class="h3" href="#75-syshub--létat-du-système-à-ajouter">7.5 sys/$hub : l&#x27;état du système (à ajouter)</a><a class="h3" href="#76-cmd-et-control--du-hub-vers-le-module">7.6 cmd/ et control/ : du Hub vers le module</a><a class="h3" href="#77-res--lissue-rendue-par-le-module">7.7 res/&lt;module&gt; : l&#x27;issue rendue par le module</a><a class="h3" href="#78-reqobserver_-et-resobserver_--observateurs">7.8 req/$observer&lt;n&gt; et res/$observer&lt;n&gt; : observateurs</a><a class="h2" href="#8-le-canal-détat-dun-nouvel-abonné">8. Le canal d&#x27;état d&#x27;un nouvel abonné</a><a class="h2" href="#9-évolution-du-contrat">9. Évolution du contrat</a><a class="h2" href="#10-hors-périmètre-v1">10. Hors périmètre v1</a><a class="h2" href="#11-ce-qui-est-normatif-dans-la-v7-pour-le-socle">11. Ce qui est normatif dans la V7 pour le socle</a><a class="h2" href="#12-écarts-que-le-code-doit-encore-combler">12. Écarts que le code doit encore combler</a><a class="h2" href="#13-contradictions-du-rapport-du-13-novembre">13. Contradictions du rapport du 13 novembre</a><a class="h2" href="#14-options-écartées">14. Options écartées</a><a class="h2" href="#15-relecture">15. Relecture</a></details></aside>
+<main id="contenu" tabindex="-1"><h1 id="d-v3-19--contrat-mqtt-v7-v1--sujets-qos-charges-rang-et-époque">D-V3-19 — Contrat MQTT V7 v1 : sujets, QoS, charges, rang et époque</h1>
+<blockquote>
+<p>Décision d'architecture. Elle fige le contrat de transport du socle V7 avant tout portage de plugin.
+Elle amende la <a href="../architecture/mqtt-modules.html">V7</a> (§ 6.2, § 7, § 10) et l'<a href="../architecture/ordres-droits.html">analyse ordres v3</a> (§ 10.5, § 16).</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Date</td>
+<td>13 novembre 2026</td>
+</tr>
+<tr>
+<td>Décideur</td>
+<td>Le propriétaire, sur le fond : « le contrat de sujets du code fait foi : un sujet par module, point dans la charge, QoS 0, pertes détectées par le rang puis resynchronisation » (ticket #143, question Q1 du rapport de validation).</td>
+</tr>
+<tr>
+<td>Rédaction</td>
+<td>Agent architecte, ticket #143. Les règles de détail sont des arbitrages de conception pris dans le cadre de cette décision : époque, rang par module, familles ajoutées, resynchronisation, canal d'état, encodage, grammaire des clés.</td>
+</tr>
+<tr>
+<td>Statut</td>
+<td><strong>Décidé pour le contrat.</strong> Le code ne l'applique pas encore entièrement. Les écarts sont listés au § 12 et attribués aux tickets #144 à #148.</td>
+</tr>
+<tr>
+<td>Base lue</td>
+<td>Arbre de travail du 13 novembre 2026, non suivi par Git : <code>engine/moli-courtier/src/{lib,tcp}.rs</code>, <code>engine/moli-modules/src/{wire,host,link,context}.rs</code>, <code>engine/moli-runtime/src/mqtt/</code>, <code>modules/api/moli-api/src/mqtt.rs</code>, <code>clients/web/src/lib/mqtt-observer.js</code>. Ce code n'a jamais été compilé ni exécuté.</td>
+</tr>
+<tr>
+<td>Source de l'analyse</td>
+<td><code>target/analyse-20261113/validation-conception-mqtt-v7.md</code>, § 1, § 3 et Q1</td>
+</tr>
+<tr>
+<td>Relecture</td>
+<td>Première relecture statique par l'agent « Architecte Rust — intégration et relecture », le 13 novembre 2026 : six constats, intégrés dans cette révision (§ 15).</td>
+</tr>
+</tbody>
+</table>
+<h2 id="1-contexte">1. Contexte</h2>
+<p>Quatre arbres de sujets coexistaient :</p>
+<ul>
+<li>la V7 du 22 octobre (§ 7), avec des sujets par appareil et par point et du QoS 1 ;</li>
+<li>l'analyse ordres v3 (§ 10.5), avec <code>ord/</code>, <code>meta/forme/</code> et <code>prive/</code> ;</li>
+<li>le POC du 27 octobre (<code>moli-probe/module/&lt;id&gt;/…</code>), avec des descriptions retenues ;</li>
+<li>le code préparé pour #115, avec un sujet par module et du QoS 0.</li>
+</ul>
+<p>Un plugin porté avant le choix d'un arbre aurait été réécrit. Cette décision retient le contrat du code. Elle le complète là où il manque une famille : occurrences, disponibilité, état du système. Elle corrige aussi ce qui empêcherait un abonné de raisonner : l'absence d'époque, le rang ambigu pour une vue partielle, l'état republié à tous et la resynchronisation sans fin définie.</p>
+<h2 id="2-la-décision-en-dix-points">2. La décision en dix points</h2>
+<ol>
+<li><strong>Un sujet par module et par famille</strong> : <code>moli/v1/&lt;famille&gt;/&lt;id&gt;</code>, exactement deux niveaux après le préfixe. Le point voyage dans la charge, jamais dans le sujet.</li>
+<li><strong>Dix familles sur le courtier en v1.</strong> Six sont codées : <code>in</code>, <code>val</code>, <code>meta</code>, <code>cmd</code>, <code>control</code>, <code>res</code>. La famille <code>req</code> est codée aussi, mais le ticket ne la citait pas. Trois sont ajoutées : <code>evt</code> (occurrences), <code>avail</code> (disponibilité) et <code>sys</code> (état du système). Un seul message d'amorçage, <code>moli/v1/session</code>, est émis par la passerelle des observateurs ; il ne passe pas par le courtier (§ 3.2).</li>
+<li><strong>QoS 0 partout, aucun message retenu, sessions propres, pas de testament, pas de <code>DUP</code>.</strong> Le courtier refuse le reste.</li>
+<li><strong>La perte se détecte, elle ne se répare pas par la redélivrance.</strong> Chaque module numérote ses trames (<code>sequence</code>). Le Hub numérote chaque flux de module (<code>rank</code>, un compteur par module) et son propre flux <code>sys/$hub</code>. Un témoin périodique porte le dernier numéro, pour que la perte du dernier message se voie aussi. Un trou déclenche une resynchronisation au protocole défini. Un ordre perdu se termine par son échéance, sans être renvoyé.</li>
+<li><strong>Une époque du Hub</strong> (<code>hub_epoch</code>) accompagne chaque message rangé. Un rang qui saute dans la même époque signale un trou. Une époque nouvelle signale un redémarrage.</li>
+<li><strong>L'état d'un nouvel abonné lui est servi à lui seul</strong>, par blocs cohérents, sur sa propre file <code>res/&lt;session&gt;</code>, avec le rang de chaque module auquel il correspond. Il n'est jamais republié sur les flux partagés.</li>
+<li><strong>Les issues des modules et celles des observateurs se distinguent par le préfixe <code>$</code>.</strong> Le préfixe <code>$</code> est réservé aux identifiants attribués par le Hub.</li>
+<li><strong>Les charges restent en JSON lisible</strong>, bornées à 4 096 octets. Les morceaux de description passent en base64 au lieu des tableaux JSON de nombres. La charge compacte de la V7 § 7.3 n'est pas retenue en v1.</li>
+<li><strong>Aucun client extérieur sur le courtier en v1.</strong> Le courtier n'écoute qu'en boucle locale et n'admet que le Hub et les modules. Les observateurs passent par la passerelle authentifiée du Hub. Les clients extérieurs, les sujets par appareil et un espace de noms par foyer sont hors v1 (§ 10).</li>
+<li><strong>La V7 reste la cible de conception</strong>, sauf ce que cette décision remplace. Le § 11 dit quelles sections sont normatives pour le socle.</li>
+</ol>
+<h2 id="3-larbre-des-sujets">3. L'arbre des sujets</h2>
+<table>
+<thead>
+<tr>
+<th>Sujet</th>
+<th>Qui publie</th>
+<th>Qui s'abonne</th>
+<th>Contenu</th>
+<th>Rang</th>
+<th>État</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>moli/v1/in/&lt;module&gt;</code></td>
+<td>le module ; le courtier pour <code>lost</code> à la coupure d'un lien TCP</td>
+<td>le Hub (<code>in/+</code>)</td>
+<td>trames <code>describe</code>, <code>observe</code>, <code>seen</code>, <code>lost</code> ; <code>occur</code> et <code>synced</code> à ajouter</td>
+<td><code>sequence</code> du module, par génération</td>
+<td>codé, sauf <code>occur</code>, <code>synced</code> et le <code>sequence</code> de <code>seen</code></td>
+</tr>
+<tr>
+<td><code>moli/v1/val/&lt;module&gt;</code></td>
+<td>le Hub seul</td>
+<td>observateurs autorisés</td>
+<td>la valeur officielle d'un point</td>
+<td><code>rank</code> du module</td>
+<td>codé, sans <code>hub_epoch</code> ; rang global à rendre par module</td>
+</tr>
+<tr>
+<td><code>moli/v1/evt/&lt;module&gt;</code></td>
+<td>le Hub seul</td>
+<td>observateurs autorisés</td>
+<td>une occurrence (appui, sonnette, passage), jamais fusionnée</td>
+<td><code>rank</code> du module</td>
+<td><strong>à ajouter</strong></td>
+</tr>
+<tr>
+<td><code>moli/v1/avail/&lt;module&gt;</code></td>
+<td>le Hub seul</td>
+<td>observateurs autorisés</td>
+<td>disponibilité d'un module ou d'un appareil, avec sa raison</td>
+<td><code>rank</code> du module</td>
+<td><strong>à ajouter</strong></td>
+</tr>
+<tr>
+<td><code>moli/v1/sys/$hub</code></td>
+<td>le Hub seul</td>
+<td>observateurs</td>
+<td>démarrage, battement avec les rangs de chaque module, état des modules et du courtier</td>
+<td><code>rank</code> propre à <code>sys</code></td>
+<td><strong>à ajouter</strong></td>
+</tr>
+<tr>
+<td><code>moli/v1/meta/&lt;module&gt;</code></td>
+<td>le Hub seul</td>
+<td>observateurs autorisés</td>
+<td>description du module, par morceaux</td>
+<td>non (<code>index</code>/<code>total</code>)</td>
+<td>codé</td>
+</tr>
+<tr>
+<td><code>moli/v1/cmd/&lt;module&gt;</code></td>
+<td>le Hub seul, après la garde</td>
+<td>le module</td>
+<td>un ordre, avec son échéance absolue</td>
+<td>non</td>
+<td>codé</td>
+</tr>
+<tr>
+<td><code>moli/v1/control/&lt;module&gt;</code></td>
+<td>le Hub seul</td>
+<td>le module</td>
+<td><code>cancel</code> ; <code>resync</code> à ajouter</td>
+<td>non</td>
+<td>codé pour <code>cancel</code></td>
+</tr>
+<tr>
+<td><code>moli/v1/res/&lt;module&gt;</code></td>
+<td>le module</td>
+<td>le Hub</td>
+<td>l'issue d'un ordre reçu sur <code>cmd/</code></td>
+<td>non</td>
+<td>codé</td>
+</tr>
+<tr>
+<td><code>moli/v1/req/$observer_&lt;n&gt;</code></td>
+<td>l'observateur de cette session</td>
+<td>le Hub</td>
+<td>une demande d'ordre ou d'état</td>
+<td>non</td>
+<td>codé</td>
+</tr>
+<tr>
+<td><code>moli/v1/res/$observer_&lt;n&gt;</code></td>
+<td>le Hub seul</td>
+<td>l'observateur de cette session</td>
+<td>l'issue d'une demande, les blocs d'état</td>
+<td>non</td>
+<td>codé ; état à déplacer ici</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Le flux d'un module</strong> regroupe <code>val/&lt;module&gt;</code>, <code>evt/&lt;module&gt;</code> et <code>avail/&lt;module&gt;</code>. Ces trois sujets partagent un compteur <code>rank</code> propre au module. Le flux du système <code>sys/$hub</code> a son propre compteur. Un rang par module, plutôt qu'un rang global, permet à une session autorisée sur une partie des modules de vérifier sa continuité sans voir de faux trous (§ 6.2).</p>
+<p>Le Hub s'abonne par filtres <code>+</code> (<code>in/+</code>, <code>res/+</code>, <code>req/+</code>). Les modules et les observateurs s'abonnent à des sujets exacts : <code>Role::Module</code> et <code>Role::Observer</code> refusent <code>+</code>. Aucun sujet ne porte un identifiant unique par message. Les caches par sujet du courtier restent donc bornés, comme l'exigeait la V7 § 11.4.</p>
+<h3 id="31-qui-a-le-droit-décrire-quoi">3.1 Qui a le droit d'écrire quoi</h3>
+<p>Le courtier vérifie le rôle à <strong>chaque</strong> publication et à <strong>chaque</strong> abonnement, sur les liens en mémoire comme en TCP (<code>moli-courtier/src/lib.rs</code>, <code>Role::permits</code>). Ce choix remplace l'« aucune vérification par message » de la V7 § 6.2 et § 7.2. Il coûte un découpage de sujet et quelques comparaisons, contre aucune vérification prévue pour les modules internes.</p>
+<table>
+<thead>
+<tr>
+<th>Rôle</th>
+<th>Publie</th>
+<th>S'abonne</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Hub</td>
+<td><code>val</code>, <code>evt</code>, <code>avail</code>, <code>sys</code>, <code>meta</code>, <code>cmd</code>, <code>control</code>, <code>res</code>, <code>req</code></td>
+<td><code>in/+</code>, <code>res/+</code>, <code>req/+</code> ; <code>val/+</code> et <code>meta/+</code> aujourd'hui (voir § 12, E7)</td>
+</tr>
+<tr>
+<td>Module (liste fermée d'identifiants)</td>
+<td><code>in/&lt;id&gt;</code>, <code>res/&lt;id&gt;</code></td>
+<td><code>cmd/&lt;id&gt;</code>, <code>control/&lt;id&gt;</code></td>
+</tr>
+<tr>
+<td>Observateur (une session, liste de modules)</td>
+<td><code>req/&lt;sa session&gt;</code></td>
+<td>sujets exacts : <code>val</code>, <code>evt</code>, <code>avail</code> et <code>meta</code> de ses modules ; <code>sys/$hub</code> ; <code>res/&lt;sa session&gt;</code></td>
+</tr>
+</tbody>
+</table>
+<p>En TCP, le courtier contrôle aussi la génération de chaque <code>in/</code> : une connexion ne change jamais de génération en cours de vie (<code>tcp.rs</code>). À la coupure, il tente de publier lui-même <code>lost</code> pour chaque génération connue.</p>
+<h3 id="32-la-passerelle-des-observateurs">3.2 La passerelle des observateurs</h3>
+<p>En v1, un observateur ne se connecte <strong>jamais</strong> au courtier. Il parle MQTT 3.1.1 sur WebSocket à la passerelle du Hub, sur la route <code>/api/modules-fixture/mqtt</code> (<code>moli-api/src/mqtt.rs</code>). La passerelle :</p>
+<ul>
+<li>exige une session humaine propriétaire valide et un <code>Origin</code> du même hôte. Elle <strong>n'exige pas</strong> une adresse cliente en boucle locale : elle est joignable là où l'API l'est ;</li>
+<li>attribue la session (<code>$observer_&lt;n&gt;</code>), son époque de session et son permis côté serveur ;</li>
+<li>émet, juste après <code>CONNACK</code> et pour cette seule connexion, le message d'amorçage <code>moli/v1/session</code> : <code>{"v":1,"session":"$observer_3","epoch":"&lt;session&gt;","req":"moli/v1/req/$observer_3"}</code>. Ce sujet n'a qu'un niveau après le préfixe. Il n'est jamais publié sur le courtier et n'est pas une famille ;</li>
+<li>n'accepte que les abonnements exacts du rôle observateur, en QoS 0, et refuse toute publication hors de <code>req/&lt;sa session&gt;</code> ;</li>
+<li>livre à la session les messages du Hub <strong>dans l'ordre où le Hub les a publiés</strong> (après E7). C'est cette livraison ordonnée qui rend le rang par module vérifiable. Deux filtres distincts du courtier ne la garantiraient pas.</li>
+</ul>
+<p>Le rôle <code>Role::Observer</code> du courtier existe et reste la règle de droit appliquée par la passerelle. Un observateur branché directement sur le courtier est hors v1.</p>
+<h2 id="4-les-identifiants">4. Les identifiants</h2>
+<table>
+<thead>
+<tr>
+<th>Identifiant</th>
+<th>Règle v1</th>
+<th>Où</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Module (<code>&lt;module&gt;</code>)</td>
+<td>1 à 64 caractères <code>[A-Za-z0-9_-]</code> ; ni <code>/</code>, ni <code>+</code>, ni <code>#</code>, ni <code>$</code>, ni <code>.</code> ; unique dans une installation ; stable quelle que soit la topologie (fusionnée, groupée, isolée)</td>
+<td>sujet ; <code>moli_courtier::identifier</code></td>
+</tr>
+<tr>
+<td>Identifiant réservé au Hub</td>
+<td>commence par <code>$</code> : <code>$observer_0</code> à <code>$observer_31</code>, <code>$hub</code> ; jamais attribué à un module</td>
+<td>sujet</td>
+</tr>
+<tr>
+<td>Génération</td>
+<td>1 à 64 caractères <code>[A-Za-z0-9_-]</code> ; aujourd'hui 128 bits aléatoires en hexadécimal ; nouvelle à chaque démarrage d'un module ; jamais réutilisée</td>
+<td>charge</td>
+</tr>
+<tr>
+<td>Époque du Hub (<code>hub_epoch</code>)</td>
+<td>128 bits aléatoires en hexadécimal, tirés à chaque démarrage du plan V7 du Hub</td>
+<td>charge</td>
+</tr>
+<tr>
+<td>Époque de session (<code>epoch</code> de <code>session</code>, <code>req/</code> et <code>res/</code>)</td>
+<td>128 bits aléatoires par session d'observateur ; distincte de <code>hub_epoch</code></td>
+<td>charge</td>
+</tr>
+<tr>
+<td>Appareil</td>
+<td><code>&lt;module&gt;:&lt;identifiant natif&gt;</code> ; il commence obligatoirement par l'identifiant de son module</td>
+<td>charge (<code>DeviceId</code>)</td>
+</tr>
+<tr>
+<td>Clé de point</td>
+<td>1 à 64 caractères <code>[A-Za-z0-9_.-]</code> ; ni au début ni à la fin un <code>.</code>, jamais deux <code>.</code> de suite. Le point est admis pour les clés aplaties des pilotes actuels (<code>color.x</code>). Une clé native hors de cette grammaire est refusée : le module ou la façade (#147) la transforme par une correspondance injective et documentée, sans collision dans le même appareil</td>
+<td>charge</td>
+</tr>
+<tr>
+<td>Point</td>
+<td><code>&lt;appareil&gt;/&lt;clé&gt;</code></td>
+<td>charge (<code>PointId</code>)</td>
+</tr>
+<tr>
+<td>Ordre (<code>id</code> de <code>cmd/</code>, <code>control/</code>, <code>res/&lt;module&gt;</code>)</td>
+<td>nonce de 128 bits tiré par le Hub ; à usage unique par génération</td>
+<td>charge</td>
+</tr>
+<tr>
+<td>Demande (<code>id</code> de <code>req/</code>)</td>
+<td>1 à 32 caractères <code>[A-Za-z0-9_-]</code>, choisi par l'observateur ; unique dans sa session (128 au plus)</td>
+<td>charge</td>
+</tr>
+</tbody>
+</table>
+<p>Le <code>/</code> et le <code>.</code> d'un <code>PointId</code> ne gênent pas, puisqu'ils ne figurent que dans la charge. Le code refuse encore le <code>.</code> dans une clé (§ 12, E12).</p>
+<h2 id="5-qos-sessions-et-retenus">5. QoS, sessions et retenus</h2>
+<table>
+<thead>
+<tr>
+<th>Règle</th>
+<th>Ce qu'elle tient</th>
+<th>Preuve dans le code</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>QoS 0 en publication et en abonnement</td>
+<td>pas d'accusé, pas de file de redélivrance, pas de doublon <code>DUP</code></td>
+<td><code>tcp.rs</code> (QoS 0 seulement, <code>dup</code> refusé) ; <code>link.rs</code> ; passerelle <code>mqtt.rs</code></td>
+</tr>
+<tr>
+<td>Aucun message retenu</td>
+<td>le Hub sert l'état, le courtier ne garde rien (V7 § 6.3)</td>
+<td><code>Publisher::publish</code> refuse <code>retained</code></td>
+</tr>
+<tr>
+<td>Sessions propres, pas de testament, pas de reconnexion automatique</td>
+<td>aucun ordre ne survit dans une file ; une connexion perdue est une fin, pas une pause</td>
+<td><code>tcp.rs</code> ; <code>ModuleLink::remote</code> ; <code>mqtt-observer.js</code></td>
+</tr>
+<tr>
+<td>Un seul client actif par identité de connexion</td>
+<td>un ancien hôte ne déloge pas le nouveau</td>
+<td><code>tcp.rs</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Ce qui remplace le QoS 1 de la V7.</strong> Sur un courtier embarqué en boucle locale, un message se perd surtout de trois façons :</p>
+<ul>
+<li>le journal d'un filtre déborde, et l'abonné saute en avant sans être averti ;</li>
+<li>une file pleine signale <code>Unschedule</code> ;</li>
+<li>une publication locale est refusée (<code>try_publish</code>), ou une liaison ou un processus se rompt.</li>
+</ul>
+<p>Avec des sessions propres, le QoS 1 ne protégerait d'aucun de ces cas. Il ajouterait en revanche des doublons à éliminer et des files à borner. La v1 remplace donc l'accusé par trois mécanismes :</p>
+<ol>
+<li><strong>Le rang</strong> : <code>sequence</code> sur <code>in/</code> et <code>rank</code> sur chaque flux du Hub, sans trou, avec un témoin périodique qui porte le dernier numéro. Ils rendent toute perte visible dans un délai borné (§ 6).</li>
+<li><strong>La resynchronisation</strong> : elle reconstruit l'<strong>état</strong>, sans rejouer les messages (§ 6.3).</li>
+<li><strong>L'échéance absolue</strong> de chaque ordre : un <code>cmd/</code> ou un <code>res/</code> perdu se termine par l'issue honnête de l'échéance. L'ordre n'est jamais rejoué (D-V3-09).</li>
+</ol>
+<p>Une <strong>occurrence</strong> perdue (appui, sonnette) ne se rattrape pas. La v1 garantit qu'elle est <strong>détectée dans un délai borné</strong>, pas qu'elle est livrée. Le délai est celui du témoin périodique du module ou du Hub (§ 6.1, § 6.2). Une redélivrance bornée des occurrences récentes est hors v1 (§ 10).</p>
+<h2 id="6-rang-époques-pertes-et-resynchronisation">6. Rang, époques, pertes et resynchronisation</h2>
+<h3 id="61-du-module-vers-le-hub--sequence">6.1 Du module vers le Hub : <code>sequence</code></h3>
+<ul>
+<li>
+<p>Les trames <code>observe</code> et <code>occur</code> portent un <code>sequence</code>. Ce compteur part de 1 à chaque génération et progresse de 1 exactement, sur toutes les trames numérotées du module.</p>
+</li>
+<li>
+<p><strong>Témoin du module</strong> : la trame <code>seen</code> porte le <code>sequence</code> de la dernière trame numérotée produite, sans l'incrémenter. Un module en émet une au moins à chaque période de battement. Cette période est bornée : sa valeur par défaut et son maximum sont fixés par #145, et le module peut la déclarer dans sa description dans ces bornes. Un <code>seen</code> dont le <code>sequence</code> dépasse le dernier reçu révèle un trou, même si le module ne publie plus de valeur.</p>
+</li>
+<li>
+<p>Une trame numérotée dont le <code>sequence</code> est inférieur ou égal au dernier vu est un doublon ou une trame ancienne. Le Hub l'ignore sans effet (codé, <code>ingest::current</code>). Un <code>seen</code> dont le <code>sequence</code> est inférieur au dernier vu est ancien et ignoré.</p>
+</li>
+<li>
+<p><strong>Un trou se reconnaît de deux façons, qui ne se confondent pas.</strong> Le dernier <code>sequence</code> reçu étant <code>d</code>, la resynchronisation suit (§ 6.3) dans les deux cas :</p>
+<ul>
+<li>une trame numérotée (<code>observe</code>, <code>occur</code>) de <code>sequence</code> <code>q &gt; d + 1</code> révèle la perte de <code>d + 1</code> à <code>q − 1</code>, soit <code>q − d − 1</code> trames ;</li>
+<li>un témoin <code>seen</code> de <code>sequence</code> <code>h &gt; d</code> révèle la perte de <code>d + 1</code> à <code>h</code>, soit <code>h − d</code> trames. Le témoin n'est pas lui-même numéroté. Exemple : <code>d = 10</code>, <code>occur</code> 11 perdue, puis <code>seen</code> 11 ; la trame 11 est déclarée perdue. Le module n'est pas déclaré perdu. Aujourd'hui, le code le déclare perdu sans reprise possible (§ 12, E1).</li>
+</ul>
+</li>
+<li>
+<p><strong>Description</strong> : le premier morceau reçu fixe <code>total</code>. Un trou de description est l'un de ces trois cas :</p>
+<ul>
+<li>un morceau d'<code>index</code> inattendu ;</li>
+<li>une description encore incomplète après un délai borné, fixé par #144 ;</li>
+<li>des observations en attente de description au-delà de la borne d'attente (8 aujourd'hui).</li>
+</ul>
+<p>Chacun déclenche une resynchronisation avec <code>describe: true</code>. Le dernier morceau perdu est donc couvert par le délai.</p>
+</li>
+</ul>
+<h3 id="62-du-hub-vers-les-abonnés--hub_epoch-et-rank">6.2 Du Hub vers les abonnés : <code>hub_epoch</code> et <code>rank</code></h3>
+<ul>
+<li>Le Hub tire <code>hub_epoch</code> à chaque démarrage. Le premier message de l'époque est <code>sys/$hub</code> de type <code>start</code>, au rang <code>sys</code> 1.</li>
+<li>Chaque message d'un flux de module (<code>val/</code>, <code>evt/</code>, <code>avail/</code> de ce module) porte (<code>hub_epoch</code>, <code>rank</code>), où <code>rank</code> est le compteur de ce module. Il part de 1 à chaque époque et progresse de 1 à chaque message du flux, quelle que soit la famille. Chaque message <code>sys/$hub</code> porte (<code>hub_epoch</code>, <code>rank</code>) du compteur <code>sys</code>.</li>
+<li><strong>Témoin du Hub</strong> : le battement <code>sys/$hub</code> (<code>kind: "beat"</code>) porte <code>ranks</code>, le dernier rang publié de chaque module. Un abonné y voit la perte du dernier message d'un flux, même si ce flux ne publie plus rien.</li>
+<li>Les instantanés ne consomment <strong>aucun</strong> rang (§ 8).</li>
+<li>La continuité d'un module n'est garantie que pour une session qui reçoit <strong>ses trois sujets</strong> <code>val/</code>, <code>evt/</code> et <code>avail/</code>, par la livraison ordonnée de la passerelle (§ 3.2). Une session abonnée à une partie seulement des sujets d'un module n'a aucune garantie de continuité pour ce module. Le client doit s'abonner aux trois sujets, ou ne pas suivre le module.</li>
+<li><strong>La perte en fin de flux</strong> (le dernier message d'un module, quand le module se tait ensuite) n'est détectée que si la session est <strong>aussi abonnée à <code>sys/$hub</code></strong> et surveille son échéance. Sans battement reçu dans le délai borné fixé par #144, la session tient le Hub pour injoignable et redemande l'état. Les trois sujets d'un module, seuls, ne la détectent pas.</li>
+<li>Un abonné qui a vu en dernier (<code>E</code>, <code>r</code>) pour un module classe chaque message reçu de ce module (<code>E'</code>, <code>r'</code>) ainsi :</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Reçu</th>
+<th>Sens</th>
+<th>Ce que fait l'abonné</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>E' = E</code>, <code>r' = r + 1</code></td>
+<td>continuité</td>
+<td>il applique le message</td>
+</tr>
+<tr>
+<td><code>E' = E</code>, <code>r' ≤ r</code></td>
+<td>doublon ou message ancien</td>
+<td>il l'ignore</td>
+</tr>
+<tr>
+<td><code>E' = E</code>, message du module de rang <code>r' &gt; r + 1</code></td>
+<td><strong>trou</strong> : rangs <code>r + 1</code> à <code>r' − 1</code> perdus, soit <code>r' − r − 1</code> messages, occurrences comprises peut-être</td>
+<td>il demande l'état (§ 8), puis reprend aux rangs qu'il indique</td>
+</tr>
+<tr>
+<td><code>E' = E</code>, battement <code>sys/$hub</code> avec <code>ranks[module] = H &gt; r</code></td>
+<td><strong>trou en fin de flux</strong> : rangs <code>r + 1</code> à <code>H</code> perdus, soit <code>H − r</code> messages</td>
+<td>idem</td>
+</tr>
+<tr>
+<td><code>E' ≠ E</code></td>
+<td><strong>le Hub a redémarré</strong> : rangs, générations et état antérieurs ne valent plus</td>
+<td>il oublie tout, demande l'état, puis repart de la nouvelle époque</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Le même tableau s'applique au flux <code>sys/$hub</code> avec son propre compteur. Le rang d'un battement ne sert qu'à la continuité de <code>sys/$hub</code> : il ne compte jamais les pertes d'un module, que seul <code>ranks</code> révèle.</li>
+<li>Un compteur est un <code>u64</code>. Si l'un arrive à saturation, le plan V7 s'arrête (codé pour le rang actuel). Le redémarrage ouvre alors une nouvelle époque.</li>
+<li><code>meta/</code> n'est pas rangé. Une description incomplète, ou une valeur dont la génération n'a pas de description complète, compte comme un trou : l'abonné demande l'état.</li>
+</ul>
+<h3 id="63-la-resynchronisation-dun-module">6.3 La resynchronisation d'un module</h3>
+<p>Ce mécanisme remplace le <code>cmd/&lt;module&gt;/$etat</code> de la V7 § 10.3.</p>
+<p><strong>Demande.</strong> Le Hub publie <code>resync</code> sur <code>control/&lt;module&gt;</code>, avec un <code>id</code> neuf, la génération courante et <code>describe</code> (§ 7.6). Au moment du trou, il accepte la trame qui le révèle si elle est valide, et cale son compteur sur elle. Une seule demande reste ouverte par module.</p>
+<p><strong>Réponse du module</strong>, sur <code>in/&lt;module&gt;</code>, dans la même génération et d'un seul tenant (aucune trame vivante intercalée) :</p>
+<ol>
+<li>si <code>describe</code> vaut <code>true</code>, la description complète, <code>index</code> 0 à <code>total − 1</code> ;</li>
+<li>une trame <code>observe</code> par point lisible dont il connaît une valeur, avec la suite normale de ses <code>sequence</code> ;</li>
+<li>une trame <strong><code>synced</code></strong> : <code>{"v":1,"kind":"synced","module","generation","id","first","last"}</code>. Ici, <code>first</code> et <code>last</code> bornent les <code>sequence</code> des <code>observe</code> de la réponse. Si la réponse n'en contient aucun, <code>first = last + 1</code>, et <code>last</code> est alors le dernier <code>sequence</code> produit.</li>
+</ol>
+<p><strong>Achèvement.</strong> La demande est <strong>achevée</strong> quand trois conditions sont réunies :</p>
+<ul>
+<li>le Hub a reçu <code>synced</code> avec le même module, la même génération et le même <code>id</code> ;</li>
+<li>il a reçu tous les <code>sequence</code> de <code>first</code> à <code>last</code> sans trou ;</li>
+<li>la description est complète, si elle était demandée.</li>
+</ul>
+<p>Le Hub remet alors le module à l'état actif. Les points que la réponse ne republie pas gardent leur valeur et leur <code>stamp</code>. Leur fraîcheur relève de la santé (#145).</p>
+<p><strong>Échec d'une tentative.</strong> Une tentative échoue dans trois cas :</p>
+<ul>
+<li><code>synced</code> n'arrive pas avant l'échéance de la demande ;</li>
+<li>un nouveau trou apparaît avant l'achèvement, dans la réponse ou à côté ;</li>
+<li>la description demandée reste incomplète.</li>
+</ul>
+<p>Un <code>synced</code> dont l'<code>id</code> est inconnu ou ancien est ignoré. Après un échec, le Hub peut ouvrir une nouvelle tentative avec un <code>id</code> neuf. Après un nombre borné de tentatives, ou de trous dans une fenêtre bornée, la génération est <strong>perdue</strong> : le Hub publie <code>avail/</code> <code>hors_ligne</code>, et seule une nouvelle génération relève le module. La relance bornée de l'hôte relève de #144.</p>
+<p><strong>Repli du module.</strong> Un module incapable de répondre publie <code>lost</code> et redémarre sous une nouvelle génération.</p>
+<p>L'échéance d'une demande, le nombre de tentatives et la fenêtre des trous sont des bornes fixées par #144. Elles ne changent pas ce protocole.</p>
+<h3 id="64-génération-et-identités">6.4 Génération et identités</h3>
+<ul>
+<li>Une génération décrit un jeu fixe d'appareils et de points. Ajouter ou retirer un appareil impose une nouvelle génération, avec une nouvelle description.</li>
+<li>Le retrait et le remplacement d'un équipement suivent D-V3-15.</li>
+<li>Une génération nouvelle d'un module vivant n'est admise qu'après la perte de l'ancienne (codé). Les observations et les ordres de l'ancienne génération sont refusés.</li>
+<li>Une nouvelle description dans la <strong>même</strong> génération n'est admise que pendant une resynchronisation demandée avec <code>describe: true</code>.</li>
+</ul>
+<h2 id="7-les-charges">7. Les charges</h2>
+<p>Toutes les charges sont des objets JSON en UTF-8, de 4 096 octets au plus. Un ordre (<code>command</code>) tient en 1 024 octets au plus. Le champ <code>v</code> est la <strong>version du contrat</strong>, et vaut <code>1</code>. Ce n'est pas la valeur.</p>
+<p>Les trames échangées entre module et Hub (<code>in/</code>, <code>cmd/</code>, <code>control/</code>, <code>res/&lt;module&gt;</code>) sont <strong>fermées</strong> : un champ inconnu fait refuser la trame (<code>deny_unknown_fields</code>). En v1, le Hub, le courtier et les hôtes viennent du même build. Les messages du Hub vers les observateurs (<code>session</code>, <code>val/</code>, <code>evt/</code>, <code>avail/</code>, <code>sys/</code>, <code>meta/</code>, <code>res/$observer_&lt;n&gt;</code>) sont <strong>ouverts</strong> : un observateur ignore un champ qu'il ne connaît pas, et traite une valeur de <code>status</code> inconnue comme « incertain ».</p>
+<h3 id="71-in--du-module-vers-le-hub">7.1 <code>in/&lt;module&gt;</code> : du module vers le Hub</h3>
+<pre><code class="language-json">{"v":1,"kind":"describe","module":"ariston_a","generation":"&lt;128 bits hex&gt;","catalogue":1,"index":0,"total":3,"b64":"&lt;au plus 2 048 octets bruts, soit 2 732 caractères base64&gt;"}
+{"v":1,"kind":"observe","module":"ariston_a","generation":"…","catalogue":1,"sequence":88,"point":"ariston_a:velis_1/temperature","value":52.5,"source_ms":1794569811000}
+{"v":1,"kind":"occur","module":"…","generation":"…","catalogue":1,"sequence":89,"point":"…/bouton","value":"appui_long","source_ms":1794569811020}
+{"v":1,"kind":"seen","module":"…","generation":"…","sequence":89}
+{"v":1,"kind":"synced","module":"…","generation":"…","id":"&lt;nonce&gt;","first":90,"last":112}
+{"v":1,"kind":"lost","module":"…","generation":"…"}
+</code></pre>
+<ul>
+<li><strong><code>describe</code></strong> : la concaténation des morceaux, dans l'ordre d'<code>index</code>, forme le JSON <code>{"devices":[…],"catalogues":[…]}</code> du module, de 64 Kio au plus. Le code envoie aujourd'hui le morceau sous la forme <code>"bytes":[123,34,…]</code>, un tableau JSON de nombres, environ 3,5 fois plus gros que l'original. La v1 retient <strong><code>"b64"</code></strong>, du base64 standard avec remplissage, soit 1,33 fois l'original. Un morceau peut alors passer de 768 à 2 048 octets bruts, ce qui donne 2 732 caractères et laisse de la marge sous la limite de 4 096 octets (§ 12, E9).</li>
+<li><strong><code>observe</code></strong> : la valeur au canon du point déclaré. Elle peut valoir <code>null</code>, qui signifie « inconnu ». <code>source_ms</code> est l'instant de la source, en heure murale.</li>
+<li><strong><code>occur</code></strong> (à ajouter) : une occurrence sur un point déclaré comme tel dans la description. Elle n'est jamais fusionnée avec la précédente, n'est jamais une valeur présente et ne figure jamais dans l'état servi.</li>
+<li><strong><code>seen</code></strong> : le témoin du module, qui porte le dernier <code>sequence</code> produit (à ajouter, § 6.1). C'est le <code>$vu</code> de la V7. La liste des points rafraîchis appartient au ticket santé #145.</li>
+<li><strong><code>synced</code></strong> (à ajouter) : la fin d'une réponse à <code>resync</code> (§ 6.3).</li>
+<li><strong><code>lost</code></strong> : la fin d'une génération, annoncée par le module ou par le courtier.</li>
+</ul>
+<h3 id="72-val--la-valeur-officielle">7.2 <code>val/&lt;module&gt;</code> : la valeur officielle</h3>
+<p>Forme v1, celle du code plus <code>hub_epoch</code>, avec un <code>rank</code> propre au module :</p>
+<pre><code class="language-json">{"v":1,"hub_epoch":"&lt;128 bits hex&gt;","rank":4127,"point":"ariston_a:velis_1/temperature","value":52.5,"available":true,
+ "stamp":{"module":"ariston_a","generation":"&lt;128 bits hex&gt;","catalogue":1,"sequence":88,
+          "received_ms":1794569811123,"changed_ms":1794569811123,"source_ms":1794569811000,"quality":"simulated"}}
+</code></pre>
+<ul>
+<li><code>stamp</code> contient des métadonnées, pas une seconde valeur. <code>received_ms</code> correspond au « dernier rapport » et <code>changed_ms</code> au « dernier changement » de la V7.</li>
+<li><code>available</code> donne la disponibilité au moment de la publication. Le changement de disponibilité lui-même passe par <code>avail/</code>.</li>
+<li><strong>Taille</strong> : 299 octets mesurés pour cet exemple sans <code>hub_epoch</code>, 346 octets avec. La v1 vise <strong>400 octets au plus</strong> pour une valeur scalaire dont les identifiants font 32 caractères au plus. La borne dure reste 4 096 octets.</li>
+<li><strong>La charge compacte de la V7 § 7.3</strong> (<code>{"v","o","r","c","s"}</code>, environ 75 octets) <strong>n'est pas retenue en v1.</strong> Elle exige des clés courtes et un schéma porté par <code>meta/</code>, ce qui crée une seconde forme à entretenir. Il n'est pas prouvé que les octets comptent à l'échelle d'une maison. L'essai de charge de #148, sur 2 264 valeurs dans les trois topologies, tranchera. S'il montre que la taille compte, la compaction ouvrira <code>moli/v2/</code> à côté de <code>v1</code>. Les chiffres de mémoire et d'octets de la V7 (§ 7.3, § 11) décrivent donc cette cible, pas le contrat v1.</li>
+</ul>
+<h3 id="73-evt--une-occurrence-à-ajouter">7.3 <code>evt/&lt;module&gt;</code> : une occurrence (à ajouter)</h3>
+<p>La forme est celle de <code>val/</code> sans <code>available</code> : <code>{"v":1,"hub_epoch","rank","point","value","stamp"}</code>. Chaque occurrence reçue produit un message, sans fusion ni tampon « dernière valeur gagne ». Elle n'entre pas dans l'état servi. Sa trace historique suit la sortie de compatibilité <code>Event</code>, comme une observation.</p>
+<h3 id="74-avail--la-disponibilité-à-ajouter">7.4 <code>avail/&lt;module&gt;</code> : la disponibilité (à ajouter)</h3>
+<pre><code class="language-json">{"v":1,"hub_epoch":"…","rank":4128,"module":"ariston_a","generation":"…","device":null,"state":"hors_ligne","reason":"module_perdu"}
+</code></pre>
+<ul>
+<li>Si <code>device</code> vaut <code>null</code>, le message concerne tout le module. Sinon, il porte un identifiant d'appareil.</li>
+<li><code>state</code> prend une valeur parmi <code>en_ligne</code>, <code>muet</code> et <code>hors_ligne</code>. La santé par appareil de #145 produit <code>muet</code> ; la perte d'un module ou du courtier produit <code>hors_ligne</code>.</li>
+<li><code>reason</code> est un code ASCII stable, traduit à l'affichage : <code>module_perdu</code>, <code>aucune_nouvelle</code>, <code>arret</code>, <code>courtier</code>, <code>resynchronisation_echouee</code>, ou d'autres codes ajoutés par #145.</li>
+<li>À la perte d'un module, <strong>un seul</strong> message <code>avail/</code> remplace la republication de chaque valeur avec <code>available:false</code> que fait le code aujourd'hui. La dernière valeur et son <code>stamp</code> restent dans l'état servi, comme l'exige #115.</li>
+</ul>
+<h3 id="75-syshub--létat-du-système-à-ajouter">7.5 <code>sys/$hub</code> : l'état du système (à ajouter)</h3>
+<pre><code class="language-json">{"v":1,"hub_epoch":"…","rank":1,"kind":"start","broker":{"healthy":true},"modules":[{"module":"ariston_a","generation":null,"state":"attendu"}]}
+{"v":1,"hub_epoch":"…","rank":57,"kind":"beat","ranks":{"ariston_a":4128,"ariston_b":310}}
+</code></pre>
+<ul>
+<li><code>kind</code> vaut <code>start</code> (premier message d'une époque, au rang <code>sys</code> 1), <code>health</code> (changement d'état d'un module ou du courtier) ou <code>beat</code> (battement périodique, avec <code>ranks</code>).</li>
+<li>Le battement permet à un abonné qui ne reçoit rien de distinguer trois situations : une maison calme, un Hub disparu ou redémarré, la perte du dernier message d'un flux. Sa période est bornée et fixée par #144, de l'ordre de 10 s.</li>
+<li><code>state</code> d'un module : <code>attendu</code>, <code>actif</code>, <code>resynchronisation</code>, <code>perdu</code> ou <code>desactive</code>.</li>
+</ul>
+<h3 id="76-cmd-et-control--du-hub-vers-le-module">7.6 <code>cmd/</code> et <code>control/</code> : du Hub vers le module</h3>
+<pre><code class="language-json">{"v":1,"kind":"command","module":"…","generation":"…","catalogue":1,"id":"&lt;nonce&gt;","point":"…","value":…,"expires_ms":1794569816000}
+{"v":1,"kind":"cancel","module":"…","generation":"…","id":"&lt;nonce&gt;","expires_ms":1794569816000}
+{"v":1,"kind":"resync","module":"…","generation":"…","id":"&lt;nonce&gt;","describe":false,"expires_ms":1794569816000}
+</code></pre>
+<ul>
+<li><strong><code>command</code></strong> : un ordre est publié une fois, après la garde, avec son permis encore vivant juste avant la publication. <code>expires_ms</code> est une échéance absolue, jamais renouvelée. Le module la recontrôle avec son horloge monotone ancrée (<code>effective_now</code>) et refuse tout ordre déjà échu ou trop lointain.</li>
+<li><strong><code>cancel</code></strong> (statut v1 : <strong>normatif</strong>, absent de la V7) : il révoque l'identifiant pour la génération, même si le <code>cmd/</code> arrive après lui. Un module n'exécute jamais un identifiant révoqué. Une annulation reçue après l'émission ne rappelle rien : les octets déjà envoyés restent envoyés. Le module ne répond rien à un <code>cancel</code>. C'est la forme versionnée des marqueurs <code>$annule</code> de la V7.</li>
+<li><strong><code>resync</code></strong> (à ajouter) : voir § 6.3. <code>expires_ms</code> est l'échéance de la tentative.</li>
+<li>Les identifiants admis ou révoqués sont bornés par génération, 128 aujourd'hui. Quand la borne est atteinte, le module refuse les nouveaux ordres plutôt que d'évincer une révocation.</li>
+</ul>
+<h3 id="77-res--lissue-rendue-par-le-module">7.7 <code>res/&lt;module&gt;</code> : l'issue rendue par le module</h3>
+<pre><code class="language-json">{"v":1,"kind":"result","module":"…","generation":"…","id":"&lt;nonce&gt;","status":"simulation"}
+</code></pre>
+<p>Le code connaît trois valeurs de <code>status</code> : <code>simulation</code>, <code>refused</code> et <code>uncertain</code>. Le vocabulaire complet des issues de la V7 § 5.6, avec « exécuté par le pont », « confirmé » et les autres, est ajouté par #146 <strong>dans la v1</strong>. Ajouter une valeur reste compatible à une condition : le Hub doit traiter une valeur inconnue comme <code>uncertain</code>. Aujourd'hui, <code>Issue</code> est une énumération fermée. Une issue indécodable est ignorée, et le Hub attend l'échéance (§ 12, E10).</p>
+<h3 id="78-reqobserver_-et-resobserver_--observateurs">7.8 <code>req/$observer_&lt;n&gt;</code> et <code>res/$observer_&lt;n&gt;</code> : observateurs</h3>
+<pre><code class="language-json">{"v":1,"kind":"request","epoch":"&lt;session&gt;","id":"r42","point":"…","value":…,"generation":"…","catalogue":1}
+{"v":1,"kind":"snapshot","epoch":"&lt;session&gt;","id":"r43"}
+</code></pre>
+<p>Les issues renvoyées sur <code>res/$observer_&lt;n&gt;</code> ont toutes la même enveloppe :</p>
+<pre><code class="language-json">{"v":1,"request_id":"r42","epoch":"&lt;session&gt;","status":"non_envoye","reason":"refused","sent":false,"state_confirmed":false}
+</code></pre>
+<ul>
+<li><code>status</code> vaut aujourd'hui <code>non_envoye</code>, <code>retenue</code> (avec <code>approval</code>) ou <code>snapshot</code>. #146 l'étend au vocabulaire des issues.</li>
+<li><code>sent</code> ne vaut <code>false</code> que si l'ordre n'est <strong>certainement</strong> pas parti. Après une publication sur <code>cmd/</code>, une issue <code>uncertain</code> doit dire <code>sent</code> inconnu, et non <code>false</code> (§ 12, E10).</li>
+<li>L'observateur ne déclare ni origine, ni acteur, ni rôle. Le serveur les établit à partir de la session (codé).</li>
+</ul>
+<h2 id="8-le-canal-détat-dun-nouvel-abonné">8. Le canal d'état d'un nouvel abonné</h2>
+<p>Un abonné qui arrive, qui a vu un trou ou qui a vu une nouvelle époque demande l'état par <code>snapshot</code> sur <code>req/&lt;sa session&gt;</code>. Ce mécanisme remplace les sujets <code>etat/demande</code> et <code>etat/&lt;abonné&gt;</code> de la V7 § 10.4. La demande et la réponse restent dans les familles existantes, et le droit de la session suffit.</p>
+<p><strong>Côté Hub :</strong></p>
+<ul>
+<li>Le Hub prend l'état <strong>en une fois</strong>, à un instant où son acteur ne publie rien d'autre. Tous les blocs d'un même état portent donc le même <code>request_id</code>, le même <code>hub_epoch</code> et les mêmes <code>ranks</code> : le rang de chaque module au moment où l'état est pris.</li>
+<li>Il répond <strong>sur <code>res/&lt;sa session&gt;</code> seulement</strong>, par blocs de 4 096 octets au plus, numérotés <code>index</code> sur <code>total</code> :
+<code>{"v":1,"request_id","epoch","status":"snapshot","hub_epoch","ranks":{…},"index","total","descriptions":[…],"values":[…],"avail":[…]}</code>.</li>
+<li>L'état contient les descriptions, la dernière valeur de chaque point autorisé avec son <code>stamp</code>, et la disponibilité. Il ne contient <strong>jamais</strong> d'occurrence.</li>
+<li>Il ne contient que ce que le permis de la session autorise. Comme le flux d'un module reste visible en entier par toute session autorisée sur ce module, le filtrage par pièce reste hors v1 (§ 10).</li>
+<li><strong>L'état n'est jamais republié sur <code>val/</code> ni sur <code>meta/</code></strong> et ne consomme aucun rang. Le code fait aujourd'hui l'inverse (§ 12, E6).</li>
+</ul>
+<p><strong>Côté abonné :</strong></p>
+<p><strong>Règle de base : une occurrence reçue n'est jamais jetée en silence.</strong> L'état absorbe les <strong>valeurs</strong> et les <strong>disponibilités</strong>, pas les occurrences. L'abonné tient donc, par module, un <strong>curseur de livraison des occurrences</strong> : le rang de la dernière occurrence livrée à l'application. La demande d'état ne remet pas ce curseur à zéro.</p>
+<ol>
+<li>Dès l'envoi de la demande, l'abonné <strong>met de côté</strong> les messages des flux qu'il reçoit, dans une réserve bornée.</li>
+<li>Il n'installe l'état qu'après avoir reçu et validé <strong>tous</strong> les blocs. Ils doivent tous porter le même <code>request_id</code>, <code>hub_epoch</code> et <code>ranks</code>, et <code>index</code> doit aller de 0 à <code>total − 1</code>.</li>
+<li>À l'installation, pour chaque module :
+<ul>
+<li>les messages <code>val/</code> et <code>avail/</code> mis de côté de rang inférieur ou égal à <code>ranks[module]</code> sont écartés : l'état les contient déjà ;</li>
+<li>les occurrences <code>evt/</code> mises de côté et non encore livrées sont livrées une fois, dans l'ordre des rangs, <strong>quel que soit leur rang par rapport à <code>ranks[module]</code></strong> ;</li>
+<li>les messages de rang supérieur à <code>ranks[module]</code> sont ensuite appliqués dans l'ordre, et la continuité est vérifiée à partir de <code>ranks[module]</code>.</li>
+</ul>
+</li>
+<li><strong>Signal de discontinuité.</strong> Pour une session déjà active, dont le dernier rang continu est <code>r</code>, les rangs de <code>r + 1</code> à <code>ranks[module]</code> qui n'ont été reçus ni avant la demande, ni dans la réserve, ont pu contenir des occurrences. L'abonné signale cette plage à l'application <strong>avant</strong> de reprendre. À la première ouverture, l'état fixe le point de départ et aucune plage n'est signalée.</li>
+<li>La tentative est <strong>invalide</strong> dans quatre cas : un bloc manquant, un délai dépassé, une réserve qui déborde, ou une époque qui change pendant le transfert. Dans la même époque, l'abonné livre d'abord les occurrences reçues dans la réserve, puis il écarte le reste et refait une demande avec un <code>id</code> neuf. S'il doit jeter des occurrences (réserve débordée, époque changée), il signale à l'application la discontinuité et la plage concernée avant toute reprise.</li>
+</ol>
+<p>L'état reconstruit le présent ; il ne reconstruit jamais les occurrences.</p>
+<p>Les bornes, comme la taille de la réserve et le délai d'une tentative, sont fixées par #148. Les consommateurs intégrés au processus du Hub (historique, automatismes, API) lisent l'état en RAM, pas par MQTT.</p>
+<h2 id="9-évolution-du-contrat">9. Évolution du contrat</h2>
+<ul>
+<li>Le préfixe <code>moli/v1/</code> et le champ <code>v</code> changent ensemble. Un changement incompatible ouvre <code>moli/v2/</code> à côté de <code>v1</code>, pour une période de transition.</li>
+<li>Ces changements restent compatibles en v1 : une valeur de <code>status</code> ou de <code>reason</code> nouvelle, un champ nouveau dans un message du Hub vers les observateurs, une trame <code>kind</code> nouvelle de module vers Hub, ajoutée en même temps aux deux bouts du même build.</li>
+<li>Ces changements sont incompatibles et imposent <code>v2</code> : un niveau de sujet en plus, le QoS 1, les retenus, une clé renommée, une charge compacte.</li>
+</ul>
+<h2 id="10-hors-périmètre-v1">10. Hors périmètre v1</h2>
+<table>
+<thead>
+<tr>
+<th>Hors v1</th>
+<th>Pourquoi</th>
+<th>Où cela reste décrit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Clients extérieurs sur le courtier (Zigbee2MQTT, appareils du réseau local, secours en lecture seule), avec ACL par motifs et quotas</td>
+<td>le courtier n'écoute qu'en boucle locale et n'admet que le Hub et les modules ; l'ACL par motifs n'existe pas</td>
+<td>V7 § 6.1, § 6.2, § 6.4, § 15, § 18</td>
+</tr>
+<tr>
+<td>Observateur branché directement sur le courtier</td>
+<td>la livraison ordonnée et l'amorçage de session ne sont tenus que par la passerelle (§ 3.2)</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Sujets par appareil et par point</td>
+<td>retenus seulement si des clients extérieurs doivent filtrer par sujet ; ce sera alors en <code>v2</code></td>
+<td>V7 § 7.1 (arbre du 22 octobre)</td>
+</tr>
+<tr>
+<td>QoS 1, retenus, testament, sessions persistantes</td>
+<td>refusés par le courtier ; contraires à l'absence de rejeu</td>
+<td>V7 § 8.4.4 pour les ponts extérieurs</td>
+</tr>
+<tr>
+<td><code>ord/</code>, <code>meta/forme/&lt;f&gt;</code>, <code>prive/&lt;pair&gt;</code>, rang par pièce <code>sp</code>, <code>in/&lt;module&gt;/$issue</code>, charge <code>cmd</code> à <code>d</code>/<code>i</code>/<code>f</code>/<code>E</code></td>
+<td>contrats de l'analyse ordres v3, non validée ; aucun code</td>
+<td>ordres v3 § 10.5, § 12, § 16</td>
+</tr>
+<tr>
+<td>Continuité pour une vue partielle d'un module, et filtrage du flux par pièce</td>
+<td>le rang est tenu par module ; une vue plus fine demande un rang par périmètre</td>
+<td>ordres v3 § 16.3</td>
+</tr>
+<tr>
+<td>Redélivrance des occurrences récentes après un trou (queue du flux en RAM)</td>
+<td>la v1 détecte la perte, elle ne la répare pas</td>
+<td>V7 § 10.3</td>
+</tr>
+<tr>
+<td>Charge compacte de <code>val/</code></td>
+<td>voir § 7.2 ; à trancher après l'essai de #148</td>
+<td>V7 § 7.3, § 11</td>
+</tr>
+<tr>
+<td>Plusieurs foyers sur un même Hub</td>
+<td>le préfixe et le Hub sont uniques ; v1 suppose une installation par foyer, une hypothèse du code à confirmer (Q5 du rapport)</td>
+<td>—</td>
+</tr>
+<tr>
+<td>Moteur à sujets propre, remplaçant <code>rumqttd</code></td>
+<td>aucune nécessité prouvée</td>
+<td>V7 § 6.1, § 9.4.3</td>
+</tr>
+</tbody>
+</table>
+<h2 id="11-ce-qui-est-normatif-dans-la-v7-pour-le-socle">11. Ce qui est normatif dans la V7 pour le socle</h2>
+<p>« Normatif » signifie que le socle doit s'y conformer, avec les amendements de cette décision. « Cible » signifie une direction de conception, sans obligation pour le socle v1.</p>
+<table>
+<thead>
+<tr>
+<th>Section de <code>mqtt-modules.md</code></th>
+<th>Statut</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>§ 2, décisions du 22 octobre : Hub seul propriétaire de la vérité, courtier qui diffuse, aucun retenu</td>
+<td><strong>normatif</strong></td>
+</tr>
+<tr>
+<td>§ 6.2, niveaux de confiance</td>
+<td><strong>normatif tel qu'amendé</strong> : rôles vérifiés pour tous (§ 3.1) ; clients extérieurs hors v1</td>
+</tr>
+<tr>
+<td>§ 6.3, ce que le courtier garde</td>
+<td><strong>normatif</strong> ; la ligne « messages QoS 1 en vol » est sans objet</td>
+</tr>
+<tr>
+<td>§ 6.1, § 6.4, reprise et réglage de <code>rumqttd</code></td>
+<td>cible ; le code règle 2 segments de 16 Kio au lieu de 4 de 64 Kio (voir #144)</td>
+</tr>
+<tr>
+<td>§ 7, sujets et charges</td>
+<td><strong>remplacé</strong> par cette décision ; le texte du 22 octobre reste comme trace</td>
+</tr>
+<tr>
+<td>§ 8.1, § 8.2, chemin d'une valeur et d'un ordre ; § 8.4.3, pas de rejeu</td>
+<td><strong>normatif</strong></td>
+</tr>
+<tr>
+<td>§ 8.4.4, QoS des ponts extérieurs</td>
+<td>cible, hors v1</td>
+</tr>
+<tr>
+<td>§ 5.6, vocabulaire des issues</td>
+<td><strong>normatif pour #146</strong></td>
+</tr>
+<tr>
+<td>§ 5 (reste), § 3, § 4, kit, profils, exemples</td>
+<td>cible</td>
+</tr>
+<tr>
+<td>§ 9.4.1, cloisons</td>
+<td>normatif dans le principe ; la tenue en mode fusionné reste à prouver (rapport, C11)</td>
+</tr>
+<tr>
+<td>§ 9.4.2, relance d'un module en processus</td>
+<td>cible ; la politique de relance est décidée par #144, et toute relance ouvre une nouvelle génération sans rejouer aucun ordre</td>
+</tr>
+<tr>
+<td>§ 10.1, le seul écrivain</td>
+<td><strong>normatif</strong>, sauf le journal par lots de 100 ms (cible)</td>
+</tr>
+<tr>
+<td>§ 10.2, boucle d'ingestion</td>
+<td>esquisse ; tampon d'entrée cible (rapport, C12)</td>
+</tr>
+<tr>
+<td>§ 10.3, trous</td>
+<td><strong>normatif tel qu'amendé</strong> (§ 6)</td>
+</tr>
+<tr>
+<td>§ 10.4, état courant</td>
+<td><strong>normatif tel qu'amendé</strong> (§ 8)</td>
+</tr>
+<tr>
+<td>§ 10.5, santé par appareil</td>
+<td><strong>normatif</strong>, réalisé par #145</td>
+</tr>
+<tr>
+<td>§ 11, mémoire</td>
+<td>cible ; ses chiffres ne décrivent pas la v1 (§ 7.2)</td>
+</tr>
+<tr>
+<td>§ 12 à § 21</td>
+<td>cible</td>
+</tr>
+<tr>
+<td>§ 22, plan</td>
+<td>cible ; l'ordre de réalisation suit le backlog : #115, puis #149 et #143 à #148</td>
+</tr>
+</tbody>
+</table>
+<p>Dans l'analyse ordres v3, le § 10.5 et les sujets du § 16 sont <strong>hors v1</strong> (§ 10). Les règles d'ordres et de droits (§ 11 à § 13), qui ne dépendent pas des sujets, ne sont pas concernées par cette décision.</p>
+<h2 id="12-écarts-que-le-code-doit-encore-combler">12. Écarts que le code doit encore combler</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Écart avec ce contrat</th>
+<th>Code lu</th>
+<th>Ticket</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>E1</td>
+<td>Un trou de <code>sequence</code> fait passer le module à l'état perdu définitif, au lieu de déclencher <code>resync</code></td>
+<td><code>runtime mqtt/ingest.rs</code> (<code>apply</code>, <code>lost</code>) ; <code>mod.rs</code> (<code>packet</code>)</td>
+<td>#144</td>
+</tr>
+<tr>
+<td>E2</td>
+<td><code>Notification::Unschedule</code> est traité comme une rupture : le lien du Hub tombe, puis tout le plan V7</td>
+<td><code>moli-courtier/src/lib.rs</code> (<code>recv</code>, <code>subscribe_ready</code>) ; <code>runtime mqtt/mod.rs</code> (<code>run</code>)</td>
+<td>#144</td>
+</tr>
+<tr>
+<td>E3</td>
+<td>Protocole de resynchronisation absent : trame <code>resync</code> sur <code>control/</code>, réponse d'un seul tenant de l'hôte terminée par <code>synced</code>, achèvement, échec, tentatives bornées, re-description dans la même génération (refusée aujourd'hui), délai de description incomplète</td>
+<td><code>wire.rs</code> ; <code>host.rs</code> ; <code>context.rs</code> ; <code>ingest.rs</code></td>
+<td>#144</td>
+</tr>
+<tr>
+<td>E4</td>
+<td><code>sys/$hub</code> absent : pas de message <code>start</code>, pas de battement avec <code>ranks</code>, rôles du courtier à étendre</td>
+<td><code>lib.rs</code> (<code>Role::permits</code>) ; <code>runtime mqtt/mod.rs</code></td>
+<td>#144</td>
+</tr>
+<tr>
+<td>E5</td>
+<td><code>hub_epoch</code> absent de <code>val/</code> ; un seul rang global remis à 0 sans époque, au lieu d'un rang par module et d'un rang <code>sys</code></td>
+<td><code>runtime mqtt/mod.rs</code> (<code>Official</code>, <code>rank</code>) ; <code>ingest.rs</code> ; <code>requests.rs</code></td>
+<td>#148</td>
+</tr>
+<tr>
+<td>E6</td>
+<td>L'état est republié sur <code>val/</code> et <code>meta/</code> partagés et consomme des rangs. Il doit partir en blocs cohérents sur <code>res/&lt;session&gt;</code>, avec <code>ranks</code>, sans occurrence ; la jonction côté abonné suit le § 8 (curseur des occurrences, signal de discontinuité)</td>
+<td><code>runtime mqtt/requests.rs</code> (<code>dispatch</code>, <code>Snapshot</code>)</td>
+<td>#148</td>
+</tr>
+<tr>
+<td>E7</td>
+<td>Le Hub s'abonne à ses propres <code>val/+</code> et <code>meta/+</code> pour alimenter les observateurs ; il doit les passer directement à la passerelle, dans l'ordre de publication</td>
+<td><code>runtime mqtt/mod.rs</code> (<code>start</code>, <code>packet</code>) ; <code>requests.rs</code> (<code>Gateway::forward</code>)</td>
+<td>#148</td>
+</tr>
+<tr>
+<td>E8</td>
+<td><code>avail/</code> absent ; la perte republie chaque valeur avec <code>available:false</code> ; fraîcheur fixée en dur à 3 s et à 3 000 ms en heure murale ; <code>seen</code> sans <code>sequence</code> et sans période de battement bornée</td>
+<td><code>ingest.rs</code> (<code>lost</code>, <code>apply</code>) ; <code>mod.rs</code> (<code>tick</code>) ; <code>wire.rs</code> (<code>Seen</code>) ; <code>host.rs</code></td>
+<td>#145</td>
+</tr>
+<tr>
+<td>E9</td>
+<td>Morceaux de description en tableaux JSON de nombres (<code>bytes: Vec&lt;u8&gt;</code>) au lieu de <code>b64</code> ; morceaux de 768 octets</td>
+<td><code>moli-modules/src/wire.rs</code> (<code>Describe</code>, <code>CHUNK</code>) ; <code>context.rs</code> ; <code>mqtt-observer.js</code> (<code>message.bytes</code>)</td>
+<td>#146</td>
+</tr>
+<tr>
+<td>E10</td>
+<td>Trois issues seulement, dans une énumération fermée : une issue inconnue est ignorée au lieu de valoir <code>uncertain</code>. <code>res/&lt;session&gt;</code> dit toujours <code>sent:false</code>, même pour <code>uncertain</code> après publication du <code>cmd/</code></td>
+<td><code>wire.rs</code> (<code>Issue</code>) ; <code>runtime mqtt/mod.rs</code> (<code>result</code>) ; <code>endpoint.rs</code> (<code>complete_route</code>)</td>
+<td>#146</td>
+</tr>
+<tr>
+<td>E11</td>
+<td><code>catalogue == 1</code> codé en dur ; jeu d'identités figé entre générations (« fixture identity set changed »)</td>
+<td><code>ingest.rs</code> ; <code>requests.rs</code> ; <code>endpoint.rs</code></td>
+<td>#146</td>
+</tr>
+<tr>
+<td>E12</td>
+<td>Bornes de module trop étroites pour de vrais pilotes (8 appareils, 256 points). Clé de point validée par <code>identifier</code>, qui refuse le <code>.</code>, au lieu de la grammaire du § 4</td>
+<td><code>ingest.rs</code> (<code>apply</code>, <code>Describe</code>)</td>
+<td>#146 (grammaire, bornes) et #147 (correspondance des clés natives)</td>
+</tr>
+<tr>
+<td>E13</td>
+<td>Trame <code>occur</code> et famille <code>evt/</code> absentes ; aucun attribut « occurrence » dans la description d'un point</td>
+<td><code>wire.rs</code> ; <code>ingest.rs</code> ; <code>moli-core</code> (<code>PointSpec</code>) ; <code>Role::permits</code></td>
+<td>#146</td>
+</tr>
+<tr>
+<td>E14</td>
+<td>Rôles du courtier à étendre à <code>evt</code>, <code>avail</code> et <code>sys</code> (publication par le Hub, abonnement exact par les observateurs)</td>
+<td><code>moli-courtier/src/lib.rs</code> (<code>Role::permits</code>)</td>
+<td>avec E4, E8 et E13</td>
+</tr>
+<tr>
+<td>E15</td>
+<td>Le client web ne contrôle ni <code>hub_epoch</code> ni la continuité du rang ; il ferme sur un trou de description au lieu de redemander l'état ; il ne s'abonne qu'à <code>meta/</code> et <code>val/</code> (il manque <code>evt/</code>, <code>avail/</code>, <code>sys/$hub</code>) ; il n'a ni réserve ni installation validée de l'état, ni curseur de livraison des occurrences ; il ne surveille pas l'échéance du battement <code>sys/$hub</code></td>
+<td><code>clients/web/src/lib/mqtt-observer.js</code></td>
+<td>#148</td>
+</tr>
+<tr>
+<td>E16</td>
+<td>La passerelle n'est documentée ni par sa portée réseau ni par son amorçage <code>moli/v1/session</code> ; sa livraison doit rester ordonnée et ne servir que les abonnements exacts</td>
+<td><code>modules/api/moli-api/src/mqtt.rs</code></td>
+<td>#148 (avec E7)</td>
+</tr>
+</tbody>
+</table>
+<p>Ces écarts n'invalident pas les acquis relevés par le rapport : rôles stricts, permis vivant, absence de rejeu, échéance absolue et générations. Aucun ne demande de changer l'arbre des sujets.</p>
+<h2 id="13-contradictions-du-rapport-du-13-novembre">13. Contradictions du rapport du 13 novembre</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Contradiction</th>
+<th>Sort</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1</td>
+<td>« Aucun retenu » contre « méta retenue », « val/ (retenu) »</td>
+<td><strong>levée</strong> : aucun retenu, pour aucune famille. V7 § 7.4, § 9.4.3 et § 10.2 corrigés</td>
+</tr>
+<tr>
+<td>D2</td>
+<td>Quatre arbres de sujets</td>
+<td><strong>levée</strong> : un seul arbre, celui du § 3. Le POC et l'arbre du 22 octobre deviennent des traces ; ordres v3 § 10.5 est hors v1</td>
+</tr>
+<tr>
+<td>D3</td>
+<td>Canal d'état : <code>etat/</code> dans la V7, rien dans ordres v3</td>
+<td><strong>levée</strong> : <code>snapshot</code> sur <code>req/&lt;session&gt;</code>, blocs cohérents sur <code>res/&lt;session&gt;</code>, jonction avec le flux définie (§ 8)</td>
+</tr>
+<tr>
+<td>D4</td>
+<td>Relance d'un module : la V7 relance, le POC non</td>
+<td><strong>classée</strong> : hors contrat. Le contrat impose seulement qu'une relance ouvre une nouvelle génération sans rejouer aucun ordre ; la politique relève de #144</td>
+</tr>
+<tr>
+<td>D5</td>
+<td>Plan V7 § 22.2 (miroir, puis façade) contre la verticale fixture de #115</td>
+<td><strong>classée</strong> : le § 22 n'est plus qu'une cible ; l'ordre suit le backlog (#115, puis #149, #143 à #148, dont la façade #147)</td>
+</tr>
+<tr>
+<td>D6</td>
+<td>Aucune liste des sections normatives de la V7</td>
+<td><strong>levée</strong> : § 11</td>
+</tr>
+<tr>
+<td>C2</td>
+<td>Sujets par appareil et par point contre un sujet par module</td>
+<td><strong>levée</strong> : un sujet par module. Les sujets par appareil passent hors v1</td>
+</tr>
+<tr>
+<td>C3</td>
+<td>QoS 1 contre QoS 0</td>
+<td><strong>levée</strong> : QoS 0, rang par module, témoins, resynchronisation et échéance (§ 5, § 6)</td>
+</tr>
+<tr>
+<td>C4</td>
+<td><code>evt/</code>, <code>avail/</code>, <code>sys/</code> absents ; <code>control/</code> non documenté</td>
+<td><strong>levée</strong> : trois familles ajoutées au contrat, à coder (E4, E8, E13) ; <code>control/</code> normatif (§ 7.6)</td>
+</tr>
+<tr>
+<td>C5</td>
+<td>Charge compacte de la V7 contre charge réelle d'environ 300 octets ; descriptions environ 3,5 fois trop grosses</td>
+<td><strong>levée</strong> : forme réelle normative avec <code>hub_epoch</code>, taille visée de 400 octets au plus ; base64 pour les descriptions (E9) ; compaction hors v1</td>
+</tr>
+</tbody>
+</table>
+<h2 id="14-options-écartées">14. Options écartées</h2>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Pourquoi elle est écartée</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Arbre V7 § 7, par appareil et point, avec QoS 1</td>
+<td>décision du propriétaire ; davantage de sujets à borner ; le QoS 1 ne protège pas des pertes réelles d'un courtier local (journal plein, <code>Unschedule</code>, rupture) et ajoute des doublons</td>
+</tr>
+<tr>
+<td>Arbre ordres v3 § 10.5</td>
+<td>dépend de l'analyse ordres v3, non validée ; aucun code</td>
+</tr>
+<tr>
+<td>Famille <code>etat/</code> séparée</td>
+<td><code>req/</code> et <code>res/</code> de la session portent déjà le bon cloisonnement ; une famille de moins à protéger</td>
+</tr>
+<tr>
+<td>Un rang global pour tout le flux du Hub</td>
+<td>une session autorisée sur une partie des modules voit de faux trous (rang 1 pour A, 2 pour B, 3 pour A) ; le droit d'observateur est justement défini par module</td>
+</tr>
+<tr>
+<td>Un rang par famille</td>
+<td>trois compteurs par module, et des pertes d'une famille invisibles à qui ne suit qu'une autre ; le rang par module couvre les trois familles d'un coup</td>
+</tr>
+<tr>
+<td>Détection sans témoin</td>
+<td>la perte du dernier message d'un flux resterait invisible tant que le flux se tait</td>
+</tr>
+<tr>
+<td>Charge compacte dès la v1</td>
+<td>gain non prouvé ; débogage moins lisible ; à reconsidérer sur la mesure de #148</td>
+</tr>
+<tr>
+<td>Description en texte brut dans une chaîne JSON</td>
+<td>un découpage à 2 048 octets peut couper un caractère UTF-8 ; l'échappement des guillemets double presque la taille ; le base64 reste prévisible</td>
+</tr>
+</tbody>
+</table>
+<h2 id="15-relecture">15. Relecture</h2>
+<table>
+<thead>
+<tr>
+<th>Date</th>
+<th>Relecteur</th>
+<th>Constat</th>
+<th>Suite donnée</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>13 novembre 2026</td>
+<td>Architecte Rust — intégration et relecture (lecture statique)</td>
+<td>1. Un rang global ne vaut que pour qui reçoit tout le flux</td>
+<td>rang par module, continuité exigée sur les trois sujets d'un module, livraison ordonnée par la passerelle (§ 3, § 3.2, § 6.2, E5, E7)</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>2. La perte du dernier message n'est pas détectée</td>
+<td><code>seen</code> porte le dernier <code>sequence</code> ; battement <code>sys/$hub</code> avec <code>ranks</code> ; délai pour une description incomplète (§ 6.1, § 6.2, § 7.5, E3, E8)</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>3. La resynchronisation n'a ni réponse corrélée ni fin</td>
+<td>trame <code>synced</code>, achèvement, échec, tentatives bornées (§ 6.3, E3)</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>4. La jonction de l'état avec le flux reste implicite</td>
+<td>état cohérent unique, réserve bornée, installation validée, invalidation, signal de perte d'occurrences (§ 8, E6, E15)</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>5. L'amorçage <code>moli/v1/session</code> et la portée de la passerelle manquent</td>
+<td>§ 3.2, § 2 point 9, § 10, E16</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>6. La grammaire des clés et le repli d'une issue inconnue ne sont pas tenus</td>
+<td>grammaire des clés au § 4 ; E10 et E12 précisés</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>Précisions de forme : exemple base64, filtres <code>+</code> des observateurs, causes de perte</td>
+<td>§ 3, § 5, § 7.1</td>
+</tr>
+<tr>
+<td>13 novembre 2026</td>
+<td>même relecteur, seconde lecture</td>
+<td>1. Le témoin et le message numéroté sont confondus dans la règle du trou ; la plage perdue n'est pas calculée de la même façon ; la détection en fin de flux suppose <code>sys/$hub</code></td>
+<td>règles séparées et plages explicites (§ 6.1, § 6.2) ; abonnement à <code>sys/$hub</code> et surveillance de son échéance exigés pour la détection en fin de flux ; note V7 § 10.3 alignée</td>
+</tr>
+<tr>
+<td></td>
+<td></td>
+<td>2. Une demande d'état peut jeter en silence une occurrence reçue</td>
+<td>curseur de livraison des occurrences, livraison des occurrences mises de côté quel que soit leur rang, signal de discontinuité avant reprise, y compris sur tentative invalide (§ 8, E6, E15) ; note V7 § 10.4 alignée</td>
+</tr>
+</tbody>
+</table>
+<p>| 13 novembre 2026 | même relecteur, lecture ciblée | <strong>Avis documentaire final : OK.</strong> Les deux dernières réserves sont levées. L'avis ne valide ni compilation, ni exécution, ni intégration ; E1–E16 restent à réaliser dans leurs tickets | consigné sur #143 |</p>
+<footer>Édition V3 · Sources et preuves datées · <a href="contrat-mqtt-v7-v1.md">Source Markdown</a> · <a href="../README.html">Accueil</a></footer></main></div></body></html>

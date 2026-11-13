@@ -928,6 +928,8 @@ hasard.
 
 ### 10.5 Sur MQTT
 
+> **Hors v1 — [D-V3-19, contrat MQTT V7 v1](../decisions/contrat-mqtt-v7-v1.md) (§ 10).** Le socle ne retient ni les sujets par appareil, ni `ord/`, ni `meta/forme/<f>`, ni `prive/<pair>`, ni `in/<module>/$issue`, ni la charge `cmd` à champs `d`/`i`/`f`/`E`, ni le rang par pièce `sp`. Le contrat v1 a un sujet par module (`moli/v1/<famille>/<module>`) et porte le point dans la charge. La demande passe par `req/<session>` (`id` à usage unique, `generation`, `catalogue`). L'ordre passe par `cmd/<module>`, avec un `id` tiré par le Hub, la `generation` et l'échéance absolue `expires_ms`. L'issue revient par `res/<module>`, puis par `res/<session>`. Le bloc ci-dessous reste une proposition de l'analyse ordres v3. Il pourra entrer dans une version `moli/v2/` si l'analyse est validée.
+
 Bloc technique — la méta d'un appareil, une forme, une demande, un ordre, une issue, une trace
 (proposé) :
 
@@ -1599,6 +1601,8 @@ et une continuité vérifiable pour un écran filtré (§ 16.3).
 ![Les clients se chargent par MQTT](<../preuves/documents/proposition/ordres-appareils-v3/clients.svg>)
 
 ### 16.2 Trois façons, côte à côte
+
+> **Amendé par D-V3-19 (§ 8, § 10).** Dans le socle v1, l'état d'un client se demande par une trame `snapshot` sur `req/<session>`. Il est servi par blocs sur `res/<session>`, à cette seule session, avec `hub_epoch` et le rang de chaque module. Les sujets `etat/demande`, `meta/forme/`, `ord/` et le rang par pièce de ce chapitre sont hors v1. Le chargement direct des écrans par MQTT, avec un filtrage par pièce, reste une cible.
 
 | | Aujourd'hui : SSE et REST | La V7 : un module WebSocket | **MQTT direct** |
 |---|---|---|---|

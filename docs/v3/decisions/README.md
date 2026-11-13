@@ -24,11 +24,12 @@ Une décision explicite du propriétaire, un arbitrage éditorial, une recommand
 | D-V3-16 | Profils et modes expliqués par une pile bornée de raisons ; préserver le geste humain | Proposition consolidée | [Modes](../architecture/modes.md), [domaine](../domaines/modes.md) |
 | D-V3-17 | Les mesures de mémoire précisent allocations, RSS, processus, build et périmètre ; pas d’addition trompeuse des microbancs | Méthode appliquée aux reçus et rapports | [Performance](../tests/performance.md) |
 | D-V3-18 | Migration HA : un seul écrivain et une génération croissante ; quiescence prouvée avant ouverture native | Premier lot simulé livré, observateur réel absent | [Migration HA](../domaines/migration-ha.md) |
+| D-V3-19 | Contrat MQTT V7 v1 : un sujet par module `moli/v1/<famille>/<id>`, QoS 0, aucun retenu ; pertes détectées par un rang par module, des témoins et l'époque du Hub, puis resynchronisation ; état servi au seul demandeur ; `evt/`, `avail/`, `sys/` ajoutés, `control/` normatif. Décision du propriétaire du 13 novembre 2026 sur le fond | Contrat décidé ; code V7 non compilé, écarts E1–E16 attribués à #144–#148 | [Contrat MQTT v1](contrat-mqtt-v7-v1.md), [MQTT](../architecture/mqtt-modules.md) |
 
 ## Ordre des documents de conception
 
 Les familles remplacées explicitement sont : isolation/runtime V1→V7 ; stockage V1→V3 ; mémoire V1→V2 ; haute disponibilité V1→V2 ; ordres V1→V3. Les études ultérieures de catalogue, d’alias, de schémas mémoire, d’actions et les essais du POC ajoutent leurs propres résultats. Un nouveau banc ne remplace une décision précédente que lorsqu’un texte l’indique ; son numéro de version ne suffit pas.
 
-La consolidation du 24 octobre ajoute des arbitrages communs. Ceux-ci sont identifiés comme arbitrages de revue dans les chapitres de domaine et restent consultables dans les pièces de provenance. Les décisions V3 ci-dessus sont des repères de lecture, pas de nouvelles approbations du propriétaire.
+La consolidation du 24 octobre ajoute des arbitrages communs. Ceux-ci sont identifiés comme arbitrages de revue dans les chapitres de domaine et restent consultables dans les pièces de provenance. Les décisions V3 ci-dessus sont des repères de lecture, pas de nouvelles approbations du propriétaire. D-V3-19 fait exception : son fond est une décision explicite du propriétaire, et ses règles de détail sont des arbitrages de conception attribués dans la page de la décision.
 
 Les [alternatives écartées](ecartes.md) conservent le motif et le périmètre. Les [questions ouvertes](a-trancher.md) indiquent ce qui empêche de conclure ou de livrer.

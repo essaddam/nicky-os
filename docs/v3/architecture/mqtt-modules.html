@@ -8,6 +8,9 @@
 <p>Spécification de cible ; l’existence de ce contrat ne prouve pas son intégration.
 État transversal et écarts : <a href="../synthese.html">synthèse V3</a>.</p>
 </blockquote>
+<blockquote>
+<p><strong>Amendement du 13 novembre 2026 — <a href="../decisions/contrat-mqtt-v7-v1.html">D-V3-19, contrat MQTT V7 v1</a>.</strong> Pour le socle, le contrat de transport est celui de D-V3-19 : un sujet par module <code>moli/v1/&lt;famille&gt;/&lt;id&gt;</code>, QoS 0, aucun retenu, rang et époque du Hub, état servi au seul demandeur. Il remplace le § 7 et amende les § 6.2, § 10.3 et § 10.4. Les sections normatives pour le socle sont listées au § 11 de D-V3-19. Le reste de ce document est une cible de conception. Ses chiffres de taille et de mémoire (§ 1, § 7.3, § 11) décrivent la charge compacte, qui n'est pas retenue en v1.</p>
+</blockquote>
 <p>Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d’origine. Les décisions de conception et les résultats de banc restent attribués à leur version ; aucun déploiement n’est déduit d’un test.</p>
 <p>Date : 22 octobre 2026. Statut : <strong>proposition d'architecture, aucune modification du code</strong>.
 Base analysée : <code>main</code> au commit <code>bd1714d</code>, et le code de <code>rumqttd</code> 0.20.0.</p>
@@ -2321,6 +2324,9 @@ publication et un abonnement sont acceptés et où les retenus sont livrés, plu
 les versions de <code>rumqttd</code> sans réécrire. Le jour où le correctif grossirait, l'option d'un moteur
 propre à Sarah Home, construit sur les mêmes codecs, reste ouverte.</p>
 <h3 id="62-deux-niveaux-de-confiance-et-un-chemin-rapide">6.2 Deux niveaux de confiance, et un chemin rapide</h3>
+<blockquote>
+<p><strong>Amendé par D-V3-19 (§ 3.1, § 10).</strong> Le courtier du socle vérifie le rôle de <strong>chaque</strong> client, modules du binaire compris, à chaque publication et à chaque abonnement (<code>Role::permits</code>). La colonne « aucune » ci-dessous est remplacée par « rôle vérifié ». Les clients extérieurs et la secours en lecture seule sont hors v1 : en v1, le courtier n'écoute qu'en boucle locale et n'admet que le Hub, les modules et les observateurs de session.</p>
+</blockquote>
 <table>
 <thead>
 <tr>
@@ -2335,13 +2341,13 @@ propre à Sarah Home, construit sur les mêmes codecs, reste ouverte.</p>
 <td>Modules de Sarah Home dans le binaire (api-to-mqtt, hub, workflow, base, WebSocket, API)</td>
 <td><strong>de confiance</strong> : notre code, compilé, relu</td>
 <td>lien en mémoire</td>
-<td><strong>aucune</strong> : le kit forme les sujets (§ 5.3), le chemin reste le plus court</td>
+<td><strong>rôle vérifié</strong> (D-V3-19) ; proposé le 22 octobre : aucune</td>
 </tr>
 <tr>
 <td>Modules de Sarah Home en processus à part</td>
 <td><strong>de confiance</strong> : le même code, isolé pour sa robustesse, pas pour sa loyauté</td>
 <td>écouteur local, compte authentifié</td>
-<td><strong>aucune</strong></td>
+<td><strong>rôle vérifié</strong>, plus la génération de chaque <code>in/</code> (D-V3-19) ; proposé le 22 octobre : aucune</td>
 </tr>
 <tr>
 <td>Zigbee2MQTT, contrôleur Matter</td>
@@ -2395,7 +2401,7 @@ modules internes, lui, n'en paie rien.</p>
 </tr>
 <tr>
 <td>Messages QoS 1 en vol</td>
-<td>files bornées du courtier</td>
+<td>sans objet en v1 : QoS 0 partout (D-V3-19 § 5)</td>
 <td>non : l'échéance de l'ordre tranche</td>
 </tr>
 <tr>
@@ -2479,8 +2485,27 @@ while let Some(notification) = rx.next().await? {      // et lit à son rythme
 }
 </code></pre>
 <h2 id="7-les-sujets-et-les-charges">7. Les sujets et les charges</h2>
+<blockquote>
+<p><strong>Remplacé par <a href="../decisions/contrat-mqtt-v7-v1.html">D-V3-19</a> pour le socle.</strong> Ce chapitre garde la proposition du 22 octobre comme trace. Arbre, identifiants, QoS, charges, rang et époque font foi dans D-V3-19.</p>
+</blockquote>
 <h3 id="71-larbre-des-sujets">7.1 L'arbre des sujets</h3>
-<p>Bloc technique — l'arbre <code>moli/v1/</code>, qui l'écrit, qui le lit :</p>
+<p>Bloc technique — l'arbre v1 du socle (D-V3-19 § 3), un sujet par module, le point dans la charge :</p>
+<pre><code class="language-text">moli/v1/in/&lt;module&gt;            module → hub        describe, observe, seen, lost ; occur, synced (à ajouter)  sequence du module
+moli/v1/val/&lt;module&gt;           hub → observateurs  la valeur officielle                                  hub_epoch + rank du module
+moli/v1/evt/&lt;module&gt;           hub → observateurs  une occurrence, jamais fusionnée (à ajouter)          hub_epoch + rank du module
+moli/v1/avail/&lt;module&gt;         hub → observateurs  disponibilité d'un module ou d'un appareil (à ajouter) hub_epoch + rank du module
+moli/v1/sys/$hub               hub → observateurs  démarrage, battement avec les rangs (à ajouter)       hub_epoch + rank de sys
+moli/v1/meta/&lt;module&gt;          hub → observateurs  la description, par morceaux base64                   index / total
+moli/v1/cmd/&lt;module&gt;           hub → module        l'ordre après la garde, échéance absolue              —
+moli/v1/control/&lt;module&gt;       hub → module        cancel ; resync (à ajouter)                           —
+moli/v1/res/&lt;module&gt;           module → hub        l'issue d'un ordre                                    —
+moli/v1/req/$observer_&lt;n&gt;      session → hub       demande d'ordre ou d'état                             —
+moli/v1/res/$observer_&lt;n&gt;      hub → session       issue d'une demande, blocs d'état                     —
+
+QoS 0, aucun retenu, sessions propres. Le préfixe $ est réservé aux identifiants attribués par le Hub.
+Les observateurs passent par la passerelle WebSocket du Hub, qui émet l'amorçage moli/v1/session à la connexion.
+</code></pre>
+<p>Bloc technique — l'arbre proposé le 22 octobre, <strong>remplacé</strong> (trace ; sujets par appareil et QoS 1 hors v1) :</p>
 <pre><code class="language-text">moli/v1/in/&lt;module&gt;/&lt;appareil&gt;/&lt;point&gt;     module → hub     QoS 0   non retenu   une valeur au canon, avec n (rang du module)
 moli/v1/in/&lt;module&gt;/&lt;appareil&gt;/$vu         module → hub     QoS 0   non retenu   l'appareil a répondu (instant « reçu »)
 moli/v1/evt/&lt;appareil&gt;/&lt;point&gt;             hub → tous       QoS 1   non retenu   une occurrence : appui, sonnette, passage
@@ -2498,6 +2523,9 @@ unique : les caches par sujet du courtier restent bornés (§ 11.4).
 <p><code>v1</code> est la version du contrat : un changement incompatible ouvre <code>v2</code> à côté, sans couper les
 clients de <code>v1</code>.</p>
 <h3 id="72-qui-a-le-droit-décrire-quoi">7.2 Qui a le droit d'écrire quoi</h3>
+<blockquote>
+<p><strong>Amendé par D-V3-19 (§ 3.1).</strong> Les droits du socle sont ceux du tableau de D-V3-19, tenus par le courtier pour chaque client. Le tableau ci-dessous reste la cible, y compris pour les clients extérieurs hors v1. La règle « personne d'autre que le hub n'écrit <code>cmd/</code> ni <code>val/</code> » reste normative.</p>
+</blockquote>
 <table>
 <thead>
 <tr>
@@ -2549,7 +2577,10 @@ clients de <code>v1</code>.</p>
 <p><strong>Personne d'autre que le hub n'écrit <code>cmd/</code> ni <code>val/</code>.</strong> C'est la traduction MQTT de la règle 9
 (« le binaire fait respecter les règles ») : la garde ne se contourne pas par le courtier. Les modules de Sarah Home sont de confiance et ne paient aucune vérification ; les clients extérieurs sont vérifiés à chaque message.</p>
 <h3 id="73-la-charge-dune-valeur">7.3 La charge d'une valeur</h3>
-<p>Bloc technique — la valeur telle que le hub la publie sur <code>val/</code> :</p>
+<blockquote>
+<p><strong>Non retenu en v1 (D-V3-19 § 7.2).</strong> La charge <code>val/</code> du socle est la forme JSON du code, avec ses noms de champs complets, <code>hub_epoch</code> et <code>rank</code> : environ 350 octets, 400 au plus visés pour une valeur scalaire. Dans ce document, <code>v</code> désigne la valeur ; dans le contrat v1, <code>v</code> désigne la version. La charge compacte ci-dessous reste une cible, à trancher sur l'essai de charge de #148 et, si elle est retenue, sous <code>moli/v2/</code>.</p>
+</blockquote>
+<p>Bloc technique — la valeur compacte proposée le 22 octobre (cible, non retenue en v1) :</p>
 <pre><code class="language-json">{"v":2150,"o":1792675624123,"r":1792675624125,"c":1792675624123,"s":918273}
 </code></pre>
 <table>
@@ -2679,7 +2710,10 @@ déboguer une maison. Un codage binaire (CBOR) réduirait la charge d'environ mo
 la peine que si la mesure du § 11.4 montre que les octets comptent, ce qui est peu probable à
 l'échelle d'une maison.</p>
 <h3 id="74-la-méta--ce-qui-ne-voyage-quune-fois">7.4 La méta : ce qui ne voyage qu'une fois</h3>
-<p>Bloc technique — la spécification des points d'un appareil, publiée une fois et retenue sur <code>meta/</code> :</p>
+<blockquote>
+<p><strong>Amendé par D-V3-19 (§ 7.1).</strong> <code>meta/&lt;module&gt;</code> n'est <strong>jamais retenu</strong>. Le Hub y publie la description d'un module par morceaux <code>describe</code> (base64, 2 048 octets bruts au plus) à chaque nouvelle génération ; un nouvel abonné la reçoit dans l'état servi (§ 10.4). La forme ci-dessous est une cible de contenu.</p>
+</blockquote>
+<p>Bloc technique — la spécification des points d'un appareil, publiée une fois sur <code>meta/</code>, jamais retenue :</p>
 <pre><code class="language-json">{
   "nom": "Thermostat du salon",
   "sante": {"rythme_s": 600, "pertes_tolerees": 2},
@@ -3277,7 +3311,7 @@ authentifiée, jamais par le courtier ; et un module qui monte une passerelle HT
 l'API (Cast, Android TV, téléphones, ordinateurs, Netatmo) reste dans le processus du hub (§ 5.1,
 crible G4). Le même module, compilé dans le
 binaire, tourne aussi dans un petit exécutable qui se connecte à l'écouteur local avec son compte. Sarah Home le lance, le surveille et le relance comme un thread : même attente croissante,
-mêmes appareils hors ligne pendant la panne.</p>
+mêmes appareils hors ligne pendant la panne. <em>(Cible. Au 13 novembre, le master ne relance rien ; la politique de relance est l'objet de #144. D-V3-19 impose seulement qu'une relance ouvre une nouvelle génération et ne rejoue aucun ordre.)</em></p>
 <p>Bloc technique — un module lancé en processus à part par le superviseur (esquisse) :</p>
 <pre><code class="language-toml"># moli.toml : le même module, déplacé hors du binaire sans changer son code.
 [[module]]
@@ -3293,7 +3327,7 @@ redemarrage = "croissant"          # 1 s, 2 s, 4 s… 5 min, comme un pilote auj
 son routeur sur un thread à lui. Trois protections :</p>
 <ol>
 <li><strong>Rien ne lui est confié d'irremplaçable</strong> (§ 6.3). Le relancer, c'est repartir à vide ;
-le hub republie ses retenus, et chaque client se reconnecte.</li>
+chaque client se reconnecte et redemande l'état au hub (§ 10.4) : il n'y a aucun retenu à republier.</li>
 <li><strong>Une panique du routeur fait redémarrer Sarah Home</strong> : une sentinelle surveille le thread du
 routeur, et à sa mort le processus sort pour être relancé (systemd, Docker). La reprise à chaud
 prend quelques millisecondes pour le hub (V4 : 4,3 ms pour 7 jours d'historique en mémoire),
@@ -3372,11 +3406,14 @@ propre à Sarah Home, dont on connaît chaque branche.</p>
         }
         _ =&gt; {}
     }
-    // Ce que le tampon rend : validé, horodaté, journalisé, puis publié sur val/ (retenu).
+    // Ce que le tampon rend : validé, horodaté, journalisé, puis publié sur val/ (jamais retenu).
     for v in tampon.pret() { let v = etat.appliquer(v)?; journal.ecrire(&amp;v); tx.publish(v.sujet(), v.charge())?; }
 }
 </code></pre>
 <h3 id="103-les-trous-et-comment-les-combler">10.3 Les trous, et comment les combler</h3>
+<blockquote>
+<p><strong>Amendé par D-V3-19 (§ 6).</strong> Dans le socle, le rang <code>s</code> devient <code>rank</code>, tenu <strong>par module</strong> et partagé par <code>val/</code>, <code>evt/</code> et <code>avail/</code> de ce module. <code>sys/$hub</code> a son propre compteur. Chaque message rangé porte aussi <code>hub_epoch</code>, et les instantanés ne consomment aucun rang. La continuité d'un module n'est garantie qu'à une session qui reçoit ses trois sujets, par la livraison ordonnée de la passerelle. Le rang <code>n</code> du module s'appelle <code>sequence</code>, et le témoin <code>seen</code> porte le dernier <code>sequence</code> produit. Le battement <code>sys/$hub</code> porte le dernier rang de chaque module. Pour détecter la perte du dernier message d'un module, une session doit aussi suivre <code>sys/$hub</code> et surveiller l'échéance de son battement. Sur un trou de <code>sequence</code>, le hub publie <code>resync</code> sur <code>control/&lt;module&gt;</code>, et non sur <code>cmd/&lt;module&gt;/$etat</code>. Le module republie son état dans la même génération, d'un seul tenant, et termine par <code>synced</code>. Des tentatives échouées en nombre borné ferment la génération. Une époque nouvelle signale un redémarrage, pas un trou. Les reprises propres à la base, au workflow et à la secours décrites ci-dessous restent des cibles.</p>
+</blockquote>
 <p>Un abonné qui lit trop lentement peut perdre des messages : le courtier ne garde qu'un nombre
 borné de segments par filtre (§ 6.4 et § 11.4). Le numéro <code>s</code> rend la perte <strong>visible</strong> : dans le
 flux <code>val/</code>, il n'a jamais de trou. Un saut de <code>s</code> dit exactement combien de valeurs ont été
@@ -3422,6 +3459,9 @@ valeurs, et la demande ne coûte qu'une rafale de quelques centaines de messages
 <p>Le filtre <code>in/#</code> a en plus un journal plus long dans le courtier (§ 6.4) : le hub ne devrait jamais
 sauter, mais s'il saute, il le sait et il répare.</p>
 <h3 id="104-létat-courant--le-hub-le-sert-le-courtier-ne-le-garde-pas">10.4 L'état courant : le hub le sert, le courtier ne le garde pas</h3>
+<blockquote>
+<p><strong>Amendé par D-V3-19 (§ 8).</strong> Hors du binaire, la demande d'état est une trame <code>snapshot</code> sur <code>req/&lt;session&gt;</code>. Le hub répond <strong>à cette seule session</strong>, sur <code>res/&lt;session&gt;</code>, par blocs de 4 096 octets au plus. Tous les blocs d'un même état portent le même <code>hub_epoch</code> et les mêmes rangs de module (<code>ranks</code>). L'abonné met de côté le flux pendant le transfert, n'installe l'état qu'une fois tous les blocs validés, puis applique les messages de rang supérieur. L'état ne contient jamais d'occurrence : celles qui ont été mises de côté sont livrées une fois, quel que soit leur rang, et une plage où des occurrences ont pu se perdre est signalée à l'application avant la reprise (D-V3-19 § 8). Les sujets <code>etat/demande</code> et <code>etat/&lt;abonné&gt;</code> ci-dessous ne sont pas retenus. L'état n'est jamais republié sur <code>val/</code> ni sur <code>meta/</code>.</p>
+</blockquote>
 <p>Aucun message n'est retenu sur le courtier (§ 6.3). Un abonné qui arrive (le module WebSocket, le
 moteur de workflow au démarrage, un outil, la secours) commence donc par <strong>demander l'état au hub</strong> :</p>
 <ul>
@@ -3435,6 +3475,9 @@ pour les deux maisons. Chaque bloc porte le rang <code>s</code> auquel l'état c
 <p>Au démarrage de Sarah Home, au redémarrage du courtier ou à l'activation de la secours, il n'y a donc
 <strong>rien à republier</strong> : le courtier repart vide, et les abonnés redemandent l'état.</p>
 <h3 id="105-la-santé-de-chaque-appareil--vivant-à-jour-ou-muet">10.5 La santé de chaque appareil : vivant, à jour, ou muet</h3>
+<blockquote>
+<p><strong>Normatif pour le socle (D-V3-19 § 11), réalisé par #145.</strong> Le code du 13 novembre déclare encore perdu un module muet depuis 3 s, et refuse une observation de plus de 3 000 ms, en heure murale. Dans le contrat v1, les transitions passent par <code>avail/&lt;module&gt;</code>, avec <code>state</code> (<code>en_ligne</code>, <code>muet</code>, <code>hors_ligne</code>) et <code>reason</code>, et le <code>$vu</code> ci-dessous s'appelle <code>seen</code>.</p>
+</blockquote>
 <p>Pour chaque appareil physique, le hub garde en mémoire trois informations, qui ne se confondent
 pas :</p>
 <table>
@@ -7979,6 +8022,9 @@ ce qu'elle a fait, et moins exposée. La haute disponibilité (étapes 15 à 17)
 elle s'appuie sur elles : une bascule ne remplace ni les voies, ni le disjoncteur, ni la
 confirmation des ordres.</p>
 <h3 id="222-la-migration-vers-mqtt-au-centre-par-étapes-livrables">22.2 La migration vers MQTT au centre, par étapes livrables</h3>
+<blockquote>
+<p><strong>Cible (D-V3-19 § 11, contradiction D5).</strong> L'ordre de réalisation du socle suit le backlog : verticale fixture de #115, compilation #149, contrat #143, incidents #144, santé #145, API de module #146, façade #147, état par blocs #148. Les sujets cités ci-dessous suivent D-V3-19.</p>
+</blockquote>
 <p>Chaque étape se livre seule, garde la maison en marche, et a sa preuve. Les étapes 1 à 9 du § 22.1
 (correctif du moteur, <code>bridge/state</code>, sécurité du courtier, tampon d'entrée, voies, thread par
 pilote, issue confirmée…) restent valables : elles <strong>précèdent</strong> ou <strong>accompagnent</strong> celles-ci.</p>
