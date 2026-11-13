@@ -60,3 +60,67 @@ async fn publisher_serializes_contention_and_rechecks_closure_before_enqueue() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_full_local_admission_waits_without_closing_or_replaying_and_honours_stop() {
+    for outcome in 0..3 {
+        let bus = MqttBus::start().unwrap();
+        let mut reader = bus.link(Role::Hub).unwrap();
+        reader.subscribe_ready("moli/v1/in/+").await.unwrap();
+        let source = bus
+            .link(Role::Module {
+                ids: vec!["one".into()],
+            })
+            .unwrap();
+        let publisher = source.publisher();
+        {
+            let tx = publisher.tx.lock().unwrap();
+            let mut buffer = tx.buffer();
+            buffer.resize_with(CAPACITY, || {
+                rumqttd::protocol::Packet::PingReq(rumqttd::protocol::PingReq)
+            });
+        }
+        let stop = CancellationToken::new();
+        let sender = publisher.clone();
+        let interrupted = stop.clone();
+        let waiting = tokio::spawn(async move {
+            sender
+                .publish_ready(
+                    "moli/v1/in/one",
+                    br#"{"expires_ms":1234567890,"id":"single"}"#,
+                    &interrupted,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiting.is_finished());
+        if outcome == 1 {
+            stop.cancel();
+        } else if outcome == 0 {
+            publisher.tx.lock().unwrap().buffer().clear();
+        }
+        let result = waiting.await.unwrap();
+        if outcome != 0 {
+            publisher.tx.lock().unwrap().buffer().clear();
+        }
+        if outcome != 0 {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(packet.body, br#"{"expires_ms":1234567890,"id":"single"}"#);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), reader.recv())
+                .await
+                .is_err()
+        );
+        assert!(bus.healthy());
+        drop(source);
+        drop(reader);
+        bus.stop().unwrap();
+    }
+}

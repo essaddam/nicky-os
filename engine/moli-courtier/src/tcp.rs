@@ -1,4 +1,5 @@
 //! MQTT4 loopback ingress; upstream TCP servers and retained sessions stay disabled.
+use crate::generation::{Admission, Generation};
 use crate::{MAX_PACKET, MqttBus, Role};
 use anyhow::{Result, anyhow, ensure};
 use bytes::BytesMut;
@@ -114,10 +115,13 @@ async fn serve_peer(
     let outcome=async {
         let mut link=bus.link(peer.role.clone())?;let publish=link.publisher();
         write(&mut stream,Packet::ConnAck(ConnAck::new(ConnectReturnCode::Success,false))).await?;
-        let mut generations=BTreeMap::<String,String>::new();
+        let mut generations=BTreeMap::<String,Generation>::new();
         let result=async {
-            loop {tokio::select!{biased;
+            loop {
+                let deadline=generations.values().filter_map(Generation::deadline).min().map(tokio::time::Instant::from_std);
+                tokio::select!{biased;
                 ()=stop.cancelled()=>break,
+                ()=tokio::time::sleep_until(deadline.unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(3600))), if deadline.is_some()=>return Err(anyhow!("generation transition expired")),
                 packet=read_packet(&mut stream,&mut buffer)=>match packet? {
                     Packet::Publish(p)=>{ensure!(!p.retain&&!p.dup&&p.qos==QoS::AtMostOnce,"retained/replayed/QoS packet refused");
                         if let Role::Module{ids}=&peer.role
@@ -126,10 +130,14 @@ async fn serve_peer(
                                 let frame:serde_json::Value=serde_json::from_slice(&p.payload)?;
                                 let generation=frame["generation"].as_str().ok_or_else(||anyhow!("generation missing"))?;
                                 ensure!(crate::identifier(generation),"invalid generation");
-                                if let Some(old)=generations.get(id){ensure!(old==generation,"connection generation changed");}
-                                else{generations.insert(id.into(),generation.into());}
+                                let state=generations.entry(id.into()).or_insert_with(||Generation::new(generation));
+                                match state.admit(id,&frame)? {
+                                    Admission::Ignore=>continue,
+                                    Admission::Forward=>{},
+                                    Admission::ForwardThenClose=>{publish.publish_ready(&p.topic,&p.payload,&stop).await?;return Err(anyhow!("live frame during generation transition"));}
+                                }
                             }
-                        publish.publish(&p.topic,&p.payload,false)?;}
+                        publish.publish_ready(&p.topic,&p.payload,&stop).await?;}
                     Packet::Subscribe(p)=>{
                         ensure!(p.filters.len()<=8,"subscription bound");
                         for filter in &p.filters {ensure!(filter.qos==QoS::AtMostOnce,"QoS refused");link.subscribe_ready(&filter.path).await?;}
@@ -144,7 +152,7 @@ async fn serve_peer(
             Ok(())
         }.await;
         if let Role::Module{ids}=&peer.role {
-            for id in ids {if let Some(generation)=generations.get(id){let bytes=serde_json::to_vec(&serde_json::json!({"v":1,"kind":"lost","module":id,"generation":generation}))?;let _=publish.publish(&format!("moli/v1/in/{id}"),&bytes,false);}}
+            for id in ids {if let Some(state)=generations.get(id){let generation=state.last_announced();let bytes=serde_json::to_vec(&serde_json::json!({"v":1,"kind":"lost","module":id,"generation":generation}))?;let _=publish.publish(&format!("moli/v1/in/{id}"),&bytes,false);}}
         }
         result
     }.await;
@@ -181,12 +189,16 @@ pub async fn serve_tcp(
     }
     let peers = Arc::new(peers);
     let active = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
-    let mut tasks = JoinSet::new();
+    let mut tasks = JoinSet::<Result<()>>::new();
     let mut failed = None;
     loop {
         tokio::select! {biased;
             ()=stop.cancelled()=>break,
-            joined=tasks.join_next(),if !tasks.is_empty()=>{if joined.is_some_and(|result|result.is_err()){failed=Some(anyhow!("owned peer task panicked"));stop.cancel();}},
+            joined=tasks.join_next(),if !tasks.is_empty()=>{match joined {
+                Some(Err(_))=>{failed=Some(anyhow!("owned peer task panicked"));stop.cancel();},
+                Some(Ok(Err(error)))=>{let reason=if matches!(error.downcast_ref::<rumqttd::local::LinkError>(),Some(rumqttd::local::LinkError::BoundedIngress)){"backpressure"}else{"peer_error"};eprintln!("MOLI_V7_PEER_FAILURE {}",serde_json::json!({"reason":reason}));},
+                _=>{},
+            }},
             accepted=listener.accept()=>{let (stream,addr)=match accepted{Ok(peer)=>peer,Err(error)=>{failed=Some(anyhow!(error));stop.cancel();break;}};if !addr.ip().is_loopback()||tasks.len()>=40{drop(stream);continue;}
                 tasks.spawn(serve_peer(stream,bus.clone(),peers.clone(),active.clone(),stop.clone()));}
         }

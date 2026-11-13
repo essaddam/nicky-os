@@ -93,3 +93,61 @@ async fn t12_a_slow_subscriber_causes_refusal_or_explicit_rupture() {
         "a failed local admission must leave no packet for a later wakeup"
     );
 }
+
+#[tokio::test]
+async fn ordinary_unschedule_drains_and_resumes_without_closing_the_bus() {
+    let bus = MqttBus::start().unwrap();
+    let mut slow = bus.link(Role::Hub).unwrap();
+    slow.subscribe_ready("moli/v1/in/+").await.unwrap();
+    let source = bus
+        .link(Role::Module {
+            ids: vec!["one".into()],
+        })
+        .unwrap();
+    // More than the router's outgoing channel, below the journal byte bound.
+    for number in 0..192u32 {
+        source
+            .publisher()
+            .publish("moli/v1/in/one", &number.to_be_bytes(), false)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    for expected in 0..192u32 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), slow.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.body, expected.to_be_bytes());
+    }
+    assert!(bus.healthy());
+    source
+        .publisher()
+        .publish("moli/v1/in/one", b"after", false)
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), slow.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.body, b"after");
+    drop(source);
+    drop(slow);
+    bus.stop().unwrap();
+}
+
+#[test]
+fn system_topic_is_reserved_to_hub_and_visible_to_observers() {
+    let hub = Role::Hub;
+    let module = Role::Module {
+        ids: vec!["one".into()],
+    };
+    let observer = Role::Observer {
+        session: "$observer_0".into(),
+        modules: vec!["one".into()],
+    };
+    assert!(hub.permits("moli/v1/sys/$hub", true));
+    assert!(hub.permits("moli/v1/sys/$hub", false));
+    assert!(observer.permits("moli/v1/sys/$hub", false));
+    assert!(!observer.permits("moli/v1/sys/$hub", true));
+    assert!(!module.permits("moli/v1/sys/$hub", true));
+    assert!(!hub.permits("moli/v1/sys/one", true));
+}

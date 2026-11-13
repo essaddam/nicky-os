@@ -124,6 +124,12 @@ impl ModuleLink {
     }
     pub async fn flush_disconnect(&mut self) -> Result<()> {
         if let Self::Tcp { client, events, .. } = self {
+            // A second poll after an I/O failure reconnects rumqttc and can
+            // drain old commands. Cleanup must only close the existing socket.
+            ensure!(
+                events.network.is_some(),
+                "failed MQTT link cannot reconnect during cleanup"
+            );
             client.try_disconnect()?;
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
