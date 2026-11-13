@@ -143,6 +143,17 @@ impl WebSocket {
         self.send(0x1, text.as_bytes()).await
     }
 
+    /// Sends text while permission stays live before the first accepted byte.
+    /// The callback runs after frame preparation, at each first-write poll.
+    /// Once started the frame finishes; false means no application frame left.
+    pub async fn send_text_if(
+        &mut self,
+        text: &str,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> anyhow::Result<bool> {
+        send_frame_if(&mut self.stream, 0x1, text.as_bytes(), allowed).await
+    }
+
     /// Sends one binary message (MQTT over websockets), after the answer to
     /// a ping [`WebSocket::recv_data`] heard.
     pub async fn send_binary(&mut self, data: &[u8]) -> anyhow::Result<()> {
@@ -459,6 +470,86 @@ mod tests {
                 assert_eq!(rest[9], 0x82, "one binary frame follows the pong");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sonos_announce_text_frame_preserves_payload() {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        assert!(
+            send_frame_if(&mut writer, 0x1, b"fixture", || true)
+                .await
+                .unwrap()
+        );
+        drop(writer);
+        let mut frame = Vec::new();
+        reader.read_to_end(&mut frame).await.unwrap();
+        assert_eq!(frame[0], 0x81);
+        assert_eq!(frame[1], 0x87);
+        let payload: Vec<_> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ frame[2 + i % 4])
+            .collect();
+        assert_eq!(payload, b"fixture");
+    }
+    #[tokio::test]
+    async fn sonos_announce_pending_text_refuses_after_revocation_or_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for deadline in [false, true] {
+            let (mut writer, mut reader) = tokio::io::duplex(1);
+            writer.write_all(b"x").await.unwrap();
+            let live = AtomicBool::new(true);
+            let expired = AtomicBool::new(false);
+            {
+                let send = send_frame_if(&mut writer, 0x1, b"fixture", || {
+                    live.load(Ordering::Acquire) && !expired.load(Ordering::Acquire)
+                });
+                tokio::pin!(send);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(send.as_mut(), &mut cx).is_pending());
+                if deadline {
+                    expired.store(true, Ordering::Release);
+                } else {
+                    live.store(false, Ordering::Release);
+                }
+                let mut first = [0];
+                reader.read_exact(&mut first).await.unwrap();
+                assert_eq!(&first, b"x");
+                assert!(!send.await.unwrap());
+            }
+            drop(writer);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn sonos_announce_started_text_finishes_once_after_departure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let live = AtomicBool::new(true);
+        let send = send_frame_if(&mut writer, 0x1, b"fixture", || {
+            live.load(Ordering::Acquire)
+        });
+        tokio::pin!(send);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(send.as_mut(), &mut cx).is_pending());
+        live.store(false, Ordering::Release);
+        let mut frame = [0; 13];
+        let (result, read) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(send, reader.read_exact(&mut frame))
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap());
+        read.unwrap();
+        assert_eq!(frame[0], 0x81);
+        let payload: Vec<_> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ frame[2 + i % 4])
+            .collect();
+        assert_eq!(payload, b"fixture");
     }
 
     #[test]

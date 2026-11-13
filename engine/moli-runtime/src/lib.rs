@@ -40,8 +40,8 @@ pub use dependencies::{
     DependencyDefinition, DependencyError, DependencyPreview, DependencyView,
 };
 pub use driver::{
-    BoxFuture, CommandMetadata, CommandPermit, CommandRequest, Driver, DriverCtx, MediaPublisher,
-    ScopedSecrets, SendPermit,
+    BoxFuture, CommandMetadata, CommandPermit, CommandRequest, Driver, DriverCtx, DriverShutdown,
+    MediaPublisher, ScopedSecrets, SendPermit,
 };
 pub use hub::{
     ApprovalError, CORE_NAMESPACE, CommandError, DeviceView, DriverView, Hub, HubOptions,

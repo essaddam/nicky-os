@@ -36,6 +36,7 @@ struct Waiting<O> {
     order: O,
     /// The absolute instant past which it must not leave.
     reply_by: Instant,
+    permit: SendPermit,
 }
 
 #[derive(Debug)]
@@ -76,25 +77,64 @@ impl<O> OrderLine<O> {
     /// Takes an order: queued behind the others, or refused at once (line
     /// full, or no time left to send it).
     pub fn push(&mut self, command: CommandRequest, order: O) {
-        let now = Instant::now();
-        self.prune(now);
-        if self.len() >= self.capacity {
-            command.reply(Err(moli_i18n::tr!("pilotes.ordres.trop")));
-            return;
-        }
         let reply_by = command
             .deadline
             .checked_sub(REPLY_MARGIN)
             .unwrap_or(command.deadline);
+        let permit = command.send_permit(reply_by);
+        self.admit(command, order, permit);
+    }
+
+    /// Transfer the same request after a completed earlier transport step.
+    /// A valid identity is handled here, even when capacity/time refuses it.
+    /// Identity mismatch returns every possession without answering or enqueueing.
+    /// The error is boxed to avoid a large Result on ordinary admission paths.
+    pub fn push_continued(
+        &mut self,
+        command: CommandRequest,
+        order: O,
+        permit: SendPermit,
+    ) -> Result<(), Box<(CommandRequest, O, SendPermit)>> {
+        let reply_by = command
+            .deadline
+            .checked_sub(REPLY_MARGIN)
+            .unwrap_or(command.deadline);
+        let Some(continued) = permit.continued(&command, reply_by) else {
+            return Err(Box::new((command, order, permit)));
+        };
+        self.admit(command, order, continued);
+        Ok(())
+    }
+
+    fn admit(&mut self, command: CommandRequest, order: O, permit: SendPermit) {
+        let now = Instant::now();
+        self.prune(now);
+        if self.len() >= self.capacity {
+            command.reply(Err(Self::refusal(
+                &permit,
+                moli_i18n::tr!("pilotes.ordres.trop"),
+            )));
+            return;
+        }
+        let reply_by = permit.deadline();
         if now + MIN_LEFT >= reply_by {
-            command.reply(Err("expired".into()));
+            command.reply(Err(Self::refusal(&permit, "expired".into())));
             return;
         }
         self.waiting.push_back(Waiting {
             command,
             order,
             reply_by,
+            permit,
         });
+    }
+
+    fn refusal(permit: &SendPermit, unsent: String) -> String {
+        if permit.emitted() {
+            moli_i18n::tr!("pilotes.ordres.sans_reponse")
+        } else {
+            unsent
+        }
     }
 
     /// The next order to send, when none is on its way: the oldest one
@@ -119,8 +159,8 @@ impl<O> OrderLine<O> {
             command,
             order,
             reply_by,
+            permit,
         } = self.waiting.pop_front()?;
-        let permit = command.send_permit(reply_by);
         self.sending = Some(Sending {
             command: Some(command),
             reply_by,
@@ -168,9 +208,10 @@ impl<O> OrderLine<O> {
     /// its way may or may not have left (never resent).
     pub fn close(&mut self) {
         for waiting in self.waiting.drain(..) {
-            waiting
-                .command
-                .reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye")));
+            waiting.command.reply(Err(Self::refusal(
+                &waiting.permit,
+                moli_i18n::tr!("pilotes.ordres.non_envoye"),
+            )));
         }
         if let Some(sending) = self.sending.take()
             && let Some(command) = sending.command
@@ -188,15 +229,17 @@ impl<O> OrderLine<O> {
         if self
             .waiting
             .iter()
-            .all(|w| now + MIN_LEFT < w.reply_by && !w.command.abandoned())
+            .all(|w| now + MIN_LEFT < w.reply_by && w.permit.wanted())
         {
             return;
         }
         let waiting = std::mem::take(&mut self.waiting);
         for w in waiting {
-            if now + MIN_LEFT >= w.reply_by || w.command.abandoned() {
-                w.command
-                    .reply(Err(moli_i18n::tr!("pilotes.ordres.non_envoye")));
+            if now + MIN_LEFT >= w.reply_by || !w.permit.wanted() {
+                w.command.reply(Err(Self::refusal(
+                    &w.permit,
+                    moli_i18n::tr!("pilotes.ordres.non_envoye"),
+                )));
             } else {
                 self.waiting.push_back(w);
             }
@@ -642,5 +685,219 @@ mod tests {
         assert_eq!(shown(&Value::Text("eco".into())), "eco");
         assert_eq!(shown(&Value::Float(21.5)), "21.5");
         assert_eq!(shown(&Value::Bool(false)), "désactivé");
+    }
+    #[test]
+    fn continued_identity_requires_reply_claim_and_point_and_returns_foreign_possessions() {
+        let (one, mut first) = order(Duration::from_secs(5));
+        let (mut two, mut second) = order(Duration::from_secs(5));
+        assert_eq!(one.point, two.point);
+        let permit = one.send_permit(one.deadline);
+        assert!(permit.begin_send());
+        assert!(permit.continued(&two, two.deadline).is_none());
+        let reply = Arc::clone(&two.reply);
+        two.reply = Arc::clone(&one.reply);
+        assert!(
+            permit.continued(&two, two.deadline).is_none(),
+            "reply alone is not identity"
+        );
+        two.reply = reply;
+        let claim = Arc::clone(&two.claim);
+        two.claim = Arc::clone(&one.claim);
+        assert!(
+            permit.continued(&two, two.deadline).is_none(),
+            "claim alone is not identity"
+        );
+        two.claim = claim;
+        let mut line = OrderLine::new(4);
+        let rejected = line.push_continued(two, 7, permit).unwrap_err();
+        assert!(line.is_empty());
+        assert!(answer(&mut first).is_none());
+        assert!(answer(&mut second).is_none());
+        let (two, payload, permit) = *rejected;
+        assert_eq!(payload, 7);
+        assert!(permit.emitted());
+        assert!(permit.wanted());
+        two.reply(Ok(()));
+        assert_eq!(answer(&mut second), Some(Ok(())));
+        assert!(answer(&mut first).is_none());
+        let mut one = one;
+        let original = one.point.clone();
+        one.point = PointId::from("other:d1/on");
+        assert!(permit.continued(&one, one.deadline).is_none());
+        one.point = original;
+        assert!(permit.continued(&one, one.deadline).is_some());
+        one.reply(Ok(()));
+        assert_eq!(answer(&mut first), Some(Ok(())));
+    }
+
+    #[test]
+    fn continued_shares_effect_without_marking_and_never_extends_the_source_deadline() {
+        let (mut command, _answer) = order(Duration::from_secs(8));
+        let at = Instant::now() + Duration::from_secs(4);
+        let source = command.send_permit(at);
+        let clone = source
+            .continued(&command, at + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(clone.deadline(), at);
+        assert!(!clone.emitted());
+        assert!(!source.emitted());
+        assert!(source.begin_send());
+        assert!(clone.emitted());
+        command.deadline = at.checked_sub(Duration::from_secs(1)).unwrap();
+        let reduced = source
+            .continued(&command, at + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(reduced.deadline(), command.deadline);
+        assert!(reduced.emitted());
+        command.deadline = at + Duration::from_secs(3);
+        let mut next = OrderLine::new(4);
+        assert!(next.push_continued(command, (), source.clone()).is_ok());
+        let ((), continued) = next.to_send().unwrap();
+        assert_eq!(
+            continued.deadline(),
+            at,
+            "no second subtraction of reply margin"
+        );
+        assert!(continued.emitted());
+        next.sent().unwrap().reply(Ok(()));
+        assert!(!source.wanted());
+    }
+
+    #[test]
+    fn continued_keeps_live_policy_and_caller_without_changing_an_unemitted_witness() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut command, answer) = order(Duration::from_secs(5));
+        let live = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&live);
+        command.permit = Some(crate::CommandPermit::new(move |_| {
+            flag.load(Ordering::Acquire)
+        }));
+        let source = command.send_permit(command.deadline);
+        let next = source.continued(&command, source.deadline()).unwrap();
+        assert!(next.wanted());
+        assert!(!next.emitted());
+        live.store(false, Ordering::Release);
+        assert!(!next.wanted());
+        assert!(!next.begin_send());
+        assert!(!source.emitted());
+        live.store(true, Ordering::Release);
+        drop(answer);
+        assert!(!next.wanted());
+        assert!(
+            source.continued(&command, source.deadline()).is_some(),
+            "abandon is not an identity mismatch"
+        );
+    }
+
+    #[test]
+    fn continued_expired_identity_keeps_its_effect_for_the_automatic_refusal() {
+        let (command, mut answer) = order(Duration::from_secs(5));
+        let source = command.send_permit(Instant::now() + Duration::from_millis(20));
+        assert!(source.begin_send());
+        std::thread::sleep(Duration::from_millis(30));
+        let next = source.continued(&command, command.deadline).unwrap();
+        assert!(next.emitted());
+        assert!(!next.wanted());
+        let mut line = OrderLine::new(4);
+        assert!(line.push_continued(command, (), source).is_ok());
+        assert!(line.is_empty());
+        assert!(
+            answer
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("peut-être")
+        );
+    }
+
+    fn carried(
+        effect: bool,
+        within: Duration,
+    ) -> (
+        CommandRequest,
+        oneshot::Receiver<Result<(), crate::CommandError>>,
+        SendPermit,
+    ) {
+        let (command, answer) = order(Duration::from_secs(5));
+        let permit = command.send_permit(Instant::now() + within);
+        if effect {
+            assert!(permit.begin_send());
+        }
+        (command, answer, permit)
+    }
+    fn classified(
+        answer: &mut oneshot::Receiver<Result<(), crate::CommandError>>,
+        effect: bool,
+        unsent: &str,
+    ) {
+        let error = answer.try_recv().unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains(if effect { "peut-être" } else { unsent }),
+            "effect={effect}: {error}"
+        );
+        if effect {
+            assert!(!error.contains("ordre non envoyé"));
+        }
+    }
+    #[test]
+    fn continued_capacity_min_left_prune_close_and_sending_due_preserve_cumulative_classification()
+    {
+        for effect in [false, true] {
+            let (command, mut answer, permit) = carried(effect, Duration::from_secs(4));
+            let mut line = OrderLine::new(0);
+            assert!(line.push_continued(command, (), permit).is_ok());
+            classified(&mut answer, effect, "trop d'ordres");
+            let (command, mut answer, permit) = carried(effect, MIN_LEFT);
+            let mut line = OrderLine::new(4);
+            assert!(line.push_continued(command, (), permit).is_ok());
+            classified(&mut answer, effect, "expired");
+            let (command, mut answer, permit) =
+                carried(effect, MIN_LEFT + Duration::from_millis(30));
+            let mut line = OrderLine::new(4);
+            assert!(line.push_continued(command, (), permit).is_ok());
+            std::thread::sleep(Duration::from_millis(40));
+            line.due();
+            classified(&mut answer, effect, "ordre non envoyé");
+            assert!(line.to_send().is_none());
+            let (command, mut answer, permit) = carried(effect, Duration::from_secs(4));
+            let mut line = OrderLine::new(4);
+            assert!(line.push_continued(command, (), permit).is_ok());
+            line.close();
+            classified(&mut answer, effect, "ordre non envoyé");
+            let (command, mut answer, permit) =
+                carried(effect, MIN_LEFT + Duration::from_millis(30));
+            let mut line = OrderLine::new(4);
+            assert!(line.push_continued(command, (), permit).is_ok());
+            let ((), sent) = line.to_send().unwrap();
+            assert_eq!(sent.emitted(), effect);
+            std::thread::sleep(MIN_LEFT + Duration::from_millis(40));
+            line.due();
+            classified(&mut answer, effect, "ordre non envoyé");
+            assert!(line.sent().is_none());
+        }
+    }
+
+    #[test]
+    fn continued_prune_uses_the_retained_live_policy_without_losing_previous_effect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for effect in [false, true] {
+            let (mut command, mut answer) = order(Duration::from_secs(5));
+            let allowed = Arc::new(AtomicBool::new(true));
+            let flag = Arc::clone(&allowed);
+            command.permit = Some(crate::CommandPermit::new(move |_| {
+                flag.load(Ordering::Acquire)
+            }));
+            let source = command.send_permit(command.deadline);
+            if effect {
+                assert!(source.begin_send());
+            }
+            let mut line = OrderLine::new(4);
+            assert!(line.push_continued(command, (), source).is_ok());
+            allowed.store(false, Ordering::Release);
+            line.due();
+            classified(&mut answer, effect, "ordre non envoyé");
+            assert!(line.to_send().is_none());
+        }
     }
 }

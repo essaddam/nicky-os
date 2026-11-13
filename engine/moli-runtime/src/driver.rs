@@ -2,9 +2,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use moli_core::{Device, DeviceId, DriverStatus, InstanceId, Origin, PointId, RequestId, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -35,7 +35,93 @@ pub trait Driver: Send + Sync + 'static {
     fn integration(&self) -> Arc<str> {
         Arc::from(self.kind())
     }
+    /// Opt into retaining the same run future on final cancellation. The budget
+    /// diagnoses incomplete cleanup; it never authorizes dropping owned work.
+    /// Other drivers retain their existing immediate-cancellation behaviour.
+    fn shutdown_grace(&self) -> Option<Duration> {
+        None
+    }
     fn run<'a>(&'a self, ctx: &'a mut DriverCtx) -> BoxFuture<'a, anyhow::Result<()>>;
+}
+
+#[derive(Debug, Default)]
+struct ShutdownProgress {
+    deadline: Option<Instant>,
+    incomplete: bool,
+    work: Option<(usize, usize)>,
+    collected: bool,
+}
+
+/// Read-only access to the real final cancellation and its shared stop budget.
+/// Cloning this handle confers no right to cancel another driver or the server.
+#[derive(Clone, Debug)]
+pub struct DriverShutdown {
+    cancel: CancellationToken,
+    grace: Option<Duration>,
+    progress: Arc<Mutex<ShutdownProgress>>,
+}
+impl DriverShutdown {
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        let requested = self.cancel.is_cancelled();
+        if requested && let Some(grace) = self.grace {
+            let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+            progress
+                .deadline
+                .get_or_insert_with(|| Instant::now() + grace);
+        }
+        requested
+    }
+
+    /// Fixed once at the first contractual observation of final cancellation.
+    /// Readers never refresh or extend an already established deadline.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        if !self.requested() {
+            return None;
+        }
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .deadline
+    }
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .incomplete
+    }
+    /// Owned jobs and the separately retained account/persistence credit.
+    /// None means that the cooperative owner has not reported yet, not zero.
+    #[must_use]
+    pub fn owned_work(&self) -> Option<(usize, usize)> {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .work
+    }
+    #[must_use]
+    pub fn collected(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .collected
+    }
+    pub(crate) fn mark_incomplete(&self, instance: &InstanceId, run_pending: bool) {
+        let deadline = self.deadline();
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if progress.incomplete {
+            return;
+        }
+        progress.incomplete = true;
+        let work = progress.work;
+        drop(progress);
+        let owned = work.map(|(owned, _)| owned);
+        let auth_credit = work.map(|(_, credit)| credit);
+        tracing::warn!(%instance, ?deadline, owned_work=?owned, ?auth_credit, run_pending,
+            phase="StopIncomplete", "driver shutdown remains owned");
+    }
 }
 
 type CommandReply = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<(), crate::CommandError>>>>>;
@@ -147,6 +233,21 @@ impl SendPermit {
             &self.point,
             self.permit.as_ref(),
         )
+    }
+
+    /// Continue only the same request; retain its policy and cumulative effect.
+    /// Expiration/abandonment are not identity failures and remain classifiable.
+    pub(crate) fn continued(&self, command: &CommandRequest, deadline: Instant) -> Option<Self> {
+        if self.point != command.point
+            || !Arc::ptr_eq(&self.reply, &command.reply)
+            || !Arc::ptr_eq(&self.claim, &command.claim)
+        {
+            return None;
+        }
+        Some(Self {
+            deadline: self.deadline.min(command.deadline).min(deadline),
+            ..self.clone()
+        })
     }
 
     /// Conservative emission boundary: no await may separate this from
@@ -265,6 +366,7 @@ pub struct DriverCtx {
     instance: InstanceId,
     commands: mpsc::Receiver<CommandRequest>,
     cancel: CancellationToken,
+    shutdown: DriverShutdown,
 }
 
 impl DriverCtx {
@@ -278,8 +380,79 @@ impl DriverCtx {
             hub,
             instance,
             commands,
+            shutdown: DriverShutdown {
+                cancel: cancel.clone(),
+                grace: None,
+                progress: Arc::new(Mutex::new(ShutdownProgress::default())),
+            },
             cancel,
         }
+    }
+
+    pub(crate) fn configure_shutdown(&mut self, grace: Option<Duration>) {
+        self.shutdown.grace = grace;
+    }
+    pub(crate) fn reset_shutdown_progress(&self) {
+        let mut progress = self
+            .shutdown
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.shutdown.cancel.is_cancelled() {
+            *progress = ShutdownProgress::default();
+        }
+    }
+    #[must_use]
+    pub fn shutdown_signal(&self) -> DriverShutdown {
+        self.shutdown.clone()
+    }
+
+    /// Close only this instance's receiver on FINAL cancellation. An ordinary
+    /// run failure must keep it open for the supervisor's existing restart.
+    pub fn close_commands_on_shutdown(&mut self) -> bool {
+        if !self.shutdown.requested() {
+            return false;
+        }
+        let _ = self.shutdown.deadline();
+        self.commands.close();
+        self.drain("driver stopped");
+        self.hub.mark_instance_offline(&self.instance);
+        true
+    }
+    /// Report counts without surrendering tasks, credits, results or handles.
+    pub fn record_shutdown_work(&self, owned: usize, auth_credit: usize) {
+        let mut progress = self
+            .shutdown
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let changed = progress.work != Some((owned, auth_credit));
+        progress.work = Some((owned, auth_credit));
+        let incomplete = progress.incomplete;
+        drop(progress);
+        if changed && incomplete {
+            tracing::info!(instance=%self.instance, deadline=?self.shutdown.deadline(), owned_work=owned,
+                auth_credit, phase="StopIncomplete", "driver shutdown progress");
+        }
+        if owned > 0
+            && !incomplete
+            && self
+                .shutdown
+                .deadline()
+                .is_some_and(|by| Instant::now() >= by)
+        {
+            self.shutdown.mark_incomplete(&self.instance, true);
+        }
+    }
+    /// Call only after all owned children have actually been joined.
+    pub fn shutdown_collected(&self) {
+        let mut progress = self
+            .shutdown
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        progress.work = Some((0, 0));
+        progress.collected = true;
     }
 
     #[must_use]
@@ -663,6 +836,13 @@ impl ScopedSecrets {
     /// An unavailable or failing vault never becomes a successful write.
     pub async fn store(&self, name: &str, value: &str) -> std::io::Result<()> {
         self.hub.store_secret(&self.instance, name, value).await
+    }
+
+    /// Remove only this instance's secret, preserving the storage result.
+    /// # Errors
+    /// Forwards the same storage errors as DriverCtx::forget_secret.
+    pub async fn forget(&self, name: &str) -> std::io::Result<bool> {
+        self.hub.forget_secret(&self.instance, name).await
     }
 }
 

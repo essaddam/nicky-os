@@ -48,6 +48,7 @@ pub struct TrackedOrder<T> {
     pub deadline: Instant,
     abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
     result: oneshot::Sender<Delivery>,
+    begin_send: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<T> fmt::Debug for TrackedOrder<T> {
@@ -65,6 +66,18 @@ impl<T> TrackedOrder<T> {
         deadline: Instant,
         abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> (Self, oneshot::Receiver<Delivery>) {
+        Self::new_guarded(payload, deadline, abandoned, Arc::new(|| true))
+    }
+
+    /// Recheck a caller's live policy at every first-byte readiness poll.
+    /// The hook must be repeatable: Pending never caches its authorization.
+    #[must_use]
+    pub fn new_guarded(
+        payload: T,
+        deadline: Instant,
+        abandoned: Arc<dyn Fn() -> bool + Send + Sync>,
+        begin_send: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> (Self, oneshot::Receiver<Delivery>) {
         let (result, receiver) = oneshot::channel();
         (
             Self {
@@ -72,6 +85,7 @@ impl<T> TrackedOrder<T> {
                 deadline,
                 abandoned,
                 result,
+                begin_send,
             },
             receiver,
         )
@@ -106,6 +120,9 @@ pub(crate) async fn write_packet<W: AsyncWrite + Unpin, T>(
                 if sent == 0 {
                     if let Some(reason) = order.unsent_reason() {
                         return Poll::Ready(Err(reason));
+                    }
+                    if !(order.begin_send)() {
+                        return Poll::Ready(Err(Delivery::Unavailable));
                     }
                 } else if Instant::now() >= order.deadline {
                     return Poll::Ready(Err(Delivery::Uncertain));
@@ -271,5 +288,80 @@ mod tests {
         assert_eq!(task.await.unwrap(), Delivery::Uncertain);
         assert_eq!(peer.read_u8().await.unwrap(), b'A');
         assert!(peer.read_u8().await.is_err());
+    }
+    #[tokio::test]
+    async fn guarded_hook_refuses_before_any_writer_poll() {
+        let gate = Arc::new(Gate::default());
+        gate.ready.store(true, Ordering::Release);
+        let (order, _result) = TrackedOrder::new_guarded(
+            (),
+            Instant::now() + Duration::from_secs(5),
+            Arc::new(|| false),
+            Arc::new(|| false),
+        );
+        let delivery = write_packet(&mut GatedWriter(Arc::clone(&gate)), b"packet", &order).await;
+        assert_eq!(delivery, Delivery::Unavailable);
+        assert!(gate.bytes.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn guarded_hook_is_rechecked_after_pending_without_memoizing_grant() {
+        let gate = Arc::new(Gate::default());
+        let live = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&live);
+        let (order, _result) = TrackedOrder::new_guarded(
+            (),
+            Instant::now() + Duration::from_secs(5),
+            Arc::new(|| false),
+            Arc::new(move || flag.load(Ordering::Acquire)),
+        );
+        let mut writer = GatedWriter(Arc::clone(&gate));
+        let task = tokio::spawn(async move { write_packet(&mut writer, b"packet", &order).await });
+        gate.entered.notified().await;
+        live.store(false, Ordering::Release);
+        gate.ready.store(true, Ordering::Release);
+        gate.waker.lock().unwrap().take().unwrap().wake();
+        assert_eq!(task.await.unwrap(), Delivery::Unavailable);
+        assert!(gate.bytes.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn guarded_unsent_checks_never_call_the_emission_hook() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let (order, result) = TrackedOrder::new_guarded(
+            (),
+            Instant::now() + Duration::from_secs(5),
+            Arc::new(|| false),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+                true
+            }),
+        );
+        assert_eq!(order.unsent_reason(), None);
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        drop(result);
+        assert_eq!(order.unsent_reason(), Some(Delivery::Abandoned));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+    #[tokio::test]
+    async fn guarded_first_byte_keeps_the_real_result_after_caller_and_hook_leave() {
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let live = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&live);
+        let left = Arc::clone(&live);
+        let (order, result) = TrackedOrder::new_guarded(
+            (),
+            Instant::now() + Duration::from_secs(5),
+            Arc::new(move || !left.load(Ordering::Acquire)),
+            Arc::new(move || flag.load(Ordering::Acquire)),
+        );
+        let task = tokio::spawn(async move {
+            let answer = write_packet(&mut writer, b"AB", &order).await;
+            order.complete(answer);
+        });
+        assert_eq!(peer.read_u8().await.unwrap(), b'A');
+        live.store(false, Ordering::Release);
+        assert_eq!(peer.read_u8().await.unwrap(), b'B');
+        task.await.unwrap();
+        assert_eq!(result.await.unwrap(), Delivery::Sent);
     }
 }

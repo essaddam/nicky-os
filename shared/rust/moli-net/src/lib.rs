@@ -11,6 +11,7 @@ pub mod contract_test;
 pub mod lan;
 mod legacy;
 mod once;
+pub mod owned_http;
 pub use once::{OnceError, web_once, web_once_guarded};
 pub mod proto;
 pub mod upnp;
@@ -569,6 +570,23 @@ impl PinnedHttps {
         deadline: std::time::Instant,
         allowed: impl Fn() -> bool + Send + Sync,
     ) -> Result<(StatusCode, Bytes), OnceError> {
+        self.send_once_guarded_with_challenge(request, deadline, allowed)
+            .await
+            .map(|(status, body, _)| (status, body))
+    }
+
+    /// The same single guarded exchange, retaining WWW-Authenticate from the
+    /// protected resource. A caller may negotiate an explicit 401 without
+    /// replaying a request whose transport outcome is uncertain.
+    ///
+    /// # Errors
+    /// Uses the same conservative before/after-send stages as `send_once_guarded`.
+    pub async fn send_once_guarded_with_challenge(
+        &self,
+        request: Request<Full<Bytes>>,
+        deadline: std::time::Instant,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> Result<(StatusCode, Bytes, Option<String>), OnceError> {
         let mut slot = tokio::time::timeout_at(deadline.into(), self.conn.lock())
             .await
             .map_err(|_| OnceError::BeforeSend)?;
@@ -578,10 +596,9 @@ impl PinnedHttps {
                 None => self.connect().await,
             }
         };
-        let (status, body, sender) =
-            pinned_exchange_guarded(connect, request, deadline, allowed).await?;
-        *slot = Some(sender);
-        Ok((status, body))
+        let answer = pinned_exchange_guarded(connect, request, deadline, allowed).await?;
+        *slot = Some(answer.sender);
+        Ok((answer.status, answer.body, answer.challenge))
     }
 
     /// One exchange, including connection and body collection, with caller-owned
@@ -630,12 +647,19 @@ impl PinnedHttps {
     }
 }
 
+struct GuardedAnswer {
+    status: StatusCode,
+    body: Bytes,
+    challenge: Option<String>,
+    sender: SendRequest<Full<Bytes>>,
+}
+
 async fn pinned_exchange_guarded(
     connect: impl std::future::Future<Output = anyhow::Result<SendRequest<Full<Bytes>>>>,
     request: Request<Full<Bytes>>,
     deadline: std::time::Instant,
     allowed: impl Fn() -> bool,
-) -> Result<(StatusCode, Bytes, SendRequest<Full<Bytes>>), OnceError> {
+) -> Result<GuardedAnswer, OnceError> {
     let emitted = std::sync::atomic::AtomicBool::new(false);
     let exchange = async {
         let mut sender = connect.await.map_err(|_| OnceError::BeforeSend)?;
@@ -650,10 +674,20 @@ async fn pinned_exchange_guarded(
             .await
             .map_err(|_| OnceError::AfterSend)?;
         let status = response.status();
+        let challenge = response
+            .headers()
+            .get(http::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = read_body(response.into_body(), MAX_BODY)
             .await
             .map_err(|_| OnceError::AfterSend)?;
-        Ok((status, body, sender))
+        Ok(GuardedAnswer {
+            status,
+            body,
+            challenge,
+            sender,
+        })
     };
     tokio::time::timeout_at(deadline.into(), exchange)
         .await
@@ -1181,7 +1215,7 @@ mod pinned_guard_tests {
                     || wanted.load(Ordering::Acquire),
                 )
                 .await
-                .map(|(status, body, _)| (status, body))
+                .map(|answer| (answer.status, answer.body))
             });
             entered.notified().await;
             if revoke_before_send {
@@ -1224,6 +1258,129 @@ mod pinned_guard_tests {
         .await;
         assert!(matches!(result, Err(OnceError::BeforeSend)));
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    type Peer = (
+        PinnedHttps,
+        tokio::task::JoinHandle<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    async fn challenge_peer(lost: bool, live: Arc<AtomicBool>) -> Peer {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let observed = tokio::spawn(async move {
+            let mut head = Vec::new();
+            while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                let mut bytes = [0; 256];
+                let size = peer.read(&mut bytes).await.unwrap();
+                if size == 0 {
+                    return head;
+                }
+                head.extend_from_slice(&bytes[..size]);
+                assert!(head.len() <= 4096);
+            }
+            live.store(false, Ordering::Release);
+            if !lost {
+                peer.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"fixture\", nonce=\"post-nonce\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await.unwrap();
+            }
+            head
+        });
+        let (sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        // Inject an already-connected sender; no TLS/DNS/socket is opened.
+        let http = PinnedHttps::new("127.0.0.1", 0, Some("00".repeat(32))).unwrap();
+        *http.conn.lock().await = Some(sender);
+        (http, observed, connection)
+    }
+
+    #[tokio::test]
+    async fn pinned_public_apis_keep_the_post_challenge_and_an_emitted_answer() {
+        for with_challenge in [false, true] {
+            let live = Arc::new(AtomicBool::new(true));
+            let (http, observed, connection) = challenge_peer(false, Arc::clone(&live)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let answer = if with_challenge {
+                http.send_once_guarded_with_challenge(order(), deadline, || {
+                    live.load(Ordering::Acquire)
+                })
+                .await
+                .unwrap()
+            } else {
+                let (status, body) = http
+                    .send_once_guarded(order(), deadline, || live.load(Ordering::Acquire))
+                    .await
+                    .unwrap();
+                (status, body, None)
+            };
+            assert_eq!(answer.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(answer.1, Bytes::from_static(b"{}"));
+            assert_eq!(
+                answer.2.as_deref(),
+                with_challenge.then_some("Digest realm=\"fixture\", nonce=\"post-nonce\"")
+            );
+            assert!(
+                !live.load(Ordering::Acquire),
+                "response arrived after revocation"
+            );
+            let head = timeout_observation(observed).await;
+            assert_eq!(
+                head.windows(b"POST /exec/apply ".len())
+                    .filter(|w| *w == b"POST /exec/apply ")
+                    .count(),
+                1
+            );
+            drop(http);
+            tokio::time::timeout(Duration::from_secs(2), connection)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_challenge_exchange_never_retries_a_lost_response() {
+        let live = Arc::new(AtomicBool::new(true));
+        let (http, observed, connection) = challenge_peer(true, Arc::clone(&live)).await;
+        let result = http
+            .send_once_guarded_with_challenge(
+                order(),
+                std::time::Instant::now() + Duration::from_secs(2),
+                || live.load(Ordering::Acquire),
+            )
+            .await;
+        assert_eq!(result, Err(OnceError::AfterSend));
+        let head = timeout_observation(observed).await;
+        assert!(head.starts_with(b"POST /exec/apply HTTP/1.1\r\n"));
+        drop(http);
+        tokio::time::timeout(Duration::from_secs(2), connection)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_challenge_deadline_also_bounds_waiting_for_the_shared_slot() {
+        let http = Arc::new(PinnedHttps::new("127.0.0.1", 0, Some("00".repeat(32))).unwrap());
+        let slot = http.conn.lock().await;
+        let sending = Arc::clone(&http);
+        let task = tokio::spawn(async move {
+            sending
+                .send_once_guarded_with_challenge(
+                    order(),
+                    std::time::Instant::now() + Duration::from_millis(50),
+                    || true,
+                )
+                .await
+        });
+        let result = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, Err(OnceError::BeforeSend));
+        drop(slot);
     }
 }
 

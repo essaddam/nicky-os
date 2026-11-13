@@ -47,21 +47,7 @@ pub async fn soap(
     action: &str,
     args: &[(&str, &str)],
 ) -> anyhow::Result<String> {
-    let args = args.iter().fold(String::new(), |mut out, (k, v)| {
-        use std::fmt::Write as _;
-        let _ = write!(out, "<{k}>{}</{k}>", escape(v));
-        out
-    });
-    let body = format!(
-        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}">{args}</u:{action}></s:Body></s:Envelope>"#
-    );
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(control_path)
-        .header("host", format!("{host}:{port}"))
-        .header("content-type", r#"text/xml; charset="utf-8""#)
-        .header("soapaction", format!("\"{service}#{action}\""))
-        .body(Full::new(Bytes::from(body)))?;
+    let request = soap_request(host, port, control_path, service, action, args)?;
     let (status, bytes) = crate::plain(host, port, request).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
@@ -71,6 +57,67 @@ pub async fn soap(
         );
     }
     Ok(text)
+}
+
+fn soap_request(
+    host: &str,
+    port: u16,
+    control_path: &str,
+    service: &str,
+    action: &str,
+    args: &[(&str, &str)],
+) -> anyhow::Result<Request<Full<Bytes>>> {
+    let args = args.iter().fold(String::new(), |mut out, (k, v)| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "<{k}>{}</{k}>", escape(v));
+        out
+    });
+    let body = format!(
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}">{args}</u:{action}></s:Body></s:Envelope>"#
+    );
+    Request::builder()
+        .method(Method::POST)
+        .uri(control_path)
+        .header("host", format!("{host}:{port}"))
+        .header("content-type", r#"text/xml; charset="utf-8""#)
+        .header("soapaction", format!("\"{service}#{action}\""))
+        .body(Full::new(Bytes::from(body)))
+        .map_err(Into::into)
+}
+
+/// One deadline-bounded SOAP exchange with a final live handoff guard.
+/// Returns the raw response so callers retain explicit SOAP refusals.
+pub async fn soap_once_guarded(
+    host: &str,
+    port: u16,
+    target: (&str, &str),
+    action: &str,
+    args: &[(&str, &str)],
+    deadline: std::time::Instant,
+    allowed: impl Fn() -> bool + Send + Sync,
+) -> Result<(http::StatusCode, crate::Body), crate::OnceError> {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err(crate::OnceError::BeforeSend);
+    }
+    let request = soap_request(host, port, target.0, target.1, action, args)
+        .map_err(|_| crate::OnceError::BeforeSend)?;
+    let allowed = || {
+        std::time::Instant::now() < deadline && allowed() && std::time::Instant::now() < deadline
+    };
+    crate::web_once_guarded(
+        host,
+        port,
+        false,
+        request,
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(crate::TIMEOUT),
+        crate::MAX_BODY,
+        allowed,
+    )
+    .await
+    .map(|(status, _, body)| (status, body))
 }
 
 /// GET a document (device description) from a LAN device. Like [`soap`],
@@ -322,6 +369,96 @@ mod tests {
         assert_eq!(
             announcement(&alive.replace("NOTIFY *", "M-SEARCH *"), box_ip),
             None
+        );
+    }
+    #[tokio::test]
+    async fn sonos_soap_builder_preserves_headers_envelope_and_escaping() {
+        use http_body_util::BodyExt as _;
+        let request = soap_request(
+            "127.0.0.1",
+            12345,
+            "/control",
+            "urn:fixture",
+            "SetVolume",
+            &[("Value", "a&b<c>")],
+        )
+        .unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri(), "/control");
+        assert_eq!(request.headers()["host"], "127.0.0.1:12345");
+        assert_eq!(request.headers()["soapaction"], "\"urn:fixture#SetVolume\"");
+        assert_eq!(
+            request.headers()["content-type"],
+            "text/xml; charset=\"utf-8\""
+        );
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.starts_with("<?xml version=\"1.0\"?>"));
+        assert!(text.contains(
+            "<u:SetVolume xmlns:u=\"urn:fixture\"><Value>a&amp;b&lt;c&gt;</Value></u:SetVolume>"
+        ));
+    }
+    #[tokio::test]
+    async fn sonos_soap_denied_final_guard_and_absolute_deadline_never_send_a_post() {
+        use tokio::io::AsyncReadExt as _;
+        for cross_deadline in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                bytes
+            });
+            let deadline = std::time::Instant::now()
+                + if cross_deadline {
+                    Duration::from_millis(40)
+                } else {
+                    Duration::from_secs(2)
+                };
+            let result = soap_once_guarded(
+                "127.0.0.1",
+                port,
+                ("/control", "urn:fixture"),
+                "Play",
+                &[],
+                deadline,
+                || {
+                    if cross_deadline {
+                        std::thread::sleep(Duration::from_millis(60));
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result, Err(crate::OnceError::BeforeSend));
+            assert!(peer.await.unwrap().is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn sonos_soap_expired_before_connect_never_opens_the_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = soap_once_guarded(
+            "127.0.0.1",
+            port,
+            ("/control", "urn:fixture"),
+            "Play",
+            &[],
+            std::time::Instant::now(),
+            || panic!("expired helper must not grant"),
+        )
+        .await;
+        assert_eq!(result, Err(crate::OnceError::BeforeSend));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
         );
     }
 }
