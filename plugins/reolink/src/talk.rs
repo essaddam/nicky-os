@@ -6,6 +6,7 @@
 //! goes blue and its chime stops ringing): every session ends with a
 //! TEARDOWN and a closed connection, whatever happened in between.
 
+use crate::orders::Flow;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -33,15 +34,25 @@ pub(crate) async fn offers(station: &Station, channel: u64) -> anyhow::Result<bo
 }
 
 /// Says `pcm` through `channel`'s speaker.
-pub(crate) async fn say(station: &Station, channel: u64, pcm: &Pcm) -> anyhow::Result<()> {
+pub(crate) async fn say(
+    station: &Station,
+    channel: u64,
+    pcm: &Pcm,
+    flow: Flow,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        flow.allowed() && !pcm.samples.is_empty() && pcm.rate > 0,
+        "no wanted audio to hand over"
+    );
+    let until = flow.until.expect("speech retains its existing media bound");
     let sound: Vec<u8> = resample(&pcm.samples, pcm.rate, RATE)
         .into_iter()
         .map(ulaw)
         .collect();
-    let mut rtsp = Rtsp::open(station).await?;
+    let mut rtsp = Rtsp::open_with(station, Some(flow)).await?;
     let base = station.uri(channel);
     let mut session = None;
-    let result = async {
+    let work = async {
         let track = rtsp
             .describe(&base)
             .await?
@@ -54,12 +65,15 @@ pub(crate) async fn say(station: &Station, channel: u64, pcm: &Pcm) -> anyhow::R
                 track.payload
             );
         }
-        let id = rtsp.setup(&track, 0).await?;
-        rtsp.play(&base, &id).await?;
-        session = Some(id);
+        session = Some(rtsp.setup(&track, 0).await?);
+        rtsp.play(&base, session.as_deref().expect("SETUP session retained"))
+            .await?;
         send_sound(&mut rtsp, &sound, track.payload).await
-    }
-    .await;
+    };
+    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(until), work)
+        .await
+        .context("the doorbell took too long")
+        .and_then(|result| result);
     // Always: a back channel left open keeps the doorbell in talk mode.
     rtsp.finish(&base, session.as_deref()).await;
     result
@@ -72,13 +86,13 @@ async fn send_sound(rtsp: &mut Rtsp, sound: &[u8], payload: u8) -> anyhow::Resul
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     for (i, chunk) in sound.chunks(PACKET).enumerate() {
         if i >= AHEAD {
-            tick.tick().await;
+            rtsp.pace(tick.tick()).await?;
         }
         #[allow(clippy::cast_possible_truncation)]
         let packet = rtsp::rtp(payload, i as u16, (i * PACKET) as u32, ssrc, i == 0, chunk);
         rtsp.send(0, &packet).await?;
         rtsp.drain()?;
     }
-    tokio::time::sleep(PLAY_OUT).await;
+    rtsp.pace(tokio::time::sleep(PLAY_OUT)).await?;
     rtsp.drain()
 }

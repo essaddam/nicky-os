@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::Context as _;
+use crate::orders::{Control, Flow, Lease};
 use moli_audio::pcm::wav;
 use moli_runtime::voice::{AtDoor, VoiceBrain};
 use serde::Deserialize;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::listen;
@@ -79,6 +79,7 @@ pub(crate) struct Doors {
     rang: Notify,
     ringing: AtomicBool,
     last_visit: Mutex<Option<Instant>>,
+    stopping: watch::Sender<bool>,
 }
 
 impl Doors {
@@ -91,9 +92,16 @@ impl Doors {
             rang: Notify::new(),
             ringing: AtomicBool::new(false),
             last_visit: Mutex::new(None),
+            stopping: watch::channel(false).0,
         }
     }
 
+    pub(crate) fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+    fn lease(&self, command: Option<Arc<Control>>) -> Lease {
+        Lease::new(self.stopping.subscribe(), command)
+    }
     pub(crate) fn station(&self) -> &Station {
         &self.station
     }
@@ -113,26 +121,60 @@ impl Doors {
         channel: u64,
         text: &str,
     ) -> anyhow::Result<()> {
-        let _turn = self.turn.lock().await;
-        let pcm = brain.voice_pcm(text).await.map_err(anyhow::Error::msg)?;
+        self.say_owned(brain, channel, text, None).await
+    }
+    async fn say_owned(
+        &self,
+        brain: &Arc<dyn VoiceBrain>,
+        channel: u64,
+        text: &str,
+        command: Option<Arc<Control>>,
+    ) -> anyhow::Result<()> {
+        let lease = self.lease(command);
+        let _turn = lease.prepare(self.turn.lock()).await?;
+        let pcm = lease
+            .prepare(brain.voice_pcm(text))
+            .await?
+            .map_err(anyhow::Error::msg)?;
         #[allow(clippy::cast_precision_loss)]
         let seconds = pcm.samples.len() as f64 / f64::from(pcm.rate.max(1));
-        let limit = Duration::from_secs_f64(seconds) + Duration::from_secs(15);
-        tokio::time::timeout(limit, talk::say(&self.station, channel, &pcm))
-            .await
-            .context("the doorbell took too long")?
+        let until =
+            std::time::Instant::now() + Duration::from_secs_f64(seconds) + Duration::from_secs(15);
+        talk::say(
+            &self.station,
+            channel,
+            &pcm,
+            Flow {
+                lease,
+                until: Some(until),
+            },
+        )
+        .await
     }
 
     /// A sentence from the house: said, then, soon after a visit, the
     /// visitor's answer listened for and passed on.
-    pub(crate) async fn house_says(
+    pub(crate) async fn house_says_owned(
         &self,
         brain: &Arc<dyn VoiceBrain>,
         door: &str,
         channel: u64,
         text: &str,
+        control: Arc<Control>,
     ) -> anyhow::Result<()> {
-        self.say(brain, channel, text).await?;
+        let result = self
+            .say_owned(brain, channel, text, Some(Arc::clone(&control)))
+            .await;
+        control.audio_done(result.is_ok()).await;
+        result?;
+        self.reply_after_speech(brain, door, channel).await
+    }
+    async fn reply_after_speech(
+        &self,
+        brain: &Arc<dyn VoiceBrain>,
+        door: &str,
+        channel: u64,
+    ) -> anyhow::Result<()> {
         let recent = self
             .last_visit
             .lock()
@@ -141,13 +183,14 @@ impl Doors {
         let Some(i) = self.interphone.as_ref().filter(|i| recent && i.reply_s > 0) else {
             return Ok(());
         };
-        let _visit = self.visit.lock().await;
+        let _visit = self.lease(None).prepare(self.visit.lock()).await?;
         let quiet = Notify::new();
         let heard = listen::sentence(
             &self.station,
             channel,
             Duration::from_secs(i.reply_s),
             &quiet,
+            self.lease(None),
         )
         .await?;
         if let Some(pcm) = heard {
@@ -163,13 +206,14 @@ impl Doors {
         door: &str,
         channel: u64,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.stopping.borrow(), "driver stopping");
         let Some(i) = &self.interphone else {
             return Ok(());
         };
         // A watch listening for Moli's name gives way.
         self.ringing.store(true, Ordering::SeqCst);
         self.rang.notify_waiters();
-        let _visit = self.visit.lock().await;
+        let _visit = self.lease(None).prepare(self.visit.lock()).await?;
         self.ringing.store(false, Ordering::SeqCst);
         *self
             .last_visit
@@ -189,6 +233,7 @@ impl Doors {
             channel,
             Duration::from_secs(i.wait_s),
             &quiet,
+            self.lease(None),
         )
         .await
         .unwrap_or_default();
@@ -202,6 +247,7 @@ impl Doors {
         door: &str,
         channel: u64,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.stopping.borrow(), "driver stopping");
         let Some(i) = self.interphone.as_ref().filter(|i| i.by_name) else {
             return Ok(());
         };
@@ -214,7 +260,9 @@ impl Doors {
             if self.ringing.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let Some(pcm) = listen::sentence(&self.station, channel, left, &self.rang).await?
+            let Some(pcm) =
+                listen::sentence(&self.station, channel, left, &self.rang, self.lease(None))
+                    .await?
             else {
                 return Ok(());
             };
@@ -222,7 +270,11 @@ impl Doors {
                 return Ok(());
             }
             let wav = wav(&pcm, listen::RATE);
-            match brain.at_door(door.to_owned(), Some(wav), false).await {
+            match self
+                .lease(None)
+                .prepare(brain.at_door(door.to_owned(), Some(wav), false))
+                .await?
+            {
                 Ok(AtDoor::Nothing) => {}
                 Ok(AtDoor::Called) => {
                     self.say(brain, channel, &moli_i18n::tr!("pilotes.reolink.oui"))
@@ -233,6 +285,7 @@ impl Doors {
                         channel,
                         Duration::from_secs(i.wait_s),
                         &quiet,
+                        self.lease(None),
                     )
                     .await?;
                     if heard.is_some() {
@@ -258,9 +311,10 @@ impl Doors {
         rang: bool,
     ) -> anyhow::Result<()> {
         let wav = heard.map(|pcm| wav(&pcm, listen::RATE));
-        match brain
-            .at_door(door.to_owned(), wav, rang)
-            .await
+        match self
+            .lease(None)
+            .prepare(brain.at_door(door.to_owned(), wav, rang))
+            .await?
             .map_err(anyhow::Error::msg)?
         {
             AtDoor::Relayed(message) if !message.is_empty() => self.thank(brain, channel).await,

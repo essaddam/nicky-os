@@ -4,8 +4,13 @@
 //! length). Every request asks for the ONVIF back channel, so that the SDP
 //! also lists the track a client sends on (the camera's speaker).
 
+use crate::orders::{Alignment, Flow, Step, Writer};
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use md5::{Digest as _, Md5};
@@ -19,6 +24,8 @@ const MAX_INBOX: usize = 256 * 1024;
 /// Where the station's RTSP server is, and who Moli is there. Never printed.
 #[derive(Clone)]
 pub(crate) struct Station {
+    #[cfg(test)]
+    pub(crate) wire: Option<std::sync::Arc<crate::order_tests::Wire>>,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) user: String,
@@ -134,25 +141,60 @@ pub(crate) enum Incoming {
     Answer(Answer),
 }
 
+#[cfg(not(test))]
+type Stream = TcpStream;
+#[cfg(test)]
+type Stream = crate::order_tests::Stream;
 pub(crate) struct Rtsp {
-    stream: TcpStream,
+    stream: Stream,
     user: String,
     password: String,
     cseq: u32,
     challenge: Option<Challenge>,
     /// What came in and is not read yet.
     inbox: Vec<u8>,
+    flow: Option<Flow>,
+    aligned: bool,
 }
 
 impl Rtsp {
     pub(crate) async fn open(station: &Station) -> anyhow::Result<Self> {
-        let stream = tokio::time::timeout(
-            REQUEST_LIMIT,
+        Self::open_with(station, None).await
+    }
+    pub(crate) async fn open_with(station: &Station, flow: Option<Flow>) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        anyhow::ensure!(
+            station.wire.is_some()
+                && station
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                && station.port != 554,
+            "owned loopback fixture required before RTSP I/O"
+        );
+        let until = flow.as_ref().and_then(Flow::bound).map_or_else(
+            || Instant::now() + REQUEST_LIMIT,
+            |at| at.min(Instant::now() + REQUEST_LIMIT),
+        );
+        let connect = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(until),
             TcpStream::connect((station.host.as_str(), station.port)),
-        )
-        .await
-        .context("the station's RTSP server does not answer")??;
+        );
+        let stream = if let Some(flow) = &flow {
+            anyhow::ensure!(flow.allowed(), "RTSP preparation no longer wanted");
+            flow.lease
+                .prepare(connect)
+                .await?
+                .context("RTSP connect timed out")??
+        } else {
+            connect.await.context("RTSP connect timed out")??
+        };
         stream.set_nodelay(true)?;
+        #[cfg(test)]
+        let stream = Stream::new(
+            stream,
+            std::sync::Arc::clone(station.wire.as_ref().expect("fixture before RTSP I/O")),
+        );
         Ok(Self {
             stream,
             user: station.user.clone(),
@@ -160,6 +202,8 @@ impl Rtsp {
             cseq: 0,
             challenge: None,
             inbox: Vec::new(),
+            flow,
+            aligned: true,
         })
     }
 
@@ -191,12 +235,84 @@ impl Rtsp {
 
     /// Ends the session and the connection, whatever state they are in.
     pub(crate) async fn finish(mut self, base: &str, session: Option<&str>) {
-        if let Some(session) = session {
-            let _ = self
-                .request("TEARDOWN", base, &[("Session", session)])
-                .await;
+        let cleanup = async {
+            if self.aligned
+                && let Some(session) = session
+            {
+                let _ = self
+                    .request("TEARDOWN", base, &[("Session", session)])
+                    .await;
+            }
+            let _ = self.stream.shutdown().await;
+        };
+        let _ = tokio::time::timeout(REQUEST_LIMIT, cleanup).await;
+        // Drop closes the socket also when cleanup itself was interrupted.
+    }
+    async fn write_frame(&mut self, bytes: &[u8], step: Step) -> anyhow::Result<()> {
+        let flow = self.flow.clone();
+        if step != Step::Cleanup {
+            anyhow::ensure!(
+                flow.as_ref().is_none_or(Flow::allowed),
+                "RTSP step no longer wanted"
+            );
         }
-        let _ = self.stream.shutdown().await;
+        let until = if step == Step::Cleanup {
+            Instant::now() + REQUEST_LIMIT
+        } else {
+            flow.as_ref().and_then(Flow::bound).map_or_else(
+                || Instant::now() + REQUEST_LIMIT,
+                |at| at.min(Instant::now() + REQUEST_LIMIT),
+            )
+        };
+        let progress = Arc::new(AtomicUsize::new(0));
+        let alignment = Alignment {
+            aligned: &mut self.aligned,
+            progress: Arc::clone(&progress),
+            total: bytes.len(),
+        };
+        let result: anyhow::Result<()> = {
+            let mut writer = Writer {
+                inner: &mut self.stream,
+                flow: flow.clone(),
+                step,
+                progress: Arc::clone(&progress),
+                until,
+                total: bytes.len(),
+            };
+            let write = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(until),
+                writer.write_all(bytes),
+            );
+            if step != Step::Cleanup
+                && let Some(flow) = &flow
+            {
+                tokio::select! {result=write=>result.context("RTSP write deadline").and_then(|result|result.map_err(Into::into)),()=flow.lease.stopped_wait()=>Err(anyhow::anyhow!("driver stopping"))}
+            } else {
+                write
+                    .await
+                    .context("RTSP write deadline")
+                    .and_then(|result| result.map_err(Into::into))
+            }
+        };
+        let n = progress.load(Ordering::Acquire);
+        drop(alignment);
+        // A stop can win select after the complete frame was handed over.
+        if n == bytes.len() {
+            return Ok(());
+        }
+        result
+    }
+    pub(crate) async fn pace<T>(
+        &self,
+        wait: impl std::future::Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        if let Some(flow) = &self.flow {
+            let value = flow.lease.prepare(wait).await?;
+            anyhow::ensure!(flow.allowed(), "media deadline");
+            Ok(value)
+        } else {
+            Ok(wait.await)
+        }
     }
 
     /// One request, signed again once if the server asks for it.
@@ -206,7 +322,18 @@ impl Rtsp {
         uri: &str,
         headers: &[(&str, &str)],
     ) -> anyhow::Result<Answer> {
+        let step = match method {
+            "TEARDOWN" => Step::Cleanup,
+            "SETUP" | "PLAY" => Step::Business,
+            _ => Step::Prepare,
+        };
         for _ in 0..2 {
+            if step != Step::Cleanup {
+                anyhow::ensure!(
+                    self.flow.as_ref().is_none_or(Flow::allowed),
+                    "RTSP request no longer wanted"
+                );
+            }
             self.cseq += 1;
             let mut text = format!(
                 "{method} {uri} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: Moli\r\nRequire: {BACK_CHANNEL}\r\n",
@@ -231,10 +358,31 @@ impl Rtsp {
                 let _ = write!(text, "Authorization: {signed}\r\n");
             }
             text.push_str("\r\n");
-            self.stream.write_all(text.as_bytes()).await?;
-            let answer = tokio::time::timeout(REQUEST_LIMIT, self.answer())
-                .await
-                .with_context(|| format!("no answer to {method}"))??;
+            self.write_frame(text.as_bytes(), step).await?;
+            let flow = self.flow.clone();
+            let until = if step == Step::Cleanup {
+                Instant::now() + REQUEST_LIMIT
+            } else {
+                flow.as_ref().and_then(Flow::bound).map_or_else(
+                    || Instant::now() + REQUEST_LIMIT,
+                    |at| at.min(Instant::now() + REQUEST_LIMIT),
+                )
+            };
+            let response =
+                tokio::time::timeout_at(tokio::time::Instant::from_std(until), self.answer());
+            // Preparation can be cancelled; a handed business frame retains acquisition.
+            let answer = if step == Step::Prepare
+                && let Some(flow) = &flow
+            {
+                flow.lease
+                    .prepare(response)
+                    .await?
+                    .with_context(|| format!("no answer to {method}"))??
+            } else {
+                response
+                    .await
+                    .with_context(|| format!("no answer to {method}"))??
+            };
             match answer.status {
                 401 if answer.challenge.is_some() && self.challenge != answer.challenge => {
                     self.challenge = answer.challenge;
@@ -264,37 +412,49 @@ impl Rtsp {
             if self.inbox.len() > MAX_INBOX {
                 bail!("the station sends what Moli cannot read");
             }
-            // Straight into the inbox: no buffer held across the wait.
-            self.inbox.reserve(8192);
-            if self.stream.read_buf(&mut self.inbox).await? == 0 {
+            let mut chunk = vec![0; 8192];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
                 bail!("the station closed the connection");
             }
+            anyhow::ensure!(
+                self.inbox.len() + n <= MAX_INBOX,
+                "the station sends what Moli cannot read"
+            );
+            self.inbox.extend_from_slice(&chunk[..n]);
         }
     }
 
     /// Sends one interleaved packet.
     pub(crate) async fn send(&mut self, channel: u8, packet: &[u8]) -> anyhow::Result<()> {
-        self.stream
-            .write_all(&interleaved(channel, packet))
-            .await
-            .map_err(Into::into)
+        self.write_frame(&interleaved(channel, packet), Step::Audio)
+            .await?;
+        if let Some(control) = self.flow.as_ref().and_then(|f| f.lease.command.as_ref()) {
+            control.handed().await;
+        }
+        Ok(())
     }
-
-    /// Reads what arrived, without waiting, and drops its packets: while
-    /// Moli sends, the station's reports must not pile up.
+    /// A bounded amount of incoming work per audio packet; no wait for WouldBlock.
     pub(crate) fn drain(&mut self) -> anyhow::Result<()> {
-        let mut chunk = [0u8; 8192];
-        loop {
+        #[cfg(test)]
+        let _drain = self.stream.drain_span();
+        let mut chunk = [0; 8192];
+        let mut read = 0;
+        while read < MAX_INBOX {
             match self.stream.try_read(&mut chunk) {
                 Ok(0) => bail!("the station closed the connection"),
-                Ok(n) => self.inbox.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    anyhow::ensure!(
+                        self.inbox.len() + n <= MAX_INBOX,
+                        "RTSP receive budget exceeded"
+                    );
+                    read += n;
+                    self.inbox.extend_from_slice(&chunk[..n]);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
-        }
-        while let Some(Incoming::Packet(..)) = take(&mut self.inbox)? {}
-        if self.inbox.len() > MAX_INBOX {
-            self.inbox.clear();
+            while let Some(Incoming::Packet(..)) = take(&mut self.inbox)? {}
         }
         Ok(())
     }

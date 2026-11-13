@@ -2,6 +2,7 @@
 //! decoded to 16 kHz, until someone has spoken a sentence (a voice, then a
 //! silence) — or nobody did in time.
 
+use crate::orders::{Flow, Lease};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -28,13 +29,38 @@ pub(crate) async fn sentence(
     channel: u64,
     wait: Duration,
     stop: &Notify,
+    lease: Lease,
 ) -> anyhow::Result<Option<Vec<i16>>> {
-    let mut rtsp = Rtsp::open(station).await?;
+    let interrupted = stop.notified();
+    tokio::pin!(interrupted);
+    let _ = interrupted.as_mut().enable();
+    let mut rtsp = Rtsp::open_with(
+        station,
+        Some(Flow {
+            lease: lease.clone(),
+            until: None,
+        }),
+    )
+    .await?;
     let base = station.uri(channel);
     let mut session = None;
-    let result = tokio::select! {
-        heard = listen(&mut rtsp, &base, &mut session, wait) => heard,
-        () = stop.notified() => Ok(None),
+    let start = tokio::select! {biased;()=&mut interrupted=>false,()=lease.stopped_wait()=>false,()=std::future::ready(())=>true};
+    if !start {
+        rtsp.finish(&base, None).await;
+        return Ok(None);
+    }
+    let result = match setup(&mut rtsp, &base, &mut session).await {
+        Ok((decoder, rate)) => {
+            let played = tokio::select! {biased;()=&mut interrupted=>Ok(false),()=lease.stopped_wait()=>Ok(false),result=rtsp.play(&base,session.as_deref().expect("SETUP retained"))=>result.map(|()|true)};
+            match played {
+                Ok(true) => {
+                    tokio::select! {heard=capture(&mut rtsp,decoder,rate,wait)=>heard,()=&mut interrupted=>Ok(None),()=lease.stopped_wait()=>Ok(None)}
+                }
+                Ok(false) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
     };
     #[allow(clippy::cast_precision_loss)]
     let seconds = |pcm: &Vec<i16>| pcm.len() as f64 / f64::from(RATE);
@@ -48,12 +74,11 @@ pub(crate) async fn sentence(
     result
 }
 
-async fn listen(
+async fn setup(
     rtsp: &mut Rtsp,
     base: &str,
     session: &mut Option<String>,
-    wait: Duration,
-) -> anyhow::Result<Option<Vec<i16>>> {
+) -> anyhow::Result<(Decoder, u32)> {
     let track = rtsp
         .describe(base)
         .await?
@@ -62,11 +87,16 @@ async fn listen(
         .context("this camera has no microphone Moli can read")?;
     let format = Format::parse(&track.fmtp).context("the microphone's format is unknown")?;
     let rate = format.rate().unwrap_or(RATE);
-    let mut decoder = Decoder::new(format)?;
-    let id = rtsp.setup(&track, 0).await?;
-    rtsp.play(base, &id).await?;
-    *session = Some(id);
-
+    let decoder = Decoder::new(format)?;
+    *session = Some(rtsp.setup(&track, 0).await?);
+    Ok((decoder, rate))
+}
+async fn capture(
+    rtsp: &mut Rtsp,
+    mut decoder: Decoder,
+    rate: u32,
+    wait: Duration,
+) -> anyhow::Result<Option<Vec<i16>>> {
     let mut vad = Vad::default();
     let mut heard: Vec<i16> = Vec::new();
     let mut started: Option<usize> = None;

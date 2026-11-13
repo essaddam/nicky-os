@@ -11,6 +11,9 @@
 
 mod door;
 mod listen;
+#[cfg(test)]
+mod order_tests;
+mod orders;
 mod rtsp;
 mod talk;
 
@@ -116,6 +119,8 @@ impl Driver for Reolink {
 
 /// A logged-in session with the station.
 struct Session {
+    #[cfg(test)]
+    wire: Option<Arc<order_tests::Wire>>,
     http: PinnedHttps,
     username: String,
     password: String,
@@ -159,6 +164,12 @@ impl Session {
     /// A JPEG from one channel. A refusal (expired token…) logs in again
     /// once. The token travels in the URL: no error ever quotes the URL.
     async fn snap(&self, channel: u64) -> anyhow::Result<Image> {
+        #[cfg(test)]
+        anyhow::ensure!(self.wire.is_some(), "snapshot fixture required before I/O");
+        #[cfg(test)]
+        if self.wire.is_some() {
+            return Ok(order_tests::Wire::snapshot());
+        }
         for attempt in 0..2 {
             let token = match self.current() {
                 Some(token) => token,
@@ -212,6 +223,12 @@ impl Session {
     }
 
     async fn raw(&self, cmd: &str, body: &Json, token: Option<&str>) -> anyhow::Result<Vec<Json>> {
+        #[cfg(test)]
+        anyhow::ensure!(self.wire.is_some(), "HTTP fixture required before I/O");
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.http(cmd, body).await;
+        }
         let mut path = format!("/api.cgi?cmd={cmd}");
         if let Some(token) = token {
             path.push_str("&token=");
@@ -423,11 +440,47 @@ async fn scan(session: &Session, verbose: bool) -> anyhow::Result<(String, Vec<C
     Ok((model, channels))
 }
 
+#[derive(Default)]
+struct Seam {
+    #[cfg(test)]
+    wire: Option<Arc<order_tests::Wire>>,
+}
+fn fixture_allowed(seam: &Seam) -> bool {
+    #[cfg(test)]
+    {
+        seam.wire.is_some()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = seam;
+        true
+    }
+}
+async fn next_command(ctx: &mut DriverCtx, station: &rtsp::Station) -> Option<CommandRequest> {
+    #[cfg(test)]
+    {
+        return station
+            .wire
+            .as_ref()
+            .expect("fixture before command receive")
+            .next(ctx)
+            .await;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = station;
+        ctx.next_command().await
+    }
+}
 async fn run(
     config: &Config,
     token: Arc<Mutex<Option<Token>>>,
     ctx: &mut DriverCtx,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        fixture_allowed(&Seam::default()),
+        "synthetic fixture required before configuration I/O"
+    );
     let (Some(username), Some(password)) = (ctx.secret(USERNAME), ctx.secret(PASSWORD)) else {
         ctx.wait_for(moli_i18n::tr!(
             "pilotes.reolink.identifiants_manquants",
@@ -435,43 +488,81 @@ async fn run(
             username = USERNAME,
             password = PASSWORD
         ));
-        ctx.cancelled().await;
+        while let Some(command) = ctx.next_command().await {
+            command.reply(Err(orders::unsent()));
+        }
         return Ok(());
     };
-    // Pin the certificate before any credential leaves.
-    let pin = if let Some(pin) = ctx.secret(CERT) {
+    let setup = bootstrap(
+        config.clone(),
+        token,
+        ctx.scoped_secrets(),
+        ctx.instance().to_string(),
+        username,
+        password,
+    );
+    tokio::pin!(setup);
+    let (session, doors) = loop {
+        tokio::select! {
+            command=ctx.next_command()=>{let Some(command)=command else{return Ok(());};command.reply(Err(orders::unsent()));},
+            result=&mut setup=>break result?,
+        }
+    };
+    serve(ctx, &session, &doors).await
+}
+async fn bootstrap(
+    config: Config,
+    token: Arc<Mutex<Option<Token>>>,
+    secrets: moli_runtime::ScopedSecrets,
+    instance: String,
+    username: String,
+    password: String,
+) -> anyhow::Result<(Arc<Session>, Arc<door::Doors>)> {
+    let pin = if let Some(pin) = secrets.get(CERT) {
         pin
     } else {
-        first_pin(config, ctx).await?
+        first_pin(&config, &secrets, &instance).await?
     };
     let station = rtsp::Station {
         host: config.host.clone(),
         port: config.rtsp_port,
         user: username.clone(),
         password: password.clone(),
+        #[cfg(test)]
+        wire: None,
     };
     let session = Arc::new(Session {
         http: PinnedHttps::new(&config.host, config.port, Some(pin))?,
         username,
         password,
         token,
+        #[cfg(test)]
+        wire: None,
     });
-    let doors = Arc::new(door::Doors::new(station, config.interphone.clone()));
-    serve(ctx, &session, &doors).await
+    Ok((
+        session,
+        Arc::new(door::Doors::new(station, config.interphone)),
+    ))
 }
-
-/// First contact: a bare handshake records the certificate, stored before
-/// anything else is sent.
-async fn first_pin(config: &Config, ctx: &DriverCtx) -> anyhow::Result<String> {
-    if !ctx.can_store_secrets() {
+/// Same bare handshake/store ordering; owned secrets keep receive unborrowed.
+async fn first_pin(
+    config: &Config,
+    secrets: &moli_runtime::ScopedSecrets,
+    instance: &str,
+) -> anyhow::Result<String> {
+    if !secrets.available() {
         bail!("cannot pin the station's certificate: the secret store is unavailable");
     }
     let probe = PinnedHttps::new(&config.host, config.port, None)?;
     probe.handshake().await.context("first contact")?;
     let seen = probe.seen_fingerprint().context("no certificate seen")?;
-    ctx.store_secret(CERT, &seen).await?;
-    tracing::info!(instance = %ctx.instance(), "reolink certificate pinned");
+    secrets.store(CERT, &seen).await?;
+    tracing::info!(%instance,"reolink certificate pinned");
     Ok(seen)
+}
+enum Reading {
+    Scan(String, Vec<Channel>),
+    Events(Vec<Channel>, Vec<Json>),
 }
 
 async fn serve(
@@ -479,68 +570,90 @@ async fn serve(
     session: &Arc<Session>,
     doors: &Arc<door::Doors>,
 ) -> anyhow::Result<()> {
-    // Each event's last reading, for its rising edges.
-    let mut last: BTreeMap<(u64, &'static str), bool> = BTreeMap::new();
-    let mut model = String::from("Reolink");
-    let mut channels: BTreeMap<u64, Channel> = BTreeMap::new();
+    let mut last = BTreeMap::new();
+    let mut channels = BTreeMap::new();
     let mut backoff = Duration::from_secs(2);
-    let mut retry_at: Option<Instant> = Some(Instant::now());
+    let mut retry_at = Some(Instant::now());
     let mut rescan_at = Instant::now();
     let mut ready = false;
+    let mut closing = false;
+    let mut waiting = false;
+    let mut fatal = None;
+    let mut media = orders::Work::new(Arc::clone(doors), ctx.media_publisher());
+    let mut readings = orders::Tasks::new("read", doors);
     let mut poll = tokio::time::interval(POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        media.tick();
+        if !closing && !waiting {
+            media.schedule();
+        }
+        if closing && media.empty() && readings.is_empty() {
+            break;
+        }
+        let has_media = media.has_jobs();
+        let has_read = !readings.is_empty();
         tokio::select! {
-            command = ctx.next_command() => match command {
-                Some(command) => {
-                    let result = speak(ctx, doors, &channels, &command);
-                    command.reply(result);
-                }
-                None => return Ok(()),
+            command=next_command(ctx,doors.station()),if !closing=>{
+                if let Some(command)=command{if waiting{command.reply(Err(orders::unsent()));}else{match speak(ctx,&channels,&command){Ok(speech)=>media.push(command,speech),Err(error)=>command.reply(Err(error))}}}
+                else{closing=true;media.stop();readings.abort_all();}
             },
-            _ = poll.tick() => {
-                if retry_at.is_some_and(|t| Instant::now() < t) {
-                    continue;
-                }
-                let result = if retry_at.is_some() || Instant::now() >= rescan_at {
-                    rescan(ctx, session, doors.station(), &mut model, &mut channels).await.map(|()| {
-                        rescan_at = Instant::now() + RESCAN;
-                    })
-                } else {
-                    poll_events(ctx, session, &channels, &mut last)
-                        .await
-                        .map(|risen| at_the_door(ctx, doors, &channels, &risen))
-                };
-                match result {
-                    Ok(()) => {
-                        retry_at = None;
-                        backoff = Duration::from_secs(2);
-                        if !ready {
-                            ready = true;
-                            ctx.ready();
-                            tracing::info!(instance = %ctx.instance(), channels = channels.len(), "reolink station loaded");
-                        }
-                    }
-                    Err(e) if format!("{e:#}").contains(PIN_MISMATCH) => {
-                        unavailable(ctx, &channels);
-                        ctx.wait_for(moli_i18n::tr!(
-                            "pilotes.reolink.certificat_change",
-                            instance = ctx.instance(),
-                            key = CERT
-                        ));
-                        ctx.cancelled().await;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tracing::warn!(instance = %ctx.instance(), error = %e, retry_in = ?backoff, "reolink station unreachable");
-                        unavailable(ctx, &channels);
-                        retry_at = Some(Instant::now() + backoff);
-                        backoff = (backoff * 2).min(BACKOFF_MAX);
+            ()=tokio::time::sleep(orders::TICK),if !media.empty()=>{},
+            event=media.receiver.recv()=>{if let Some(event)=event{media.event(event);}},
+            joined=media.jobs.join_next_with_id(),if has_media=>media.completed(joined),
+            joined=readings.join_next(),if has_read=>{
+                if let Some(joined)=joined{
+                    #[cfg(test)]doors.station().wire.as_ref().expect("fixture read join").collected("read",joined.as_ref().err(),closing);
+                    match joined{
+                        Ok(result) if !closing=>match result{
+                            Ok(reading)=>{
+                                match reading{
+                                    Reading::Scan(found_model,found)=>{apply_scan(ctx,session,&mut media,&found_model,&mut channels,found);rescan_at=Instant::now()+RESCAN;},
+                                    Reading::Events(online,answers)=>{let risen=apply_events(ctx,&online,&answers,&mut last);#[cfg(test)]doors.station().wire.as_ref().expect("fixture poll applied").poll_applied();at_the_door(ctx,doors,&channels,&risen,&mut media);},
+                                }
+                                retry_at=None;backoff=Duration::from_secs(2);
+                                if !ready{ready=true;ctx.ready();#[cfg(test)]doors.station().wire.as_ref().expect("fixture ready").became_ready();}
+                            }
+                            Err(error)=>{waiting=read_failed(ctx,&channels,&error,&mut retry_at,&mut backoff);if waiting{media.stop();}},
+                        },
+                        Err(error) if !closing=>{fatal=Some(anyhow::anyhow!("Reolink read task join: {error}"));closing=true;media.stop();readings.abort_all();},
+                        _=>{},
                     }
                 }
-            }
+            },
+            _=poll.tick(),if !closing&&!waiting&&!has_read=>{
+                if retry_at.is_some_and(|at|Instant::now()<at){continue;}
+                let session=Arc::clone(session);let station=doors.station().clone();let known=channels.clone();let instance=ctx.instance().to_string();
+                let scan=retry_at.is_some()||Instant::now()>=rescan_at;
+                readings.spawn(async move{if scan{let(model,found)=collect_scan(&session,&station,&known,&instance).await?;Ok(Reading::Scan(model,found))}else{let(online,answers)=collect_events(&session,&known).await?;Ok(Reading::Events(online,answers))}});
+            },
         }
     }
+    if let Some(error) = fatal {
+        return Err(error);
+    }
+    Ok(())
+}
+fn read_failed(
+    ctx: &DriverCtx,
+    channels: &BTreeMap<u64, Channel>,
+    error: &anyhow::Error,
+    retry_at: &mut Option<Instant>,
+    backoff: &mut Duration,
+) -> bool {
+    unavailable(ctx, channels);
+    if format!("{error:#}").contains(PIN_MISMATCH) {
+        ctx.wait_for(moli_i18n::tr!(
+            "pilotes.reolink.certificat_change",
+            instance = ctx.instance(),
+            key = CERT
+        ));
+        return true;
+    }
+    tracing::warn!(instance=%ctx.instance(),error=%error,retry_in=?backoff,"reolink station unreachable");
+    *retry_at = Some(Instant::now() + *backoff);
+    *backoff = (*backoff * 2).min(BACKOFF_MAX);
+    false
 }
 
 /// Station down: nothing is known any more — no stale « person seen ».
@@ -556,29 +669,55 @@ fn unavailable(ctx: &DriverCtx, channels: &BTreeMap<u64, Channel>) {
     }
 }
 
-async fn rescan(
-    ctx: &DriverCtx,
-    session: &Arc<Session>,
+async fn collect_scan(
+    session: &Session,
     station: &rtsp::Station,
-    model: &mut String,
-    channels: &mut BTreeMap<u64, Channel>,
-) -> anyhow::Result<()> {
-    let (found_model, found) = scan(session, channels.is_empty()).await?;
-    *model = found_model;
+    known: &BTreeMap<u64, Channel>,
+    instance: &str,
+) -> anyhow::Result<(String, Vec<Channel>)> {
+    let (model, found) = scan(session, known.is_empty()).await?;
+    let mut channels = Vec::new();
     for channel in found {
-        let known = channels.get(&channel.number);
-        // An offline channel keeps the events it had.
-        let mut channel = match known {
+        let old = known.get(&channel.number);
+        let mut channel = match old {
             Some(old) if !channel.online => Channel {
                 events: old.events.clone(),
                 ..channel
             },
             _ => channel,
         };
-        // Whether it has a speaker: asked once, when it is first online.
-        channel.talks = known.and_then(|old| old.talks);
+        channel.talks = old
+            .filter(|old| old.uid == channel.uid)
+            .and_then(|old| old.talks);
         if channel.talks.is_none() && channel.online {
-            ask_speaker(ctx, station, &mut channel).await;
+            match talk::offers(station, channel.number).await {
+                Ok(talks) => {
+                    tracing::info!(%instance,channel=channel.number,talks,"reolink speaker");
+                    channel.talks = Some(talks);
+                }
+                Err(error) => {
+                    tracing::debug!(%instance,channel=channel.number,error=%error,"reolink back channel not asked");
+                }
+            }
+        }
+        channels.push(channel);
+    }
+    Ok((model, channels))
+}
+fn apply_scan(
+    ctx: &DriverCtx,
+    session: &Arc<Session>,
+    media: &mut orders::Work,
+    model: &str,
+    channels: &mut BTreeMap<u64, Channel>,
+    found: Vec<Channel>,
+) {
+    for channel in found {
+        let known = channels.get(&channel.number);
+        if let Some(old) = known
+            && channel_id(ctx, old) != channel_id(ctx, &channel)
+        {
+            media.invalidate(old.number, &channel_id(ctx, old).to_string());
         }
         if known != Some(&channel) {
             ctx.upsert_device(channel_device(ctx, model, &channel));
@@ -593,34 +732,14 @@ async fn rescan(
         ctx.set_availability(&channel_id(ctx, &channel), channel.online);
         channels.insert(channel.number, channel);
     }
-    Ok(())
 }
 
-/// Asks the station whether `channel` has a speaker; unanswered, it is
-/// asked again at the next scan.
-async fn ask_speaker(ctx: &DriverCtx, station: &rtsp::Station, channel: &mut Channel) {
-    match talk::offers(station, channel.number).await {
-        Ok(talks) => {
-            tracing::info!(instance = %ctx.instance(), channel = channel.number, talks, "reolink speaker");
-            channel.talks = Some(talks);
-        }
-        Err(e) => tracing::debug!(
-            instance = %ctx.instance(),
-            channel = channel.number,
-            error = %format!("{e:#}"),
-            "reolink back channel not asked"
-        ),
-    }
-}
-
-/// A sentence through a channel's speaker: checked now, said in the
-/// background (Moli's voice is made, then sent in real time), one at a time.
+/// Validate the sentence; the owned lane alone decides when it is handed over.
 fn speak(
     ctx: &DriverCtx,
-    doors: &Arc<door::Doors>,
     channels: &BTreeMap<u64, Channel>,
     command: &CommandRequest,
-) -> Result<(), String> {
+) -> Result<orders::Speech, String> {
     if &*command.key != "say" {
         return Err(moli_i18n::tr!("pilotes.reolink.lecture_seule"));
     }
@@ -629,27 +748,20 @@ fn speak(
         .find(|c| c.talks == Some(true) && channel_id(ctx, c) == command.device.id)
         .ok_or_else(|| moli_i18n::tr!("pilotes.reolink.sans_haut_parleur"))?;
     let text = match &command.value {
-        Value::Text(t) if !t.trim().is_empty() && t.trim().chars().count() <= MAX_SAY => {
-            t.trim().to_owned()
+        Value::Text(text) if !text.trim().is_empty() && text.trim().chars().count() <= MAX_SAY => {
+            text.trim().to_owned()
         }
         _ => return Err(moli_i18n::tr!("pilotes.reolink.phrase")),
     };
     let brain = ctx
         .voice_brain()
         .ok_or_else(|| moli_i18n::tr!("pilotes.reolink.sans_voix"))?;
-    let (doors, number) = (Arc::clone(doors), channel.number);
-    let door = channel_id(ctx, channel).to_string();
-    let instance = ctx.instance().to_string();
-    tokio::spawn(async move {
-        let result = doors.house_says(&brain, &door, number, &text).await;
-        match result {
-            Ok(()) => tracing::info!(instance, channel = number, "said through the doorbell"),
-            Err(e) => {
-                tracing::warn!(instance, channel = number, error = %format!("{e:#}"), "doorbell speech failed");
-            }
-        }
-    });
-    Ok(())
+    Ok(orders::Speech {
+        brain,
+        channel: channel.number,
+        door: channel_id(ctx, channel).to_string(),
+        text,
+    })
 }
 
 /// Someone rang, or is seen, at a door Moli can talk through: the visit
@@ -659,6 +771,7 @@ fn at_the_door(
     doors: &Arc<door::Doors>,
     channels: &BTreeMap<u64, Channel>,
     risen: &[(u64, &'static str)],
+    media: &mut orders::Work,
 ) {
     for (number, api) in risen {
         let Some(channel) = channels.get(number).filter(|c| c.talks == Some(true)) else {
@@ -670,47 +783,37 @@ fn at_the_door(
         } else {
             *api == "people" && doors.by_name()
         };
-        if !wanted {
-            continue;
+        if wanted && let Some(brain) = ctx.voice_brain() {
+            media.visit(brain, channel_id(ctx, channel).to_string(), *number, rang);
         }
-        let Some(brain) = ctx.voice_brain() else {
-            continue;
-        };
-        let (doors, number) = (Arc::clone(doors), *number);
-        let door = channel_id(ctx, channel).to_string();
-        let instance = ctx.instance().to_string();
-        tokio::spawn(async move {
-            let result = if rang {
-                doors.rang(&brain, &door, number).await
-            } else {
-                doors.seen(&brain, &door, number).await
-            };
-            if let Err(e) = result {
-                tracing::warn!(instance, channel = number, rang, error = %format!("{e:#}"), "interphone");
-            }
-        });
     }
 }
 
 /// The events of every online channel, set on their devices; the ones that
 /// just became active (none on a first reading).
-async fn poll_events(
-    ctx: &DriverCtx,
+async fn collect_events(
     session: &Session,
     channels: &BTreeMap<u64, Channel>,
-    last: &mut BTreeMap<(u64, &'static str), bool>,
-) -> anyhow::Result<Vec<(u64, &'static str)>> {
-    let mut risen = Vec::new();
-    let online: Vec<&Channel> = channels.values().filter(|c| c.online).collect();
+) -> anyhow::Result<(Vec<Channel>, Vec<Json>)> {
+    let online: Vec<_> = channels.values().filter(|c| c.online).cloned().collect();
     if online.is_empty() {
-        return Ok(risen);
+        return Ok((online, Vec::new()));
     }
     let body: Vec<Json> = online
         .iter()
-        .map(|c| json!({ "cmd": "GetEvents", "action": 0, "param": { "channel": c.number } }))
+        .map(|c| json!({"cmd":"GetEvents","action":0,"param":{"channel":c.number}}))
         .collect();
     let answers = session.call("GetEvents", &Json::Array(body)).await?;
-    for (channel, answer) in online.iter().zip(&answers) {
+    Ok((online, answers))
+}
+fn apply_events(
+    ctx: &DriverCtx,
+    online: &[Channel],
+    answers: &[Json],
+    last: &mut BTreeMap<(u64, &'static str), bool>,
+) -> Vec<(u64, &'static str)> {
+    let mut risen = Vec::new();
+    for (channel, answer) in online.iter().zip(answers) {
         let id = channel_id(ctx, channel);
         let Ok(value) = value(answer) else {
             // This channel only: the others still count.
@@ -728,7 +831,7 @@ async fn poll_events(
             }
         }
     }
-    Ok(risen)
+    risen
 }
 
 #[cfg(test)]
