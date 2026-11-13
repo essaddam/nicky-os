@@ -80,6 +80,28 @@ est un marqueur de génération, pas un jeton d'autorisation. L'adaptateur futur
 devra aussi fournir authentification, garde, identifiant d'ordre, échéance,
 déduplication et journalisation.
 
+### Préparation du contrôle par un hôte
+
+`Engine::apply_guarded(GuardedCommand, &mut HostPermit)` prépare une entrée
+**locale et synchrone** sans modifier le moteur, ses sorties ou son protocole
+JSON. L'hôte de confiance fournit la session attendue, la révision, une échéance
+absolue monotone (`Instant`) et son permis. La session, la révision et l'échéance
+sont vérifiées avant l'appel du permis ; l'échéance est revérifiée après ce
+contrôle, avant `apply`. Un refus ne change ni état ni PCM. Aucun ordre ou permis
+n'est conservé, mis en file d'attente ou rejoué par cette entrée.
+
+Le permis inspecte l'ordre concret et doit refuser une autorisation révoquée
+ou un appel abandonné. Les tests fournissent un hôte fictif. Aucun booléen JSON
+ne crée ce permis. `apply` et `command_bytes` restent les entrées de confiance
+du banc T0 ; cette préparation ne les transforme pas en frontière d'accès public.
+
+L'échéance borne l'admission locale, pas la fin d'une ouverture ou d'un seek
+synchrone. Ce permis n'est ni la garde Hub de production ni un permis vivant
+jusqu'à une émission réseau/physique. Leur raccordement reste à faire avec #93.
+`Stop`, la file révisionnée et la contre-pression sont réutilisés ; aucun service,
+superviseur supplémentaire, fournisseur ou lecteur réel n'est créé. Les limites
+d'arrêt du service restent celles du POC hôte, distinctes de l'arrêt du moteur.
+
 Les blocs portent une `epoch`. Play, seek, stop et remplacement de file
 invalident les blocs en attente ; un consommateur externe devra aussi vérifier
 la session et cette génération. Pause conserve les blocs déjà admis : le

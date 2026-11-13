@@ -1,6 +1,7 @@
 //! A pull-driven queue actor. Control events never contain PCM or source paths.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 use crate::{
     decode::{Decoder, MAX_BLOCK_FRAMES},
@@ -37,6 +38,24 @@ pub enum Command {
     Resume,
     Seek { frame: u64 },
     Stop,
+}
+
+/// In-process control only: the trusted host supplies the deadline and permit.
+/// Neither this request nor its permit is deserialized from a control payload.
+pub struct GuardedCommand<'a> {
+    pub session: &'a str,
+    pub expected_revision: u64,
+    pub deadline: Instant,
+    pub command: Command,
+}
+
+/// A host-owned authorization check for one synchronous local engine command.
+///
+/// Implementations must inspect the actual request and reject a revoked or
+/// abandoned order. This is an integration seam, not a production Hub guard or
+/// an emission lease for a future network/physical sink. No permit is retained.
+pub trait HostPermit {
+    fn check(&mut self, request: &GuardedCommand<'_>) -> Result<()>;
 }
 
 #[derive(Deserialize)]
@@ -153,6 +172,34 @@ impl<S: PcmSink> Engine<S> {
             serde_json::from_slice(bytes).context("invalid control envelope")?;
         ensure!(envelope.session == self.session, "stale process session");
         self.apply(envelope.expected_revision, envelope.command)
+    }
+
+    /// Applies local control only after a host permit check. A request is never
+    /// queued or retried here. The deadline bounds admission, not completion of
+    /// synchronous file I/O; future physical emission needs its own live permit.
+    pub fn apply_guarded(
+        &mut self,
+        request: GuardedCommand<'_>,
+        permit: &mut impl HostPermit,
+    ) -> Result<Snapshot> {
+        self.apply_guarded_with_clock(request, permit, Instant::now)
+    }
+
+    fn apply_guarded_with_clock(
+        &mut self,
+        request: GuardedCommand<'_>,
+        permit: &mut impl HostPermit,
+        mut now: impl FnMut() -> Instant,
+    ) -> Result<Snapshot> {
+        ensure!(request.session == self.session, "stale process session");
+        ensure!(
+            request.expected_revision == self.queue.revision,
+            "queue revision changed"
+        );
+        ensure!(now() < request.deadline, "control deadline expired");
+        permit.check(&request)?;
+        ensure!(now() < request.deadline, "control deadline expired");
+        self.apply(request.expected_revision, request.command)
     }
 
     pub fn apply(&mut self, revision: u64, command: Command) -> Result<Snapshot> {
@@ -426,6 +473,40 @@ mod tests {
                 .state,
             State::Playing
         );
+    }
+
+    #[test]
+    fn guarded_control_rechecks_deadline_after_the_host_check_without_mutation() {
+        struct Permit;
+        impl HostPermit for Permit {
+            fn check(&mut self, request: &GuardedCommand<'_>) -> Result<()> {
+                assert!(matches!(request.command, Command::Play { index: 0 }));
+                Ok(())
+            }
+        }
+        let mut engine = engine(BoundedSink::new(1).unwrap());
+        let before = serde_json::to_value(engine.snapshot()).unwrap();
+        let session = engine.snapshot().session;
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_secs(1);
+        let mut times = [start, deadline].into_iter();
+        assert!(
+            engine
+                .apply_guarded_with_clock(
+                    GuardedCommand {
+                        session: &session,
+                        expected_revision: 1,
+                        deadline,
+                        command: Command::Play { index: 0 },
+                    },
+                    &mut Permit,
+                    || times.next().unwrap(),
+                )
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(engine.snapshot()).unwrap(), before);
+        assert_eq!(engine.sink().queued_bytes(), 0);
+        assert_eq!(engine.render_next(1).unwrap(), Render::Idle);
     }
 
     #[test]
