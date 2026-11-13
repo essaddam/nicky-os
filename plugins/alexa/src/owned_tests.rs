@@ -12,6 +12,7 @@ use moli_net::{
 };
 use moli_runtime::{CommandError, CommandPermit, Hub, HubOptions, spawn_driver};
 use serde_json::{Value as Json, json};
+use std::fmt::Write as _;
 use std::io;
 use std::pin::Pin;
 use std::sync::{
@@ -120,20 +121,20 @@ impl AsyncWrite for Channel {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let mut short = false;
-        if let Some(g) = &this.gate {
-            if !g.released.load(Ordering::Acquire) {
-                match g.mode {
-                    Mode::Pending => {
-                        g.wait(cx);
-                        return Poll::Pending;
-                    }
-                    Mode::Partial if g.written.load(Ordering::Acquire) > 0 => {
-                        g.wait(cx);
-                        return Poll::Pending;
-                    }
-                    Mode::Partial => short = true,
-                    _ => {}
+        if let Some(g) = &this.gate
+            && !g.released.load(Ordering::Acquire)
+        {
+            match g.mode {
+                Mode::Pending => {
+                    g.wait(cx);
+                    return Poll::Pending;
                 }
+                Mode::Partial if g.written.load(Ordering::Acquire) > 0 => {
+                    g.wait(cx);
+                    return Poll::Pending;
+                }
+                Mode::Partial => short = true,
+                _ => {}
             }
         }
         let bytes = if short { &bytes[..1] } else { bytes };
@@ -145,11 +146,12 @@ impl AsyncWrite for Channel {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some(g) = &this.gate {
-            if matches!(g.mode, Mode::Flush) && !g.released.load(Ordering::Acquire) {
-                g.wait(cx);
-                return Poll::Pending;
-            }
+        if let Some(g) = &this.gate
+            && matches!(g.mode, Mode::Flush)
+            && !g.released.load(Ordering::Acquire)
+        {
+            g.wait(cx);
+            return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -353,18 +355,18 @@ impl Backend for WireBackend {
                     if bytes.len() > 65536 {
                         return Err(io::Error::from(io::ErrorKind::InvalidData));
                     }
-                    if head_end.is_none() {
-                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            expected = String::from_utf8_lossy(&bytes[..end])
-                                .lines()
-                                .find_map(|l| {
-                                    l.split_once(':')
-                                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            head_end = Some(end + 4);
-                        }
+                    if head_end.is_none()
+                        && let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        expected = String::from_utf8_lossy(&bytes[..end])
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        head_end = Some(end + 4);
                     }
                     if head_end.is_some_and(|end| bytes.len() >= end + expected) {
                         break;
@@ -389,7 +391,7 @@ impl Backend for WireBackend {
                     data.len()
                 );
                 for (k, v) in headers {
-                    response.push_str(&format!("{k}: {v}\r\n"));
+                    write!(response, "{k}: {v}\r\n").unwrap();
                 }
                 response.push_str("\r\n");
                 response.push_str(&data);
@@ -421,7 +423,7 @@ impl Backend for WireBackend {
 }
 struct Store {
     values: Mutex<std::collections::HashMap<String, String>>,
-    store: Barrier,
+    writing: Barrier,
     forget: Barrier,
     forget_error: AtomicBool,
     forgot: AtomicUsize,
@@ -440,7 +442,7 @@ impl Store {
         }
         Arc::new(Self {
             values: Mutex::new(values),
-            store: Barrier::new(false),
+            writing: Barrier::new(false),
             forget: Barrier::new(false),
             forget_error: AtomicBool::new(false),
             forgot: AtomicUsize::new(0),
@@ -470,7 +472,7 @@ impl Vault for Store {
             self.serial_after_cancel.store(true, Ordering::Release);
         }
         Box::pin(async move {
-            self.store.pass().await;
+            self.writing.pass().await;
             self.finished.fetch_add(1, Ordering::AcqRel);
             if self.error_at.load(Ordering::Acquire) == number {
                 return Err(io::Error::other("fixture store failure"));
@@ -516,8 +518,9 @@ impl Driver for DriverFixture {
             *self.wire.shutdown.lock().unwrap() = Some(ctx.shutdown_signal());
             *self.vault.shutdown.lock().unwrap() = Some(ctx.shutdown_signal());
             let events = Arc::clone(&self.wire);
-            let feedback: crate::owner::Feedback =
-                Arc::new(move |event| events.events.lock().unwrap().push(event));
+            let feedback = crate::owner::Feedback {
+                emit: Arc::new(move |event| events.events.lock().unwrap().push(event)),
+            };
             let backend = Arc::new(WireBackend(Arc::clone(&self.wire)));
             let vault: Arc<dyn Vault> = self.vault.clone();
             let result = crate::owner::run_using(
@@ -614,8 +617,9 @@ impl Fixture {
     async fn tagged(&self, sequence: u64, value: i64) -> (Call, bool) {
         let hub = self.hub.clone();
         let id = format!("00000000000000000000000000000001:{sequence}");
+        let expected = id.clone();
         let call = tokio::spawn(async move {
-            hub.command_with_permit(
+            hub.command_correlated_with_permit(
                 &PointId::from("fixture:fixture-speaker/volume"),
                 Value::Int(value),
                 Origin::Ui,
@@ -626,11 +630,12 @@ impl Fixture {
             .await
         });
         let admitted = wait(|| {
-            self.wire.events.lock().unwrap().iter().any(|e| {
-                e.request_id
-                    .as_ref()
-                    .is_some_and(|id| id.sequence() == sequence)
-            })
+            self.wire
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.correlation.as_deref() == Some(expected.as_str()))
         })
         .await;
         (call, admitted)
@@ -643,18 +648,17 @@ impl Fixture {
     }
     async fn clean(mut self) -> bool {
         self.wire.retire_all();
-        self.store.store.open();
+        self.store.writing.open();
         self.store.forget.open();
         self.stop.notify_one();
         let normal = self.wire.returned.load(Ordering::Acquire) != 0 || seen(&self.wire.done).await;
         (self.cancel)();
-        let joined = match timeout(WAIT, &mut self.driver).await {
-            Ok(r) => r.is_ok(),
-            Err(_) => {
-                self.driver.abort();
-                let _ = self.driver.await;
-                false
-            }
+        let joined = if let Ok(r) = timeout(WAIT, &mut self.driver).await {
+            r.is_ok()
+        } else {
+            self.driver.abort();
+            let _ = self.driver.await;
+            false
         };
         let tasks = std::mem::take(&mut *self.wire.peers.lock().unwrap());
         let mut peers = true;
@@ -665,7 +669,7 @@ impl Fixture {
                 Err(_) => {
                     task.abort();
                     let _ = task.await;
-                    peers = false
+                    peers = false;
                 }
             }
         }
@@ -750,7 +754,7 @@ async fn alexa_owned_full_keeps_acquired_result_after_real_caller_abort() {
         wire.events.lock().unwrap().iter().any(|e| {
             e.point == PointId::from("fixture:fixture-speaker/volume")
                 && e.accepted
-                && e.native_full
+                && e.transport.native_full
         })
     })
     .await;
@@ -1077,7 +1081,7 @@ async fn alexa_owned_group_payload_and_readonly_volume_are_preserved() {
 async fn alexa_owned_registration_store_wait_keeps_owner_and_serves_busy() {
     let wire = Wire::new(None, Mode::Open, None);
     let store = Store::new(false);
-    store.store.hold.store(true, Ordering::Release);
+    store.writing.hold.store(true, Ordering::Release);
     let f = Fixture::new(Arc::clone(&wire), Arc::clone(&store), false).await;
     let page = wait(|| {
         f.hub
@@ -1086,10 +1090,10 @@ async fn alexa_owned_registration_store_wait_keeps_owner_and_serves_busy() {
     })
     .await;
     let mut first = f.register();
-    let entered = seen(&store.store.entered).await;
+    let entered = seen(&store.writing.entered).await;
     let mut second = f.register();
     let busy = outcome(&mut second).await;
-    store.store.open();
+    store.writing.open();
     let result = outcome(&mut first).await;
     let clean = f.clean().await;
     assert!(
@@ -1105,7 +1109,7 @@ async fn alexa_owned_registration_store_wait_keeps_owner_and_serves_busy() {
 async fn alexa_owned_r1_register_nonfull_store_pending_replies_before_hub_timeout() {
     let wire = Wire::new(Some("/auth/register"), Mode::Flush, None);
     let store = Store::new(false);
-    store.store.hold.store(true, Ordering::Release);
+    store.writing.hold.store(true, Ordering::Release);
     let f = Fixture::new(Arc::clone(&wire), Arc::clone(&store), false).await;
     let page = wait(|| {
         f.hub
@@ -1122,7 +1126,7 @@ async fn alexa_owned_r1_register_nonfull_store_pending_replies_before_hub_timeou
     // register reply, terminates without Full, and only then enters vault.store.
     let result = outcome(&mut first).await;
     let replied_before_hub = std::time::Instant::now() < past_hub_deadline;
-    let store_entered = seen(&store.store.entered).await;
+    let store_entered = seen(&store.writing.entered).await;
     let transport = wire
         .controls
         .lock()
@@ -1136,21 +1140,21 @@ async fn alexa_owned_r1_register_nonfull_store_pending_replies_before_hub_timeou
     let mut second = f.register();
     let busy = outcome(&mut second).await;
     tokio::time::sleep_until(past_hub_deadline.into()).await;
-    let pending_after_hub = store.store.hold.load(Ordering::Acquire)
+    let pending_after_hub = store.writing.hold.load(Ordering::Acquire)
         && store.get(REFRESH).is_none()
         && !wire.events.lock().unwrap().iter().any(|e| e.completed);
     let mut third = f.register();
     let still_busy = outcome(&mut third).await;
     let flush_still_held = !wire.gate.released.load(Ordering::Acquire);
-    store.store.open();
+    store.writing.open();
     let collected = wait(|| {
         wire.events.lock().unwrap().iter().any(|e| {
             e.point == PointId::from("fixture:account/sign_in")
                 && e.completed
                 && e.rpc_accepted
                 && !e.accepted
-                && !e.native_full
-                && e.transport_terminal
+                && !e.transport.native_full
+                && e.transport.transport_terminal
         })
     })
     .await;
@@ -1258,13 +1262,12 @@ async fn alexa_owned_scoped_forget_survives_context_and_preserves_other_namespac
     );
     let captured = timeout(WAIT, rx).await;
     token.cancel();
-    let joined = match timeout(WAIT, &mut driver).await {
-        Ok(r) => r.is_ok(),
-        Err(_) => {
-            driver.abort();
-            let _ = driver.await;
-            false
-        }
+    let joined = if let Ok(r) = timeout(WAIT, &mut driver).await {
+        r.is_ok()
+    } else {
+        driver.abort();
+        let _ = driver.await;
+        false
     };
     let mut first = None;
     let mut second = None;
@@ -1294,7 +1297,11 @@ async fn alexa_owned_parent_counterpart_aborted_caller_cannot_resume_native() {
     let caller = call.await;
     let terminal = wait(|| {
         wire.events.lock().unwrap().iter().any(|e| {
-            e.completed && e.effect_entered && !e.accepted && !e.native_full && e.transport_terminal
+            e.completed
+                && e.transport.effect_entered
+                && !e.accepted
+                && !e.transport.native_full
+                && e.transport.transport_terminal
         })
     })
     .await;
@@ -1327,8 +1334,8 @@ async fn alexa_owned_register_full_keeps_real_token_result_after_caller_left() {
                 && e.point == PointId::from("fixture:account/sign_in")
                 && e.accepted
                 && e.rpc_accepted
-                && e.native_full
-                && e.transport_terminal
+                && e.transport.native_full
+                && e.transport.transport_terminal
         })
     })
     .await;
@@ -1350,27 +1357,19 @@ fn stopped(hub: &Hub) -> bool {
         .iter()
         .any(|d| d.status == moli_core::DriverStatus::Stopped)
 }
-async fn at_stop_deadline(signal: &Option<moli_runtime::DriverShutdown>) -> bool {
-    let Some(by) = signal
-        .as_ref()
-        .and_then(moli_runtime::DriverShutdown::deadline)
-    else {
+async fn at_stop_deadline(signal: Option<&moli_runtime::DriverShutdown>) -> bool {
+    let Some(by) = signal.and_then(moli_runtime::DriverShutdown::deadline) else {
         return false;
     };
     tokio::time::sleep_until(by.into()).await;
     // Let already-ready timer/owner jobs run, without granting another timeout.
     for _ in 0..8 {
-        if signal
-            .as_ref()
-            .is_some_and(moli_runtime::DriverShutdown::incomplete)
-        {
+        if signal.is_some_and(moli_runtime::DriverShutdown::incomplete) {
             return true;
         }
         tokio::task::yield_now().await;
     }
-    signal
-        .as_ref()
-        .is_some_and(moli_runtime::DriverShutdown::incomplete)
+    signal.is_some_and(moli_runtime::DriverShutdown::incomplete)
 }
 
 #[tokio::test]
@@ -1418,7 +1417,7 @@ async fn alexa_owned_r2_real_cancel_collects_partial_http_with_shared_deadline()
 async fn pending_store_stop(second_fails: bool) {
     let wire = Wire::new(None, Mode::Open, None);
     let store = Store::new(false);
-    store.store.hold.store(true, Ordering::Release);
+    store.writing.hold.store(true, Ordering::Release);
     if second_fails {
         store.error_at.store(2, Ordering::Release);
     }
@@ -1430,7 +1429,7 @@ async fn pending_store_stop(second_fails: bool) {
     })
     .await;
     let mut call = f.register();
-    let entered = seen(&store.store.entered).await;
+    let entered = seen(&store.writing.entered).await;
     let signal = stop_signal(&wire);
     let cancel_at = std::time::Instant::now();
     (f.cancel)();
@@ -1438,7 +1437,7 @@ async fn pending_store_stop(second_fails: bool) {
         .as_ref()
         .and_then(moli_runtime::DriverShutdown::deadline);
     let result = outcome(&mut call).await;
-    let incomplete = at_stop_deadline(&signal).await;
+    let incomplete = at_stop_deadline(signal.as_ref()).await;
     let kept = signal.as_ref().is_some_and(|s| {
         s.requested()
             && !s.collected()
@@ -1459,7 +1458,7 @@ async fn pending_store_stop(second_fails: bool) {
         .all(|d| d.online == Some(false));
     let not_stopped =
         !stopped(&f.hub) && !f.driver.is_finished() && wire.returned.load(Ordering::Acquire) == 0;
-    let pending = store.store.hold.load(Ordering::Acquire)
+    let pending = store.writing.hold.load(Ordering::Acquire)
         && store.admitted.load(Ordering::Acquire) == 1
         && store.finished.load(Ordering::Acquire) == 0;
     let honest = matches!(result,Some(Err(CommandError::Driver(ref e))) if e.contains(&moli_i18n::tr!("pilotes.ordres.liaison_perdue")));
@@ -1478,11 +1477,11 @@ async fn pending_store_stop(second_fails: bool) {
                 && not_stopped
                 && pending
                 && honest
-        )
+        );
     });
     let since_cancel = cancel_at.elapsed();
     let release_at = std::time::Instant::now();
-    store.store.open();
+    store.writing.open();
     let joined = wait(|| f.driver.is_finished()).await;
     let final_stopped = stopped(&f.hub);
     let collected = signal
@@ -1584,7 +1583,7 @@ async fn alexa_owned_r2_forget_false_is_collected_after_incomplete_stop() {
     store.values.lock().unwrap().remove(REFRESH);
     let signal = stop_signal(&wire);
     (f.cancel)();
-    let incomplete = at_stop_deadline(&signal).await;
+    let incomplete = at_stop_deadline(signal.as_ref()).await;
     let assertion = std::panic::AssertUnwindSafe(|| {
         assert!(entered && incomplete && !f.driver.is_finished() && !stopped(&f.hub));
         assert_eq!(store.forget_result.load(Ordering::Acquire), 0);
@@ -1616,7 +1615,7 @@ async fn alexa_owned_r2_pre_handshake_wait_remains_owned_and_incomplete() {
     let entered = seen(&wire.connect.entered).await;
     let signal = stop_signal(&wire);
     (f.cancel)();
-    let incomplete = at_stop_deadline(&signal).await;
+    let incomplete = at_stop_deadline(signal.as_ref()).await;
     let native_zero = wire
         .controls
         .lock()

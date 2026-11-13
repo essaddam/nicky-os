@@ -17,19 +17,29 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 const CAPACITY: usize = 64;
 const TICK: Duration = Duration::from_millis(20);
+// Snapshots belong to the test observer; production keeps its structured log.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct Observed {
     pub point: PointId,
-    pub request_id: Option<RequestId>,
+    pub correlation: Option<String>,
     pub accepted: bool,
     pub rpc_accepted: bool,
+    pub completed: bool,
+    pub transport: ObservedTransport,
+}
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObservedTransport {
     pub effect_entered: bool,
     pub native_full: bool,
     pub transport_terminal: bool,
-    pub http_status: Option<http::StatusCode>,
-    pub completed: bool,
 }
-pub(crate) type Feedback = Arc<dyn Fn(Observed) + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct Feedback {
+    #[cfg(test)]
+    pub emit: Arc<dyn Fn(Observed) + Send + Sync>,
+}
 
 pub(crate) trait Vault: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
@@ -74,17 +84,25 @@ struct Pending {
     pub operation: Arc<Operation>,
     point: PointId,
     request_id: Option<RequestId>,
+    #[cfg(test)]
+    correlation: Option<String>,
+    #[cfg(test)]
     observer: Option<Feedback>,
 }
 impl Pending {
-    fn new(request: CommandRequest, epoch: Arc<Epoch>, observer: Option<Feedback>) -> Self {
+    fn new(request: CommandRequest, epoch: Arc<Epoch>, observer: Option<&Feedback>) -> Self {
+        #[cfg(not(test))]
+        let _ = observer;
         let operation = Operation::command(&request, epoch);
         Self {
             point: request.point.clone(),
             request_id: request.metadata.request_id.clone(),
+            #[cfg(test)]
+            correlation: request.metadata.correlation.clone(),
             request: Some(request),
             operation,
-            observer,
+            #[cfg(test)]
+            observer: observer.cloned(),
         }
     }
     fn tick(&mut self) {
@@ -144,17 +162,19 @@ impl Pending {
     }
     fn finish(mut self, result: Result<(), String>, ctx: &DriverCtx) {
         self.operation.after_join();
+        #[cfg(test)]
         if let Some(observer) = &self.observer {
-            observer(Observed {
+            (observer.emit)(Observed {
                 point: self.point.clone(),
-                request_id: self.request_id.clone(),
+                correlation: self.correlation.clone(),
                 accepted: result.is_ok(),
                 rpc_accepted: self.operation.accepted(),
-                effect_entered: self.operation.emitted(),
-                native_full: self.operation.full(),
-                transport_terminal: self.operation.transport_terminal(),
-                http_status: self.operation.status(),
                 completed: true,
+                transport: ObservedTransport {
+                    effect_entered: self.operation.emitted(),
+                    native_full: self.operation.full(),
+                    transport_terminal: self.operation.transport_terminal(),
+                },
             });
         }
         tracing::info!(point=%self.point,request_id=?self.request_id,rpc_ok=self.operation.accepted(),reply_ok=result.is_ok(),http_status=?self.operation.status(),native_full=self.operation.full(),"Alexa owned outcome acquired");
@@ -195,7 +215,7 @@ impl Outbox {
         }
     }
     fn admit(&mut self, request: CommandRequest, home: &Home, epoch: Arc<Epoch>, ctx: &DriverCtx) {
-        let pending = Pending::new(request, epoch, self.observer.clone());
+        let pending = Pending::new(request, epoch, self.observer.as_ref());
         let by = pending.operation.reply_by().unwrap();
         if self.waiting.len() + usize::from(self.active.is_some()) >= CAPACITY {
             pending.finish(Err(moli_i18n::tr!("pilotes.ordres.trop")), ctx);
@@ -206,24 +226,23 @@ impl Outbox {
             return;
         }
         let order = Order::from(pending.request.as_ref().unwrap());
+        #[cfg(test)]
         let admitted = Observed {
             point: pending.point.clone(),
-            request_id: pending.request_id.clone(),
+            correlation: pending.correlation.clone(),
             accepted: false,
             rpc_accepted: false,
-            effect_entered: false,
-            native_full: false,
-            transport_terminal: false,
-            http_status: None,
             completed: false,
+            transport: ObservedTransport::default(),
         };
         self.waiting.push_back(Waiting {
             pending,
             home: home.clone(),
             order,
         });
+        #[cfg(test)]
         if let Some(observer) = &self.observer {
-            observer(admitted);
+            (observer.emit)(admitted);
         }
     }
     fn tick(&mut self, ctx: &DriverCtx) {
@@ -579,7 +598,7 @@ impl State {
                 return;
             }
         };
-        let pending = Pending::new(command, Arc::clone(&self.epoch), self.observer.clone());
+        let pending = Pending::new(command, Arc::clone(&self.epoch), self.observer.as_ref());
         if !pending.operation.wanted()
             || pending
                 .operation
@@ -731,12 +750,11 @@ impl State {
                     crate::set_text(ctx, &id, "state", &p.state.to_lowercase());
                     crate::set_text(ctx, &id, "title", &p.title);
                     crate::set_text(ctx, &id, "artist", &p.artist);
-                    if let Some(home) = &self.home {
-                        if let Some(e) = home.speakers.get(&id) {
-                            if let (Some(v), false) = (p.volume, e.group) {
-                                ctx.set_state(&id, "volume", Value::Float(v));
-                            }
-                        }
+                    if let Some(home) = &self.home
+                        && let Some(e) = home.speakers.get(&id)
+                        && let (Some(v), false) = (p.volume, e.group)
+                    {
+                        ctx.set_state(&id, "volume", Value::Float(v));
                     }
                 }
                 Err(Failure::Expired) => return ReadDisposition::Renew,
@@ -783,69 +801,7 @@ impl State {
             && !self.shutdown.requested();
         match done.value {
             AuthValue::Registered(result) => {
-                match &result {
-                    Ok(()) => tracing::info!(
-                        succeeded_steps = 2,
-                        phase = "RegisterStoreCollected",
-                        "Alexa local sequence acquired"
-                    ),
-                    Err(SignError::Store(step, error)) => {
-                        tracing::warn!(failed_step=step,succeeded_steps=step.saturating_sub(1),kind=?error.kind(),phase="RegisterStoreCollected","Alexa local sequence incomplete")
-                    }
-                    _ => {}
-                }
-                let error = match &result {
-                    Ok(()) => None,
-                    Err(SignError::Register(e)) => Some(moli_i18n::tr!(
-                        "pilotes.alexa.refuse",
-                        why = format!("{e:#}")
-                    )),
-                    Err(SignError::Store(_, e)) => {
-                        Some(moli_i18n::tr!("pilotes.alexa.coffre", why = e))
-                    }
-                    Err(SignError::Retired) => Some(
-                        if self
-                            .auth
-                            .pending
-                            .as_ref()
-                            .is_some_and(|p| p.operation.emitted())
-                        {
-                            uncertain()
-                        } else {
-                            unsent()
-                        },
-                    ),
-                };
-                if let Some(p) = self.auth.pending.take() {
-                    let reply = if let Some(error) = error {
-                        Err(error)
-                    } else if p.operation.full() {
-                        Ok(())
-                    } else {
-                        Err(if p.operation.emitted() {
-                            uncertain()
-                        } else {
-                            unsent()
-                        })
-                    };
-                    p.finish(reply, ctx);
-                }
-                if !current {
-                    return Ok(false);
-                }
-                match result {
-                    Ok(()) => {
-                        self.refresh = self.vault.get(crate::REFRESH);
-                        self.page = None;
-                        crate::set_text(ctx, account, "sign_in_url", "");
-                        ctx.ready();
-                    }
-                    Err(SignError::Register(_)) => {
-                        self.page(ctx, account)?;
-                    }
-                    Err(SignError::Store(_, e)) => return Err(e.into()),
-                    Err(SignError::Retired) => {}
-                }
+                self.registered(ctx, account, result, current)?;
             }
             AuthValue::Boot(Ok(boot)) if current => {
                 self.home = Some(Home {
@@ -909,6 +865,76 @@ impl State {
         }
         Ok(false)
     }
+    fn registered(
+        &mut self,
+        ctx: &DriverCtx,
+        account: &DeviceId,
+        result: Result<(), SignError>,
+        current: bool,
+    ) -> anyhow::Result<()> {
+        match &result {
+            Ok(()) => tracing::info!(
+                succeeded_steps = 2,
+                phase = "RegisterStoreCollected",
+                "Alexa local sequence acquired"
+            ),
+            Err(SignError::Store(step, error)) => {
+                tracing::warn!(failed_step=step,succeeded_steps=step.saturating_sub(1),kind=?error.kind(),phase="RegisterStoreCollected","Alexa local sequence incomplete");
+            }
+            _ => {}
+        }
+        let error = match &result {
+            Ok(()) => None,
+            Err(SignError::Register(e)) => Some(moli_i18n::tr!(
+                "pilotes.alexa.refuse",
+                why = format!("{e:#}")
+            )),
+            Err(SignError::Store(_, e)) => Some(moli_i18n::tr!("pilotes.alexa.coffre", why = e)),
+            Err(SignError::Retired) => Some(
+                if self
+                    .auth
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.operation.emitted())
+                {
+                    uncertain()
+                } else {
+                    unsent()
+                },
+            ),
+        };
+        if let Some(p) = self.auth.pending.take() {
+            let reply = if let Some(error) = error {
+                Err(error)
+            } else if p.operation.full() {
+                Ok(())
+            } else {
+                Err(if p.operation.emitted() {
+                    uncertain()
+                } else {
+                    unsent()
+                })
+            };
+            p.finish(reply, ctx);
+        }
+        if !current {
+            return Ok(());
+        }
+        match result {
+            Ok(()) => {
+                self.refresh = self.vault.get(crate::REFRESH);
+                self.page = None;
+                crate::set_text(ctx, account, "sign_in_url", "");
+                ctx.ready();
+            }
+            Err(SignError::Register(_)) => {
+                self.page(ctx, account)?;
+            }
+            Err(SignError::Store(_, e)) => return Err(e.into()),
+            Err(SignError::Retired) => {}
+        }
+        Ok(())
+    }
     async fn shutdown(&mut self, ctx: &mut DriverCtx, account: &DeviceId) {
         self.epoch.close();
         self.outbox.retire(ctx);
@@ -957,7 +983,7 @@ impl State {
                     if let Some(Err(error))=result{tracing::warn!(%error,"alexa read task stopped");}
                 }
                 result=self.auth.tasks.join_next(),if !self.auth.tasks.is_empty()=>{
-                    if let Some(result)=result{if let Err(error)=self.auth_done(ctx,account,result,false){tracing::warn!(kind=%error,"alexa account task stopped");}}
+                    if let Some(result)=result && let Err(error)=self.auth_done(ctx,account,result,false){tracing::warn!(kind=%error,"alexa account task stopped");}
                 }
                 _=tick.tick()=>{}
             }
@@ -1032,13 +1058,13 @@ async fn drive(state: &mut State, ctx: &mut DriverCtx, account: &DeviceId) -> an
             ()=async {if let Some(stop)=stop{stop.notified().await}else{std::future::pending::<()>().await}}=>return Ok(()),
             command=ctx.next_command()=>{let Some(command)=command else{return Ok(());};state.command(ctx,account,command);}
             result=state.outbox.tasks.join_next(),if !state.outbox.tasks.is_empty()=>{
-                if let Some(result)=result{if state.outbox.complete(result,ctx)==Some(state.epoch.id){state.renew(ctx);}}
+                if let Some(result)=result && state.outbox.complete(result,ctx)==Some(state.epoch.id){state.renew(ctx);}
                 poll.reset_after(Duration::from_secs(3));
             }
             result=state.auth.tasks.join_next(),if !state.auth.tasks.is_empty()=>{
-                if let Some(result)=result{if state.auth_done(ctx,account,result,true)?{
+                if let Some(result)=result && state.auth_done(ctx,account,result,true)?{
                     poll.reset();volumes.reset();devices.reset();renew_at=TokioInstant::now()+crate::SESSION;
-                }}
+                }
             }
             result=state.reads.tasks.join_next(),if !state.reads.tasks.is_empty()=>{
                 if let Some(scope)=state.reads.scope.take(){scope.after_join();}

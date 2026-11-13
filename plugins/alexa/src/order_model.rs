@@ -235,7 +235,7 @@ impl<O: Send + 'static> Queue<O> {
         }
         done
     }
-    pub(super) fn dispatch<F>(&mut self, start: impl FnOnce(O, Arc<Control>) -> F)
+    pub(super) fn dispatch<F>(&mut self, start: impl FnOnce(O, Arc<Control>) -> F + Send + 'static)
     where
         F: std::future::Future<Output = Rpc> + Send + 'static,
     {
@@ -259,7 +259,7 @@ impl<O: Send + 'static> Queue<O> {
     /// Only after join_next has delivered the actual terminal result.
     pub(super) fn finish(
         &mut self,
-        result: Result<Rpc, tokio::task::JoinError>,
+        result: &Result<Rpc, tokio::task::JoinError>,
     ) -> Option<Completion> {
         let active = self.active.take()?;
         let outcome = match result {

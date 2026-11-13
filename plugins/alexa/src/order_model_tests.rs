@@ -168,7 +168,7 @@ impl Driver for Synthetic {
                         self.0.admitted.add_permits(1);
                     }
                     result = queue.tasks.join_next(), if !queue.tasks.is_empty() => {
-                        if let Some(result) = result && let Some(done) = queue.finish(result) {
+                        if let Some(result) = result && let Some(done) = queue.finish(&result) {
                             let expired = done.outcome==Outcome::Expired;
                             respond(&self.0, done);
                             if expired { for pending in queue.close() { respond(&self.0, pending); } }
@@ -182,7 +182,7 @@ impl Driver for Synthetic {
                 respond(&self.0, done);
             }
             while let Some(result) = queue.tasks.join_next().await {
-                if let Some(done) = queue.finish(result) {
+                if let Some(done) = queue.finish(&result) {
                     respond(&self.0, done);
                 }
             }
@@ -245,13 +245,12 @@ impl Fixture {
         self.wire.stop.notify_one();
         let stopped = Wire::observed(&self.wire.stopped).await;
         (self.cancel)();
-        let joined = match timeout(WAIT, &mut self.driver).await {
-            Ok(r) => r.is_ok(),
-            Err(_) => {
-                self.driver.abort();
-                let _ = self.driver.await;
-                false
-            }
+        let joined = if let Ok(r) = timeout(WAIT, &mut self.driver).await {
+            r.is_ok()
+        } else {
+            self.driver.abort();
+            let _ = self.driver.await;
+            false
         };
         stopped && joined
     }
