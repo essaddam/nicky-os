@@ -2,12 +2,12 @@
 use anyhow::{Result, anyhow, ensure};
 use moli_courtier::{Credentials, Link, Message, Role};
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
 pub enum ModuleLink {
     Local(Link),
     Tcp {
         client: AsyncClient,
-        events: Box<EventLoop>,
+        events: TcpEvents,
         role: Role,
         pending: VecDeque<Message>,
     },
@@ -40,7 +40,7 @@ impl ModuleLink {
         .await??;
         Ok(Self::Tcp {
             client,
-            events: Box::new(events),
+            events: TcpEvents::new(events),
             role,
             pending: VecDeque::new(),
         })
@@ -127,7 +127,7 @@ impl ModuleLink {
             // A second poll after an I/O failure reconnects rumqttc and can
             // drain old commands. Cleanup must only close the existing socket.
             ensure!(
-                events.network.is_some(),
+                events.connected(),
                 "failed MQTT link cannot reconnect during cleanup"
             );
             client.try_disconnect()?;
@@ -175,3 +175,73 @@ impl ModuleLink {
         }
     }
 }
+
+// EventLoop::poll may remove a request before awaiting the socket flush. Keep
+// that exact future across the caller's select branches, rather than dropping
+// an in-flight handoff every time an actor timer or local event wins.
+type SocketPoll = Pin<
+    Box<
+        dyn Future<
+                Output = (
+                    Box<EventLoop>,
+                    std::result::Result<Event, rumqttc::ConnectionError>,
+                ),
+            > + Send,
+    >,
+>;
+pub struct TcpEvents {
+    idle: Option<Box<EventLoop>>,
+    polling: Option<SocketPoll>,
+    failed: bool,
+}
+impl std::fmt::Debug for TcpEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpEvents")
+            .field("polling", &self.polling.is_some())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+impl TcpEvents {
+    fn new(events: EventLoop) -> Self {
+        Self {
+            idle: Some(Box::new(events)),
+            polling: None,
+            failed: false,
+        }
+    }
+    fn connected(&self) -> bool {
+        !self.failed
+            && (self.polling.is_some()
+                || self
+                    .idle
+                    .as_ref()
+                    .is_some_and(|events| events.network.is_some()))
+    }
+    pub async fn poll(&mut self) -> Result<Event> {
+        ensure!(!self.failed, "failed MQTT link cannot reconnect");
+        if self.polling.is_none() {
+            let mut events = self
+                .idle
+                .take()
+                .ok_or_else(|| anyhow!("missing MQTT poll owner"))?;
+            self.polling = Some(Box::pin(async move {
+                let result = events.poll().await;
+                (events, result)
+            }));
+        }
+        let (events, result) = self
+            .polling
+            .as_mut()
+            .ok_or_else(|| anyhow!("missing MQTT poll"))?
+            .await;
+        self.polling = None;
+        self.idle = Some(events);
+        self.failed = result.is_err();
+        result.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+#[path = "link_tests.rs"]
+mod tests;
