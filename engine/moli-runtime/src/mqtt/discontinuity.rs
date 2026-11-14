@@ -54,8 +54,12 @@ pub(super) fn flush(actor: &mut Actor) {
                 &actor.rank,
                 std::time::Instant::now(),
             );
-            owner.last_rank = actor.rank.load(Ordering::Acquire);
-            actor.gateway.record(owner, owner.last_rank);
+            owner
+                .last_rank
+                .store(actor.rank.load(Ordering::Acquire), Ordering::Release);
+            actor
+                .gateway
+                .record(owner, owner.last_rank.load(Ordering::Acquire));
             activated = true;
         }
     }

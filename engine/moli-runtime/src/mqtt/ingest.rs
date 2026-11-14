@@ -1,7 +1,7 @@
 use super::recovery;
 use super::{
     AtomicU64, Description, Frame, Hub, InstanceId, LinkPublisher, Official, Ordering, Owner,
-    PointId, Result, Stamp, Value, ensure, next_rank, publish,
+    PointId, Result, Stamp, Value, ensure, next_rank,
 };
 use moli_core::{DriverStatus, validate};
 use moli_modules::wire;
@@ -236,7 +236,7 @@ fn describe(
     owner.parts.push(bytes);
     owner.next_part += 1;
     if owner.next_part == total {
-        install_description(hub, owner, &module, &incoming, total, publisher, rank)?;
+        install_description(hub, owner, &module, &incoming, publisher, rank)?;
     }
     Ok(())
 }
@@ -245,10 +245,20 @@ fn install_description(
     owner: &mut Owner,
     module: &str,
     incoming: &str,
-    total: u16,
     publisher: &LinkPublisher,
     rank: &AtomicU64,
 ) -> Result<()> {
+    let output_deadline = owner
+        .candidate
+        .as_ref()
+        .map(|candidate| candidate.deadline)
+        .or_else(|| owner.resync.as_ref().map(|repair| repair.deadline))
+        .or_else(|| {
+            owner
+                .description_started
+                .map(|started| started + recovery::RESYNC_TIMEOUT)
+        })
+        .unwrap_or_else(Instant::now);
     let cold = owner.parts.concat();
     ensure!(cold.len() <= wire::MAX_COLD, "description byte bound");
     let mut description: Description = serde_json::from_slice(&cold)?;
@@ -325,22 +335,15 @@ fn install_description(
     );
     owner.last_seen = Instant::now();
     hub.set_driver_status(&InstanceId::from(module), DriverStatus::Running);
-    for (part, bytes) in owner.parts.iter().enumerate() {
-        publish(
-            publisher,
-            "meta",
-            module,
-            &Frame::Describe {
-                v: 1,
-                module: module.to_owned(),
-                generation: incoming.to_owned(),
-                catalogue: owner.catalogue.load(Ordering::Acquire),
-                index: u16::try_from(part)?,
-                total,
-                bytes: bytes.clone(),
-            },
-        )?;
-    }
+    owner.installed_parts = std::mem::take(&mut owner.parts).into();
+    owner.metadata_incomplete.store(false, Ordering::Release);
+    owner.metadata_ready.store(false, Ordering::Release);
+    owner.metadata = Some(super::outbound::Metadata::new(
+        owner.installed_parts.clone(),
+        incoming.to_owned(),
+        owner.catalogue.load(Ordering::Acquire),
+        output_deadline,
+    ));
     drain_waiting(hub, owner, publisher, rank)
 }
 fn drain_waiting(
@@ -456,7 +459,8 @@ fn observe(
     }
     owner.last_seen = Instant::now();
     if occurrence {
-        return publish(
+        return super::outbound::source(
+            owner,
             publisher,
             "evt",
             module,
@@ -479,7 +483,8 @@ fn publish_value(
     let (value, stamp) = hub
         .module_present(point)
         .ok_or_else(|| anyhow::anyhow!("official observation absent"))?;
-    publish(
+    super::outbound::source(
+        owner,
         publisher,
         "val",
         &owner.spec.id,

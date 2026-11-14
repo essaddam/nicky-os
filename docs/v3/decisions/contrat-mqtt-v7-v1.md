@@ -121,6 +121,57 @@ Avec des sessions propres, le QoS 1 ne protégerait d'aucun de ces cas. Il ajout
 
 Une **occurrence** perdue (appui, sonnette) ne se rattrape pas. La v1 garantit qu'elle est **détectée dans un délai borné**, pas qu'elle est livrée. Le délai est celui du témoin périodique du module ou du Hub (§ 6.1, § 6.2). Une redélivrance bornée des occurrences récentes est hors v1 (§ 10).
 
+### Refus locaux — raccord #168
+
+Le raccord distingue synchroniquement trois résultats : publication admise,
+refusée sans admission, liaison fermée. Ce résultat n'est pas un reçu de livraison.
+La cause n'est jamais déduite du texte d'une erreur ni d'une requête privée.
+
+Pour `val/`, `evt/`, `avail/` et les témoins `sys/`, un refus conserve la mutation
+RAM et le rang consommé. Le prochain message et le battement final rendent le trou
+visible ; aucun élément admis n'est réémis ni renuméroté. L'export refusé ne demande
+pas de resynchronisation au module et ne consomme pas son budget de relance.
+Une liaison réellement fermée suit la collecte de #144.
+
+Les morceaux `meta/` de la description déjà installée sont parcourus par un
+curseur, un pas par tour du propriétaire réseau. Ils partagent les morceaux
+figés du présent ; aucune file réseau supplémentaire n'est ajoutée. Le refus
+non admis peut être repris dans l'échéance **originale** de description,
+resynchronisation ou transition, jamais renouvelée. À son expiration, l'export
+reste incomplet et le diagnostic `metadata_export_incomplete` est tracé ; la
+source valide ne devient pas une entrée invalide. L'arrêt annule ce curseur.
+
+Avant l'admission de **tous** les `meta/` du schéma installé, les exports
+`val/` et `evt/` de la source sont également non admis. Le diagnostic
+`schema_not_admitted` distingue cette cause d'une file pleine. Le Hub conserve
+la mutation, l'occurrence logique, les contacts et le rang consommé ; aucune
+valeur ni occurrence n'est mise en réserve ou rejouée à l'ouverture du flux.
+Le prochain rang et le témoin final rendent la perte visible. Les `avail/`
+négatifs et témoins de santé continuent de passer. Le parcours fractionné
+restaure l'ordre normal schéma puis données ; sous refus, cette
+inadmissibilité d'export est un comportement nouveau, sans erreur de source.
+
+Dans la passerelle, chaque session suit uniquement les préfixes `meta/`
+**effectivement livrés**, après son filtre d'abonnement. L'état est limité
+aux identités génération/catalogue/total et aux empreintes des morceaux d'un
+préfixe incomplet, pour les 32 modules et 32 morceaux déjà bornés ; aucun corps
+ni événement n'est gardé. Seul un doublon aux mêmes identité, index et octets
+dans ce préfixe incomplet est supprimé. Un trou, un total incohérent ou un
+contenu différent au même index rompt la session. Avant son premier index 0,
+une session tardive ignore les suffixes non commencés, sans les compter reçus ;
+sa demande d'état recommence à 0. Les empreintes sont libérées à complétude,
+au changement d'identité ou à la fermeture ; un échec d'écriture ferme la
+session et ne réutilise jamais une progression prétendument livrée.
+Ce raccord ne filtre aucun `evt/` et ne garantit pas l'amorçage général sous
+occurrences vivantes : une occurrence reçue avant le schéma reste une rupture
+observable pour le client actuel. La réserve et la jonction relèvent de #148.
+
+Un `cmd/` n'est présenté qu'une fois. Dans l'hôte, un résultat `res/` refusé,
+y compris une réponse de refus métier, est perdu sans arrêter la boucle ni
+réessayer. L'appelant conserve l'issue honnête de son échéance. Le refus d'une
+**publication** ne prouve pas un refus ou une absence d'émission **physique**.
+Les capacités, délais, QoS et retenus restent inchangés.
+
 ## 6. Rang, époques, pertes et resynchronisation
 
 ### 6.1 Du module vers le Hub : `sequence`
@@ -402,6 +453,30 @@ Un abonné qui arrive, qui a vu un trou ou qui a vu une nouvelle époque demande
 5. La tentative est **invalide** dans quatre cas : un bloc manquant, un délai dépassé, une réserve qui déborde, ou une époque qui change pendant le transfert. Dans la même époque, l'abonné livre d'abord les occurrences reçues dans la réserve, puis il écarte le reste et refait une demande avec un `id` neuf. S'il doit jeter des occurrences (réserve débordée, époque changée), il signale à l'application la discontinuité et la plage concernée avant toute reprise.
 
 L'état reconstruit le présent ; il ne reconstruit jamais les occurrences.
+
+**Précision du 14 novembre 2026, arbitrage de l'Architecte Rust pour #168.**
+Le chemin `snapshot` actuel, antérieur aux blocs de #148, n'a pas de budget
+absolu de transfert. #168 n'en introduit aucun : il émet dans l'ordre tant que
+le transport admet, puis arrête **au premier refus**, sans attente ni réessai.
+Les éléments et rangs déjà acquis restent acquis ; le marqueur final positif
+`res/status:snapshot` n'est pas émis après un refus intermédiaire. Le refus
+existant est adressé au seul demandeur s'il peut être admis immédiatement.
+Sinon, l'annulation locale de cette session fait remonter une rupture par
+`ObserverSession::recv`, et la passerelle API ferme sa socket hors de la file
+MQTT saturée. Le Hub, les autres sessions et les travaux d'ordre déjà émis
+conservent leur vie et leur collecte. Une nouvelle demande d'état prend un
+identifiant neuf ; elle ne rejoue aucun ordre.
+
+Un snapshot peut admettre tous les `meta/` d'un module puis échouer sur une
+valeur ou son marqueur final. Le schéma de ce module est alors prêt pour les
+exports suivants et son curseur est annulé ; la tentative d'état reste
+incomplète, sans marqueur positif. Un refus avant la complétude des `meta/`
+n'ouvre jamais ce flux.
+
+Cette règle ne prétend pas que le client web actuel réalise déjà la réserve,
+l'installation atomique, le délai et la jonction du §8.5. Le chemin existant
+republie encore `meta/` et des `val/` rangées (E6) ; #168 préserve leurs rangs,
+y compris ceux d'un refus, sans anticiper leur migration vers les blocs.
 
 Les bornes, comme la taille de la réserve et le délai d'une tentative, sont fixées par #148. Les consommateurs intégrés au processus du Hub (historique, automatismes, API) lisent l'état en RAM, pas par MQTT.
 

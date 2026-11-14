@@ -2,6 +2,51 @@ use super::*;
 use std::{sync::mpsc, time::Duration};
 
 #[tokio::test]
+async fn local_admission_reports_refusal_without_admission_or_link_failure() {
+    let bus = MqttBus::start().unwrap();
+    let mut reader = bus.link(Role::Hub).unwrap();
+    reader.subscribe_ready("moli/v1/in/+").await.unwrap();
+    let source = bus
+        .link(Role::Module {
+            ids: vec!["one".into()],
+        })
+        .unwrap();
+    let publisher = source.publisher();
+    publisher
+        .tx
+        .lock()
+        .unwrap()
+        .buffer()
+        .resize_with(CAPACITY, || {
+            rumqttd::protocol::Packet::PingReq(rumqttd::protocol::PingReq)
+        });
+    assert_eq!(
+        publisher.admit("moli/v1/in/one", b"not_enqueued", false),
+        Publication::Refused
+    );
+    assert_eq!(publisher.tx.lock().unwrap().buffer().len(), CAPACITY);
+    assert!(bus.healthy());
+    publisher.tx.lock().unwrap().buffer().clear();
+    assert_eq!(
+        publisher.admit("moli/v1/in/one", b"admitted", false),
+        Publication::Admitted
+    );
+    let packet = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.body, b"admitted");
+    publisher.closed.cancel();
+    assert_eq!(
+        publisher.admit("moli/v1/in/one", b"closed", false),
+        Publication::Closed
+    );
+    drop(source);
+    drop(reader);
+    bus.stop().unwrap();
+}
+
+#[tokio::test]
 async fn publisher_serializes_contention_and_rechecks_closure_before_enqueue() {
     for close_while_waiting in [false, true] {
         let bus = MqttBus::start().unwrap();

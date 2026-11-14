@@ -146,7 +146,7 @@ async fn run(
                     }
                 }
             }
-            event=session.recv()=>{let event=event.map_err(|_|())?;if subscriptions.contains(&event.topic){send(&mut socket,Packet::Publish(Publish::new(event.topic,QoS::AtMostOnce,event.body))).await?;}}
+            event=session.recv()=>{let event=event.map_err(|_|())?;if subscriptions.contains(&event.topic)&&session.deliver(&event).map_err(|_|())?{send(&mut socket,Packet::Publish(Publish::new(event.topic,QoS::AtMostOnce,event.body))).await?;}}
         }}
     }.await;
     let _ = result;

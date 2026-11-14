@@ -1,5 +1,7 @@
 //! Device contact deadlines use only local monotone reception instants.
-use super::{Description, Hub, LinkPublisher, Ordering, Owner, Result, next_rank, publish};
+use super::{
+    Description, Hub, LinkPublisher, Ordering, Owner, Result, next_rank, publish_ranked as publish,
+};
 use moli_core::{DeviceId, PointId};
 use moli_modules::health::{Cadence, Health as Policy};
 use std::{
@@ -153,7 +155,7 @@ pub(super) fn tick(
         owner.health.lost_reason = Some("battement_absent");
         super::ingest::lost(hub, owner, publisher, rank);
     }
-    // A failed enqueue is retried: announced changes only after admission.
+    // A refused ranked export is a QoS0 gap; its rank remains a witness.
     let _ = reconcile(hub, owner, publisher, rank, now);
 }
 

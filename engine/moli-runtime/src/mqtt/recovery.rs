@@ -7,7 +7,7 @@ use std::{
 
 pub(super) const HUB_BEAT: Duration = Duration::from_secs(10);
 pub(super) const HUB_TIMEOUT: Duration = Duration::from_secs(30);
-const RESYNC_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const RESYNC_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u8 = 3;
 

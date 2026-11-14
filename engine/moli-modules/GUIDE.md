@@ -188,3 +188,20 @@ pour une lecture physique.
 Les contacts sont monotones dans la génération ; les dates sources ne règlent
 jamais les échéances de disponibilité du Hub. Une génération nouvelle repart
 avec ses propres preuves. Le détail des charges figure au §7.1 de D-V3-19.
+
+
+## Admission MQTT et perte locale
+
+`ModuleLink::admit` et `LinkPublisher::admit` renvoient `Publication` :
+`Admitted` signifie seulement que l'enveloppe est admise ; `Refused` signifie
+qu'aucun élément n'a été admis ; `Closed` signale une liaison terminale.
+Cette admission reste synchrone. Ne pas analyser le texte d'un `ClientError`
+pour décider si une enveloppe est entrée dans le transport.
+
+L'hôte présente chaque résultat `res/` une fois, pour une exécution comme pour
+un refus métier. Si sa publication est refusée, il continue sans la réémettre :
+le Hub ne doit fabriquer ni succès ni « non envoyé » à partir d'un résultat
+qu'il n'a pas reçu. Une liaison fermée suit l'arrêt et la collecte existants.
+L'émission des trames `in/` conserve son attente déjà bornée ; les commandes
+restent à émission unique. Voir D-V3-19 §5 et §8 pour les pertes officielles,
+les méta-données et l'échec local d'une tentative de snapshot.

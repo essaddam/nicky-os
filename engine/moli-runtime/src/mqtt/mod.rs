@@ -7,6 +7,7 @@ mod health_tests;
 mod http_services;
 mod incarnation;
 mod ingest;
+mod outbound;
 mod recovery;
 mod requests;
 pub mod services;
@@ -122,6 +123,10 @@ struct Owner {
     candidate: Option<transition::Candidate>,
     generations: std::collections::BTreeSet<String>,
     parts: Vec<Vec<u8>>,
+    installed_parts: Arc<[Vec<u8>]>,
+    metadata: Option<outbound::Metadata>,
+    metadata_incomplete: AtomicBool,
+    metadata_ready: AtomicBool,
     next_part: u16,
     total_parts: u16,
     sequence: u64,
@@ -132,7 +137,7 @@ struct Owner {
     resync_attempts: u8,
     resync_window: std::time::Instant,
     description_started: Option<std::time::Instant>,
-    last_rank: u64,
+    last_rank: AtomicU64,
     hub_epoch: String,
     health: health::Health,
 }
@@ -155,6 +160,10 @@ impl Owner {
             candidate: None,
             generations: std::collections::BTreeSet::new(),
             parts: Vec::new(),
+            installed_parts: Arc::from(Vec::<Vec<u8>>::new()),
+            metadata: None,
+            metadata_incomplete: AtomicBool::new(false),
+            metadata_ready: AtomicBool::new(false),
             next_part: 0,
             total_parts: 0,
             sequence: 0,
@@ -165,7 +174,7 @@ impl Owner {
             resync_attempts: 0,
             resync_window: std::time::Instant::now(),
             description_started: None,
-            last_rank: 0,
+            last_rank: AtomicU64::new(0),
             hub_epoch: hub_epoch.to_owned(),
             health: health::Health::default(),
         }
@@ -280,6 +289,11 @@ impl Actor {
         if self.stop.is_cancelled() && !self.closing {
             self.gateway.close();
             self.closing = true;
+            for owner in self.owners.values_mut() {
+                if let Some(batch) = owner.metadata.take() {
+                    batch.cancel.cancel();
+                }
+            }
         }
     }
     fn lose_sources(&mut self) {
@@ -291,9 +305,10 @@ impl Actor {
             ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
             let after = self.rank.load(Ordering::Acquire);
             if after != before {
-                owner.last_rank = after;
+                owner.last_rank.store(after, Ordering::Release);
             }
-            self.gateway.record(owner, owner.last_rank);
+            self.gateway
+                .record(owner, owner.last_rank.load(Ordering::Acquire));
         }
     }
     fn tick(&mut self) {
@@ -320,10 +335,11 @@ impl Actor {
             changed |= before != recovery::state(owner);
             let rank_after = self.rank.load(Ordering::Acquire);
             if rank_after != rank_before {
-                owner.last_rank = rank_after;
+                owner.last_rank.store(rank_after, Ordering::Release);
             }
             if before != recovery::state(owner) || rank_after != rank_before {
-                self.gateway.record(owner, owner.last_rank);
+                self.gateway
+                    .record(owner, owner.last_rank.load(Ordering::Acquire));
             }
         }
         discontinuity::flush(self);
@@ -343,13 +359,18 @@ impl Actor {
             let ranks: BTreeMap<_, _> = self
                 .owners
                 .values()
-                .map(|owner| (owner.spec.id.clone(), owner.last_rank))
+                .map(|owner| {
+                    (
+                        owner.spec.id.clone(),
+                        owner.last_rank.load(Ordering::Acquire),
+                    )
+                })
                 .collect();
             let mut frame = common;
             frame["kind"] = "beat".into();
             frame["rank"] = next_rank(&self.sys_rank)?.into();
             frame["ranks"] = serde_json::to_value(ranks)?;
-            return publish(&self.publisher, "sys", "$hub", &frame);
+            return publish_ranked(&self.publisher, "sys", "$hub", &frame);
         }
         let modules: Vec<_> = self.owners.values().map(|owner| serde_json::json!({
             "module":owner.spec.id,"generation":owner.generation.lock().ok().and_then(|g|g.clone()),
@@ -374,7 +395,7 @@ impl Actor {
             frame["modules"] = serde_json::to_value(*chunk)?;
             frame["index"] = index.into();
             frame["total"] = pages.len().into();
-            publish(&self.publisher, "sys", "$hub", &frame)?;
+            publish_ranked(&self.publisher, "sys", "$hub", &frame)?;
         }
         Ok(())
     }
@@ -396,29 +417,8 @@ impl Actor {
             if let Some(owner) = self.owners.get_mut(id)
                 && let Ok(frame) = Frame::decode(&packet.body)
             {
-                let retired = if let Frame::Lost {
-                    module, generation, ..
-                } = &frame
-                {
-                    (module == id).then(|| {
-                        (
-                            generation.clone(),
-                            owner
-                                .generation
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.clone())
-                                .as_deref()
-                                == Some(generation.as_str())
-                                || owner
-                                    .candidate
-                                    .as_ref()
-                                    .is_some_and(|c| c.generation == *generation),
-                        )
-                    })
-                } else {
-                    None
-                };
+                let retired = retired_generation(owner, id, &frame);
+                let mut output_closed = false;
                 let before = recovery::state(owner);
                 let rank_before = self.rank.load(Ordering::Acquire);
                 if transition::interleaved(owner, &frame) {
@@ -438,9 +438,12 @@ impl Actor {
                     &self.publisher,
                     &self.rank,
                 ) && ingest::current(owner, &frame)
-                    && ingest::apply(&self.hub, owner, frame, &self.publisher, &self.rank).is_err()
+                    && let Err(error) =
+                        ingest::apply(&self.hub, owner, frame, &self.publisher, &self.rank)
                 {
-                    if owner.candidate.is_some() {
+                    if error.is::<OutputClosed>() {
+                        output_closed = true;
+                    } else if owner.candidate.is_some() {
                         ingest::lost(&self.hub, owner, &self.publisher, &self.rank);
                     } else {
                         recovery::request(&self.hub, owner, true, &self.publisher, &self.rank);
@@ -455,14 +458,18 @@ impl Actor {
                 );
                 let rank_after = self.rank.load(Ordering::Acquire);
                 if rank_after != rank_before {
-                    owner.last_rank = rank_after;
+                    owner.last_rank.store(rank_after, Ordering::Release);
                 }
-                self.gateway.record(owner, owner.last_rank);
+                self.gateway
+                    .record(owner, owner.last_rank.load(Ordering::Acquire));
                 if before != recovery::state(owner) {
                     let _ = self.system("health");
                 }
                 if let Some((generation, all)) = retired {
                     self.retire(Some(id), if all { None } else { Some(generation.as_str()) });
+                }
+                if output_closed {
+                    self.close_output();
                 }
             }
             discontinuity::flush(self);
@@ -489,6 +496,10 @@ impl Actor {
         };
         if requests::dispatch(&context, &mut self.requests, session, body).is_err() {
             requests::refuse(&self.gateway, &self.publisher, session, body);
+        }
+        for owner in self.owners.values() {
+            self.gateway
+                .record(owner, owner.last_rank.load(Ordering::Acquire));
         }
     }
     fn retire(&self, module: Option<&str>, generation: Option<&str>) {
@@ -564,6 +575,33 @@ impl Actor {
             );
         }
     }
+    fn next_metadata(&self) -> Option<std::time::Instant> {
+        self.owners
+            .values()
+            .filter_map(|owner| owner.metadata.as_ref().map(outbound::Metadata::due))
+            .min()
+    }
+    fn step_metadata(&mut self) -> Result<()> {
+        if self.stop.is_cancelled() {
+            self.close_admission();
+            return Ok(());
+        }
+        if let Some(owner) = self
+            .owners
+            .values_mut()
+            .filter(|owner| owner.metadata.is_some())
+            .min_by_key(|owner| owner.metadata.as_ref().map(outbound::Metadata::due))
+        {
+            outbound::step(owner, &self.publisher)?;
+        }
+        Ok(())
+    }
+    fn close_output(&mut self) {
+        self.link_live = false;
+        self.stop.cancel();
+        self.lose_sources();
+        self.retire(None, None);
+    }
     async fn run(mut self) -> Result<()> {
         if self.system("start").is_err() {
             self.failed = true;
@@ -585,11 +623,13 @@ impl Actor {
             {
                 break;
             }
+            let metadata_due = self.next_metadata();
             tokio::select! {
+                ()=tokio::time::sleep_until(tokio::time::Instant::from_std(metadata_due.unwrap_or_else(std::time::Instant::now))),if !self.closing && metadata_due.is_some()=>{if self.step_metadata().is_err(){self.close_output();}},
                 joined=self.endpoints.join_next(),if !self.endpoints.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 joined=self.requests.join_next(),if !self.requests.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 _=pulse.tick()=>self.tick(),
-                packet=self.link.recv(),if self.link_live=>if let Ok(packet) = packet { self.packet(packet) } else {self.link_live=false;self.stop.cancel();self.lose_sources();self.retire(None,None);}
+                packet=self.link.recv(),if self.link_live=>if let Ok(packet) = packet { self.packet(packet) } else {self.close_output();}
             }
         }
         self.lose_sources();
@@ -598,10 +638,77 @@ impl Actor {
         flushed
     }
 }
+fn retired_generation(owner: &Owner, id: &str, frame: &Frame) -> Option<(String, bool)> {
+    let Frame::Lost {
+        module, generation, ..
+    } = frame
+    else {
+        return None;
+    };
+    (module == id).then(|| {
+        (
+            generation.clone(),
+            owner
+                .generation
+                .lock()
+                .ok()
+                .and_then(|current| current.clone())
+                .as_deref()
+                == Some(generation.as_str())
+                || owner
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.generation == *generation),
+        )
+    })
+}
 fn publish(publisher: &LinkPublisher, kind: &str, id: &str, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= 4096, "official message bound");
-    publisher.publish(&topic(kind, id), &bytes)
+    match enqueue(publisher, kind, id, value) {
+        moli_modules::link::Publication::Admitted => Ok(()),
+        moli_modules::link::Publication::Refused => Err(OutputRefused.into()),
+        moli_modules::link::Publication::Closed => Err(OutputClosed.into()),
+    }
+}
+#[derive(Debug)]
+struct OutputRefused;
+impl std::fmt::Display for OutputRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MQTT output not admitted")
+    }
+}
+impl std::error::Error for OutputRefused {}
+#[derive(Debug)]
+struct OutputClosed;
+impl std::fmt::Display for OutputClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MQTT output closed")
+    }
+}
+impl std::error::Error for OutputClosed {}
+
+fn enqueue(
+    publisher: &LinkPublisher,
+    kind: &str,
+    id: &str,
+    value: &impl Serialize,
+) -> moli_modules::link::Publication {
+    match serde_json::to_vec(value) {
+        Ok(bytes) if bytes.len() <= 4096 => publisher.admit(&topic(kind, id), &bytes),
+        _ => moli_modules::link::Publication::Refused,
+    }
+}
+fn publish_ranked(
+    publisher: &LinkPublisher,
+    kind: &str,
+    id: &str,
+    value: &impl Serialize,
+) -> Result<()> {
+    match enqueue(publisher, kind, id, value) {
+        moli_modules::link::Publication::Admitted | moli_modules::link::Publication::Refused => {
+            Ok(())
+        }
+        moli_modules::link::Publication::Closed => Err(OutputClosed.into()),
+    }
 }
 fn next_rank(rank: &AtomicU64) -> Result<u64> {
     let mut previous = rank.load(Ordering::Acquire);

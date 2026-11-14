@@ -21,6 +21,14 @@ pub const CAPACITY: usize = 64;
 pub const MAX_PACKET: usize = 4096;
 pub const PREFIX: &str = "moli/v1/";
 
+/// Result of the synchronous enqueue boundary, never a delivery receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    Admitted,
+    Refused,
+    Closed,
+}
+
 pub fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -183,6 +191,25 @@ impl std::fmt::Debug for Publisher {
     }
 }
 impl Publisher {
+    pub fn admit(&self, topic: &str, body: &[u8], retained: bool) -> Publication {
+        if self.bus.is_cancelled() || self.closed.is_cancelled() {
+            return Publication::Closed;
+        }
+        if retained || body.len() > MAX_PACKET || !self.role.permits(topic, true) {
+            return Publication::Refused;
+        }
+        match self.publish(topic, body, retained) {
+            Ok(()) => Publication::Admitted,
+            Err(error)
+                if error
+                    .downcast_ref::<rumqttd::local::LinkError>()
+                    .is_some_and(rumqttd::local::LinkError::is_backpressure) =>
+            {
+                Publication::Refused
+            }
+            Err(_) => Publication::Closed,
+        }
+    }
     pub fn publish(&self, topic: &str, body: &[u8], retained: bool) -> Result<()> {
         ensure!(
             !retained && body.len() <= MAX_PACKET && self.role.permits(topic, true),

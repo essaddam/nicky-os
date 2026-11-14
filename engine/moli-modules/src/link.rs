@@ -1,8 +1,10 @@
 //! Same short-message contract on memory and authenticated loopback MQTT.
 use anyhow::{Result, anyhow, ensure};
+pub use moli_courtier::Publication;
 use moli_courtier::{Credentials, Link, Message, Role};
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
+use tokio_util::sync::CancellationToken;
 pub enum ModuleLink {
     Local(Link),
     Tcp {
@@ -98,6 +100,9 @@ impl ModuleLink {
             }
         }
     }
+    pub fn admit(&self, topic: &str, bytes: &[u8]) -> Publication {
+        self.publisher().admit(topic, bytes)
+    }
     pub async fn recv(&mut self) -> Result<Message> {
         match self {
             Self::Local(link) => link.recv().await,
@@ -149,14 +154,45 @@ impl ModuleLink {
 #[derive(Clone, Debug)]
 pub enum LinkPublisher {
     Local(moli_courtier::Publisher),
-    Tcp { client: AsyncClient, role: Role },
+    Tcp {
+        client: AsyncClient,
+        role: Role,
+        closed: CancellationToken,
+    },
 }
 impl LinkPublisher {
+    pub fn admit(&self, topic: &str, bytes: &[u8]) -> Publication {
+        match self {
+            Self::Local(tx) => tx.admit(topic, bytes, false),
+            Self::Tcp {
+                client,
+                role,
+                closed,
+            } => {
+                if closed.is_cancelled() {
+                    return Publication::Closed;
+                }
+                if bytes.len() > 4096
+                    || !role.permits(topic, true)
+                    || !rumqttc::mqttbytes::valid_topic(topic)
+                {
+                    return Publication::Refused;
+                }
+                match client.try_publish(topic, QoS::AtMostOnce, false, bytes) {
+                    Ok(()) => Publication::Admitted,
+                    Err(_) if closed.is_cancelled() => Publication::Closed,
+                    // ClientError erases Full/Disconnected. TcpEvents owns the
+                    // receiver lifetime and marks terminal state before drop.
+                    Err(_) => Publication::Refused,
+                }
+            }
+        }
+    }
     pub fn publish(&self, topic: &str, bytes: &[u8]) -> Result<()> {
         ensure!(bytes.len() <= 4096, "frame bound");
         match self {
             Self::Local(tx) => tx.publish(topic, bytes, false),
-            Self::Tcp { client, role } => {
+            Self::Tcp { client, role, .. } => {
                 ensure!(role.permits(topic, true), "scope refused");
                 client.try_publish(topic, QoS::AtMostOnce, false, bytes)?;
                 Ok(())
@@ -168,9 +204,15 @@ impl ModuleLink {
     pub fn publisher(&self) -> LinkPublisher {
         match self {
             Self::Local(link) => LinkPublisher::Local(link.publisher()),
-            Self::Tcp { client, role, .. } => LinkPublisher::Tcp {
+            Self::Tcp {
+                client,
+                role,
+                events,
+                ..
+            } => LinkPublisher::Tcp {
                 client: client.clone(),
                 role: role.clone(),
+                closed: events.closed.clone(),
             },
         }
     }
@@ -193,6 +235,7 @@ pub struct TcpEvents {
     idle: Option<Box<EventLoop>>,
     polling: Option<SocketPoll>,
     failed: bool,
+    closed: CancellationToken,
 }
 impl std::fmt::Debug for TcpEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,6 +251,7 @@ impl TcpEvents {
             idle: Some(Box::new(events)),
             polling: None,
             failed: false,
+            closed: CancellationToken::new(),
         }
     }
     fn connected(&self) -> bool {
@@ -238,7 +282,15 @@ impl TcpEvents {
         self.polling = None;
         self.idle = Some(events);
         self.failed = result.is_err();
+        if self.failed {
+            self.closed.cancel();
+        }
         result.map_err(Into::into)
+    }
+}
+impl Drop for TcpEvents {
+    fn drop(&mut self) {
+        self.closed.cancel();
     }
 }
 

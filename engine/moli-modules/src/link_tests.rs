@@ -156,6 +156,34 @@ async fn failed_tcp_link_is_terminal_for_receive_and_cleanup() {
     network.close().await;
 }
 
+#[tokio::test]
+async fn tcp_admission_distinguishes_a_full_channel_from_a_terminal_poll_owner() {
+    let mut network = Network::new().await;
+    let publisher = network.hub.publisher();
+    for _ in 0..moli_courtier::CAPACITY {
+        assert_eq!(
+            publisher.admit("moli/v1/val/fixture", b"queued"),
+            Publication::Admitted
+        );
+    }
+    assert_eq!(
+        publisher.admit("moli/v1/val/fixture", b"refused"),
+        Publication::Refused
+    );
+    assert!(network.bus.healthy());
+    network.stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while network.hub.recv().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        publisher.admit("moli/v1/val/fixture", b"closed"),
+        Publication::Closed
+    );
+    network.close().await;
+}
+
 async fn packet(
     stream: &mut tokio::net::TcpStream,
     buffer: &mut bytes::BytesMut,

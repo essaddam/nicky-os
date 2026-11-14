@@ -228,6 +228,21 @@ async fn v7_t01_t02_official_hub_ram_and_mqtt_repeat_have_one_value_and_stamps()
     let point = rig.point("temperature");
     let (value, before) = rig.hub.module_present(&point).unwrap();
     let mut session = rig.session(Origin::Ui, CommandPermit::new(|_| true));
+    // RAM admission can precede schema export; start this live-repeat witness
+    // after an actual completed bootstrap, without adding a timing assumption.
+    let bootstrap = Frame::Snapshot {
+        v: 1,
+        epoch: session.epoch.clone(),
+        id: "bootstrap".into(),
+    };
+    session
+        .publish(
+            &session.request_topic(),
+            &bootstrap.encode().unwrap(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(reply(&mut session, "bootstrap").await["status"], "snapshot");
     rig.observe(0).await;
     let (again, after) = rig.hub.module_present(&point).unwrap();
     let received = tokio::time::timeout(Duration::from_secs(2), async {

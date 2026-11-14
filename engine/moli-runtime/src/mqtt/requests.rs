@@ -1,13 +1,15 @@
 //! Server principals remain local Rust capabilities, never JSON fields.
 use super::{
     Arc, AtomicU64, BTreeMap, CancellationToken, Frame, Hub, JoinSet, LinkPublisher, Mutex,
-    Official, Ordering, Owner, PointId, Result, Route, Serialize, broadcast, ensure, next_rank,
-    publish, topic,
+    Official, Ordering, Owner, PointId, Result, Route, Serialize, broadcast, enqueue, ensure,
+    next_rank, publish, topic,
 };
 use crate::{CommandError, CommandPermit};
 use moli_core::Origin;
 use moli_courtier::Message;
 use std::collections::BTreeSet;
+#[path = "prefix.rs"]
+mod prefix;
 #[derive(Clone, Debug)]
 pub struct ObserverContext {
     pub origin: Origin,
@@ -105,12 +107,13 @@ impl Gateway {
             .map(|n| format!("$observer_{n}"))
             .find(|id| !sessions.contains_key(id))
             .ok_or_else(|| anyhow::anyhow!("observer slots full"))?;
+        let closed = CancellationToken::new();
         sessions.insert(
             id.clone(),
             Arc::new(SessionState {
                 epoch: epoch.clone(),
                 context,
-                closed: CancellationToken::new(),
+                closed: closed.clone(),
                 used: Mutex::new(BTreeSet::new()),
             }),
         );
@@ -119,6 +122,8 @@ impl Gateway {
             epoch,
             gateway: self.clone(),
             receiver: self.events.subscribe(),
+            closed,
+            prefixes: prefix::Prefixes::default(),
         })
     }
     pub(super) fn close(&self) {
@@ -134,6 +139,8 @@ pub struct ObserverSession {
     pub epoch: String,
     gateway: Gateway,
     receiver: broadcast::Receiver<Message>,
+    closed: CancellationToken,
+    prefixes: prefix::Prefixes,
 }
 impl std::fmt::Debug for ObserverSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,6 +148,22 @@ impl std::fmt::Debug for ObserverSession {
     }
 }
 impl ObserverSession {
+    /// Decide delivery after the caller's subscription filter, immediately
+    /// before writing. Any write failure must terminate and drop this session.
+    /// Only exact duplicates of an incomplete metadata prefix are suppressed.
+    pub fn deliver(&mut self, message: &Message) -> Result<bool> {
+        ensure!(!self.closed.is_cancelled(), "observer rupture");
+        let result = if self.accepts_subscription(&message.topic) {
+            self.prefixes.deliver(message)
+        } else {
+            Err(anyhow::anyhow!("observer delivery scope"))
+        };
+        if result.is_err() {
+            self.prefixes.clear();
+            self.closed.cancel();
+        }
+        result
+    }
     pub fn accepts_subscription(&self, topic: &str) -> bool {
         moli_courtier::Role::Observer {
             session: self.id.clone(),
@@ -153,7 +176,10 @@ impl ObserverSession {
     }
     pub fn publish(&self, topic: &str, bytes: &[u8], retained: bool) -> Result<()> {
         ensure!(
-            !retained && topic == self.request_topic() && self.gateway.enabled(),
+            !retained
+                && topic == self.request_topic()
+                && self.gateway.enabled()
+                && !self.closed.is_cancelled(),
             "observer publication refused"
         );
         ensure!(
@@ -167,7 +193,15 @@ impl ObserverSession {
     }
     pub async fn recv(&mut self) -> Result<Message> {
         loop {
-            let message = tokio::select! {() = self.gateway.stop.cancelled()=>return Err(anyhow::anyhow!("modules offline")),event=self.receiver.recv()=>event.map_err(|_|anyhow::anyhow!("observer rupture"))?};
+            let message = tokio::select! {biased; () = self.closed.cancelled()=>Err(anyhow::anyhow!("observer rupture")), () = self.gateway.stop.cancelled()=>Err(anyhow::anyhow!("modules offline")),event=self.receiver.recv()=>event.map_err(|_|anyhow::anyhow!("observer rupture"))};
+            let message = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    self.prefixes.clear();
+                    self.closed.cancel();
+                    return Err(error);
+                }
+            };
             if self.accepts_subscription(&message.topic) {
                 if message.topic == topic("res", &self.id)
                     && serde_json::from_slice::<serde_json::Value>(&message.body)
@@ -275,7 +309,7 @@ fn snapshot(
     } = *dispatch;
     for owner in owners.values() {
         if let Some(description) = &owner.description {
-            for (index, chunk) in owner.parts.iter().enumerate() {
+            for (index, chunk) in owner.installed_parts.iter().enumerate() {
                 publish(
                     publisher,
                     "meta",
@@ -291,11 +325,17 @@ fn snapshot(
                             .unwrap_or_default(),
                         catalogue: owner.catalogue.load(Ordering::Acquire),
                         index: u16::try_from(index)?,
-                        total: owner.total_parts,
+                        total: u16::try_from(owner.installed_parts.len())?,
                         bytes: chunk.clone(),
                     },
                 )?;
             }
+            if let Some(metadata) = &owner.metadata {
+                metadata.cancel.cancel();
+            }
+            owner.metadata_incomplete.store(false, Ordering::Release);
+            // Schema admission is independent from successful state completion.
+            owner.metadata_ready.store(true, Ordering::Release);
             for device in &description.devices {
                 for spec in &device.points {
                     let point = PointId::new(&device.id, &spec.key);
@@ -313,13 +353,15 @@ fn snapshot(
                         {
                             continue;
                         }
+                        let position = next_rank(rank)?;
+                        owner.last_rank.store(position, Ordering::Release);
                         publish(
                             publisher,
                             "val",
                             &owner.spec.id,
                             &Official {
                                 v: 1,
-                                rank: next_rank(rank)?,
+                                rank: position,
                                 point,
                                 value,
                                 stamp,
@@ -459,12 +501,15 @@ pub(super) fn refuse(gateway: &Gateway, publisher: &LinkPublisher, session: &str
     if epoch != context.epoch || context.closed.is_cancelled() {
         return;
     }
-    let _ = publish(
+    let admission = enqueue(
         publisher,
         "res",
         session,
         &serde_json::json!({"v":1,"request_id":id,"epoch":epoch,"status":"refuse","reason":"refused","sent":false,"state_confirmed":false}),
     );
+    if admission != moli_modules::link::Publication::Admitted {
+        context.closed.cancel();
+    }
 }
 
 #[cfg(test)]

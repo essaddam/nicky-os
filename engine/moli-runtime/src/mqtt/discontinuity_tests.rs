@@ -27,6 +27,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_kind("synthetic").await
+    }
+    async fn with_kind(kind: &str) -> Self {
         let bus = MqttBus::start().unwrap();
         let hub = Hub::new(HubOptions {
             guard: crate::guard::GuardPolicy {
@@ -44,7 +47,7 @@ impl Fixture {
             super::super::Gateway::new(publisher.clone(), events, vec!["one".into()], stop.clone());
         let spec = Module {
             id: "one".into(),
-            kind: "synthetic".into(),
+            kind: kind.into(),
             enabled: true,
             source_ref: "synthetic".into(),
         };
@@ -98,6 +101,67 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn output_refusal_preserves_ingress_and_does_not_spend_source_recovery_attempts() {
+    for kind in ["synthetic", "ariston"] {
+        let mut fixture = Fixture::with_kind(kind).await;
+        let mut module = ModuleContext::new(fixture.spec.clone(), nonce().unwrap()).unwrap();
+        for frame in module.declarations().unwrap() {
+            fixture.apply(frame);
+        }
+        while fixture.actor.next_metadata().is_some() {
+            fixture.actor.step_metadata().unwrap();
+        }
+        let pressure = Pressure::new(&fixture.bus).await;
+        assert!(
+            pressure
+                .publisher
+                .publish(&topic("sys", "$hub"), b"full")
+                .is_err()
+        );
+        fixture.actor.publisher = pressure.publisher.clone();
+        let frame = module
+            .observations(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|frame| matches!(frame, Frame::Observe { .. }))
+            .unwrap();
+        let Frame::Observe {
+            point, sequence, ..
+        } = &frame
+        else {
+            unreachable!()
+        };
+        let point = point.clone();
+        let sequence = *sequence;
+        fixture.actor.packet(moli_courtier::Message {
+            topic: topic("in", "one"),
+            body: frame.encode().unwrap(),
+        });
+        let owner = &fixture.actor.owners["one"];
+        let attempts = owner.resync_attempts;
+        let active = owner.active.load(Ordering::Acquire);
+        let admitted = fixture.actor.hub.module_present(&point).is_some();
+        let admitted_sequence = owner.sequence;
+        pressure.close().await;
+        drop(fixture.system);
+        drop(fixture.actor);
+        drop(fixture.receiver);
+        fixture.bus.stop().unwrap();
+        assert!(admitted, "the source observation was already admitted");
+        assert_eq!(admitted_sequence, sequence);
+        assert_eq!(
+            attempts, 0,
+            "a refused official output is not a source repair"
+        );
+        assert!(active);
+    }
+}
+
+#[path = "output_pressure_tests.rs"]
+mod output_pressure_tests;
+
 struct Pressure {
     publisher: super::super::LinkPublisher,
     link: ModuleLink,
@@ -106,6 +170,10 @@ struct Pressure {
 }
 impl Pressure {
     async fn new(bus: &MqttBus) -> Self {
+        Self::filled(bus, moli_courtier::CAPACITY).await
+    }
+    async fn filled(bus: &MqttBus, occupied: usize) -> Self {
+        assert!(occupied <= moli_courtier::CAPACITY);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let credentials = Credentials {
@@ -128,7 +196,7 @@ impl Pressure {
             .await
             .unwrap();
         let publisher = link.publisher();
-        for _ in 0..64 {
+        for _ in 0..occupied {
             publisher.publish(&topic("sys", "$hub"), b"queued").unwrap();
         }
         Self {
@@ -228,3 +296,9 @@ async fn a_new_description_cannot_reopen_orders_until_the_old_loss_witness_is_ad
     drop(fixture.system);
     fixture.bus.stop().unwrap();
 }
+
+#[path = "meta_interleave_tests.rs"]
+mod meta_interleave_tests;
+
+#[path = "meta_delivery_tests.rs"]
+mod meta_delivery_tests;

@@ -64,7 +64,7 @@ pub async fn run_report(
                 let reply: Frame = finished.ok_or_else(||anyhow::anyhow!("missing execution"))??;
                 if let Frame::Result{module,id,..}=&reply {
                     if let Some(context)=modules.iter_mut().find(|m|m.spec.id==*module){context.finish(id);}
-                    link.publish(&topic("res",module),&reply.encode()?)?;
+                    publish_result(&link,module,&reply)?;
                 }
             }
             packet=egress::recv(&mut link,&mut inbox)=>{
@@ -90,7 +90,7 @@ pub async fn run_report(
                 match module.prepare(frame){
                     Ok(Some(execution))=>{executions.spawn(execution.run());},
                     Ok(None)=>{},
-                    Err(error)=>{if let Some(request)=request{let reply=Frame::Result{v:1,module:module.spec.id.clone(),generation:module.generation.clone(),id:request,status:refusal};link.publish(&topic("res",id),&reply.encode()?)?;}else if valid_cancel{return Err(error);}}
+                    Err(error)=>{if let Some(request)=request{let reply=Frame::Result{v:1,module:module.spec.id.clone(),generation:module.generation.clone(),id:request,status:refusal};publish_result(&link,id,&reply)?;}else if valid_cancel{return Err(error);}}
                 }
             }
         }}
@@ -174,3 +174,14 @@ async fn declare_modules(
     }
     Ok(())
 }
+
+fn publish_result(link: &ModuleLink, module: &str, reply: &Frame) -> Result<()> {
+    match link.admit(&topic("res", module), &reply.encode()?) {
+        crate::link::Publication::Admitted | crate::link::Publication::Refused => Ok(()),
+        crate::link::Publication::Closed => anyhow::bail!("MQTT result output closed"),
+    }
+}
+
+#[cfg(test)]
+#[path = "host/result_tests.rs"]
+mod result_tests;

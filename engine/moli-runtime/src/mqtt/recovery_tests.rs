@@ -526,6 +526,75 @@ async fn an_in_flight_command_is_never_reemitted_after_a_host_restart() {
 }
 
 #[tokio::test]
+async fn a_refused_result_keeps_the_honest_deadline_and_never_replays_the_command() {
+    use moli_modules::link::Publication;
+    for kind in ["ariston", "synthetic"] {
+        for mode in [Mode::Grouped, Mode::Isolated] {
+            let mut rig = Rig::with_kind(mode, kind).await;
+            rig.seed().await;
+            let point = PointId::new(&rig.module.description().unwrap().devices[0].id, "on");
+            let hub = rig.hub.clone();
+            let command = tokio::spawn(async move {
+                hub.command(&point, moli_core::Value::Bool(false), Origin::Ui, None)
+                    .await
+            });
+            let packet =
+                tokio::time::timeout(Duration::from_secs(2), rig.source.as_mut().unwrap().recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let request = Frame::decode(&packet.body).unwrap();
+            assert!(matches!(request, Frame::Command { .. }));
+            let reply = rig.module.accept(request).await.unwrap().unwrap();
+            assert_eq!(rig.module.encoded, 1);
+            let heartbeat = rig.module.seen().encode().unwrap();
+            let publisher = &rig.source.as_ref().unwrap().publisher;
+            for _ in 0..moli_courtier::CAPACITY {
+                assert_eq!(
+                    publisher.admit(&topic("in", "fixture_one"), &heartbeat),
+                    Publication::Admitted
+                );
+            }
+            assert_eq!(
+                publisher.admit(&topic("res", "fixture_one"), &reply.encode().unwrap()),
+                Publication::Refused
+            );
+            let result = command.await.unwrap();
+            let honest = match result {
+                Err(crate::CommandError::Timeout) => true,
+                Err(crate::CommandError::Driver(message)) => {
+                    message == moli_i18n::tr!("modules.uncertain_error")
+                }
+                _ => false,
+            };
+            let extra = tokio::time::timeout(Duration::from_millis(100), async {
+                loop {
+                    let packet = rig.source.as_mut().unwrap().recv().await.unwrap();
+                    if matches!(
+                        Frame::decode(&packet.body).unwrap(),
+                        Frame::Command { .. } | Frame::Resync { .. }
+                    ) {
+                        return packet;
+                    }
+                }
+            })
+            .await;
+            let available = rig.gateway.owners()[0].available;
+            rig.close().await;
+            assert!(
+                honest,
+                "an unreceived result must not manufacture success or not-sent"
+            );
+            assert!(
+                extra.is_err(),
+                "output loss must neither replay the order nor repair the source"
+            );
+            assert!(available);
+        }
+    }
+}
+
+#[tokio::test]
 async fn incomplete_description_is_redescribed_in_the_same_generation() {
     for mode in [Mode::Merged, Mode::Grouped, Mode::Isolated] {
         let mut rig = Rig::unseeded(mode).await;
