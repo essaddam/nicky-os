@@ -127,32 +127,90 @@ async fn occurrences_reach_mqtt_and_compatibility_once_without_becoming_present_
     };
     let mut session = rig.session(Origin::Ui, CommandPermit::new(|_| true));
     let mut events = rig.hub.subscribe();
-    rig.declare().await;
-    rig.observe(0).await;
-    rig.observe(0).await;
     let point = rig.point("press");
-    let occurrences = tokio::time::timeout(Duration::from_secs(2), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let measured = tokio::time::timeout_at(deadline, async {
+        rig.declare().await;
+        // #168 admits RAM before schema export. This witness measures live
+        // delivery only after the public schema was actually received.
+        official_description(&rig.module, &mut session).await?;
+        rig.observe(0).await;
+        rig.observe(0).await;
         let mut found = Vec::new();
         while found.len() < 2 {
-            let packet = session.recv().await.unwrap();
+            let packet = session.recv().await?;
             if packet.topic == topic("evt", "fixture_one") {
-                found.push(serde_json::from_slice::<serde_json::Value>(&packet.body).unwrap());
+                found.push(serde_json::from_slice::<serde_json::Value>(&packet.body)?);
             }
         }
-        found
+        Ok::<_, anyhow::Error>(found)
     })
-    .await
-    .unwrap();
-    assert_eq!(occurrences[0]["point"], point.as_str());
-    assert!(occurrences[1]["rank"].as_u64().unwrap() > occurrences[0]["rank"].as_u64().unwrap());
-    assert!(rig.hub.module_present(&point).is_none());
-    assert!(rig.hub.state(&point).is_none());
+    .await;
+    let present = rig.hub.module_present(&point);
+    let state = rig.hub.state(&point);
     let mut compatible = 0;
     while let Ok(event) = events.try_recv() {
-        if matches!(event,moli_core::Event::Occurrence{occurrence} if occurrence.point == point) {
+        if matches!(event,moli_core::Event::Occurrence{occurrence} if occurrence.point==point) {
             compatible += 1;
         }
     }
-    assert_eq!(compatible, 2);
     rig.close().await;
+    let occurrences = measured.unwrap().unwrap();
+    assert_eq!(occurrences[0]["point"], point.as_str());
+    assert!(occurrences[1]["rank"].as_u64().unwrap() > occurrences[0]["rank"].as_u64().unwrap());
+    assert!(present.is_none());
+    assert!(state.is_none());
+    assert_eq!(compatible, 2);
+}
+
+async fn official_description(
+    module: &ModuleContext,
+    session: &mut ObserverSession,
+) -> anyhow::Result<()> {
+    let expected = serde_json::to_vec(&module.description()?)?;
+    let frames = module.declarations()?;
+    let Some(Frame::Describe {
+        catalogue: expected_catalogue,
+        ..
+    }) = frames.first()
+    else {
+        anyhow::bail!("description required");
+    };
+    let total = expected.len().div_ceil(moli_modules::wire::CHUNK);
+    let mut next = 0;
+    while next < total {
+        let packet = session.recv().await?;
+        if packet.topic != topic("meta", &module.spec.id) {
+            continue;
+        }
+        let Frame::Describe {
+            module: owner,
+            generation,
+            catalogue,
+            index,
+            total: parts,
+            bytes,
+            ..
+        } = Frame::decode(&packet.body)?
+        else {
+            anyhow::bail!("metadata frame required");
+        };
+        anyhow::ensure!(
+            owner == module.spec.id
+                && generation == module.generation
+                && catalogue == *expected_catalogue,
+            "schema identity"
+        );
+        anyhow::ensure!(
+            usize::from(index) == next && usize::from(parts) == total,
+            "schema indices/total"
+        );
+        let wanted = expected
+            .chunks(moli_modules::wire::CHUNK)
+            .nth(next)
+            .ok_or_else(|| anyhow::anyhow!("schema chunk absent"))?;
+        anyhow::ensure!(bytes.as_slice() == wanted, "schema content");
+        next += 1;
+    }
+    Ok(())
 }

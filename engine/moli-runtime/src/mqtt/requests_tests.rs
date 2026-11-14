@@ -125,3 +125,52 @@ fn refuses_epoch(
     .is_err()
         && tasks.is_empty()
 }
+
+#[tokio::test]
+async fn a_genuinely_lagging_observer_still_ruptures_without_closing_a_fast_peer() {
+    let bus = moli_courtier::MqttBus::start().unwrap();
+    let wire = bus.link(moli_courtier::Role::Hub).unwrap();
+    let publisher = LinkPublisher::Local(wire.publisher());
+    let (events, _) = broadcast::channel(moli_courtier::CAPACITY);
+    let gateway = Gateway::new(publisher, events, vec![], CancellationToken::new());
+    let context = || ObserverContext {
+        origin: Origin::Ui,
+        actor: "synthetic".into(),
+        permit: CommandPermit::new(|_| true),
+    };
+    let mut slow = gateway.open(context()).unwrap();
+    let mut fast = gateway.open(context()).unwrap();
+    for rank in 0..=moli_courtier::CAPACITY {
+        let packet = Message {
+            topic: topic("sys", "$hub"),
+            body: serde_json::to_vec(&serde_json::json!({"v":1,"rank":rank})).unwrap(),
+        };
+        gateway.forward(packet.clone());
+        assert_eq!(fast.recv().await.unwrap().body, packet.body);
+    }
+    assert!(
+        slow.recv().await.is_err(),
+        "a real loss cannot be silently ignored"
+    );
+    let request = Frame::Snapshot {
+        v: 1,
+        epoch: slow.epoch.clone(),
+        id: "after_gap".into(),
+    };
+    assert!(
+        slow.publish(&slow.request_topic(), &request.encode().unwrap(), false)
+            .is_err()
+    );
+    assert!(gateway.enabled());
+    let packet = Message {
+        topic: topic("sys", "$hub"),
+        body: br#"{"v":1,"rank":65}"#.to_vec(),
+    };
+    gateway.forward(packet.clone());
+    assert_eq!(fast.recv().await.unwrap().body, packet.body);
+    drop(slow);
+    drop(fast);
+    drop(gateway);
+    drop(wire);
+    bus.stop().unwrap();
+}

@@ -631,6 +631,9 @@ impl Actor {
                 _=pulse.tick()=>self.tick(),
                 packet=self.link.recv(),if self.link_live=>if let Ok(packet) = packet { self.packet(packet) } else {self.close_output();}
             }
+            // Ready network/cache operations need not suspend. Let observers
+            // run between complete turns, after the acquired work is handled.
+            tokio::task::yield_now().await;
         }
         self.lose_sources();
         let flushed = self.link.flush_disconnect().await;
