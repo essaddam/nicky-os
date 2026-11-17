@@ -506,3 +506,7 @@ mod test {
     //         }
     //     }
 }
+
+#[cfg(test)]
+#[path = "allocation_profile_tests.rs"]
+mod allocation_profile_tests;
