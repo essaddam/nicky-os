@@ -10,7 +10,8 @@ COPY clients/web/ ./
 COPY shared/locales/ /shared/locales/
 RUN npm run build
 
-FROM rust:1-alpine AS build
+# Same exact Rust as deploy/docker/dev.Dockerfile: bump them together.
+FROM rust:1.100.0-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .

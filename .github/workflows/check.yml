@@ -15,13 +15,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # scripts/check.sh runs inside the dev image, so CI uses the exact Rust
+      # version pinned in deploy/docker/dev.Dockerfile, never a floating one.
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+          context: .
+          file: deploy/docker/dev.Dockerfile
+          load: true
+          tags: moli-os-dev:ci
+          cache-from: type=gha,scope=dev-image
+          cache-to: type=gha,mode=max,scope=dev-image
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/moli-ci
+          key: moli-ci-${{ hashFiles('deploy/docker/dev.Dockerfile') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: moli-ci-${{ hashFiles('deploy/docker/dev.Dockerfile') }}-
       # fmt, clippy pedantic -D warnings, tests, integration catalogue, leak check
       # (generic patterns: a private denylist never leaves its house).
-      - run: mkdir -p clients/web/dist && sh scripts/check.sh
+      # The Overkiz bridge tests clear their environment: their MQTT fixture
+      # resolves aedes from its own node_modules.
+      - run: |
+          mkdir -p clients/web/dist ~/.cache/moli-ci/registry ~/.cache/moli-ci/target
+          docker run --rm -e CARGO_INCREMENTAL=0 \
+            -v "$PWD:/src" -v ~/.cache/moli-ci/registry:/usr/local/cargo/registry \
+            -v ~/.cache/moli-ci/target:/target -w /src moli-os-dev:ci \
+            sh -c 'npm ci --prefix plugins/overkiz/test-fixtures --ignore-scripts --omit=dev --no-audit --no-fund && sh scripts/check.sh'
 
   web:
     runs-on: ubuntu-latest
