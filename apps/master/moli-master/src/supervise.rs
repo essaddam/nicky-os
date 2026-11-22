@@ -40,10 +40,13 @@ async fn bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<Option<Stri
             };
         }
         if byte[0] == b'\n' {
-            return Ok(Some(String::from_utf8(line)?));
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
         }
-        ensure!(line.len() < 4096, "child output bound");
-        line.push(byte[0]);
+        // Keep memory bounded but skip the excess: one oversized line must
+        // neither fail startup nor stop the drain.
+        if line.len() < 4096 {
+            line.push(byte[0]);
+        }
     }
 }
 pub async fn start(executable: &Path, args: &[&str], boot: &Boot, core: bool) -> Result<Owned> {
@@ -117,7 +120,8 @@ async fn start_command(
     match startup {
         Ok(mut reader) => {
             owned.reader = Some(tokio::spawn(async move {
-                while matches!(bounded_line(&mut reader).await, Ok(Some(_))) {}
+                // Discard, never stop: a stalled pipe would block or EPIPE the child.
+                let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
             }));
             println!(
                 "MOLI_V7_CHILD {}",
@@ -218,5 +222,34 @@ pub fn signals(stop: tokio_util::sync::CancellationToken) -> Result<JoinHandle<(
     {
         let _ = stop;
         Err(anyhow::anyhow!("cooperative supervision requires Unix"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod output_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_lines_neither_fail_startup_nor_stop_the_drain() {
+        // Any serialisable bootstrap: the shell child discards stdin.
+        let boot = Boot::Broker {
+            port: 0,
+            peers: vec![],
+        };
+        // 10 KB line before readiness, then 256 KB without newline after it:
+        // more than a pipe buffer, so a stopped drain blocks or kills the child.
+        let script = "cat >/dev/null; head -c 10000 /dev/zero | tr '\\0' x; echo; \
+            echo MOLI_V7_READY long; head -c 262144 /dev/zero | tr '\\0' y; echo; \
+            echo done; exit 0";
+        let mut child = start_command(Path::new("/bin/sh"), &["-c", script], &boot, true, None)
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.child.wait())
+            .await
+            .expect("child blocked on a stalled drain")
+            .unwrap();
+        assert!(status.success(), "child output failed: {status}");
+        child.exited = true;
+        stop(std::slice::from_mut(&mut child)).await.unwrap();
     }
 }

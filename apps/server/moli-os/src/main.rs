@@ -243,6 +243,9 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| EnvFilter::new("info,rumqttc=warn,rmcp=warn")),
         )
         .with_target(false)
+        // stdout carries the V7 child protocol (`MOLI_V7_READY`); the master
+        // inherits stderr, so the journal stays visible under supervision.
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
