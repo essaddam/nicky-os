@@ -654,6 +654,8 @@ pub fn valid_filter(filter: &str) -> bool {
 /// **NOTE**: 'topic' is a misnomer in the arg. this can also be used to match 2 wild subscriptions
 /// **NOTE**: make sure a topic is validated during a publish and filter is validated
 /// during a subscribe
+// Upstream shape kept verbatim; lint added in clippy 1.100 (#180).
+#[allow(clippy::needless_bool)]
 pub fn matches(topic: &str, filter: &str) -> bool {
     if !topic.is_empty() && topic[..1].contains('$') {
         return false;
