@@ -17,6 +17,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 self=scripts/leak-check.sh
+# Three exact archives whose compressed bytes happen to spell an address
+# ("y@w.dL"): binary noise, not data (#187). Exact paths only: any new archive
+# must still be reported, no archive gets published unread.
+noise_dir=tests/benchmarks/moteur-suite-banc/sorties/campagnes/20261025T140712Z
+noise="$noise_dir/sources.zip $noise_dir/reproduction/sources-et-entrees.zip $noise_dir/reproduction-final/sources-et-entrees.zip"
+noise_pathspecs=""
+noise_find=""
+for path in $noise; do
+    noise_pathspecs="$noise_pathspecs :(exclude)$path"
+    noise_find="$noise_find ! -path ./$path"
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -57,7 +68,7 @@ scan() {
         shift 2
         for rev in "$@"; do
             checked git grep -n -o -E --text ${case_flag:+-i} -f "$patterns" "$rev" \
-                -- . ":(exclude)$self"
+                -- . ":(exclude)$self" $noise_pathspecs
             # The message travels with the commit too.
             git log -1 --format=%B "$rev" >"$tmp/message"
             status=0
@@ -68,13 +79,13 @@ scan() {
     elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         # What could be committed: tracked files and untracked ones git does not ignore.
         checked git grep -n -o -E --text ${case_flag:+-i} -f "$patterns" --untracked \
-            -- . ":(exclude)$self"
+            -- . ":(exclude)$self" $noise_pathspecs
     else
         # No usable git (a worktree seen from a container, an image without git):
         # the tree, minus what .gitignore keeps out. POSIX find + grep (BusyBox too).
         find . \( -name .git -o -name target -o -name data -o -name node_modules \
             -o -name dist \) -prune -o -type f ! -name '*.bak-*' ! -name house.json \
-            ! -name leak-check.sh -print0 |
+            ! -name leak-check.sh $noise_find -print0 |
             xargs -0 grep -H -n -o -E ${case_flag:+-i} -f "$patterns" 2>"$tmp/err" || true
         if [ -s "$tmp/err" ]; then
             echo "leak-check : la recherche a échoué, rien n'est garanti :" >&2
@@ -96,6 +107,15 @@ checked() {
     fi
 }
 
+# Which tree the report covers (mirrors the branches of scan).
+if [ $# -gt 0 ]; then
+    mode="mode git : commits"
+elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    mode="mode git"
+else
+    mode="mode de secours find/grep"
+fi
+
 # Never in a pipeline: a failed search must stop the script, not a subshell.
 scan "$tmp/generic" "" "$@" >"$tmp/generic.hits"
 scan "$tmp/private" i "$@" >"$tmp/private.hits"
@@ -112,7 +132,7 @@ fi
 if [ -s "$tmp/hits" ]; then
     sort -u "$tmp/hits" >"$tmp/unique"
     total=$(wc -l <"$tmp/unique" | tr -d ' ')
-    echo "leak-check : $total occurrence(s) à retirer :" >&2
+    echo "leak-check ($mode) : $total occurrence(s) à retirer :" >&2
     # A bounded report: a huge one could fill a pipe and stall a git hook.
     head -n 200 "$tmp/unique" | sed 's/^/  /' >&2
     [ "$total" -le 200 ] || echo "  … et $((total - 200)) autres." >&2
@@ -120,7 +140,7 @@ if [ -s "$tmp/hits" ]; then
     exit 1
 fi
 if [ -s "$tmp/private" ]; then
-    echo "leak-check : propre (motifs génériques + liste noire privée)."
+    echo "leak-check : propre ($mode ; motifs génériques + liste noire privée)."
 else
-    echo "leak-check : propre (motifs génériques ; pas de liste noire privée)."
+    echo "leak-check : propre ($mode ; motifs génériques ; pas de liste noire privée)."
 fi
