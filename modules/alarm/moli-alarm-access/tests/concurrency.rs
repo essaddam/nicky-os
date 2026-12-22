@@ -8,6 +8,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// Deadlock guard only: ordering comes from explicit channels, never from
+/// elapsed time, so a loaded machine may be slow without failing the test.
+const DEADLOCK_GUARD: Duration = Duration::from_secs(300);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_waiter_keeps_its_admitted_writer_and_uniqueness_check() {
     let h = House::new().await;
@@ -20,10 +24,12 @@ async fn cancelling_a_waiter_keeps_its_admitted_writer_and_uniqueness_check() {
     let permit = OwnerPermit::new(move || {
         if calls.fetch_add(1, Ordering::AcqRel) == 1 {
             tx.lock().unwrap().take().unwrap().send(()).unwrap();
+            // Returns as soon as the test releases or drops the sender; the
+            // guard panics if create() ever runs this on the awaiting task.
             release
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(DEADLOCK_GUARD)
                 .unwrap();
         }
         true
@@ -34,7 +40,7 @@ async fn cancelling_a_waiter_keeps_its_admitted_writer_and_uniqueness_check() {
             .create(&permit, House::draft(), Code::provided("70710937"))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+    tokio::time::timeout(DEADLOCK_GUARD, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -49,7 +55,7 @@ async fn cancelling_a_waiter_keeps_its_admitted_writer_and_uniqueness_check() {
     tokio::task::yield_now().await;
     assert!(!second.is_finished());
     release_tx.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), second)
+    let result = tokio::time::timeout(DEADLOCK_GUARD, second)
         .await
         .unwrap()
         .unwrap();
