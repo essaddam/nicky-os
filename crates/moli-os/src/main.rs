@@ -873,6 +873,7 @@ const KINDS: &[&str] = &[
     "telegram",
     "phones",
     "moonraker",
+    "music-assistant",
     "overkiz",
     "ipp",
     "host",
@@ -1021,6 +1022,9 @@ fn build_driver(
             config.options.clone().try_into().with_context(context)?,
         )),
         "moonraker" => Arc::new(moli_moonraker::Moonraker::new(
+            config.options.clone().try_into().with_context(context)?,
+        )),
+        "music-assistant" => Arc::new(moli_music_assistant::MusicAssistant::new(
             config.options.clone().try_into().with_context(context)?,
         )),
         "overkiz" => Arc::new(moli_overkiz::Overkiz::new(

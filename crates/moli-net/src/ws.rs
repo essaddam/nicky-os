@@ -1,6 +1,7 @@
 //! A minimal WebSocket client (RFC 6455) over TLS, pinned for appliances
 //! that speak JSON over a websocket (Sonos audio clips), public CAs for
-//! cloud feeds (Tuya's message service). Text messages only; pings are
+//! cloud feeds (Tuya's message service), or in clear on the LAN for a
+//! server that has no TLS (Music Assistant). Text messages only; pings are
 //! answered; anything else ends the conversation.
 
 use std::fmt::Write as _;
@@ -12,10 +13,9 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 
 use crate::{PinnedTls, TIMEOUT, public_tls};
 
@@ -23,10 +23,17 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE: usize = 16 * 1024;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+/// TLS or clear TCP, behind one type.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
 pub struct WebSocket {
-    stream: TlsStream<TcpStream>,
+    stream: Box<dyn Io>,
     /// Bytes read but not yet consumed (a frame split across reads).
     buf: Vec<u8>,
+    /// The fragments of a message not finished yet: kept here, not on the
+    /// stack, so that a receive cancelled between two frames loses nothing.
+    message: Vec<u8>,
 }
 
 impl std::fmt::Debug for WebSocket {
@@ -45,7 +52,7 @@ impl WebSocket {
         headers: &[(&str, &str)],
         tls: &PinnedTls,
     ) -> anyhow::Result<Self> {
-        Self::open(host, port, path, headers, Arc::clone(&tls.config)).await
+        Self::open(host, port, path, headers, Some(Arc::clone(&tls.config))).await
     }
 
     /// Same, to a service with a public certificate.
@@ -55,7 +62,18 @@ impl WebSocket {
         path: &str,
         headers: &[(&str, &str)],
     ) -> anyhow::Result<Self> {
-        Self::open(host, port, path, headers, public_tls()).await
+        Self::open(host, port, path, headers, Some(public_tls())).await
+    }
+
+    /// Same, in clear (`ws://`): only for a server of the home network that
+    /// has no TLS at all.
+    pub async fn connect_plain(
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> anyhow::Result<Self> {
+        Self::open(host, port, path, headers, None).await
     }
 
     async fn open(
@@ -63,18 +81,24 @@ impl WebSocket {
         port: u16,
         path: &str,
         headers: &[(&str, &str)],
-        config: Arc<ClientConfig>,
+        tls: Option<Arc<ClientConfig>>,
     ) -> anyhow::Result<Self> {
         let tcp = tokio::time::timeout(TIMEOUT, TcpStream::connect((host, port)))
             .await
             .context("connect timeout")?
             .with_context(|| format!("cannot reach {host}:{port}"))?;
-        let name = ServerName::try_from(host.to_owned()).context("host name")?;
-        let mut stream =
-            tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp))
-                .await
-                .context("tls handshake timeout")?
-                .context("tls handshake")?;
+        let mut stream: Box<dyn Io> = match tls {
+            Some(config) => {
+                let name = ServerName::try_from(host.to_owned()).context("host name")?;
+                Box::new(
+                    tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp))
+                        .await
+                        .context("tls handshake timeout")?
+                        .context("tls handshake")?,
+                )
+            }
+            None => Box::new(tcp),
+        };
 
         let mut raw = [0u8; 16];
         SystemRandom::new()
@@ -125,7 +149,11 @@ impl WebSocket {
             "bad websocket accept key"
         );
         buf.drain(..end);
-        Ok(Self { stream, buf })
+        Ok(Self {
+            stream,
+            buf,
+            message: Vec::new(),
+        })
     }
 
     pub async fn send_text(&mut self, text: &str) -> anyhow::Result<()> {
@@ -137,7 +165,10 @@ impl WebSocket {
         self.send(0x9, b"moli").await
     }
 
-    /// The next text message (pings answered on the way).
+    /// The next text message (pings answered on the way). Cancel-safe
+    /// while reading: a message cut by a timeout or a `select!` goes on at
+    /// the next call. A pong cut half-written breaks the connection (the
+    /// server closes it), never the next message.
     pub async fn recv_text(&mut self, limit: Duration) -> anyhow::Result<String> {
         tokio::time::timeout(limit, self.recv_inner())
             .await
@@ -145,17 +176,17 @@ impl WebSocket {
     }
 
     async fn recv_inner(&mut self) -> anyhow::Result<String> {
-        let mut message = Vec::new();
         loop {
             let (fin, opcode, payload) = self.frame().await?;
             match opcode {
                 0x0 | 0x1 => {
                     ensure!(
-                        message.len() + payload.len() <= MAX_MESSAGE,
+                        self.message.len() + payload.len() <= MAX_MESSAGE,
                         "message too large"
                     );
-                    message.extend_from_slice(&payload);
+                    self.message.extend_from_slice(&payload);
                     if fin {
+                        let message = std::mem::take(&mut self.message);
                         return String::from_utf8(message).context("message is not UTF-8");
                     }
                 }
@@ -271,6 +302,54 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server in clear that answers the handshake, then sends one text
+    /// message in two fragments, 150 ms apart.
+    async fn fragmenting_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                tcp.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let key = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = base64(
+                digest(&SHA1_FOR_LEGACY_USE_ONLY, format!("{key}{GUID}").as_bytes()).as_ref(),
+            );
+            let answer = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            tcp.write_all(answer.as_bytes()).await.unwrap();
+            // Text, not final: "hel"; then continuation, final: "lo".
+            tcp.write_all(&[0x01, 3, b'h', b'e', b'l']).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tcp.write_all(&[0x80, 2, b'l', b'o']).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_message_cut_by_a_cancelled_receive_is_not_lost() {
+        let port = fragmenting_server().await;
+        let mut ws = WebSocket::connect_plain("127.0.0.1", port, "/ws", &[])
+            .await
+            .unwrap();
+        // Gives up between the two fragments.
+        tokio::select! {
+            _ = ws.recv_text(Duration::from_secs(5)) => panic!("not yet"),
+            () = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        assert_eq!(ws.recv_text(Duration::from_secs(5)).await.unwrap(), "hello");
+    }
 
     #[test]
     fn base64_matches_the_rfc_examples() {

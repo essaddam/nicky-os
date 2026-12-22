@@ -110,6 +110,7 @@ l'exige).
 | `public_tls()` | TLS vérifié contre les autorités publiques (liste Mozilla embarquée : l'image n'a pas de magasin système) |
 | `plain()` / `plain_with_headers()` | HTTP en clair, une connexion par requête (UPnP, API JSON locales), corps borné à 4 Mio |
 | `web(host, port, tls, req, limit, max_body)` + `WebUrl::parse` | une requête vers une API web, délai global et taille de réponse bornés ; `WebUrl` n'accepte que `http(s)://` et refuse `user@host`. Utilisé par l'assistant et les webhooks des automatismes. |
+| `ws` | client WebSocket minimal (texte seulement, pings répondus, messages 1 Mio) : TLS épinglé (`connect`), TLS public (`connect_public`), ou **en clair** sur le LAN pour un serveur sans TLS (`connect_plain`, Music Assistant). La réception est annulable sans perte (un message fragmenté se reprend à l'appel suivant). |
 | `upnp` | `discover` (SSDP `M-SEARCH` vers 239.255.255.250:1900), `fetch` (description), `soap` (action), `control_url`, lecture XML minimale par nom de balise |
 
 En cas d'empreinte différente, l'erreur contient `PIN_MISMATCH` : les pilotes passent alors
@@ -328,6 +329,28 @@ name = "Bambu A1"              # optionnel
 - **Image** : la vignette du travail (la plus grande que le trancheur a mise dans le G-code) sert d'image de l'appareil (`/api/devices/{id}/snapshot`).
 - **Pas fait** : lancer une impression (le plateau doit être libre : un humain sur place), la caméra (le flux du U1 ne répond pas en HTTP local), le flux en direct par websocket (le relevé toutes les 5 s suffit).
 - **Tests** : réponses réelles du U1 (`integrations/klipper/fixtures/u1.json`) → forme, points, valeurs ; estimation du temps restant ; Klipper arrêté ; ordres → requêtes.
+
+## `music-assistant` : serveur Music Assistant (`crates/moli-music-assistant`)
+
+- **Couvre** : les lecteurs audibles d'un serveur Music Assistant 2.7+ (AirPlay dont Apple TV
+  et HomePod, Google Cast, Sonos, DLNA, groupes synchronisés…). MA **reste** le serveur
+  musical : sources, comptes, files, flux et synchronisation ne sont pas refaits.
+- **Protocole** : API WebSocket `ws://<hôte>:8095/ws` (`moli-net::ws::connect_plain`) ;
+  jeton longue durée (`token`, rangé par un humain) envoyé par `auth` ; `players/all` et
+  `player_queues/all` au départ, puis les événements `player_*` et `queue_*`.
+- **Configuration** : `host`, `port` (8095).
+- **Points** : `playing`, `state`, `title`, `artist`, `album`, `source`, `volume`, `mute`,
+  `power` (selon le lecteur), `transport` (`next`, `previous`, `stop`), `shuffle`, `repeat`,
+  `play` (élément de la bibliothèque, ou recherche : un seul résultat joué). Aucune adresse
+  web, fichier ni `builtin://` n'est transmise (D5).
+- **Garde** : les membres d'un appareil sont tous les lecteurs qu'un ordre sur lui atteint
+  (groupe, chef et membres d'une synchro, groupe actif) ; un membre inconnu de Moli = ordre
+  refusé.
+- **Ordres** : FIFO de 8, un seul en vol, jamais après l'échéance ni rejoués ; « sans réponse
+  à temps : peut-être fait » puis notice si MA refuse ensuite ; liaison perdue = « peut-être
+  parti ». Question `info` après 30 s de silence, liaison fermée après 10 s sans réponse.
+- **Tests** : modèle sur fixtures reconstruites (`integrations/music-assistant/fixtures`), boucle
+  réelle contre un serveur en mémoire et le vrai hub (`src/tests.rs`).
 
 ## `overkiz` : Somfy TaHoma et Connectivity Kit (`crates/moli-overkiz`)
 
@@ -553,6 +576,7 @@ ni pièce native). Il ne déplace jamais rien. Sans argument : plan à blanc ; `
 | `frigate` | `moli-frigate` | MQTT + HTTP interne 5000 | oui : détection, enregistrement, instantanés | Frigate |
 | `bambu` | `moli-bambu` | MQTT TLS 8883, épinglé | lumière, `control` (humain pour un agent) | pas encore (cible : Bambu Lab A1) |
 | `moonraker` | `moli-moonraker` | HTTP local 7125 | lumière, `control` (humain pour un agent) | Snapmaker U1 |
+| `music-assistant` | `moli-music-assistant` | WebSocket local 8095 (API de Music Assistant), jeton | oui : lecture, volume, sourdine, allumage, piste, aléatoire, répétition, recherche à jouer | pas encore (cible : serveur MA 2.10, Apple TV par AirPlay) |
 | `overkiz` | `moli-overkiz` | API Overkiz : HTTPS local 8443 épinglé, ou cloud Somfy (OAuth) | oui : volets, portails (`open`, `stop`, `my`, `close`), lumière, prise | pas encore (cible : TaHoma en local, Connectivity Kit en cloud) |
 | `tapo` | `moli-tapo` | HTTP 80 + KLAP v2 | oui : tout | pas encore (cible : Tapo L530) |
 | `igd` | `moli-igd` | UPnP IGD (SSDP + SOAP) | non | Livebox |
