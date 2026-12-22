@@ -37,6 +37,7 @@ Construire, lancer, sauvegarder, revenir en arrière : `docs/v3/exploitation/ope
 
 ## Règles
 
+- **Rust est le langage de base du projet** : écrire en Rust le socle, le serveur, les pilotes et les nouveaux outils backend de diagnostic, de collecte et de qualification, y compris temporaires ou externes. Ne pas introduire Python ou Node pour ces usages.
 - Jamais de secret dans un fichier : ils vivent dans le coffre chiffré de Moli (`moli-os secrets set <instance> <nom>`, valeur par un tube, jamais au clavier ni affichée) ; la clé maître arrive par l'environnement. Ne jamais régénérer `MOLI_MASTER_KEY`.
 - Jamais de donnée personnelle dans le dépôt : prénoms, domaine, adresses du réseau, adresses MAC, identifiants d'appareils, clés. Dans les tests et les captures d'appareils, des valeurs fictives (`aa:bb:cc:dd:ee:ff`, `192.168.1.x`, `user@example.com`). `scripts/leak-check.sh` le vérifie ; avec un dossier `../moli-maison/`, il applique aussi sa liste noire privée.
 - Ce dépôt est public, messages de commit compris : rien qui désigne une maison, une personne ou un lieu.
