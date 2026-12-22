@@ -1,0 +1,124 @@
+--- a/engine/moli-courtier/src/tcp.rs
++++ b/engine/moli-courtier/src/tcp.rs
+@@ -1,7 +1,7 @@
+ //! MQTT4 loopback ingress; upstream TCP servers and retained sessions stay disabled.
+ use crate::generation::{Admission, Generation};
+ use crate::{MAX_PACKET, MqttBus, Role};
+-use anyhow::{Result, anyhow, ensure};
++use anyhow::{Context as _, Result, anyhow, ensure};
+ use bytes::BytesMut;
+ use rumqttc::mqttbytes::{
+     Error as DecodeError, QoS,
+@@ -112,6 +112,9 @@
+             "peer already active"
+         );
+     }
++    let role_name=match &peer.role {Role::Hub=>"hub",Role::Module{..}=>"module",Role::Observer{..}=>"observer"};
++    let mut disconnect_received=false;
++    eprintln!("PEER_DIAG_OPEN peer={} role={} task={}",connect.client_id,role_name,tokio::task::id());
+     let outcome=async {
+         let mut link=bus.link(peer.role.clone())?;let publish=link.publisher();
+         write(&mut stream,Packet::ConnAck(ConnAck::new(ConnectReturnCode::Success,false))).await?;
+@@ -120,9 +123,9 @@
+             loop {
+                 let deadline=generations.values().filter_map(Generation::deadline).min().map(tokio::time::Instant::from_std);
+                 tokio::select!{biased;
+-                ()=stop.cancelled()=>break,
++                ()=stop.cancelled()=>{eprintln!("PEER_DIAG_STOP_SELECTED peer={}",connect.client_id);break},
+                 ()=tokio::time::sleep_until(deadline.unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(3600))), if deadline.is_some()=>return Err(anyhow!("generation transition expired")),
+-                packet=read_packet(&mut stream,&mut buffer)=>match packet? {
++                packet=read_packet(&mut stream,&mut buffer)=>match packet.context("diag_read_packet")? {
+                     Packet::Publish(p)=>{ensure!(!p.retain&&!p.dup&&p.qos==QoS::AtMostOnce,"retained/replayed/QoS packet refused");
+                         if let Role::Module{ids}=&peer.role
+                             && let Some(id)=p.topic.strip_prefix("moli/v1/in/") {
+@@ -144,10 +147,10 @@
+                         write(&mut stream,Packet::SubAck(SubAck::new(p.pkid,vec![SubscribeReasonCode::Success(QoS::AtMostOnce);p.filters.len()]))).await?;
+                     }
+                     Packet::PingReq=>write(&mut stream,Packet::PingResp).await?,
+-                    Packet::Disconnect=>break,
++                    Packet::Disconnect=>{disconnect_received=true;eprintln!("PEER_DIAG_DISCONNECT_RECEIVED peer={}",connect.client_id);break},
+                     _=>return Err(anyhow!("MQTT packet refused")),
+                 },
+-                frame=link.recv()=>{let frame=frame?;write(&mut stream,Packet::Publish(Publish::new(frame.topic,QoS::AtMostOnce,frame.body))).await?;}
++                frame=link.recv()=>{let frame=frame.context("diag_local_link_recv")?;write(&mut stream,Packet::Publish(Publish::new(frame.topic,QoS::AtMostOnce,frame.body))).await.context("diag_write_outbound")?;}
+             }}
+             Ok(())
+         }.await;
+@@ -156,6 +159,7 @@
+         }
+         result
+     }.await;
++    eprintln!("PEER_DIAG_END peer={} role={} task={} stop={} disconnect_received={} outcome={:?} chain={}",connect.client_id,role_name,tokio::task::id(),stop.is_cancelled(),disconnect_received,outcome.as_ref().map(|_|()),outcome.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_else(||"ok".into()));
+     active
+         .lock()
+         .map_err(|_| anyhow!("peer registry poisoned"))?
+--- a/engine/moli-modules/src/link.rs
++++ b/engine/moli-modules/src/link.rs
+@@ -128,6 +128,8 @@
+         }
+     }
+     pub async fn flush_disconnect(&mut self) -> Result<()> {
++        let diagnostic_role=match self { Self::Local(_)=>"local",Self::Tcp{role,..}=>match role {Role::Hub=>"hub",Role::Module{..}=>"module",Role::Observer{..}=>"observer"}};
++        eprintln!("PEER_DIAG_CLIENT_CLOSE_BEGIN role={diagnostic_role}");
+         if let Self::Tcp { client, events, .. } = self {
+             // A second poll after an I/O failure reconnects rumqttc and can
+             // drain old commands. Cleanup must only close the existing socket.
+@@ -139,7 +141,7 @@
+             tokio::time::timeout(Duration::from_secs(1), async {
+                 loop {
+                     match events.poll().await {
+-                        Ok(Event::Outgoing(rumqttc::Outgoing::Disconnect)) => return Ok(()),
++                        Ok(Event::Outgoing(rumqttc::Outgoing::Disconnect)) => {eprintln!("PEER_DIAG_CLIENT_DISCONNECT_SIGNAL role={diagnostic_role}");return Ok(())},
+                         Err(error) => return Err(anyhow!(error)),
+                         _ => {}
+                     }
+@@ -147,6 +149,7 @@
+             })
+             .await??;
+         }
++        eprintln!("PEER_DIAG_CLIENT_CLOSE_END role={diagnostic_role}");
+         Ok(())
+     }
+ }
+--- a/engine/moli-runtime/src/mqtt/facade_repair_tests.rs
++++ b/engine/moli-runtime/src/mqtt/facade_repair_tests.rs
+@@ -167,14 +167,20 @@
+     }
+ 
+     async fn close(self) -> Result<()> {
++        eprintln!("PEER_DIAG_RIG_NATIVE_STOP");
+         self.reader_stop.cancel();
+         self.reader.await??;
++        eprintln!("PEER_DIAG_RIG_NATIVE_JOINED");
+         let mut fixture = self.fixture;
++        eprintln!("PEER_DIAG_RIG_HUB_CLOSE");
+         fixture.actor.link.flush_disconnect().await?;
++        eprintln!("PEER_DIAG_RIG_HUB_CLOSED");
+         drop(fixture.actor);
+         drop(fixture.system);
+         drop(fixture.receiver);
++        eprintln!("PEER_DIAG_RIG_BROKER_STOP");
+         self.broker.collect()?;
++        eprintln!("PEER_DIAG_RIG_BROKER_JOINED");
+         fixture.bus.stop()
+     }
+ }
+--- a/engine/moli-runtime/src/mqtt/cache_read_tests.rs
++++ b/engine/moli-runtime/src/mqtt/cache_read_tests.rs
+@@ -704,3 +704,16 @@
+ async fn cache_read_guard_device_return_preserves_native_key() {
+     run_case("device-return", MODES, "legacy/key", removed_device).await;
+ }
++
++#[tokio::test]
++async fn peer_close_diagnostic_once() {
++ for work in [false,true] {
++  eprintln!("PEER_DIAG_CASE_BEGIN queued_work={work}");
++  let mut case=Case::start(Mode::Isolated,"on").await.unwrap();
++  let result=if work {queued_old_state(&mut case).await} else {Ok(())};
++  eprintln!("PEER_DIAG_CASE_ASSERTIONS queued_work={work} result={result:?}");
++  let closed=case.close().await;
++  eprintln!("PEER_DIAG_CASE_END queued_work={work} collected={closed:?}");
++  result.unwrap();closed.unwrap();
++ }
++}
