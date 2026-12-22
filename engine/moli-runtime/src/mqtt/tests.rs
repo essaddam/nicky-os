@@ -385,6 +385,7 @@ async fn v7_t08_catalogue_wait_is_bounded_and_old_incarnation_cannot_halt_curren
         sequence: 999,
         contact: 999,
         cached: false,
+        pulse: false,
         point: point.clone(),
         value: Value::Float(999.0),
         source_ms: moli_core::now_ms(),

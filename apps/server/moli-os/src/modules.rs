@@ -71,21 +71,61 @@ pub fn validate(config: &crate::config::Config) -> Result<()> {
                 "legacy/module owner collision"
             );
         }
-        // This opt-in is a synthetic vertical. Other production configurations
-        // remain legacy; it does not activate any real provider beside fixtures.
-        ensure!(
-            config
-                .drivers
-                .iter()
-                .all(|d| d.enabled == Some(false) || d.kind == "demo"),
-            "V7 fixture mode accepts only synthetic legacy witnesses"
-        );
-        ensure!(
-            config.assistant.is_none() && config.fixtures.is_empty(),
-            "fixture mode does not open provider clients or physical light composites"
-        );
+        let mut all = layout.modules.clone();
+        for spec in facade_specs(config) {
+            spec.validate()?;
+            all.push(spec.module);
+        }
+        moli_modules::Layout {
+            mode: Mode::Merged,
+            modules: all,
+            groups: vec![],
+        }
+        .plan()?;
     }
     Ok(())
+}
+
+fn facade_specs(config: &crate::config::Config) -> Vec<moli_runtime::mqtt::legacy::Spec> {
+    use moli_runtime::mqtt::legacy::Spec;
+    let event = moli_modules::health::Cadence {
+        period_ms: None,
+        missed_reports: 2,
+    };
+    let mut specs = config
+        .drivers
+        .iter()
+        .filter(|d| d.enabled != Some(false))
+        .map(|d| Spec {
+            module: moli_modules::Module {
+                id: d.id.clone(),
+                kind: d.kind.clone(),
+                enabled: true,
+                source_ref: d.id.clone(),
+            },
+            cadence: d.health,
+            devices: d.health_devices.clone(),
+        })
+        .collect::<Vec<_>>();
+    for (id, kind, enabled) in [
+        ("personnes", "people", true),
+        ("energie", "energy", config.energy.is_some()),
+        ("lumieres", "lights", !config.fixtures.is_empty()),
+    ] {
+        if enabled {
+            specs.push(Spec {
+                module: moli_modules::Module {
+                    id: id.into(),
+                    kind: kind.into(),
+                    enabled: true,
+                    source_ref: id.into(),
+                },
+                cadence: event,
+                devices: std::collections::BTreeMap::new(),
+            });
+        }
+    }
+    specs
 }
 #[derive(Debug)]
 pub struct Running {
@@ -93,6 +133,8 @@ pub struct Running {
     transport: JoinHandle<Result<()>>,
     services: Option<JoinHandle<Result<()>>>,
     service_worker: JoinHandle<Result<()>>,
+    // Own the admission channel through worker collection, including native-only plans.
+    _service_pool: moli_modules::services::ServicePool,
     hosts: Vec<JoinHandle<Result<()>>>,
     bus: Option<moli_courtier::MqttBus>,
     stop: CancellationToken,
@@ -145,6 +187,7 @@ pub async fn start(
         credentials,
         layout: expected,
         services,
+        facade_credentials,
     } = boot
     else {
         return Err(anyhow::anyhow!("invalid core role"));
@@ -159,25 +202,10 @@ pub async fn start(
         .filter(|m| m.enabled)
         .cloned()
         .collect::<Vec<_>>();
-    if specs.is_empty() {
-        return Ok(None);
-    }
+    let native_specs = facade_specs(config);
     let stop = parent.child_token();
     let shutting_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut bus = None;
-    let link = if layout.mode == Mode::Merged {
-        let broker = moli_courtier::MqttBus::start()?;
-        let link = ModuleLink::Local(broker.link(moli_courtier::Role::Hub)?);
-        bus = Some(broker);
-        link
-    } else {
-        ModuleLink::remote(
-            port.context("broker port missing")?,
-            credentials.as_ref().context("core credentials missing")?,
-            moli_courtier::Role::Hub,
-        )
-        .await?
-    };
+    let (bus, link) = prepare_hub_link(layout.mode, *port, credentials.as_ref()).await?;
     let provider = std::sync::Arc::new(moli_runtime::mqtt::services::HubServices::new(hub.clone()));
     let (pool, service_worker) = moli_modules::services::ServicePool::new(provider);
     let listener = if let Some(services) = services {
@@ -187,7 +215,17 @@ pub async fn start(
     };
     // Complete all fallible fixture/link construction before starting an actor.
     let prepared = prepare_host(bus.as_ref(), &specs, &pool)?;
-    let (gateway, transport) = HubMqtt::start(hub.clone(), link, specs, stop.clone()).await?;
+    let facade_link = prepare_facade_link(
+        bus.as_ref(),
+        *port,
+        facade_credentials.as_ref(),
+        &native_specs,
+    )
+    .await?;
+    let facade = moli_runtime::mqtt::legacy::Facade::prepare(hub, &native_specs, parent.clone())?;
+    let mut owners = specs;
+    owners.extend(native_specs.into_iter().map(|s| s.module));
+    let (gateway, transport) = HubMqtt::start(hub.clone(), link, owners, stop.clone()).await?;
     let transport = watch(transport, parent, shutting_down.clone());
     let service_worker = watch(
         tokio::spawn(service_worker.run(stop.clone())),
@@ -195,6 +233,11 @@ pub async fn start(
         shutting_down.clone(),
     );
     let mut hosts = Vec::new();
+    hosts.push(watch(
+        tokio::spawn(facade.run(facade_link)),
+        parent,
+        shutting_down.clone(),
+    ));
     if let Some((link, modules)) = prepared {
         hosts.push(watch(
             tokio::spawn(moli_modules::host::run(link, modules, stop.clone())),
@@ -207,7 +250,7 @@ pub async fn start(
             tokio::spawn(moli_modules::services::serve(
                 listener,
                 boot.clone(),
-                pool,
+                pool.clone(),
                 stop.clone(),
             )),
             parent,
@@ -221,11 +264,51 @@ pub async fn start(
         transport,
         services,
         service_worker,
+        _service_pool: pool,
         hosts,
         bus,
         stop,
         shutting_down,
     }))
+}
+
+async fn prepare_hub_link(
+    mode: Mode,
+    port: Option<u16>,
+    credentials: Option<&moli_courtier::Credentials>,
+) -> Result<(Option<moli_courtier::MqttBus>, ModuleLink)> {
+    if mode == Mode::Merged {
+        let bus = moli_courtier::MqttBus::start()?;
+        let link = ModuleLink::Local(bus.link(moli_courtier::Role::Hub)?);
+        return Ok((Some(bus), link));
+    }
+    let link = ModuleLink::remote(
+        port.context("broker port missing")?,
+        credentials.context("core credentials missing")?,
+        moli_courtier::Role::Hub,
+    )
+    .await?;
+    Ok((None, link))
+}
+
+async fn prepare_facade_link(
+    bus: Option<&moli_courtier::MqttBus>,
+    port: Option<u16>,
+    credentials: Option<&moli_courtier::Credentials>,
+    specs: &[moli_runtime::mqtt::legacy::Spec],
+) -> Result<ModuleLink> {
+    let role = moli_courtier::Role::Module {
+        ids: specs.iter().map(|s| s.module.id.clone()).collect(),
+    };
+    if let Some(bus) = bus {
+        return Ok(ModuleLink::Local(bus.link(role)?));
+    }
+    ModuleLink::remote(
+        port.context("broker port missing")?,
+        credentials.context("facade credentials missing")?,
+        role,
+    )
+    .await
 }
 
 type PreparedHost = (ModuleLink, Vec<moli_modules::ModuleContext>);
@@ -237,6 +320,9 @@ fn prepare_host(
     let Some(bus) = bus else {
         return Ok(None);
     };
+    if specs.is_empty() {
+        return Ok(None);
+    }
     let role = moli_courtier::Role::Module {
         ids: specs.iter().map(|m| m.id.clone()).collect(),
     };

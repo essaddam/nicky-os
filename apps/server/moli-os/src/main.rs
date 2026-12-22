@@ -557,6 +557,7 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(config.server.listen).await
             .with_context(|| format!("cannot listen on {}", config.server.listen))?;
         let ui_pin = from_env_or_file("MOLI_UI_PIN")?.as_deref().map(moli_api::UiPin::new);
+        module_runtime = modules::start(&config, &hub, &cancel).await?;
         let (drivers, gates) = spawn_drivers(&config, &hub, &cancel, prepared_home_assistant)?;
         tasks.extend(drivers);
         if let Some(task) = start_timer_scheduler(&config, &hub, &cancel) { tasks.push(task); }
@@ -568,7 +569,6 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
             &config, &hub, energy.as_ref(), history.as_ref(), &cancel,
         ).await?;
         automating = Some(task);
-        module_runtime = modules::start(&config, &hub, &cancel).await?;
         let surfaces = moli_api::Options {
             mqtt: module_runtime.as_ref().map(|running| running.gateway.clone()),
             allowed_hosts: config.server.allowed_hosts.clone(), ui_pin, history,
@@ -680,20 +680,12 @@ async fn start_brains(
     let (automations, task) = moli_automation::Automations::start(
         hub,
         config.automations.clone(),
-        if config.modules.is_some() {
-            None
-        } else {
-            Some(&config.server.data_dir)
-        },
+        Some(&config.server.data_dir),
         cancel.clone(),
     )
     .await
     .context("cannot load the automations")?;
-    let assistant = if config.modules.is_some() {
-        None
-    } else {
-        start_assistant(config, hub, energy, history)?
-    };
+    let assistant = start_assistant(config, hub, energy, history)?;
     if let Some(moli) = &assistant {
         moli.set_automations(automations.clone());
         automations.set_writer(Arc::new(moli.clone()));
@@ -2170,6 +2162,11 @@ kind = "overkiz"
 
     fn driver(kind: &str) -> DriverConfig {
         DriverConfig {
+            health_devices: std::collections::BTreeMap::new(),
+            health: moli_modules::health::Cadence {
+                period_ms: None,
+                missed_reports: 2,
+            },
             id: "t".into(),
             kind: kind.into(),
             enabled: None,

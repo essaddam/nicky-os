@@ -17,6 +17,7 @@ async fn v7_t14_stop_keeps_admitted_business_work_owned_until_real_child_exit() 
     // The test-only child reads this one variable; production master paths
     // remain hardcoded adjacent executables and accept no HTTP program path.
     let boot = Boot::Core {
+        facade_credentials: None,
         services: None,
         port: None,
         credentials: None,

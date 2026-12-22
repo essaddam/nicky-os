@@ -61,7 +61,7 @@ pub(super) fn request(
     owner.admission.fetch_add(1, Ordering::AcqRel);
     if let Some(description) = &owner.description {
         for device in &description.devices {
-            hub.set_availability(&device.id, false);
+            hub.module_availability(&device.id, false);
         }
     }
     if describe {
@@ -145,9 +145,14 @@ pub(super) fn synced(
     owner.resync = None;
     owner.active.store(true, Ordering::Release);
     owner.last_seen = Instant::now();
-    hub.set_driver_status(
-        &super::InstanceId::from(owner.spec.id.as_str()),
-        moli_core::DriverStatus::Running,
-    );
+    if hub
+        .driver_facade(&super::InstanceId::from(owner.spec.id.as_str()))
+        .is_none()
+    {
+        hub.set_driver_status(
+            &super::InstanceId::from(owner.spec.id.as_str()),
+            moli_core::DriverStatus::Running,
+        );
+    }
     Ok(())
 }

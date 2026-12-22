@@ -1,6 +1,15 @@
 //! Included by the real server binary: configuration fails before storage opens.
 use super::*;
 #[test]
+fn v7_facade_accepts_existing_driver_without_opening_storage() {
+    let config: Config = toml::from_str(
+        "[modules]\nmode='merged'\nmodules=[]\n[[driver]]\nid='local_helpers'\nkind='helpers'\n",
+    )
+    .unwrap();
+    assert!(modules::validate(&config).is_ok());
+}
+
+#[test]
 fn v7_t09_invalid_ownership_or_group_leaves_the_core_storage_absent() {
     let root = std::env::temp_dir().join(format!(
         "moli-v7-invalid-{}",

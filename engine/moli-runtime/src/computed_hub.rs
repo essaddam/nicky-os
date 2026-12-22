@@ -179,6 +179,7 @@ impl Hub {
             .map(|owner| Ok::<_, DependencyError>((owner.aggregates(true)?, owner.list()?)))
             .transpose()?;
         let started = Instant::now();
+        let mut initial_outputs = Vec::new();
         let mut engine = self
             .0
             .computed
@@ -209,9 +210,14 @@ impl Hub {
                     .entry(view.reference.id.clone())
                     .or_default()
                     .entry("value".into())
-                    .or_insert(Sample {
-                        value: Value::Null,
-                        ts: moli_core::now_ms(),
+                    .or_insert_with(|| {
+                        if self.driver_facade(&view.reference.id.instance()).is_some() {
+                            initial_outputs.push(view.reference.id.clone());
+                        }
+                        Sample {
+                            value: Value::Null,
+                            ts: moli_core::now_ms(),
+                        }
                     });
             }
             self.0
@@ -230,13 +236,14 @@ impl Hub {
             moli_core::now_ms(),
             &mut projection,
         )?;
+        projection.complete_initial(initial_outputs);
         let events = projection.events;
         let changed = projection.changed;
         drop(signals);
         drop(model);
         drop(engine);
-        for event in events {
-            self.emit(event);
+        for (event, spec) in events {
+            self.emit_owned(event, spec);
         }
         for (evaluation, version) in changed {
             self.record_correlated(
@@ -274,8 +281,44 @@ impl Hub {
 struct ProjectionModel<'a> {
     durations: &'a crate::durations::Durations,
     model: &'a mut Model,
-    events: Vec<Event>,
+    events: Vec<(Event, Option<moli_core::PointSpec>)>,
     changed: Vec<(Evaluation, u64)>,
+}
+impl ProjectionModel<'_> {
+    fn complete_initial(&mut self, initial_outputs: Vec<DeviceId>) {
+        for device in initial_outputs {
+            if self
+                .model
+                .devices
+                .get(&device)
+                .and_then(|d| d.point("value"))
+                .is_none()
+            {
+                continue;
+            }
+            let point = PointId::new(&device, "value");
+            if !self
+                .events
+                .iter()
+                .any(|(event, _)| matches!(event,Event::State {point:p,..} if *p==point))
+                && let Some(sample) = self.model.states.get(&device).and_then(|s| s.get("value"))
+            {
+                self.events.push((
+                    Event::State {
+                        point,
+                        value: sample.value.clone(),
+                        ts: sample.ts,
+                        source_ts: None,
+                    },
+                    self.model
+                        .devices
+                        .get(&device)
+                        .and_then(|d| d.point("value"))
+                        .cloned(),
+                ));
+            }
+        }
+    }
 }
 impl Projection for ProjectionModel<'_> {
     fn source(&self, point: &PointId) -> AggregateSource {
@@ -328,7 +371,8 @@ impl Projection for ProjectionModel<'_> {
             self.model
                 .devices
                 .insert(evaluation.id.clone(), next.clone());
-            self.events.push(Event::DeviceUpserted { device: next });
+            self.events
+                .push((Event::DeviceUpserted { device: next }, None));
         }
         let value = evaluation
             .sample
@@ -361,12 +405,22 @@ impl Projection for ProjectionModel<'_> {
             },
         );
         if changed {
-            self.events.push(Event::State {
-                point: PointId::new(&evaluation.id, "value"),
-                value,
-                ts: moli_core::now_ms(),
-                source_ts: evaluation.sample.as_ref().map(|s| s.ts),
-            });
+            self.model
+                .module_stamps
+                .remove(&PointId::new(&evaluation.id, "value"));
+            self.events.push((
+                Event::State {
+                    point: PointId::new(&evaluation.id, "value"),
+                    value,
+                    ts: moli_core::now_ms(),
+                    source_ts: evaluation.sample.as_ref().map(|s| s.ts),
+                },
+                self.model
+                    .devices
+                    .get(&evaluation.id)
+                    .and_then(|d| d.point("value"))
+                    .cloned(),
+            ));
             let reference = DependencyRef {
                 kind: DependencyKind::Computed,
                 id: evaluation.id.clone(),

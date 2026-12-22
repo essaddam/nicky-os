@@ -5,7 +5,7 @@ use moli_core::{AggregateOp, AggregateSpec, DependencyKind, DependencyRef, Kind}
 
 async fn fixture() -> (
     Hub,
-    mpsc::Receiver<CommandRequest>,
+    crate::driver::Commands,
     DeviceId,
     PointId,
     DependencyRef,

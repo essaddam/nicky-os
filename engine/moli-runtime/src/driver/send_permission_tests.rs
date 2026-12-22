@@ -37,7 +37,7 @@ fn request() -> (
         permit: Some(CommandPermit::new(move |point| {
             point == &target && live.load(Ordering::Acquire)
         })),
-        reply: Arc::new(std::sync::Mutex::new(Some(reply))),
+        reply: crate::driver::CommandResponse::plain(reply),
         claim: Arc::new(AtomicU8::new(Claim::TAKEN)),
     };
     (command, answer, allowed)
@@ -160,4 +160,68 @@ fn a_policy_crossing_the_deadline_cannot_begin_emission() {
 #[test]
 fn a_policy_crossing_the_deadline_also_abandons_the_request() {
     assert!(policy_crosses_deadline(|command| command.abandoned()));
+}
+
+#[tokio::test]
+async fn legacy_generic_issues_keep_the_physical_emission_witness() {
+    use moli_modules::wire::Issue;
+    for emitted in [false, true] {
+        for requested in [
+            Issue::Simulation,
+            Issue::Confirmed,
+            Issue::Executed,
+            Issue::Accepted,
+            Issue::Sent,
+            Issue::NotSent,
+            Issue::Failed,
+            Issue::Refused,
+            Issue::Held,
+            Issue::Uncertain,
+        ] {
+            let (mut command, answer, _) = request();
+            let issue = Arc::new(NativeIssue::default());
+            Arc::get_mut(&mut command.reply).unwrap().issue = Some(issue.clone());
+            if emitted {
+                assert!(command.send_permit(command.deadline).begin_send());
+            }
+            command.reply_issue(requested);
+            let actual = issue.get().unwrap();
+            let expected = match (emitted, requested) {
+                (
+                    false,
+                    Issue::Confirmed
+                    | Issue::Executed
+                    | Issue::Accepted
+                    | Issue::Sent
+                    | Issue::Failed,
+                ) => Issue::NotSent,
+                (true, Issue::Simulation | Issue::NotSent | Issue::Refused | Issue::Held) => {
+                    Issue::Uncertain
+                }
+                _ => requested,
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(
+                answer.await.unwrap().is_ok(),
+                matches!(
+                    expected,
+                    Issue::Confirmed | Issue::Executed | Issue::Accepted | Issue::Sent
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_facade_private_deadline_survives_mutated_diagnostic_fields() {
+    let (mut command, _answer, _) = request();
+    let limit = Instant::now() + Duration::from_millis(30);
+    Arc::get_mut(&mut command.reply).unwrap().until = Some(limit);
+    command.deadline = Instant::now() + Duration::from_secs(10);
+    let permit = command.send_permit(command.deadline);
+    assert_eq!(permit.deadline(), limit);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(command.abandoned());
+    assert!(!permit.wanted());
+    assert!(!permit.begin_send());
 }

@@ -56,7 +56,10 @@ impl Fixture {
         let receiver = hub
             .module_receiver(&InstanceId::from("one"), &spec.kind, owner.commands.clone())
             .unwrap();
+        let core_events = hub.hub_output(stop.clone()).unwrap();
         let actor = Actor {
+            owned_waiting: std::collections::VecDeque::new(),
+            owned: core_events,
             hub,
             link,
             owners: BTreeMap::from([("one".into(), owner)]),
@@ -159,6 +162,8 @@ async fn output_refusal_preserves_ingress_and_does_not_spend_source_recovery_att
     }
 }
 
+#[path = "facade_repair_tests.rs"]
+mod facade_repair_tests;
 #[path = "output_pressure_tests.rs"]
 mod output_pressure_tests;
 

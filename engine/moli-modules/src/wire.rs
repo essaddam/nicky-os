@@ -42,6 +42,8 @@ pub enum Frame {
         source_ms: u64,
         contact: u64,
         cached: bool,
+        #[serde(default)]
+        pulse: bool,
     },
     Seen {
         v: u8,
@@ -50,6 +52,17 @@ pub enum Frame {
         sequence: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Contact>,
+    },
+    Availability {
+        v: u8,
+        module: String,
+        generation: String,
+        catalogue: u32,
+        sequence: u64,
+        device: moli_core::DeviceId,
+        online: bool,
+        contact: u64,
+        cached: bool,
     },
     Occur {
         v: u8,
@@ -189,6 +202,7 @@ impl Frame {
             Self::Describe { v, .. }
             | Self::Observe { v, .. }
             | Self::Seen { v, .. }
+            | Self::Availability { v, .. }
             | Self::Occur { v, .. }
             | Self::Replace { v, .. }
             | Self::Resync { v, .. }

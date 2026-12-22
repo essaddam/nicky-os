@@ -193,7 +193,7 @@ impl ObserverSession {
     }
     pub async fn recv(&mut self) -> Result<Message> {
         loop {
-            let message = tokio::select! {biased; () = self.closed.cancelled()=>Err(anyhow::anyhow!("observer rupture")), () = self.gateway.stop.cancelled()=>Err(anyhow::anyhow!("modules offline")),event=self.receiver.recv()=>event.map_err(|_|anyhow::anyhow!("observer rupture"))};
+            let message = tokio::select! {biased; () = self.closed.cancelled()=>Err(observer_shutdown_error("session closed", "observer rupture")), () = self.gateway.stop.cancelled()=>Err(observer_shutdown_error("Hub stopped", "modules offline")),event=self.receiver.recv()=>event.map_err(|error|observer_channel_error(&error))};
             let message = match message {
                 Ok(message) => message,
                 Err(error) => {
@@ -215,6 +215,28 @@ impl ObserverSession {
                 return Ok(message);
             }
         }
+    }
+}
+fn observer_channel_error(error: &broadcast::error::RecvError) -> anyhow::Error {
+    #[cfg(any(test, feature = "facade-contract-test"))]
+    {
+        anyhow::Error::new(error.clone()).context("observer rupture")
+    }
+    #[cfg(not(any(test, feature = "facade-contract-test")))]
+    {
+        let _ = error;
+        anyhow::anyhow!("observer rupture")
+    }
+}
+fn observer_shutdown_error(detail: &'static str, summary: &'static str) -> anyhow::Error {
+    #[cfg(any(test, feature = "facade-contract-test"))]
+    {
+        anyhow::anyhow!(detail).context(summary)
+    }
+    #[cfg(not(any(test, feature = "facade-contract-test")))]
+    {
+        let _ = detail;
+        anyhow::anyhow!(summary)
     }
 }
 impl Drop for ObserverSession {
@@ -307,7 +329,13 @@ fn snapshot(
         rank,
         ..
     } = *dispatch;
+    #[cfg(any(test, feature = "facade-contract-test"))]
+    let _probe_step = owners
+        .values()
+        .find_map(|owner| super::probe::step(&owner.spec.source_ref));
     for owner in owners.values() {
+        #[cfg(any(test, feature = "facade-contract-test"))]
+        super::health::probe_snapshot(owner, id, "before");
         if let Some(description) = &owner.description {
             for (index, chunk) in owner.installed_parts.iter().enumerate() {
                 publish(
@@ -376,6 +404,10 @@ fn snapshot(
                 }
             }
         }
+    }
+    #[cfg(any(test, feature = "facade-contract-test"))]
+    for owner in owners.values() {
+        super::health::probe_snapshot(owner, id, "after");
     }
     publish(
         publisher,

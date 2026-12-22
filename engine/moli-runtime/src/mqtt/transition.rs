@@ -65,5 +65,5 @@ pub(super) fn begin(owner: &mut Owner, frame: Frame) -> Result<()> {
 }
 pub(super) fn interleaved(owner: &Owner, frame: &Frame) -> bool {
     owner.candidate.is_some()
-        && matches!(frame, Frame::Observe{module,..}|Frame::Occur{module,..}|Frame::Seen{module,..}|Frame::Synced{module,..} if module==&owner.spec.id)
+        && matches!(frame, Frame::Observe{module,..}|Frame::Occur{module,..}|Frame::Seen{module,..}|Frame::Availability{module,..}|Frame::Synced{module,..} if module==&owner.spec.id)
 }

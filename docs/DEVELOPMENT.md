@@ -117,6 +117,30 @@ ponctuels. Les scénarios exigeant un choix d'architecture attendent dans
 [À trancher, avec propositions](v3/decisions/a-trancher.md) : leur présence dans
 une vidéo ou un prototype ne vaut pas validation d'implémentation.
 
+## Campagne #148 — démarrage complet
+
+Depuis la racine, dans l'image de développement :
+
+```sh
+sh scripts/check-v7-startup.sh
+```
+
+Cette campagne exécute explicitement le test
+`v7_full_demo_configuration_publishes_every_native_state_in_three_topologies`,
+ignoré par la sélection ordinaire. Le script construit les trois paquets avec
+le verrou Cargo, utilise leurs exécutables depuis le chemin absolu de
+`${CARGO_TARGET_DIR:-target}/debug`, puis vérifie que la sélection exacte des
+tests ignorés contient exactement ce test. Une sélection vide, un renommage ou
+un échec de compilation échoue ; le code du test exécuté est propagé.
+
+Le démarrage d'une maison complète reste **non qualifié**, suivi dans #148.
+Le corps du test, ses fixtures, ses aides et ses délais sont conservés. Son
+absence de la sélection ordinaire ne transforme pas son dernier échec en
+réussite et ne qualifie pas le socle. Voir le
+[rapport du 16 novembre 2026](reports/2026-11-16-preuves-facade-v7.md).
+Le garde-fou `sh scripts/check.sh` reste obligatoire avant chaque commit ;
+cette campagne explicite le complète pour la qualification du démarrage.
+
 ## Installation et pilotage
 
 Installer chez quelqu'un suit la compétence

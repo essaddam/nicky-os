@@ -14,6 +14,28 @@ Les appareils HTTP simples n'ont pas besoin de pilote : ils passent par un
 
 ## Comment un pilote marche
 
+### Chemin MQTT de compatibilité V7
+
+Avec `[modules]`, tous les pilotes et profils actuels utilisent la façade commune
+de `DriverCtx` : observations sur `in/`, admission unique par le Hub, puis `val/`
+ou `evt/` ; commandes gardées sur `cmd/`, issues sur `res/`. Le transport démarre
+avant les pilotes. Les services privés et les propriétaires métier du Hub sont
+conservés. L’assistant, les automatismes persistants et les compositions restent
+actifs dans les trois topologies.
+
+La façade conserve les protocoles dans le core pendant leur portage. L’arrêt puis
+le retrait de `[modules]` rétablit le chemin historique ; le cache reste écrit
+dans les clés natives. Les clés MQTT hors grammaire ont une correspondance
+injective vérifiée. Le rythme peut être déclaré par instance (`driver.health`)
+ou par appareil (`driver.health_devices`) ; sans déclaration, le repli de
+compatibilité est explicitement événementiel.
+
+L’inventaire du raccord et des adaptations de portage, conservé dans
+`docs/reports/2026-11-14-facade-pilotes-v7.md`,
+distingue les 37 pilotes natifs, les huit profils, les services privés, les preuves
+fournisseur encore nécessaires et les bornes. Ces raccords simulés ne qualifient
+ni une maison réelle ni sa charge, vérifiée séparément par #148.
+
 ### Le contrat (`engine/moli-runtime/src/driver.rs`)
 
 ```rust

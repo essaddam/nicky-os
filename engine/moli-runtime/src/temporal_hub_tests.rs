@@ -75,7 +75,7 @@ async fn auto_h3_a_started_commit_survives_its_waiter_and_never_uses_the_periodi
             correlation: None,
         },
         permit: None,
-        reply: Arc::new(std::sync::Mutex::new(Some(reply))),
+        reply: crate::driver::CommandResponse::plain(reply),
         claim: Arc::new(AtomicU8::new(Claim::TAKEN)),
     };
     let waiting = {

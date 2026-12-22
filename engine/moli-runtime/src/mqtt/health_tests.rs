@@ -343,6 +343,7 @@ async fn real_contacts_during_resync_keep_their_reception_time_until_coherent_re
                 source_ms: 1,
                 contact: 2,
                 cached: false,
+                pulse: false,
             });
         } else {
             f.apply(Frame::Seen {
@@ -380,6 +381,7 @@ async fn real_contacts_during_resync_keep_their_reception_time_until_coherent_re
             source_ms: 1,
             contact: if kind.starts_with("observe") { 3 } else { 1 },
             cached: true,
+            pulse: false,
         });
         f.apply(Frame::Synced {
             v: 1,
@@ -407,3 +409,6 @@ async fn real_contacts_during_resync_keep_their_reception_time_until_coherent_re
         f.close();
     }
 }
+
+#[path = "facade_contract_tests.rs"]
+mod facade_contract;

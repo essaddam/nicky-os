@@ -1,4 +1,6 @@
 //! Real compatibility consumers, synthetic source. No double val→in bridge.
+#[path = "demo_facade.rs"]
+mod demo_facade;
 use moli_core::{Access, Device, Event, InstanceId, Kind, PointSpec, Semantic, Unit, Value};
 use moli_runtime::{BoxFuture, Driver, DriverCtx, Hub, HubOptions, mqtt::HubMqtt, spawn_driver};
 use std::{
@@ -52,6 +54,46 @@ impl Driver for Legacy {
         })
     }
 }
+type TransportTask = tokio::task::JoinHandle<anyhow::Result<()>>;
+async fn compatibility_transport(
+    hub: &Hub,
+    bus: &moli_courtier::MqttBus,
+    stop: &CancellationToken,
+) -> (TransportTask, TransportTask) {
+    let spec = moli_runtime::mqtt::legacy::Spec {
+        devices: std::collections::BTreeMap::new(),
+        module: moli_modules::Module {
+            id: "legacy".into(),
+            kind: "synthetic-legacy".into(),
+            source_ref: "legacy".into(),
+            enabled: true,
+        },
+        cadence: moli_modules::health::Cadence {
+            period_ms: None,
+            missed_reports: 2,
+        },
+    };
+    let facade =
+        moli_runtime::mqtt::legacy::Facade::prepare(hub, std::slice::from_ref(&spec), stop.clone())
+            .unwrap();
+    let (_, transport) = HubMqtt::start(
+        hub.clone(),
+        moli_modules::ModuleLink::Local(bus.link(moli_courtier::Role::Hub).unwrap()),
+        vec![spec.module],
+        stop.clone(),
+    )
+    .await
+    .unwrap();
+    let link = moli_modules::ModuleLink::Local(
+        bus.link(moli_courtier::Role::Module {
+            ids: vec!["legacy".into()],
+        })
+        .unwrap(),
+    );
+    let facade = tokio::spawn(facade.run(link));
+    (facade, transport)
+}
+
 #[tokio::test]
 async fn v7_t13_legacy_event_history_and_energy_have_one_official_ingestion() {
     let dir = std::env::temp_dir().join(format!(
@@ -68,14 +110,7 @@ async fn v7_t13_legacy_event_history_and_energy_have_one_official_ingestion() {
     let (energy, metering) =
         moli_energy::Energy::start(&hub, &dir.join("energy.db"), config, stop.clone()).unwrap();
     let bus = moli_courtier::MqttBus::start().unwrap();
-    let (_, transport) = HubMqtt::start(
-        hub.clone(),
-        moli_modules::ModuleLink::Local(bus.link(moli_courtier::Role::Hub).unwrap()),
-        vec![],
-        stop.clone(),
-    )
-    .await
-    .unwrap();
+    let (facade, transport) = compatibility_transport(&hub, &bus, &stop).await;
     let (tx, rx) = mpsc::channel(2);
     let driver = spawn_driver(
         &hub,
@@ -111,6 +146,7 @@ async fn v7_t13_legacy_event_history_and_energy_have_one_official_ingestion() {
     let summary = energy.summary().await.unwrap();
     stop.cancel();
     driver.await.unwrap();
+    facade.await.unwrap().unwrap();
     metering.await.unwrap();
     recording.await.unwrap().unwrap();
     transport.await.unwrap().unwrap();
@@ -325,6 +361,7 @@ async fn publish_measurements(
             value: Value::Float(quantity),
             contact: u64::try_from(index + 1).unwrap(),
             cached: false,
+            pulse: false,
             source_ms: moli_core::now_ms(),
         };
         writer

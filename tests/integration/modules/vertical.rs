@@ -20,7 +20,12 @@ async fn v7_t01_t09_real_core_serves_two_fixture_instances_and_disables_all_modu
     let status = disabled.get("/api/modules-fixture").await;
     let children = disabled.children.clone();
     disabled.stop();
-    assert_eq!(status["enabled"], false);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(
+        status["ownership"].as_array().unwrap().len(),
+        1,
+        "the household still uses the facade"
+    );
     assert_eq!(children.len(), 1);
     assert_eq!(children[0]["role"], "core");
     let layout:moli_modules::Layout=toml::from_str("mode='merged'\n[[modules]]\nid='disabled'\nkind='ariston'\nsource_ref='disabled_source'\nenabled=false\n").unwrap();

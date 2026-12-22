@@ -44,6 +44,7 @@ pub(super) fn apply(
     rank: &AtomicU64,
 ) -> Result<()> {
     match frame {
+        frame @ Frame::Availability { .. } => availability(hub, owner, frame, publisher, rank),
         frame @ Frame::Replace { .. } => super::transition::begin(owner, frame),
         frame @ Frame::Describe { .. } => describe(hub, owner, frame, publisher, rank),
         frame @ (Frame::Observe { .. } | Frame::Occur { .. }) => {
@@ -131,6 +132,55 @@ pub(super) fn apply(
         }
         _ => Err(anyhow::anyhow!("invalid observation frame")),
     }
+}
+
+fn availability(
+    hub: &Hub,
+    owner: &mut Owner,
+    frame: Frame,
+    publisher: &LinkPublisher,
+    rank: &AtomicU64,
+) -> Result<()> {
+    if let Frame::Availability {
+        generation: incoming,
+        ..
+    } = &frame
+        && wait_for_description(owner, incoming, &frame)?
+    {
+        return Ok(());
+    }
+    let Frame::Availability {
+        module,
+        generation: incoming,
+        catalogue,
+        sequence,
+        device,
+        online,
+        contact,
+        cached,
+        ..
+    } = frame
+    else {
+        unreachable!()
+    };
+
+    ensure!(
+        module == owner.spec.id
+            && incoming == generation(owner)?
+            && catalogue == owner.catalogue.load(Ordering::Acquire)
+            && !owner.terminal,
+        "stale device status"
+    );
+    let gap = owner.sequence.checked_add(1) != Some(sequence);
+    super::health::status(owner, &device, online, contact, cached)?;
+    owner.sequence = sequence;
+    owner.last_seen = Instant::now();
+    if gap {
+        recovery::request(hub, owner, false, publisher, rank);
+    } else if let Some(repair) = &mut owner.resync {
+        repair.numbered(sequence, false);
+    }
+    Ok(())
 }
 
 fn describe(
@@ -311,7 +361,7 @@ fn install_description(
     owner.commands.install(identities.clone());
     owner.identities = identities;
     hub.module_install(&InstanceId::from(module), &description.devices)?;
-    super::health::install(owner, &description, owner.resync.is_none());
+    install_health(owner, &description);
     if let Some(candidate) = owner.candidate.take() {
         *owner
             .generation
@@ -322,6 +372,7 @@ fn install_description(
             .store(candidate.catalogue, Ordering::Release);
         owner.sequence = 0;
         owner.resync_attempts = 0;
+        hub.refresh_owned_counters(&description.devices);
     }
     owner.description = Some(description);
     owner.description_started = None;
@@ -334,7 +385,7 @@ fn install_description(
         Ordering::Release,
     );
     owner.last_seen = Instant::now();
-    hub.set_driver_status(&InstanceId::from(module), DriverStatus::Running);
+    hub.module_ready(&InstanceId::from(module));
     owner.installed_parts = std::mem::take(&mut owner.parts).into();
     owner.metadata_incomplete.store(false, Ordering::Release);
     owner.metadata_ready.store(false, Ordering::Release);
@@ -346,6 +397,14 @@ fn install_description(
     ));
     drain_waiting(hub, owner, publisher, rank)
 }
+fn install_health(owner: &mut Owner, description: &Description) {
+    let graceful = owner.candidate.is_some();
+    super::health::install(owner, description, owner.resync.is_none() && !graceful);
+    if graceful {
+        super::health::new_generation(owner);
+    }
+}
+
 fn drain_waiting(
     hub: &Hub,
     owner: &mut Owner,
@@ -358,7 +417,12 @@ fn drain_waiting(
             super::discontinuity::record(owner, &frame);
             continue;
         }
-        if let Err(error) = observe(hub, owner, &frame, publisher, rank) {
+        let result = if matches!(frame, Frame::Availability { .. }) {
+            apply(hub, owner, frame.clone(), publisher, rank)
+        } else {
+            observe(hub, owner, &frame, publisher, rank)
+        };
+        if let Err(error) = result {
             super::discontinuity::record(owner, &frame);
             for remaining in waiting {
                 super::discontinuity::record(owner, &remaining);
@@ -375,6 +439,8 @@ fn observe(
     publisher: &LinkPublisher,
     rank: &AtomicU64,
 ) -> Result<()> {
+    #[cfg(any(test, feature = "facade-contract-test"))]
+    let _probe_step = super::probe::step(&owner.spec.source_ref);
     let occurrence = matches!(frame, Frame::Occur { .. });
     let (Frame::Observe {
         module,
@@ -427,27 +493,18 @@ fn observe(
         spec.access.read && spec.kind.is_occurrence() == occurrence,
         "observation/occurrence kind mismatch"
     );
-    let canonical = if *value == Value::Null {
-        Value::Null
-    } else {
-        validate(&spec.kind, value)?
-    };
-    let (contact, cached) = match frame {
-        Frame::Observe {
-            contact, cached, ..
-        } => (*contact, *cached),
-        _ => (*sequence, false),
-    };
-    let fresh = super::health::sample(owner, point, contact, cached, Instant::now())?;
-    let stamp = sample_stamp(
+    let canonical = canonical(hub, module, &spec.kind, value)?;
+    let fresh = sample_contact(hub, owner, frame, point, occurrence, *sequence)?;
+    let mut stamp = sample_stamp(
         module, incoming, *catalogue, *sequence, *source_ms, &canonical,
     );
+    stamp.quality = quality(hub, owner, frame, &canonical);
     if occurrence {
         hub.module_occur(point, &canonical)?;
     } else if fresh || hub.module_present(point).is_none() {
-        hub.module_observe(point, canonical.clone(), stamp.clone());
+        hub.module_observe(point, canonical.clone(), stamp.clone(), force(owner, frame));
     }
-    hub.set_availability(
+    hub.module_availability(
         &device,
         super::health::available(owner, &device, Instant::now()),
     );
@@ -468,6 +525,75 @@ fn observe(
         );
     }
     publish_value(hub, owner, point, publisher, rank)
+}
+
+fn sample_contact(
+    hub: &Hub,
+    owner: &mut Owner,
+    frame: &Frame,
+    point: &PointId,
+    occurrence: bool,
+    sequence: u64,
+) -> Result<bool> {
+    let (contact, cached) = match frame {
+        Frame::Observe {
+            contact, cached, ..
+        } => (*contact, *cached),
+        _ => (sequence, false),
+    };
+    let native = hub
+        .driver_facade(&InstanceId::from(owner.spec.id.as_str()))
+        .is_some();
+    let old_native_contact =
+        native && (occurrence || super::health::status_covers(owner, point, contact));
+    super::health::sample(
+        owner,
+        point,
+        contact,
+        cached || old_native_contact,
+        Instant::now(),
+    )
+}
+
+fn canonical(hub: &Hub, module: &str, kind: &moli_core::Kind, value: &Value) -> Result<Value> {
+    if *value == Value::Null {
+        Ok(Value::Null)
+    } else if hub.driver_facade(&InstanceId::from(module)).is_some() {
+        super::legacy::reading(kind, value)
+    } else {
+        Ok(validate(kind, value)?)
+    }
+}
+
+fn quality(hub: &Hub, owner: &Owner, frame: &Frame, value: &Value) -> String {
+    if *value == Value::Null {
+        "unknown"
+    } else if matches!(frame, Frame::Observe { cached: true, .. }) {
+        "cached"
+    } else if owner.spec.kind != "demo"
+        && hub
+            .driver_facade(&InstanceId::from(owner.spec.id.as_str()))
+            .is_some()
+    {
+        "observed"
+    } else {
+        "simulated"
+    }
+    .into()
+}
+
+fn force(owner: &Owner, frame: &Frame) -> bool {
+    owner.active.load(Ordering::Acquire)
+        && owner.resync.is_none()
+        && owner.candidate.is_none()
+        && matches!(
+            frame,
+            Frame::Observe {
+                pulse: true,
+                cached: false,
+                ..
+            }
+        )
 }
 
 fn publish_value(
@@ -499,7 +625,11 @@ fn publish_value(
     )
 }
 
-fn wait_for_description(owner: &mut Owner, incoming: &str, frame: &Frame) -> Result<bool> {
+pub(super) fn wait_for_description(
+    owner: &mut Owner,
+    incoming: &str,
+    frame: &Frame,
+) -> Result<bool> {
     // The installed schema is immutable within this generation. Live traffic
     // preceding a requested re-description can use it without filling a prefix.
     if owner.description.is_some() {
@@ -573,7 +703,7 @@ pub(super) fn current(owner: &Owner, frame: &Frame) -> bool {
                     Some(_) => owner.terminal && *index == 0,
                 }
         }
-        Frame::Observe { module, generation, sequence, .. } | Frame::Occur { module, generation, sequence, .. } => {
+        Frame::Observe { module, generation, sequence, .. } | Frame::Occur { module, generation, sequence, .. } | Frame::Availability { module,generation,sequence,.. } => {
             module == &owner.spec.id
                 && !owner.terminal
                 && expected.as_deref().is_none_or(|g| g == generation)
@@ -582,7 +712,7 @@ pub(super) fn current(owner: &Owner, frame: &Frame) -> bool {
                 && !owner
                     .waiting
                     .iter()
-                    .any(|frame| matches!(frame,Frame::Observe{sequence:old,..} | Frame::Occur{sequence:old,..} if old==sequence))
+                    .any(|frame| matches!(frame,Frame::Observe{sequence:old,..} | Frame::Occur{sequence:old,..} | Frame::Availability{sequence:old,..} if old==sequence))
         }
         Frame::Seen {
             module, generation, ..

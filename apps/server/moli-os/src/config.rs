@@ -190,8 +190,21 @@ pub struct DriverConfig {
     pub kind: String,
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Compatibility sources without an attested cadence declare event-only.
+    #[serde(default = "event_cadence")]
+    pub health: moli_modules::health::Cadence,
+    #[serde(default)]
+    pub health_devices:
+        std::collections::BTreeMap<moli_core::DeviceId, moli_modules::health::Cadence>,
     #[serde(default = "empty_table")]
     pub options: toml::Value,
+}
+
+fn event_cadence() -> moli_modules::health::Cadence {
+    moli_modules::health::Cadence {
+        period_ms: None,
+        missed_reports: 2,
+    }
 }
 
 fn empty_table() -> toml::Value {

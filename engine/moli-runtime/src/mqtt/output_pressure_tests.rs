@@ -485,6 +485,7 @@ async fn a_refused_snapshot_can_report_failure_immediately_without_closing_its_s
         source_ms: 1,
         contact: 1,
         cached: false,
+        pulse: false,
     };
     let room = moli_courtier::MAX_PACKET - observation.encode().unwrap().len();
     if let Frame::Observe { value, .. } = &mut observation {

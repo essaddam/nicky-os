@@ -38,7 +38,14 @@ async fn host_death_recovers_with_a_new_generation_in_each_topology() {
             }
             assert_eq!(new["available"], true);
         }
-        assert_eq!(changed, if mode == Mode::Isolated { 1 } else { 2 });
+        assert_eq!(
+            changed,
+            match mode {
+                Mode::Isolated => 1,
+                Mode::Grouped => 2,
+                Mode::Merged => 3,
+            }
+        );
         running.stop();
     }
 }

@@ -1,6 +1,7 @@
 //! Actual assembled processes must be provided by the allocated build.
 #[path = "incidents.rs"]
 mod incidents;
+mod native_only;
 pub mod support;
 use anyhow::Context as _;
 use moli_modules::plan::Mode;
@@ -58,8 +59,8 @@ async fn v7_t10_three_topologies_keep_fixture_identity_and_canonical_values() {
             "core+broker/hosts count, master counted separately"
         );
         let owners = ownership["ownership"].as_array().unwrap();
-        assert_eq!(owners.len(), 2);
-        for owner in owners {
+        assert_eq!(owners.len(), 3);
+        for owner in owners.iter().filter(|owner| owner["module"] != "personnes") {
             let generation = owner["generation"].as_str().unwrap();
             assert_eq!(generation.len(), 32);
             assert!(generation.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -149,6 +150,168 @@ async fn v7_public_second_module_runs_unchanged_in_every_topology() {
             observer.close().await
         }
         .await;
+        running.stop();
+        result.unwrap();
+    }
+}
+
+async fn check_native_persistence(running: &support::Assembly) -> anyhow::Result<()> {
+    let listing = running.get("/api/automations").await;
+    let mut automation = listing["automations"]
+        .as_array()
+        .context("automation listing")?
+        .iter()
+        .find(|row| row["automation"]["id"] == "facade_persistence")
+        .context("persisted automation loaded in V7")?["automation"]
+        .clone();
+    assert_eq!(automation["enabled"], false);
+    automation["name"] = serde_json::json!("Synthetic persisted edit");
+    let (status, _, saved) = running
+        .request(
+            "PUT",
+            "/api/automations/facade_persistence",
+            &automation.to_string(),
+        )
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(saved["automation"]["enabled"], false);
+    let persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        running.directory().join("data/automations.json"),
+    )?)?;
+    assert!(
+        persisted["automations"]
+            .as_array()
+            .context("disk automations")?
+            .iter()
+            .any(|row| row["id"] == "facade_persistence"
+                && row["name"] == "Synthetic persisted edit"
+                && row["enabled"] == false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn v7_legacy_automation_persistence_works_in_every_topology() {
+    for mode in [Mode::Merged, Mode::Grouped, Mode::Isolated] {
+        let running = support::Assembly::facade(mode).await;
+        let result = check_native_persistence(&running).await;
+        running.stop();
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v7_legacy_facade_demo_and_hub_helpers_work_in_every_topology() {
+    for mode in [Mode::Merged, Mode::Grouped, Mode::Isolated] {
+        let running = support::Assembly::facade(mode).await;
+        let result = async {
+            let mut source = running.observer().await?;
+            assert_eq!(
+                source.descriptions["hue"]["devices"]
+                    .as_array()
+                    .context("demo inventory")?
+                    .len(),
+                1
+            );
+            let point = "hue:suspension-1/on";
+            let before = source.values[point]["value"]
+                .as_bool()
+                .context("demo state")?;
+            let outcome = source
+                .command("native_demo", point, serde_json::json!(!before))
+                .await?;
+            assert_eq!(outcome["status"], "non_envoye");
+            assert_eq!(outcome["reason"], "simulation");
+            let _ = source.snapshot("after_native").await?;
+            assert_eq!(source.values[point]["value"], !before);
+            let outcome = source
+                .command(
+                    "native_button",
+                    "local_helpers:button/press",
+                    serde_json::Value::Null,
+                )
+                .await?;
+            assert_eq!(outcome["status"], "accepte");
+            let _ = source.snapshot("after_native_button").await?;
+            assert!(!source.values.contains_key("local_helpers:button/press"));
+            assert_eq!(source.values["local_helpers:counter/value"]["value"], 0);
+            assert_eq!(
+                source.values["local_helpers:counter/value"]["stamp"]["quality"],
+                "computed"
+            );
+            assert_eq!(
+                source.values["local_helpers:calculation/value"]["value"],
+                serde_json::Value::Null
+            );
+            assert_eq!(
+                source.values["local_helpers:calculation/value"]["stamp"]["quality"],
+                "unknown"
+            );
+            assert!(source.values.contains_key("local_helpers:timer/state"));
+            assert!(
+                source
+                    .values
+                    .contains_key("local_helpers:calculation/value")
+            );
+            source.close().await?;
+            let mut lights = running.observer().await?;
+            let outcome = lights
+                .command(
+                    "native_composite",
+                    "lumieres:synthetic/on",
+                    serde_json::json!(false),
+                )
+                .await?;
+            assert_eq!(outcome["status"], "accepte");
+            lights.close().await?;
+            let ownership = running.get("/api/modules-fixture").await;
+            assert!(
+                ownership["ownership"]
+                    .as_array()
+                    .context("owners")?
+                    .iter()
+                    .all(|o| o["available"] == true)
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        running.stop();
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "Campagne explicite #148 : démarrage maison complète non qualifié ; scripts/check-v7-startup.sh"]
+async fn v7_full_demo_configuration_publishes_every_native_state_in_three_topologies() {
+    let expected = support::villa_expected();
+    assert!(expected.len() >= 20);
+    assert!(expected.values().map(Vec::len).sum::<usize>() > 200);
+    for mode in [Mode::Merged, Mode::Grouped, Mode::Isolated] {
+        eprintln!("DEMO_MODE {mode:?}");
+        let running = support::Assembly::villa(mode).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let status = running.get("/api/modules-fixture").await;
+                let owners = status["ownership"].as_array().unwrap();
+                let devices = running.get("/api/devices").await;
+                if expected.iter().all(|(id, points)| {
+                    owners
+                        .iter()
+                        .any(|owner| owner["module"] == *id && owner["available"] == true)
+                        && points
+                            .iter()
+                            .all(|point| support::state_point(&devices, point).is_some())
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if result.is_err() {
+            eprintln!("DEMO_EXPECTED {expected:?}");
+            eprintln!("DEMO_OWNERS {}", running.get("/api/modules-fixture").await);
+        }
         running.stop();
         result.unwrap();
     }

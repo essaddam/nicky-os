@@ -19,6 +19,7 @@ pub struct ModuleCompletion {
 }
 #[derive(Debug)]
 struct Capability {
+    native: Option<Arc<crate::driver::NativeIssue>>,
     module: String,
     permit: SendPermit,
     stop: tokio_util::sync::CancellationToken,
@@ -48,7 +49,12 @@ impl Drop for HttpCollection {
             && let Some(capability) = sends.get_mut(&self.id)
         {
             capability.http_active = false;
-            if capability.retired {
+            if capability.retired
+                && capability
+                    .native
+                    .as_ref()
+                    .is_none_or(|native| native.collected())
+            {
                 sends.remove(&self.id);
             }
         }
@@ -66,6 +72,7 @@ impl Hub {
         module: &str,
         permit: SendPermit,
         stop: tokio_util::sync::CancellationToken,
+        native: Option<Arc<crate::driver::NativeIssue>>,
     ) -> bool {
         self.0.module_commands.sends.lock().is_ok_and(|mut sends| {
             if sends.len() >= 64
@@ -77,6 +84,7 @@ impl Hub {
             sends.insert(
                 id.to_owned(),
                 Capability {
+                    native,
                     module: module.to_owned(),
                     permit,
                     stop,
@@ -92,7 +100,12 @@ impl Hub {
         if let Ok(mut sends) = self.0.module_commands.sends.lock()
             && let Some(capability) = sends.get_mut(id)
         {
-            if capability.http_active {
+            if capability.http_active
+                || capability
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| !native.collected())
+            {
                 capability.retired = true;
             } else {
                 sends.remove(id);
@@ -162,6 +175,18 @@ impl Hub {
     }
     pub fn module_in_flight(&self) -> usize {
         self.0.module_commands.sends.lock().map_or(64, |s| s.len())
+    }
+    pub(crate) fn collect_native_sends(&self) {
+        if let Ok(mut sends) = self.0.module_commands.sends.lock() {
+            sends.retain(|_, capability| {
+                !capability.retired
+                    || capability.http_active
+                    || capability
+                        .native
+                        .as_ref()
+                        .is_some_and(|native| !native.collected())
+            });
+        }
     }
     /// Acquired outcomes, including those collected after the response deadline.
     /// At most 128 receipts; full late command audit uses the ordinary journal.

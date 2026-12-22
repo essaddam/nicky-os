@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::Hub;
+
+pub(crate) mod detail;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -124,7 +126,87 @@ impl DriverShutdown {
     }
 }
 
-type CommandReply = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<(), crate::CommandError>>>>>;
+type CommandReply = Arc<CommandResponse>;
+type ResponseSender = Option<oneshot::Sender<Result<(), crate::CommandError>>>;
+#[derive(Debug)]
+pub(crate) struct CommandResponse {
+    sender: Mutex<ResponseSender>,
+    issue: Option<Arc<NativeIssue>>,
+    until: Option<Instant>,
+}
+impl CommandResponse {
+    pub(crate) fn plain(sender: oneshot::Sender<Result<(), crate::CommandError>>) -> Arc<Self> {
+        Arc::new(Self {
+            sender: Mutex::new(Some(sender)),
+            issue: None,
+            until: None,
+        })
+    }
+    pub(crate) fn tracked(
+        sender: oneshot::Sender<Result<(), crate::CommandError>>,
+        issue: Arc<NativeIssue>,
+        until: Instant,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            sender: Mutex::new(Some(sender)),
+            issue: Some(issue),
+            until: Some(until),
+        })
+    }
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, ResponseSender>> {
+        self.sender.lock()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NativeIssue {
+    value: Mutex<Option<moli_modules::wire::Issue>>,
+    emitted: Arc<AtomicBool>,
+    /// Error-text bound of a facade command (§ 7.3); `None` keeps it whole.
+    detail: Option<detail::Detail>,
+    /// R10 of the facade's admission model: what preparing the command
+    /// holds, released with the issue's last holder (staging, the request's
+    /// reply, the facade's work task), never before.
+    _charge: Option<crate::mqtt::legacy::budget::Charge>,
+}
+impl NativeIssue {
+    pub(crate) fn bounded(detail: detail::Detail) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn with_charge(self, charge: crate::mqtt::legacy::budget::Charge) -> Self {
+        Self {
+            _charge: Some(charge),
+            ..self
+        }
+    }
+    pub(crate) fn collected(&self) -> bool {
+        Arc::strong_count(&self.emitted) == 1
+    }
+    pub(crate) fn get(&self) -> Option<moli_modules::wire::Issue> {
+        self.value.lock().ok().and_then(|v| *v)
+    }
+    fn record(&self, issue: moli_modules::wire::Issue) -> moli_modules::wire::Issue {
+        use moli_modules::wire::Issue;
+        let emitted = self.emitted.load(Ordering::Acquire);
+        let issue = match (emitted, issue) {
+            (
+                false,
+                Issue::Confirmed | Issue::Executed | Issue::Accepted | Issue::Sent | Issue::Failed,
+            ) => Issue::NotSent,
+            (true, Issue::NotSent | Issue::Simulation | Issue::Refused | Issue::Held) => {
+                Issue::Uncertain
+            }
+            _ => issue,
+        };
+        if let Ok(mut value) = self.value.lock() {
+            *value = Some(issue);
+        }
+        issue
+    }
+}
 
 /// A live authorization checked again until the transport sends an order.
 #[derive(Clone)]
@@ -281,6 +363,7 @@ fn command_wanted(
     point: &PointId,
     permit: Option<&CommandPermit>,
 ) -> bool {
+    let deadline = reply.until.map_or(deadline, |until| deadline.min(until));
     Instant::now() < deadline
         && claim.load(Ordering::Acquire) != Claim::LEFT
         && permit.is_none_or(|permit| permit.allows(point))
@@ -294,6 +377,48 @@ fn command_wanted(
 }
 
 impl CommandRequest {
+    pub(crate) fn reply_delivery(self, reason: String, emitted: bool) {
+        if let Some(slot) = &self.reply.issue {
+            slot.record(if emitted {
+                moli_modules::wire::Issue::Uncertain
+            } else {
+                moli_modules::wire::Issue::NotSent
+            });
+        }
+        self.reply(Err(reason));
+    }
+    /// Explicit generic outcome, preserved by the MQTT facade. Historical
+    /// callers keep their Result API without claiming state confirmation.
+    pub fn reply_issue(self, issue: moli_modules::wire::Issue) {
+        let issue = self
+            .reply
+            .issue
+            .as_ref()
+            .map_or(issue, |slot| slot.record(issue));
+        let result = match issue {
+            moli_modules::wire::Issue::Confirmed
+            | moli_modules::wire::Issue::Executed
+            | moli_modules::wire::Issue::Accepted
+            | moli_modules::wire::Issue::Sent => Ok(()),
+            moli_modules::wire::Issue::Refused => Err(crate::CommandError::AccessDenied),
+            moli_modules::wire::Issue::Simulation => Err(crate::CommandError::Driver(
+                moli_i18n::tr!("modules.simulation_error"),
+            )),
+            moli_modules::wire::Issue::NotSent => Err(crate::CommandError::Driver(moli_i18n::tr!(
+                "modules.not_sent_error"
+            ))),
+            moli_modules::wire::Issue::Failed => Err(crate::CommandError::Driver(moli_i18n::tr!(
+                "modules.failed_error"
+            ))),
+            moli_modules::wire::Issue::Held => Err(crate::CommandError::Driver(moli_i18n::tr!(
+                "modules.held_error"
+            ))),
+            moli_modules::wire::Issue::Uncertain => Err(crate::CommandError::Driver(
+                moli_i18n::tr!("modules.uncertain_error"),
+            )),
+        };
+        self.reply_result(result);
+    }
     /// Nobody waits for the answer any more: the hub timed out, or the
     /// caller gave up. A driver checks it right before each step that sends
     /// the order (connecting, writing): an order its caller renounced before
@@ -317,8 +442,13 @@ impl CommandRequest {
             permit: self.permit.clone(),
             reply: Arc::clone(&self.reply),
             claim: Arc::clone(&self.claim),
-            deadline: deadline.min(self.deadline),
-            emitted: Arc::new(AtomicBool::new(false)),
+            deadline: deadline
+                .min(self.deadline)
+                .min(self.reply.until.unwrap_or(self.deadline)),
+            emitted: self.reply.issue.as_ref().map_or_else(
+                || Arc::new(AtomicBool::new(false)),
+                |slot| slot.emitted.clone(),
+            ),
         }
     }
 
@@ -346,14 +476,124 @@ impl CommandRequest {
     }
 
     /// Returns a structured business-command error without losing its HTTP class.
-    pub fn reply_result(self, result: Result<(), crate::CommandError>) {
-        if let Some(reply) = self
+    ///
+    /// A facade command keeps a bounded error text (§ 7.3 of the admission
+    /// model): redact and cut first, send, release the lock, then log the
+    /// full text, so the verdict never waits for the log.
+    pub fn reply_result(self, mut result: Result<(), crate::CommandError>) {
+        let bound = self
+            .reply
+            .issue
+            .as_deref()
+            .and_then(|issue| issue.detail.as_ref());
+        let full = match (&mut result, bound) {
+            (Err(error), Some(bound)) => detail::bound(error, bound, &self.point, &self.value),
+            _ => None,
+        };
+        let sender = self
             .reply
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(sender) = sender else { return };
+        // Counted only with a sender present: exactly the texts the Hub
+        // receives cut.
+        if let (Some(_), Some(bound)) = (&full, bound) {
+            bound.count_cut();
+        }
+        let _ = sender.send(result);
+        if let (Some(full), Some(bound)) = (full, bound) {
+            detail::journal(&full, bound);
+        }
+    }
+}
+
+/// Lever 3 of the facade's admission model (§ 9.6): a facade source's single
+/// command slot instead of `mpsc(64)`. A new command replaces an occupant
+/// nobody wants any more (`abandoned`, exactly `command_wanted`), which is
+/// answered "expired" as `next_command` would have; a wanted occupant keeps
+/// its place and the newcomer is refused, as with a full channel. The
+/// replacements are counted here, for `next_command` to log them (M7).
+#[derive(Debug, Default)]
+pub(crate) struct NativeSlot {
+    cell: Mutex<Option<CommandRequest>>,
+    ready: tokio::sync::Notify,
+    replaced: AtomicU64,
+    closed: AtomicBool,
+}
+impl NativeSlot {
+    /// Gives the command back when an occupant is still wanted, or when
+    /// the driver closed its commands.
+    pub(crate) fn try_send(&self, command: CommandRequest) -> Result<(), Box<CommandRequest>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Box::new(command));
+        }
+        let stale = {
+            let mut cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            if cell.as_ref().is_some_and(|occupant| !occupant.abandoned()) {
+                return Err(Box::new(command));
+            }
+            cell.replace(command)
+        };
+        if let Some(stale) = stale {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+            stale.reply_delivery("expired".into(), false);
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+    fn take(&self) -> Option<CommandRequest> {
+        self.cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
-        {
-            let _ = reply.send(result);
+    }
+}
+
+/// The commands a driver receives: its own channel, or a facade slot.
+#[derive(Debug)]
+pub(crate) enum Commands {
+    Channel(mpsc::Receiver<CommandRequest>),
+    Slot(Arc<NativeSlot>),
+}
+impl From<mpsc::Receiver<CommandRequest>> for Commands {
+    fn from(receiver: mpsc::Receiver<CommandRequest>) -> Self {
+        Self::Channel(receiver)
+    }
+}
+impl Commands {
+    /// `None` once closed and empty (a slot: once its facade is gone).
+    pub(crate) async fn recv(&mut self) -> Option<CommandRequest> {
+        match self {
+            Self::Channel(receiver) => receiver.recv().await,
+            Self::Slot(slot) => loop {
+                if let Some(command) = slot.take() {
+                    return Some(command);
+                }
+                if slot.closed.load(Ordering::Acquire) || Arc::strong_count(slot) == 1 {
+                    return None;
+                }
+                slot.ready.notified().await;
+            },
+        }
+    }
+    pub(crate) fn try_recv(&mut self) -> Result<CommandRequest, mpsc::error::TryRecvError> {
+        match self {
+            Self::Channel(receiver) => receiver.try_recv(),
+            Self::Slot(slot) => slot.take().ok_or(mpsc::error::TryRecvError::Empty),
+        }
+    }
+    pub(crate) fn close(&mut self) {
+        match self {
+            Self::Channel(receiver) => receiver.close(),
+            Self::Slot(slot) => slot.closed.store(true, Ordering::Release),
+        }
+    }
+    /// Occupants replaced since the last call (always 0 for a channel).
+    fn replaced(&self) -> u64 {
+        match self {
+            Self::Channel(_) => 0,
+            Self::Slot(slot) => slot.replaced.swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -364,7 +604,7 @@ impl CommandRequest {
 pub struct DriverCtx {
     hub: Hub,
     instance: InstanceId,
-    commands: mpsc::Receiver<CommandRequest>,
+    commands: Commands,
     cancel: CancellationToken,
     shutdown: DriverShutdown,
 }
@@ -373,13 +613,13 @@ impl DriverCtx {
     pub(crate) fn new(
         hub: Hub,
         instance: InstanceId,
-        commands: mpsc::Receiver<CommandRequest>,
+        commands: impl Into<Commands>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             hub,
             instance,
-            commands,
+            commands: commands.into(),
             shutdown: DriverShutdown {
                 cancel: cancel.clone(),
                 grace: None,
@@ -534,8 +774,24 @@ impl DriverCtx {
     /// equals the previous one, because each one is a new event.
     pub fn pulse_state(&self, device: &DeviceId, key: &str, value: Value) {
         if self.owns(device) {
+            #[cfg(any(test, feature = "facade-contract-test"))]
+            let _call = crate::mqtt::probe::native_call(&self.hub, device, key, &value, true);
             self.hub.pulse_state(device, key, value);
         }
+    }
+
+    async fn wait_for_catalogue(&self, device: &DeviceId) -> bool {
+        if self.hub.driver_facade(&self.instance).is_none() {
+            return true;
+        }
+        let limit = Instant::now() + Duration::from_secs(3);
+        while self.hub.describe(device).is_none() {
+            if self.cancel.is_cancelled() || Instant::now() >= limit {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
     }
 
     /// Loads a timer from its authoritative business state.
@@ -544,7 +800,7 @@ impl DriverCtx {
         device: &DeviceId,
         seconds: u32,
     ) -> Result<(), crate::TimerError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::TimerError::Definition);
         }
         self.hub.initialize_timer(device, seconds).await
@@ -564,7 +820,7 @@ impl DriverCtx {
         spec: moli_core::TemporalSpec,
         initial: Value,
     ) -> Result<(), crate::TemporalError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::TemporalError::Definition);
         }
         self.hub.initialize_temporal(device, spec, initial).await
@@ -585,7 +841,7 @@ impl DriverCtx {
         device: &DeviceId,
         spec: moli_core::AggregateSpec,
     ) -> Result<(), crate::DependencyError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::DependencyError::Definition);
         }
         self.hub.initialize_computed(device, spec).await
@@ -596,7 +852,7 @@ impl DriverCtx {
         device: &DeviceId,
         spec: moli_core::DurationSpec,
     ) -> Result<(), crate::DependencyError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::DependencyError::Definition);
         }
         self.hub.initialize_duration(device, spec).await
@@ -608,7 +864,7 @@ impl DriverCtx {
         device: &DeviceId,
         plan: moli_core::WeeklySchedule,
     ) -> Result<(), crate::DependencyError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::DependencyError::Definition);
         }
         self.hub.initialize_schedule(device, plan).await
@@ -620,7 +876,7 @@ impl DriverCtx {
         device: &DeviceId,
         spec: moli_core::CounterSpec,
     ) -> Result<(), crate::CounterError> {
-        if !self.owns(device) {
+        if !self.owns(device) || !self.wait_for_catalogue(device).await {
             return Err(crate::CounterError::Definition);
         }
         self.hub.initialize_counter(device, spec).await
@@ -692,6 +948,9 @@ impl DriverCtx {
     /// Ids of the devices currently published by this instance.
     #[must_use]
     pub fn devices(&self) -> Vec<DeviceId> {
+        if let Some(source) = self.hub.driver_facade(&self.instance) {
+            return source.devices();
+        }
         self.hub.device_ids_of(&self.instance)
     }
 
@@ -699,6 +958,16 @@ impl DriverCtx {
     /// (who to look for before the device answered once in this run).
     #[must_use]
     pub fn known_devices(&self) -> Vec<DeviceId> {
+        if let Some(source) = self.hub.driver_facade(&self.instance) {
+            return self
+                .hub
+                .known_device_ids_of(&self.instance)
+                .into_iter()
+                .chain(source.devices())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
         self.hub.known_device_ids_of(&self.instance)
     }
 
@@ -706,6 +975,15 @@ impl DriverCtx {
     #[must_use]
     pub fn known_point_keys(&self, device: &DeviceId) -> Vec<Arc<str>> {
         if self.owns(device) {
+            if let Some(source) = self.hub.driver_facade(&self.instance) {
+                return source
+                    .native_keys(device)
+                    .into_iter()
+                    .chain(self.hub.saved_point_keys(device))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+            }
             self.hub.known_point_keys(device)
         } else {
             Vec::new()
@@ -741,6 +1019,14 @@ impl DriverCtx {
         if !self.owns(device) {
             return None;
         }
+        if let Some(source) = self.hub.driver_facade(&self.instance) {
+            let point = source.point(device, key)?;
+            let (_, encoded) = point.split()?;
+            return self
+                .hub
+                .cached_driver_sample(device, key, encoded)
+                .map(|sample| sample.value);
+        }
         self.hub
             .state(&PointId::new(device, key))
             .map(|sample| sample.value)
@@ -761,6 +1047,8 @@ impl DriverCtx {
     /// Records a value for a point of one of this instance's devices.
     pub fn set_state(&self, device: &DeviceId, key: &str, value: Value) {
         if self.owns(device) {
+            #[cfg(any(test, feature = "facade-contract-test"))]
+            let _call = crate::mqtt::probe::native_call(&self.hub, device, key, &value, false);
             self.hub.set_state(device, key, value);
         }
     }
@@ -780,11 +1068,22 @@ impl DriverCtx {
                 () = self.cancel.cancelled() => None,
                 cmd = self.commands.recv() => cmd,
             }?;
-            if !command.abandoned() && Claim::settle(&command.claim, Claim::TAKEN) {
+            let replaced = self.commands.replaced();
+            if replaced > 0 {
+                tracing::warn!(instance = %self.instance, replaced, "stale order dropped");
+            }
+            let claimed = if command.reply.issue.is_some() {
+                // The MQTT endpoint already took this original claim; this
+                // scoped native queue is still consumed exactly once.
+                command.claim.load(Ordering::Acquire) == Claim::TAKEN
+            } else {
+                Claim::settle(&command.claim, Claim::TAKEN)
+            };
+            if !command.abandoned() && claimed {
                 return Some(command);
             }
             tracing::warn!(instance = %self.instance, point = %command.point, "stale order dropped");
-            command.reply(Err("expired".into()));
+            command.reply_delivery("expired".into(), false);
         }
     }
 
@@ -792,7 +1091,7 @@ impl DriverCtx {
     /// queued now may run later by surprise.
     pub(crate) fn drain(&mut self, why: &str) {
         while let Ok(command) = self.commands.try_recv() {
-            command.reply(Err(why.to_owned()));
+            command.reply_delivery(why.to_owned(), false);
         }
     }
 
@@ -1034,7 +1333,7 @@ mod member_permission_tests {
                 correlation: None,
             },
             permit: Some(permit),
-            reply: Arc::new(std::sync::Mutex::new(Some(reply))),
+            reply: crate::driver::CommandResponse::plain(reply),
             claim: Arc::new(AtomicU8::new(Claim::TAKEN)),
         };
         let child = command.member_permit().unwrap();

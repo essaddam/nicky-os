@@ -159,6 +159,7 @@ mod tests {
     use moli_modules::plan::{Boot, Layout, Mode};
     fn boot() -> Boot {
         Boot::Core {
+            facade_credentials: None,
             port: None,
             credentials: None,
             layout: Layout {

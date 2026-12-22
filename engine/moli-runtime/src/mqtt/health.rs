@@ -11,17 +11,20 @@ use std::{
 };
 
 struct Device {
+    explicit: Option<bool>,
+    status_contact: u64,
     cadence: Cadence,
     contact: Option<Instant>,
     announced: Option<bool>,
 }
 impl Device {
     fn fresh(&self, now: Instant) -> bool {
-        self.contact.is_some_and(|contact| {
-            self.cadence
-                .timeout()
-                .is_none_or(|timeout| now.saturating_duration_since(contact) < timeout)
-        })
+        self.explicit != Some(false)
+            && self.contact.is_some_and(|contact| {
+                self.cadence
+                    .timeout()
+                    .is_none_or(|timeout| now.saturating_duration_since(contact) < timeout)
+            })
     }
 }
 #[derive(Default)]
@@ -34,20 +37,67 @@ pub(super) struct Health {
     pub lost_reason: Option<&'static str>,
 }
 
+#[cfg(any(test, feature = "facade-contract-test"))]
+pub(super) fn probe_snapshot(owner: &Owner, request: &str, phase: &'static str) {
+    super::probe::record(&owner.spec.source_ref, || {
+        super::probe::Event::Health(Box::new(super::probe::HealthSnapshot {
+            source: owner.spec.source_ref.clone(),
+            module: owner.spec.id.clone(),
+            request: request.into(),
+            phase,
+            contacts: owner
+                .health
+                .contacts
+                .iter()
+                .map(|(point, contact)| (point.clone(), *contact))
+                .collect(),
+            devices: owner
+                .health
+                .devices
+                .iter()
+                .map(|(device, state)| super::probe::DeviceContact {
+                    device: device.clone(),
+                    at: state.contact,
+                    status_contact: state.status_contact,
+                })
+                .collect(),
+        }))
+    });
+}
+
 pub(super) fn install(owner: &mut Owner, description: &Description, reset: bool) {
     if reset {
         owner.health = Health::default();
     }
-    owner
-        .health
-        .devices
-        .retain(|id, _| description.devices.iter().any(|device| device.id == *id));
+    owner.health.devices.retain(|id, _| {
+        let next = description.devices.iter().find(|device| device.id == *id);
+        if owner.candidate.is_some() {
+            next.zip(
+                owner
+                    .description
+                    .as_ref()
+                    .and_then(|previous| previous.devices.iter().find(|device| device.id == *id)),
+            )
+            .is_some_and(|(next, previous)| next == previous)
+        } else {
+            next.is_some()
+        }
+    });
+    owner.health.deadline = None;
     for device in &description.devices {
-        owner
+        let policy = description
+            .health
+            .devices
+            .get(&device.id)
+            .copied()
+            .unwrap_or_default();
+        let health = owner
             .health
             .devices
             .entry(device.id.clone())
             .or_insert(Device {
+                explicit: None,
+                status_contact: 0,
                 cadence: description
                     .health
                     .devices
@@ -57,7 +107,29 @@ pub(super) fn install(owner: &mut Owner, description: &Description, reset: bool)
                 contact: None,
                 announced: None,
             });
+        health.cadence = policy;
+        if let Some(deadline) = health.contact.and_then(|contact| {
+            policy
+                .timeout()
+                .and_then(|timeout| contact.checked_add(timeout))
+        }) {
+            owner.health.deadline = Some(
+                owner
+                    .health
+                    .deadline
+                    .map_or(deadline, |old| old.min(deadline)),
+            );
+        }
         owner.health.dirty.insert(device.id.clone());
+    }
+}
+
+/// Proof counters belong to a generation. A graceful authenticated handover
+/// retains the monotone age of the last contact, never its old counter floor.
+pub(super) fn new_generation(owner: &mut Owner) {
+    owner.health.contacts.clear();
+    for device in owner.health.devices.values_mut() {
+        device.status_contact = 0;
     }
 }
 
@@ -69,6 +141,13 @@ pub(super) fn report(
     now: Instant,
 ) -> Result<bool> {
     record(owner, point, contact, now, true)
+}
+
+pub(super) fn status_covers(owner: &Owner, point: &PointId, contact: u64) -> bool {
+    point
+        .split()
+        .and_then(|(device, _)| owner.health.devices.get(&device))
+        .is_some_and(|device| device.status_contact >= contact)
 }
 
 /// The source explicitly separates live readings from retransmitted cache.
@@ -125,6 +204,38 @@ fn touch(owner: &mut Owner, device: &DeviceId, now: Instant) {
             );
         }
     }
+}
+
+pub(super) fn status(
+    owner: &mut Owner,
+    device: &DeviceId,
+    online: bool,
+    contact: u64,
+    cached: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        contact > 0 && owner.health.devices.contains_key(device),
+        "invalid device status"
+    );
+    let health = owner
+        .health
+        .devices
+        .get_mut(device)
+        .ok_or_else(|| anyhow::anyhow!("unknown health device"))?;
+    if contact <= health.status_contact {
+        return Ok(());
+    }
+    health.status_contact = contact;
+    // A cached positive may advance the proof floor, but cannot reopen a
+    // device whose last live status was negative.
+    if !cached || !online {
+        health.explicit = Some(online);
+        owner.health.dirty.insert(device.clone());
+    }
+    if online && !cached {
+        touch(owner, device, Instant::now());
+    }
+    Ok(())
 }
 
 pub(super) fn available(owner: &Owner, device: &DeviceId, now: Instant) -> bool {
@@ -186,7 +297,7 @@ pub(super) fn reconcile(
     let module_changed = owner.health.module_announced != Some(module_state);
     if module_changed {
         for (id, device) in &owner.health.devices {
-            hub.set_availability(id, module_state.0 == "en_ligne" && device.fresh(now));
+            hub.module_availability(id, module_state.0 == "en_ligne" && device.fresh(now));
         }
         emit(owner, publisher, rank, &generation, None, module_state)?;
         owner.health.module_announced = Some(module_state);
@@ -229,7 +340,7 @@ pub(super) fn reconcile(
     while let Some(id) = owner.health.dirty.first().cloned() {
         if let Some(device) = owner.health.devices.get(&id) {
             let online = device.fresh(now);
-            hub.set_availability(&id, online);
+            hub.module_availability(&id, online);
             if device.announced != Some(online) {
                 emit(
                     owner,

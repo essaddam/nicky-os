@@ -1,5 +1,7 @@
 //! The hub: single source of truth for the live model of the home.
 
+#[path = "hub_facade.rs"]
+mod hub_facade;
 #[path = "hub_modules.rs"]
 mod hub_modules;
 #[path = "module_commands.rs"]
@@ -517,6 +519,13 @@ pub struct Hub(Arc<Inner>);
 
 #[derive(Debug)]
 struct Inner {
+    owned_output: Mutex<
+        Option<(
+            mpsc::Sender<crate::mqtt::OwnedOutput>,
+            tokio_util::sync::CancellationToken,
+        )>,
+    >,
+    facades: crate::mqtt::legacy::Book,
     model: RwLock<Model>,
     module_commands: module_commands::Book,
     journal: Mutex<Journal>,
@@ -675,6 +684,8 @@ impl Hub {
         };
         let (events, _) = broadcast::channel(opts.event_capacity.max(16));
         Ok(Self(Arc::new(Inner {
+            owned_output: Mutex::default(),
+            facades: crate::mqtt::legacy::Book::default(),
             module_commands: module_commands::Book::default(),
             model: RwLock::new(Model {
                 restored,
@@ -1973,6 +1984,12 @@ impl Hub {
                 .drivers
                 .get(&device.instance)
                 .ok_or(CommandError::DriverUnavailable)?;
+            if self
+                .driver_facade(&device.instance)
+                .is_some_and(|source| !source.running())
+            {
+                return Err(CommandError::DriverUnavailable);
+            }
             (
                 Arc::clone(device),
                 spec.key.clone(),
@@ -2041,7 +2058,7 @@ impl Hub {
             deadline,
             metadata,
             permit,
-            reply: Arc::new(Mutex::new(Some(reply))),
+            reply: crate::driver::CommandResponse::plain(reply),
             claim: Arc::clone(&claim),
         });
         if let Err(e) = queued {
@@ -2280,12 +2297,13 @@ impl Hub {
         point: &PointId,
         value: Value,
         mut stamp: crate::mqtt::Stamp,
+        pulse: bool,
     ) {
         let Some((device, key)) = point.split() else {
             return;
         };
         let comparison = value.clone();
-        self.record_state_update(&device, key, value, false, |model| {
+        self.record_official_state_update(&device, key, value, pulse, false, |model| {
             let changed = model
                 .states
                 .get(&device)
@@ -2327,7 +2345,26 @@ impl Hub {
         instance: &InstanceId,
         kind: &'static str,
         integration: Arc<str>,
-    ) -> mpsc::Receiver<CommandRequest> {
+    ) -> crate::driver::Commands {
+        if let Some(entries) = self.0.facades.0.get() {
+            if let Some(receiver) = entries.get(instance).and_then(|source| source.register()) {
+                let mut model = self.write();
+                model.reservations.remove(instance);
+                if let Some(slot) = model.drivers.get_mut(instance) {
+                    slot.kind = kind;
+                    slot.integration = integration;
+                }
+                return receiver;
+            }
+            // An undeclared or duplicate native source never overwrites a
+            // module endpoint, nor silently falls back to direct admission.
+            tracing::error!(%instance, "refused unplanned/duplicate facade driver");
+            if let Some(source) = entries.values().next() {
+                source.fail();
+            }
+            let (_, rx) = mpsc::channel(1);
+            return rx.into();
+        }
         let (commands, rx) = mpsc::channel(COMMAND_QUEUE);
         let mut model = self.write();
         model.reservations.remove(instance);
@@ -2345,10 +2382,18 @@ impl Hub {
             instance: instance.clone(),
             status: DriverStatus::Starting,
         });
-        rx
+        rx.into()
     }
 
     pub(crate) fn set_driver_status(&self, instance: &InstanceId, status: DriverStatus) {
+        if let Some(source) = self.driver_facade(instance) {
+            source.set_running(status == DriverStatus::Running);
+            if status != DriverStatus::Running
+                && let Some(gate) = self.read().module_admission.get(instance)
+            {
+                gate.revision.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         let (changed, back) = {
             let mut model = self.write();
             if status != DriverStatus::Running {
@@ -2400,6 +2445,9 @@ impl Hub {
     }
 
     pub(crate) fn upsert_device(&self, mut device: Device) {
+        if self.facade_upsert(&device) {
+            return;
+        }
         device
             .points
             .retain(|point| !moli_core::privacy::code_property(&point.key));
@@ -2512,19 +2560,7 @@ impl Hub {
         }
         let all = {
             let model = self.read();
-            let mut all = model.restored.clone();
-            all.extend(model.states.iter().map(|(k, v)| (k.clone(), v.clone())));
-            for (device, samples) in &mut all {
-                if let Some(definition) = model.devices.get(device) {
-                    samples.retain(|key, _| {
-                        definition
-                            .point(key)
-                            .is_none_or(|point| point.kind.uses_state_cache())
-                    });
-                }
-            }
-            all.retain(|_, samples| !samples.is_empty());
-            all
+            self.cache_states(&model)
         };
         if let Err(e) = state_cache::save(path, &all).await {
             self.0.state_dirty.store(true, Ordering::Release);
@@ -2534,6 +2570,10 @@ impl Hub {
     }
 
     pub(crate) fn remove_device(&self, id: &DeviceId) {
+        if let Some(source) = self.driver_facade(&id.instance()) {
+            source.remove(id);
+            return;
+        }
         self.remove_device_update(id, || {});
     }
 
@@ -2733,9 +2773,28 @@ impl Hub {
         always: bool,
         update: impl FnOnce(&mut Model),
     ) {
+        if let Some(source) = self.driver_facade(&device.instance()) {
+            update(&mut self.write());
+            source.state(device, key, value, always);
+            return;
+        }
+        self.record_official_state_update(device, key, value, always, false, update);
+    }
+
+    fn record_official_state_update(
+        &self,
+        device: &DeviceId,
+        key: &str,
+        value: Value,
+        always: bool,
+        owned: bool,
+        update: impl FnOnce(&mut Model),
+    ) {
         if moli_core::privacy::code_property(key) || moli_core::privacy::private_value(&value) {
             return;
         }
+        #[cfg(any(test, feature = "facade-contract-test"))]
+        let _probe_step = crate::mqtt::probe::hub_step(self, device);
         let pulse = always.then(|| value.clone());
         let observed_at = Instant::now();
         let scene_observed_at = self
@@ -2744,7 +2803,7 @@ impl Hub {
             .load(Ordering::Acquire)
             .then_some(observed_at);
         let ts = now_ms();
-        let event = {
+        let (event, definition) = {
             let mut model = self.write();
             let Some(spec) = model.devices.get(device).and_then(|d| d.point(key)) else {
                 return;
@@ -2784,6 +2843,7 @@ impl Hub {
             } else {
                 None
             };
+            let definition = owned.then(|| spec.clone());
             update(&mut model);
             if cached {
                 self.0.state_dirty.store(true, Ordering::Release);
@@ -2800,6 +2860,8 @@ impl Hub {
                 self.scene_observe(&PointId::new(device, &key), &value, at);
             }
             states.insert(key.clone(), Sample { value, ts });
+            #[cfg(any(test, feature = "facade-contract-test"))]
+            self.probe_recorded_state(&model, device, &key, owned);
             if computed_active
                 && self
                     .0
@@ -2808,15 +2870,13 @@ impl Hub {
             {
                 self.0.computed_wake.notify_one();
             }
-            event
+            (event, definition)
         };
         if let Some(event) = event {
-            self.emit(event);
+            self.emit_recorded_state(event, definition);
         }
-        if let Some(value) = pulse
-            && let Err(error) = self.publish_occurrence(device, key, &value, None, None, false)
-        {
-            tracing::warn!(%error, %device, key, "occurrence was not published");
+        if let Some(value) = pulse {
+            self.pulse_occurrence(device, key, &value);
         }
     }
 
@@ -2862,14 +2922,18 @@ impl Hub {
         correlation: Option<String>,
         durable: bool,
     ) -> Result<moli_core::Occurrence, crate::OccurrenceError> {
-        let value = {
+        let owned = identity.is_some();
+        let (value, definition) = {
             let model = self.read();
             let spec = model
                 .devices
                 .get(device)
                 .and_then(|d| d.point(key))
                 .ok_or(crate::OccurrenceError::Source)?;
-            validate(&spec.kind, value).map_err(|_| crate::OccurrenceError::Source)?
+            (
+                validate(&spec.kind, value).map_err(|_| crate::OccurrenceError::Source)?,
+                owned.then(|| spec.clone()),
+            )
         };
         let occurrence = self
             .0
@@ -2886,9 +2950,14 @@ impl Hub {
                 tracing::warn!(%error, "cannot allocate occurrence identity");
                 crate::OccurrenceError::Sequence
             })?;
-        self.emit(Event::Occurrence {
+        let event = Event::Occurrence {
             occurrence: occurrence.clone(),
-        });
+        };
+        if owned {
+            self.emit_owned(event, definition);
+        } else {
+            self.emit(event);
+        }
         Ok(occurrence)
     }
 
@@ -2902,7 +2971,7 @@ impl Hub {
         tokio::spawn(async move {
             let mut counters = hub.0.counters.lock().await;
             let value = counters.initialize(&device, spec).await?;
-            hub.set_state(&device, "value", Value::Int(value));
+            hub.set_owned_state(&device, "value", Value::Int(value));
             Ok(())
         })
         .await
@@ -2968,7 +3037,7 @@ impl Hub {
         let result = match result {
             Ok(commit) => {
                 if let Some(value) = commit.change {
-                    self.set_state(&command.device.id, "value", Value::Int(value));
+                    self.set_owned_state(&command.device.id, "value", Value::Int(value));
                 }
                 commit.result
             }
@@ -3086,6 +3155,14 @@ impl Hub {
     }
 
     pub(crate) fn set_availability(&self, device: &DeviceId, online: bool) {
+        if let Some(source) = self.driver_facade(&device.instance()) {
+            source.availability(device, online);
+            return;
+        }
+        self.module_availability(device, online);
+    }
+
+    pub(crate) fn module_availability(&self, device: &DeviceId, online: bool) {
         let changed = {
             let mut model = self.write();
             if !model.devices.contains_key(device) {
@@ -3112,6 +3189,13 @@ impl Hub {
     /// Every device of `instance` goes offline: its driver is down, its last
     /// values are no longer the truth (an automation must not act on them).
     pub(crate) fn mark_instance_offline(&self, instance: &InstanceId) {
+        if let Some(source) = self.driver_facade(instance) {
+            if let Some(gate) = self.read().module_admission.get(instance) {
+                gate.revision.fetch_add(1, Ordering::AcqRel);
+            }
+            source.offline();
+            return;
+        }
         let gone: Vec<DeviceId> = {
             let mut model = self.write();
             let ids: Vec<DeviceId> = model
@@ -3239,7 +3323,7 @@ mod reservation_admission_tests {
 #[cfg(test)]
 mod live_permit_tests {
     use super::*;
-    fn target(semantic: moli_core::Semantic) -> (Hub, mpsc::Receiver<CommandRequest>, PointId) {
+    fn target(semantic: moli_core::Semantic) -> (Hub, crate::driver::Commands, PointId) {
         let hub = Hub::new(HubOptions::default()).unwrap();
         let instance = InstanceId::from("fixture");
         let rx = hub.register_driver(&instance, "fake", "fake".into());

@@ -5,7 +5,7 @@ use crate::{DependencyDefinition, DependencyError, SceneStatus};
 
 async fn durable() -> (
     Hub,
-    mpsc::Receiver<CommandRequest>,
+    crate::driver::Commands,
     DeviceId,
     PointId,
     DeviceId,

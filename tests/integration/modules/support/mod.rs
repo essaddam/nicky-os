@@ -42,6 +42,7 @@ pub struct Assembly {
     port: u16,
     cookie: String,
     collected: bool,
+    expected_points: std::collections::BTreeMap<String, Vec<String>>,
 }
 impl Assembly {
     pub async fn start(mode: moli_modules::plan::Mode) -> Self {
@@ -56,19 +57,28 @@ impl Assembly {
     pub async fn synthetic(mode: moli_modules::plan::Mode) -> Self {
         Self::start_options(mode, true, false, "synthetic").await
     }
+    pub async fn villa(mode: moli_modules::plan::Mode) -> Self {
+        Self::start_options(mode, true, false, "villa").await
+    }
+    pub async fn facade(mode: moli_modules::plan::Mode) -> Self {
+        let running = Self::start_options(mode, true, false, "legacy").await;
+        running.wait_native_values().await;
+        running
+    }
     async fn start_options(
         mode: moli_modules::plan::Mode,
         enabled: bool,
         durable: bool,
         second_kind: &str,
     ) -> Self {
-        let bins = PathBuf::from(
-            std::env::var_os("MOLI_V7_BIN_DIR")
-                .expect("allocated product binary directory required"),
-        );
-        for name in ["moli-os", "moli-master", "moli-module-host"] {
-            assert!(bins.join(name).is_file());
-        }
+        let legacy = second_kind == "legacy";
+        let villa = second_kind == "villa";
+        let second_kind = if legacy || villa {
+            "ariston"
+        } else {
+            second_kind
+        };
+        let bins = fixture_binaries();
         let dir = std::env::temp_dir().join(format!(
             "moli-v7-assembly-{}",
             moli_modules::wire::nonce().unwrap()
@@ -91,6 +101,16 @@ impl Assembly {
         } else {
             config
         };
+        let config = if legacy {
+            config.replace("[modules]", &format!("{}\n[modules]", legacy_config(&dir)))
+        } else {
+            config
+        };
+        let config = if villa {
+            villa_config(&dir, port, &config)
+        } else {
+            config
+        };
         std::fs::write(dir.join("moli.toml"), config).unwrap();
         let child = Command::new(bins.join("moli-os"))
             .args(["--config", dir.join("moli.toml").to_str().unwrap(), "serve"])
@@ -102,6 +122,7 @@ impl Assembly {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
+        let expected_points = observer_expected(second_kind, enabled, legacy, &dir);
         let mut assembly = Self {
             child,
             children: Vec::new(),
@@ -111,6 +132,7 @@ impl Assembly {
             port,
             cookie: String::new(),
             collected: false,
+            expected_points,
         };
         assembly.start_reader();
         let count = if enabled {
@@ -209,11 +231,50 @@ impl Assembly {
         &self.dir
     }
     pub async fn observer(&self) -> anyhow::Result<ws::Observer> {
+        let status = self.get("/api/modules-fixture").await;
+        let names = status["ownership"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["module"].as_str().unwrap())
+            .collect::<Vec<_>>();
         tokio::time::timeout(
             Duration::from_secs(10),
-            ws::Observer::open(self.port, &self.cookie, &["fixture_one", "fixture_two"]),
+            ws::Observer::open_with_points(
+                self.port,
+                &self.cookie,
+                &names,
+                self.expected_points.clone(),
+            ),
         )
         .await?
+    }
+
+    async fn wait_native_values(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = self.get("/api/modules-fixture").await;
+                let devices = self.get("/api/devices").await;
+                if ["hue", "local_helpers", "lumieres", "personnes"]
+                    .iter()
+                    .all(|id| {
+                        status["ownership"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r["module"] == *id && r["available"] == true)
+                            && self.expected_points[*id]
+                                .iter()
+                                .all(|point| state_point(&devices, point).is_some())
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
     pub async fn request(
         &self,
@@ -440,6 +501,191 @@ impl std::fmt::Debug for Assembly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Assembly").finish_non_exhaustive()
     }
+}
+
+fn fixture_binaries() -> PathBuf {
+    let bins = PathBuf::from(
+        std::env::var_os("MOLI_V7_BIN_DIR").expect("allocated product binary directory required"),
+    );
+    for name in ["moli-os", "moli-master", "moli-module-host"] {
+        assert!(bins.join(name).is_file());
+    }
+    bins
+}
+
+fn legacy_config(dir: &std::path::Path) -> String {
+    let data_dir = dir.join("data");
+    std::fs::create_dir(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("automations.json"),
+        serde_json::to_vec(&serde_json::json!({"automations": [{
+            "id": "facade_persistence",
+            "name": "Synthetic persisted automation",
+            "enabled": false,
+            "graph": {"nodes": [{"id": "manual", "type": "manual"}], "edges": []}
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../examples/villa/devices/hue.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(root).unwrap()).unwrap();
+    data["devices"].as_array_mut().unwrap().truncate(1);
+    let path = dir.join("native-hue.json");
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let fixture = toml::Value::String(path.to_string_lossy().into_owned());
+    format!(
+        "[[driver]]\nid='hue'\nkind='demo'\n[driver.options]\nfixture={fixture}\ntick_s=1\n[[driver]]\nid='local_helpers'\nkind='helpers'\n[[driver.options.helper]]\nid='button'\nname='Synthetic button'\nkind='button'\n[[driver.options.helper]]\nid='timer'\nname='Synthetic timer'\nkind='timer'\nduration_s=10\n[[driver.options.helper]]\nid='counter'\nname='Synthetic counter'\nkind='counter'\n[[driver.options.helper]]\nid='calculation'\nname='Synthetic calculation'\nkind='computed'\naggregate={{operation='mean',sources=[],max_age_s=60}}\n[[fixture]]\nid='synthetic'\nname='Synthetic composite'\nbulbs=['hue:suspension-1']\n"
+    )
+}
+
+fn villa_config(dir: &std::path::Path, port: u16, modules: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/villa");
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("moli.toml")).unwrap()).unwrap();
+    let plan: toml::Value = toml::from_str(modules).unwrap();
+    config
+        .as_table_mut()
+        .unwrap()
+        .insert("modules".into(), plan["modules"].clone());
+    config["server"]["listen"] = toml::Value::String(format!("127.0.0.1:{port}"));
+    config["server"]["data_dir"] =
+        toml::Value::String(dir.join("data").to_string_lossy().into_owned());
+    config["server"]["demo_seed"] =
+        toml::Value::String(root.join("seed").to_string_lossy().into_owned());
+    for driver in config["driver"].as_array_mut().unwrap() {
+        if let Some(fixture) = driver
+            .get("options")
+            .and_then(|o| o.get("fixture"))
+            .and_then(toml::Value::as_str)
+        {
+            let path = root.join(fixture).to_string_lossy().into_owned();
+            driver["options"]["fixture"] = toml::Value::String(path);
+        }
+    }
+    toml::to_string(&config).unwrap()
+}
+
+pub fn state_point<'a>(response: &'a Value, point: &str) -> Option<&'a Value> {
+    let (device, key) = point.rsplit_once('/')?;
+    response["devices"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == device)?["state"]
+        .get(key)?
+        .get("value")
+}
+
+pub fn villa_expected() -> std::collections::BTreeMap<String, Vec<String>> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/villa");
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("moli.toml")).unwrap()).unwrap();
+    config["driver"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"].as_str() == Some("demo"))
+        .map(|driver| {
+            let fixture: Value = serde_json::from_slice(
+                &std::fs::read(root.join(driver["options"]["fixture"].as_str().unwrap())).unwrap(),
+            )
+            .unwrap();
+            let mut points = Vec::new();
+            for row in fixture["devices"].as_array().unwrap() {
+                let device: moli_core::Device = serde_json::from_value(row.clone()).unwrap();
+                for (key, value) in row["state"].as_object().unwrap() {
+                    if !value.is_null()
+                        && !moli_core::privacy::code_property(key)
+                        && device
+                            .point(key)
+                            .is_some_and(|p| p.access.read && !p.kind.is_occurrence())
+                    {
+                        points.push(format!("{}/{}", device.id, key));
+                    }
+                }
+            }
+            (driver["id"].as_str().unwrap().to_owned(), points)
+        })
+        .collect()
+}
+
+// This oracle is built from the fixture registry and declared sparse sources,
+// before consulting the running Hub. It is unchanged after a process fault.
+fn observer_expected(
+    second_kind: &str,
+    enabled: bool,
+    legacy: bool,
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut expected = std::collections::BTreeMap::from([(
+        "personnes".into(),
+        vec!["personnes:maison/count".into()],
+    )]);
+    if enabled {
+        for (id, kind) in [("fixture_one", "ariston"), ("fixture_two", second_kind)] {
+            let module = moli_modules::ModuleContext::new(
+                moli_modules::Module {
+                    id: id.into(),
+                    kind: kind.into(),
+                    enabled: true,
+                    source_ref: "synthetic".into(),
+                },
+                moli_modules::wire::nonce().unwrap(),
+            )
+            .unwrap();
+            let points = module
+                .description()
+                .unwrap()
+                .devices
+                .into_iter()
+                .flat_map(|device| {
+                    device
+                        .points
+                        .into_iter()
+                        .filter(|p| p.access.read && !p.kind.is_occurrence())
+                        .map(move |p| format!("{}/{}", device.id, p.key))
+                })
+                .collect();
+            expected.insert(id.into(), points);
+        }
+    }
+    if legacy {
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("native-hue.json")).unwrap()).unwrap();
+        let points = fixture["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|d| {
+                d["state"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(move |key| format!("{}/{}", d["id"].as_str().unwrap(), key))
+            })
+            .collect();
+        expected.insert("hue".into(), points);
+        expected.insert(
+            "local_helpers".into(),
+            [
+                "counter/value",
+                "timer/state",
+                "timer/remaining",
+                "timer/generation",
+                "timer/deadline",
+                "calculation/value",
+            ]
+            .map(|key| format!("local_helpers:{key}"))
+            .into(),
+        );
+        expected.insert(
+            "lumieres".into(),
+            ["on", "powered", "brightness", "color_temp", "color"]
+                .map(|key| format!("lumieres:synthetic/{key}"))
+                .into(),
+        );
+    }
+    expected
 }
 
 #[cfg(test)]

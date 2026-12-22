@@ -941,7 +941,7 @@ moli-os [-c|--config <fichier>] [COMMANDE]
 | `--version`, `--help` | standard clap |
 | `MOLI_MASTER_KEY_FILE` (préféré : fichier tmpfs) ou `MOLI_MASTER_KEY` | clé maître du coffre `data/secrets.enc` (64 chiffres hexadécimaux) |
 | `MOLI_UI_PIN_FILE` ou `MOLI_UI_PIN` | PIN du dashboard (≥ 4 caractères) |
-| `RUST_LOG` | filtre de logs (défaut `info,rumqttc=warn,rmcp=warn`) |
+| `RUST_LOG` | filtre de logs (défaut `info,rumqttc=warn,rmcp=warn`). Un filtre plus strict écarte aussi le texte complet des erreurs de commande coupées par la façade ; pour le garder : `RUST_LOG=error,moli_facade_detail=warn` |
 
 La configuration est chargée et validée pour toutes les commandes **sauf** `profile` :
 `moli.toml` doit exister et être valide même pour `secrets` ou `energy import`.

@@ -7,7 +7,13 @@ mod health_tests;
 mod http_services;
 mod incarnation;
 mod ingest;
+pub mod legacy;
 mod outbound;
+mod owned;
+#[cfg(any(test, feature = "facade-contract-test"))]
+#[doc(hidden)]
+pub mod probe;
+pub(crate) use owned::Output as OwnedOutput;
 mod recovery;
 mod requests;
 pub mod services;
@@ -197,8 +203,12 @@ impl HubMqtt {
         }
         .plan()?;
         let hub_epoch = moli_modules::wire::nonce()?;
+        let owned = hub.hub_output(stop.clone())?;
         let mut owners = BTreeMap::new();
         for spec in specs {
+            if let Some(native) = hub.driver_facade(&InstanceId::from(spec.id.as_str())) {
+                native.bind_schema(&hub_epoch, &spec.id, &spec.source_ref)?;
+            }
             ensure!(
                 spec.enabled
                     && owners
@@ -246,6 +256,8 @@ impl HubMqtt {
             endpoints.spawn(endpoint::run(endpoint));
         }
         let actor = Actor {
+            owned_waiting: std::collections::VecDeque::new(),
+            owned,
             hub,
             link,
             owners,
@@ -267,6 +279,8 @@ impl HubMqtt {
     }
 }
 struct Actor {
+    owned_waiting: std::collections::VecDeque<OwnedOutput>,
+    owned: tokio::sync::mpsc::Receiver<OwnedOutput>,
     hub: Hub,
     link: ModuleLink,
     owners: BTreeMap<String, Owner>,
@@ -288,6 +302,14 @@ impl Actor {
     fn close_admission(&mut self) {
         if self.stop.is_cancelled() && !self.closing {
             self.gateway.close();
+            for owner in self.owners.values() {
+                if let Some(native) = self
+                    .hub
+                    .driver_facade(&InstanceId::from(owner.spec.id.as_str()))
+                {
+                    native.stop_observations();
+                }
+            }
             self.closing = true;
             for owner in self.owners.values_mut() {
                 if let Some(batch) = owner.metadata.take() {
@@ -311,7 +333,28 @@ impl Actor {
                 .record(owner, owner.last_rank.load(Ordering::Acquire));
         }
     }
+    fn owned_packet(&mut self, output: OwnedOutput) {
+        match owned::export(self, output) {
+            Ok(Some(output)) if self.owned_waiting.len() < moli_modules::wire::MAX_POINTS => {
+                self.owned_waiting.push_back(output);
+            }
+            Ok(None) => {}
+            _ => {
+                self.failed = true;
+                self.stop.cancel();
+            }
+        }
+    }
     fn tick(&mut self) {
+        self.hub.collect_native_sends();
+        if !self.closing {
+            for _ in 0..self.owned_waiting.len().min(64) {
+                if let Some(output) = self.owned_waiting.pop_front() {
+                    self.owned_packet(output);
+                }
+            }
+        }
+
         let mut changed = false;
         for owner in self.owners.values_mut() {
             let before = recovery::state(owner);
@@ -332,6 +375,7 @@ impl Actor {
                 &self.rank,
                 std::time::Instant::now(),
             );
+            notify_facade_schema(&self.hub, owner);
             changed |= before != recovery::state(owner);
             let rank_after = self.rank.load(Ordering::Acquire);
             if rank_after != rank_before {
@@ -460,6 +504,7 @@ impl Actor {
                 if rank_after != rank_before {
                     owner.last_rank.store(rank_after, Ordering::Release);
                 }
+                notify_facade_schema(&self.hub, owner);
                 self.gateway
                     .record(owner, owner.last_rank.load(Ordering::Acquire));
                 if before != recovery::state(owner) {
@@ -592,7 +637,9 @@ impl Actor {
             .filter(|owner| owner.metadata.is_some())
             .min_by_key(|owner| owner.metadata.as_ref().map(outbound::Metadata::due))
         {
-            outbound::step(owner, &self.publisher)?;
+            let result = outbound::step(owner, &self.publisher);
+            notify_facade_schema(&self.hub, owner);
+            result?;
         }
         Ok(())
     }
@@ -626,6 +673,7 @@ impl Actor {
             let metadata_due = self.next_metadata();
             tokio::select! {
                 ()=tokio::time::sleep_until(tokio::time::Instant::from_std(metadata_due.unwrap_or_else(std::time::Instant::now))),if !self.closing && metadata_due.is_some()=>{if self.step_metadata().is_err(){self.close_output();}},
+                event=self.owned.recv(),if !self.closing=>{if let Some(event)=event {self.owned_packet(event);}},
                 joined=self.endpoints.join_next(),if !self.endpoints.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 joined=self.requests.join_next(),if !self.requests.is_empty()=>{if joined.is_some_and(|r|r.is_err()){self.failed=true;self.stop.cancel();}},
                 _=pulse.tick()=>self.tick(),
@@ -640,6 +688,33 @@ impl Actor {
         ensure!(!self.failed, "owned MQTT actor failed");
         flushed
     }
+}
+fn notify_facade_schema(hub: &Hub, owner: &Owner) {
+    let Some(native) = hub.driver_facade(&InstanceId::from(owner.spec.id.as_str())) else {
+        return;
+    };
+    let Some(generation) = owner.generation.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let state = if owner.terminal {
+        legacy::SchemaState::Terminal
+    } else if owner.metadata_incomplete.load(Ordering::Acquire) {
+        legacy::SchemaState::Incomplete
+    } else if owner.metadata_ready.load(Ordering::Acquire) {
+        legacy::SchemaState::Ready
+    } else {
+        legacy::SchemaState::Waiting
+    };
+    native.schema_level(
+        legacy::SchemaIdentity {
+            epoch: owner.hub_epoch.clone(),
+            module: owner.spec.id.clone(),
+            source: owner.spec.source_ref.clone(),
+            generation,
+            catalogue: owner.catalogue.load(Ordering::Acquire),
+        },
+        state,
+    );
 }
 fn retired_generation(owner: &Owner, id: &str, frame: &Frame) -> Option<(String, bool)> {
     let Frame::Lost {
@@ -696,7 +771,12 @@ fn enqueue(
     value: &impl Serialize,
 ) -> moli_modules::link::Publication {
     match serde_json::to_vec(value) {
-        Ok(bytes) if bytes.len() <= 4096 => publisher.admit(&topic(kind, id), &bytes),
+        Ok(bytes) if bytes.len() <= 4096 => {
+            let decision = publisher.admit(&topic(kind, id), &bytes);
+            #[cfg(any(test, feature = "facade-contract-test"))]
+            probe::exported(id, kind, &bytes, decision);
+            decision
+        }
         _ => moli_modules::link::Publication::Refused,
     }
 }

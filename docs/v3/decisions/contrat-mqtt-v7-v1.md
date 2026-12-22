@@ -426,6 +426,79 @@ Les issues renvoyées sur `res/$observer_<n>` ont toutes la même enveloppe :
 - `sent` ne vaut `false` que si l'ordre n'est **certainement** pas parti. Après une publication sur `cmd/`, une issue `uncertain` doit dire `sent` inconnu, et non `false` (§ 12, E10).
 - L'observateur ne déclare ni origine, ni acteur, ni rôle. Le serveur les établit à partir de la session (codé).
 
+### 7.9 Façade des pilotes historiques — amendement du 14 novembre 2026
+
+Les pilotes historiques utilisent une admission unique par `in/<module>`. La
+façade traduit leurs clés natives selon le § 4, garde le catalogue et le cache de
+source, puis remet chaque ordre uniquement après son `cmd/`, sous le permis
+vivant du Hub. Les erreurs de l’API historique restent exactes ; une remise
+historique ne devient jamais une confirmation d’état. `cmd/` et `res/` gardent
+les issues du § 7.7. Aucun ordre n’est rejoué.
+
+**Pulsation d’un état.** `observe` accepte le booléen optionnel `pulse`, faux par
+défaut. Il demande la diffusion forcée d’un état historique seulement lors d’une
+admission vivante et ouverte. Il n’agit jamais avec `cached:true`, pendant une
+resynchronisation ou pendant une transition de catalogue. Une occurrence typée
+reste portée par `occur` et n’entre jamais dans l’état servi. Ni restauration ni
+réparation ne recréent une pulsation ou une occurrence.
+
+**Disponibilité explicite par appareil.** `in/<module>` accepte la trame fermée
+`availability` avec `v`, `module`, `generation`, `catalogue`, `sequence`, `device`,
+`online`, `contact` et `cached`. `online` et `cached` sont des booléens ; `contact`
+est un entier strictement positif. La trame partage le compteur `sequence` des
+observations et occurrences, avec les mêmes règles de trou, doublon et ancienne
+génération. Le propriétaire authentifié, la génération et le catalogue doivent
+correspondre à l’admission courante ; l’appareil appartient au module et à sa
+description. Les bornes d’inventaire et de trame restent celles des § 4 et 7.
+
+Une disponibilité négative ferme la disponibilité sans retirer la dernière
+valeur. Une disponibilité positive exige une preuve nouvelle, strictement
+supérieure à la dernière preuve de statut de cet appareil et attestée en direct.
+Une preuve ancienne ou en cache ne réactive jamais un appareil et ne renouvelle
+jamais son contact monotone. Une retransmission garde `contact`, `cached:true`
+et le statut d’origine. Une annonce de statut ne crée aucune valeur de point.
+Un battement d’hôte continue de prouver uniquement la vie de l’hôte.
+
+**Identité publique d’une occurrence détenue par le Hub.** `evt/` peut porter le
+champ ouvert `occurrence`, contenant l’identité métier déjà attribuée : `id`
+(`source`, `sequence`), `stream`, `position`, `point`, `value`, `ts`, `durable` et,
+si présente, la corrélation publique `correlation`. Les identités gardent leurs
+bornes métier ; le champ et son enveloppe respectent la borne existante de
+4 096 octets. Aucun objet de métadonnées privées, acteur, secret ou saisie privée
+n’est exporté. Cette sortie conserve la même identité que l’événement métier,
+est exportée une seule fois, et n’est jamais réadmise dans `in/`. La barrière de
+schéma et les pertes QoS 0 du § 5 s’appliquent aussi à cette sortie : aucune
+occurrence perdue n’est mise en réserve pour un rejeu.
+
+**Qualités de provenance.** `stamp.quality` peut porter `observed`, `cached` ou
+`computed`, en plus de `simulated` et `unknown`. Ces chaînes décrivent la
+provenance ; aucune ne constitue une preuve de contact de santé. Une valeur
+nulle reste inconnue. Un consommateur garde la règle des messages ouverts et ne
+ferme pas sa liaison pour une qualité inconnue.
+
+**Âge lors d’une transition douce.** Le § 6.4 conserve l’instant monotone du
+contact seulement pour le même propriétaire, la même source et un appareil dont
+la description est inchangée. Le délai est recalculé selon sa politique déclarée.
+Les compteurs de preuve sont remis à zéro avec la génération sans renouveler
+cet instant ni rouvrir un ancien permis. Une perte (`lost`) ou un redémarrage ne
+transmet aucun ancien contact à la nouvelle incarnation. Le cache seul ne peut
+pas rétablir la santé.
+
+Les deux bouts de ces trames fermées entrent dans le même build. Il n’y a aucun
+nouveau sujet ni famille, aucun retenu et aucun changement de QoS. Le § 5, y
+compris le raccord #168, reste applicable.
+
+**Texte d’erreur borné (amendement du 22 novembre 2026, #174).** Une commande
+de la façade garde au plus r octets de texte d’erreur, réservés avec elle. Un
+texte plus long n’est jamais refusé : la façade le coupe sur une frontière
+UTF-8, et le marqueur traduit donne la taille totale et l’identifiant de
+commande du fil. Pour un point de commande privé, la façade rédige d’abord le
+texte. Elle rend ensuite le résultat, puis écrit le texte complet au journal du
+core, sous la cible `moli_facade_detail`. Variante, identifiant d’approbation,
+statut, issue et classe HTTP restent exacts. Aucun sujet, champ ni trame ne
+change. Détail et conditions : finalisation des résultats natifs v3, amendement
+du 22 novembre 2026.
+
 ## 8. Le canal d'état d'un nouvel abonné
 
 Un abonné qui arrive, qui a vu un trou ou qui a vu une nouvelle époque demande l'état par `snapshot` sur `req/<sa session>`. Ce mécanisme remplace les sujets `etat/demande` et `etat/<abonné>` de la V7 § 10.4. La demande et la réponse restent dans les familles existantes, et le droit de la session suffit.
@@ -481,6 +554,14 @@ y compris ceux d'un refus, sans anticiper leur migration vers les blocs.
 Les bornes, comme la taille de la réserve et le délai d'une tentative, sont fixées par #148. Les consommateurs intégrés au processus du Hub (historique, automatismes, API) lisent l'état en RAM, pas par MQTT.
 
 ## 9. Évolution du contrat
+
+Amendement du **14 novembre 2026**, décision du propriétaire pour #147 : les
+cinq extensions du § 7.9 (`observe.pulse`, `availability`, `evt.occurrence`,
+qualités de provenance, âge de contact en transition douce) sont acceptées en
+v1 avec les garde-fous normatifs et un témoin par extension. Elles sont livrées
+avec les deux bouts dans le même build ; elles ne changent ni les sujets ni les
+familles, le QoS 0, l’absence de retenu ou l’interdiction de rejouer un ordre.
+
 
 - Le préfixe `moli/v1/` et le champ `v` changent ensemble. Un changement incompatible ouvre `moli/v2/` à côté de `v1`, pour une période de transition.
 - Ces changements restent compatibles en v1 : une valeur de `status` ou de `reason` nouvelle, un champ nouveau dans un message du Hub vers les observateurs, une trame `kind` nouvelle de module vers Hub, ajoutée en même temps aux deux bouts du même build.

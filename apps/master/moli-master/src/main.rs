@@ -10,6 +10,16 @@ struct Configuration {
     modules: Layout,
     #[serde(default)]
     server: Language,
+    #[serde(default, rename = "driver")]
+    drivers: Vec<Native>,
+    #[serde(default, rename = "fixture")]
+    fixtures: Vec<toml::Value>,
+    energy: Option<toml::Value>,
+}
+#[derive(Deserialize)]
+struct Native {
+    id: String,
+    enabled: Option<bool>,
 }
 #[derive(Deserialize)]
 struct Language {
@@ -33,6 +43,7 @@ fn credentials(id: &str) -> Result<Credentials> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (config, configuration) = read_configuration()?;
+    let native_ids = native_ids(&configuration);
     let language = configuration.server.language;
     let layout = configuration.modules;
     let plans = layout.plan()?;
@@ -42,8 +53,9 @@ async fn main() -> Result<()> {
     let mut children = Vec::new();
     let launch = async {
         let services = service_boot(&layout)?;
-        let remote = layout.mode != Mode::Merged && !plans.is_empty();
+        let remote = layout.mode != Mode::Merged && (!plans.is_empty() || !native_ids.is_empty());
         let mut core_credentials = None;
+        let mut facade_credentials = None;
         let mut host_credentials = Vec::new();
         let mut port = None;
         if remote {
@@ -58,6 +70,9 @@ async fn main() -> Result<()> {
                 role: Role::Hub,
                 generation: "core".into(),
             }];
+            let facade_peer = facade_peer(&native_ids)?;
+            facade_credentials = Some(facade_peer.credentials.clone());
+            peers.push(facade_peer);
             for (index, plan) in plans.iter().enumerate() {
                 let credential = credentials(&format!("host_{index}"))?;
                 host_credentials.push(credential.clone());
@@ -88,6 +103,7 @@ async fn main() -> Result<()> {
                 &core,
                 &["--config", &config, "--module-core", "serve"],
                 &Boot::Core {
+                    facade_credentials,
                     port,
                     credentials: core_credentials,
                     layout: layout.clone(),
@@ -124,6 +140,31 @@ async fn main() -> Result<()> {
     stop.cancel();
     signal.await?;
     launch.and(monitored).and(stopped)
+}
+
+fn native_ids(configuration: &Configuration) -> Vec<String> {
+    let mut native_ids = configuration
+        .drivers
+        .iter()
+        .filter(|d| d.enabled != Some(false))
+        .map(|d| d.id.clone())
+        .collect::<Vec<_>>();
+    native_ids.push("personnes".into());
+    if configuration.energy.is_some() {
+        native_ids.push("energie".into());
+    }
+    if !configuration.fixtures.is_empty() {
+        native_ids.push("lumieres".into());
+    }
+    native_ids
+}
+
+fn facade_peer(ids: &[String]) -> Result<Peer> {
+    Ok(Peer {
+        credentials: credentials("facade_core")?,
+        role: Role::Module { ids: ids.to_vec() },
+        generation: "facade_core".into(),
+    })
 }
 
 fn host_boot(

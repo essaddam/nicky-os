@@ -3,7 +3,7 @@ use crate::{SceneStatus, TargetStatus};
 use moli_core::{Access, Kind, PointSpec, SceneSpec, SceneTarget, Semantic};
 use serde_json::json;
 
-pub(super) fn fixture() -> (Hub, mpsc::Receiver<CommandRequest>, DeviceId, PointId) {
+pub(super) fn fixture() -> (Hub, crate::driver::Commands, DeviceId, PointId) {
     let hub = Hub::new(HubOptions::default()).unwrap();
     let instance = InstanceId::from("fixture");
     let rx = hub.register_driver(&instance, "fake", "fake".into());
@@ -780,7 +780,7 @@ async fn auto_s1_approval_acknowledgement_is_visible_while_state_is_still_unconf
     );
 }
 
-fn numeric_fixture() -> (Hub, mpsc::Receiver<CommandRequest>, DeviceId, PointId) {
+fn numeric_fixture() -> (Hub, crate::driver::Commands, DeviceId, PointId) {
     let (hub, rx, id, point) = fixture();
     let mut device = (*hub.describe(&id).unwrap().0).clone();
     device.points[0].kind = Kind::Numeric {

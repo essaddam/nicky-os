@@ -23,6 +23,13 @@ pub(super) fn recover_prefix(
             catalogue,
             ..
         }
+        | Frame::Availability {
+            module,
+            generation,
+            sequence,
+            catalogue,
+            ..
+        }
         | Frame::Occur {
             module,
             generation,

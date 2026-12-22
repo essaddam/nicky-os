@@ -110,15 +110,15 @@ impl<O> OrderLine<O> {
         let now = Instant::now();
         self.prune(now);
         if self.len() >= self.capacity {
-            command.reply(Err(Self::refusal(
-                &permit,
-                moli_i18n::tr!("pilotes.ordres.trop"),
-            )));
+            command.reply_delivery(
+                Self::refusal(&permit, moli_i18n::tr!("pilotes.ordres.trop")),
+                permit.emitted(),
+            );
             return;
         }
         let reply_by = permit.deadline();
         if now + MIN_LEFT >= reply_by {
-            command.reply(Err(Self::refusal(&permit, "expired".into())));
+            command.reply_delivery(Self::refusal(&permit, "expired".into()), permit.emitted());
             return;
         }
         self.waiting.push_back(Waiting {
@@ -179,11 +179,14 @@ impl<O> OrderLine<O> {
             && now >= sending.reply_by
             && let Some(command) = sending.command.take()
         {
-            command.reply(Err(if sending.permit.emitted() {
-                moli_i18n::tr!("pilotes.ordres.sans_reponse")
-            } else {
-                moli_i18n::tr!("pilotes.ordres.non_envoye")
-            }));
+            command.reply_delivery(
+                if sending.permit.emitted() {
+                    moli_i18n::tr!("pilotes.ordres.sans_reponse")
+                } else {
+                    moli_i18n::tr!("pilotes.ordres.non_envoye")
+                },
+                sending.permit.emitted(),
+            );
         }
         let on_its_way = self
             .sending
@@ -208,19 +211,22 @@ impl<O> OrderLine<O> {
     /// its way may or may not have left (never resent).
     pub fn close(&mut self) {
         for waiting in self.waiting.drain(..) {
-            waiting.command.reply(Err(Self::refusal(
-                &waiting.permit,
-                moli_i18n::tr!("pilotes.ordres.non_envoye"),
-            )));
+            waiting.command.reply_delivery(
+                Self::refusal(&waiting.permit, moli_i18n::tr!("pilotes.ordres.non_envoye")),
+                waiting.permit.emitted(),
+            );
         }
         if let Some(sending) = self.sending.take()
             && let Some(command) = sending.command
         {
-            command.reply(Err(if sending.permit.emitted() {
-                moli_i18n::tr!("pilotes.ordres.liaison_perdue")
-            } else {
-                moli_i18n::tr!("pilotes.ordres.non_envoye")
-            }));
+            command.reply_delivery(
+                if sending.permit.emitted() {
+                    moli_i18n::tr!("pilotes.ordres.liaison_perdue")
+                } else {
+                    moli_i18n::tr!("pilotes.ordres.non_envoye")
+                },
+                sending.permit.emitted(),
+            );
         }
     }
 
@@ -236,10 +242,10 @@ impl<O> OrderLine<O> {
         let waiting = std::mem::take(&mut self.waiting);
         for w in waiting {
             if now + MIN_LEFT >= w.reply_by || !w.permit.wanted() {
-                w.command.reply(Err(Self::refusal(
-                    &w.permit,
-                    moli_i18n::tr!("pilotes.ordres.non_envoye"),
-                )));
+                w.command.reply_delivery(
+                    Self::refusal(&w.permit, moli_i18n::tr!("pilotes.ordres.non_envoye")),
+                    w.permit.emitted(),
+                );
             } else {
                 self.waiting.push_back(w);
             }
@@ -435,7 +441,7 @@ mod tests {
                 correlation: None,
             },
             permit: None,
-            reply: Arc::new(std::sync::Mutex::new(Some(tx))),
+            reply: crate::driver::CommandResponse::plain(tx),
             claim: Arc::new(AtomicU8::new(Claim::TAKEN)),
         };
         (command, rx)

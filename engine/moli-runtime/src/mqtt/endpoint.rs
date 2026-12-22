@@ -48,16 +48,7 @@ async fn process(endpoint: &Endpoint, command: CommandRequest) {
     let left = command.deadline.saturating_duration_since(Instant::now());
     let expires_ms =
         moli_core::now_ms().saturating_add(u64::try_from(left.as_millis()).unwrap_or(0));
-    let frame = Frame::Command {
-        v: 1,
-        module: endpoint.module.clone(),
-        generation: current.clone(),
-        catalogue: endpoint.catalogue.load(Ordering::Acquire),
-        id: id.clone(),
-        point: command.point.clone(),
-        value: command.value.clone(),
-        expires_ms,
-    };
+    let frame = command_frame(endpoint, &command, &current, &id, expires_ms);
     let (tx, mut result) = oneshot::channel();
     let registered = match endpoint.pending.lock() {
         Ok(mut map) if map.len() < 64 => {
@@ -79,13 +70,24 @@ async fn process(endpoint: &Endpoint, command: CommandRequest) {
         _ => false,
     };
     let encoded = frame.encode();
+    let facade = endpoint
+        .hub
+        .driver_facade(&moli_core::InstanceId::from(endpoint.module.as_str()));
+    let staged = facade
+        .as_ref()
+        .map(|source| source.stage(&id, &command))
+        .transpose();
+    let native_ready = staged.is_ok();
+    let native_result = staged.ok().flatten();
     if !registered
+        || !native_ready
         || encoded.is_err()
         || !endpoint.hub.module_send_register(
             &id,
             &endpoint.module,
             command.send_permit(command.deadline),
             endpoint.stop.clone(),
+            facade.as_ref().and_then(|source| source.pending_issue(&id)),
         )
         || !permit.begin_send()
     {
@@ -93,6 +95,9 @@ async fn process(endpoint: &Endpoint, command: CommandRequest) {
             map.remove(&id);
         }
         endpoint.hub.module_send_forget(&id);
+        if let Some(source) = &facade {
+            source.unstage(&id);
+        }
         command.reply_result(Err(CommandError::DriverUnavailable));
         return;
     }
@@ -121,6 +126,48 @@ async fn process(endpoint: &Endpoint, command: CommandRequest) {
     };
     if let Some(correlation) = &command.metadata.correlation {
         let _ = complete_route(&endpoint.routes, &endpoint.publisher, correlation, outcome);
+    }
+    reply_collected(command, outcome, facade.as_deref(), native_result, &id);
+}
+fn command_frame(
+    endpoint: &Endpoint,
+    command: &CommandRequest,
+    current: &str,
+    id: &str,
+    expires_ms: u64,
+) -> Frame {
+    Frame::Command {
+        v: 1,
+        module: endpoint.module.clone(),
+        generation: current.to_owned(),
+        catalogue: endpoint.catalogue.load(Ordering::Acquire),
+        id: id.to_owned(),
+        point: command.point.clone(),
+        value: command.value.clone(),
+        expires_ms,
+    }
+}
+
+fn reply_collected(
+    command: CommandRequest,
+    outcome: Issue,
+    facade: Option<&super::legacy::Ingress>,
+    mut native_result: Option<oneshot::Receiver<Result<(), CommandError>>>,
+    id: &str,
+) {
+    if let Some(source) = facade {
+        source.unstage(id);
+    }
+    if let Some(result) = native_result
+        .as_mut()
+        .and_then(|result| result.try_recv().ok())
+    {
+        if result.is_ok() && outcome == Issue::Uncertain {
+            reply(command, outcome);
+            return;
+        }
+        command.reply_result(result);
+        return;
     }
     reply(command, outcome);
 }

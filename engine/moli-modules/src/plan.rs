@@ -159,5 +159,7 @@ pub enum Boot {
         layout: Layout,
         #[serde(default)]
         services: Option<crate::services::ServiceBoot>,
+        #[serde(default)]
+        facade_credentials: Option<moli_courtier::Credentials>,
     },
 }

@@ -52,7 +52,10 @@ impl Hub {
                 let states = model.states.entry(device.id.clone()).or_default();
                 states.retain(|key, _| {
                     device.point(key).is_some_and(|point| {
-                        point.kind.uses_state_cache()
+                        (point.kind.uses_state_cache()
+                            || point.kind == moli_core::Kind::Computed
+                            || self.driver_facade(instance).is_some()
+                                && matches!(point.kind, moli_core::Kind::Counter { .. }))
                             && before
                                 .as_ref()
                                 .and_then(|d| d.point(key))

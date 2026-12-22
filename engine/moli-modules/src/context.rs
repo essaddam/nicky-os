@@ -309,6 +309,7 @@ impl ModuleContext {
                 source_ms,
                 contact,
                 cached,
+                pulse: false,
             };
             frames.push(if occurrence {
                 let Frame::Observe {
@@ -601,6 +602,7 @@ impl ModuleContext {
                 source_ms: cached.source_ms,
                 contact: cached.contact,
                 cached: true,
+                pulse: false,
             });
         }
         ensure!(

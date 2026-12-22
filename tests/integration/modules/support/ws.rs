@@ -13,6 +13,7 @@ use tokio::{
 };
 pub struct Observer {
     scope: Vec<String>,
+    expected_points: BTreeMap<String, Vec<String>>,
     stream: TcpStream,
     buffer: BytesMut,
     pending: VecDeque<Packet>,
@@ -20,6 +21,7 @@ pub struct Observer {
     pub epoch: String,
     pub req: String,
     pub generation: BTreeMap<String, String>,
+    catalogue: BTreeMap<String, u64>,
     pub values: BTreeMap<String, Value>,
     pub seen: Vec<Value>,
     unassociated: Vec<Value>,
@@ -29,13 +31,22 @@ pub struct Observer {
 }
 impl Observer {
     pub async fn open(port: u16, cookie: &str, modules: &[&str]) -> Result<Self> {
+        Self::open_with_points(port, cookie, modules, BTreeMap::new()).await
+    }
+    pub async fn open_with_points(
+        port: u16,
+        cookie: &str,
+        modules: &[&str],
+        expected_points: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self> {
         ensure!(
-            !modules.is_empty() && modules.len() <= 2,
+            !modules.is_empty() && modules.len() <= 32,
             "fixture observer scope bound"
         );
         let stream = upgraded_stream(port, cookie).await?;
         let mut this = Self {
             scope: modules.iter().map(|id| (*id).to_owned()).collect(),
+            expected_points,
             stream,
             buffer: BytesMut::new(),
             pending: VecDeque::new(),
@@ -43,6 +54,7 @@ impl Observer {
             epoch: String::new(),
             req: String::new(),
             generation: BTreeMap::new(),
+            catalogue: BTreeMap::new(),
             values: BTreeMap::new(),
             seen: Vec::new(),
             unassociated: Vec::new(),
@@ -211,7 +223,7 @@ impl Observer {
             .get(module)
             .ok_or_else(|| anyhow::anyhow!("module generation"))?
             .clone();
-        self.publish_json(serde_json::json!({"v":1,"kind":"request","epoch":self.epoch,"id":id,"point":point,"value":value,"generation":generation,"catalogue":1})).await
+        self.publish_json(serde_json::json!({"v":1,"kind":"request","epoch":self.epoch,"id":id,"point":point,"value":value,"generation":generation,"catalogue":self.catalogue.get(module).context("point catalogue missing")?})).await
     }
     pub async fn command(&mut self, id: &str, point: &str, value: Value) -> Result<Value> {
         self.request_only(id, point, value).await?;
@@ -233,14 +245,15 @@ impl Observer {
             tokio::time::timeout(Duration::from_secs(6), self.collect_result(id, false)).await;
         let diagnostic = || {
             format!(
-                "MQTT result {id}: descriptions={}, values={}, snapshot_rank={:?}, seen_ranks={:?}",
-                self.descriptions.len(),
+                "MQTT result {id}: scope={:?}, descriptions={:?}, values={}, missing={:?}, snapshot_rank={:?}",
+                self.scope,
+                self.descriptions.keys().collect::<Vec<_>>(),
                 self.values.len(),
-                self.snapshot_rank,
-                self.seen
-                    .iter()
-                    .map(|row| (&row["point"], &row["rank"]))
-                    .collect::<Vec<_>>()
+                self.readable_points().map(|points| points
+                    .into_iter()
+                    .filter(|p| !self.values.contains_key(p))
+                    .collect::<Vec<_>>()),
+                self.snapshot_rank
             )
         };
         outcome.with_context(diagnostic)?.with_context(diagnostic)
@@ -284,6 +297,8 @@ impl Observer {
                 }
                 let parts = self.parts.entry(module.into()).or_default();
                 if index == 0 {
+                    self.catalogue
+                        .insert(module.into(), value["catalogue"].as_u64().unwrap());
                     parts.clear();
                 }
                 ensure!(
@@ -345,7 +360,7 @@ impl Observer {
         ensure!(
             self.generation.get(module).map(String::as_str)
                 == value["stamp"]["generation"].as_str()
-                && value["stamp"]["catalogue"] == 1,
+                && self.catalogue.get(module).copied() == value["stamp"]["catalogue"].as_u64(),
             "value catalogue/generation"
         );
         ensure!(
@@ -381,12 +396,17 @@ impl Observer {
             return None;
         }
         let mut points = Vec::new();
-        for description in self.descriptions.values() {
+        for (module, description) in &self.descriptions {
+            let start = points.len();
             let devices = description["devices"].as_array()?;
             for device in devices {
                 let specs = device["points"].as_array()?;
                 for spec in specs {
-                    if spec["access"]["read"] == true && spec["kind"]["type"] != "button" {
+                    if spec["access"]["read"] == true
+                        && !serde_json::from_value::<moli_core::Kind>(spec["kind"].clone())
+                            .expect("invalid fixture point kind")
+                            .is_occurrence()
+                    {
                         points.push(format!(
                             "{}/{}",
                             device["id"].as_str().unwrap_or_default(),
@@ -394,6 +414,24 @@ impl Observer {
                         ));
                     }
                 }
+            }
+            if let Some(expected) = self.expected_points.get(module) {
+                if matches!(module.as_str(), "fixture_one" | "fixture_two") {
+                    let mut actual = points[start..].to_vec();
+                    actual.sort();
+                    let mut complete = expected.clone();
+                    complete.sort();
+                    assert_eq!(
+                        actual, complete,
+                        "fixture readable inventory differs from the public registry"
+                    );
+                }
+                assert!(
+                    expected.iter().all(|point| points[start..].contains(point)),
+                    "fixture inventory lost a declared expected point"
+                );
+                points.truncate(start);
+                points.extend(expected.clone());
             }
         }
         Some(points)
