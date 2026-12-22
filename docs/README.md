@@ -65,6 +65,7 @@ téléphones passent sans Access, avec leur propre jeton.
 | [profils.md](components/profils.md) | moteur de profils déclaratifs, format TOML, ajouter un appareil sans code |
 | [reseau.md](components/reseau.md) | cadrage réseau : diagnostic, ASUSWRT, Huawei LTE, Netgear et SMLIGHT ; clients à implémenter |
 | [reseau-qualification.md](components/reseau-qualification.md) | preuves de contrat réseau, fixtures, bornes et porte de qualification humaine |
+| [services-famille.md](components/services-famille.md) | cadrage Pronote et Qustodio : données privées, client Rust sans compagnon, garde et sous-lots à livrer |
 | [traduction.md](components/traduction.md) | catalogues `locales/`, clés, pluriels, ajouter une langue, contrôle |
 
 ## Les règles à ne jamais oublier
