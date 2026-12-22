@@ -24,6 +24,8 @@ pub(crate) struct SecretStore {
     values: Mutex<BTreeMap<String, String>>,
     /// Serializes writes so the file always matches memory.
     write: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    write_gate: Mutex<Option<std::sync::Arc<a1_tests::WriteGate>>>,
 }
 
 impl fmt::Debug for SecretStore {
@@ -128,6 +130,8 @@ impl SecretStore {
             key,
             values: Mutex::new(values),
             write: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
         })
     }
 
@@ -174,6 +178,16 @@ impl SecretStore {
     /// Encrypts and writes `next`, then makes it current. Caller holds `write`.
     async fn commit(&self, next: BTreeMap<String, String>) -> io::Result<()> {
         let bytes = encrypt(&self.key, &next)?;
+        #[cfg(test)]
+        let gate = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
         crate::labels::write_atomic(&self.path, &bytes).await?;
         set_owner_only(&self.path);
         *self.values.lock().unwrap_or_else(PoisonError::into_inner) = next;
@@ -224,6 +238,9 @@ fn set_owner_only(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_owner_only(_: &Path) {}
+
+#[cfg(test)]
+mod a1_tests;
 
 #[cfg(test)]
 mod tests {
