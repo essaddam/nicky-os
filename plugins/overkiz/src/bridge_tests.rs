@@ -361,6 +361,11 @@ async fn node_broker(tasks: &mut Tasks) -> u16 {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // The fixture resolves aedes from this path when set (dev image, CI);
+    // without it, it falls back to its own node_modules.
+    if let Some(aedes) = std::env::var_os("MOLI_MQTT_TEST_AEDES") {
+        command.env("MOLI_MQTT_TEST_AEDES", aedes);
+    }
     let index = tasks.children.len();
     tasks
         .children
