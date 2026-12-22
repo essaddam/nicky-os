@@ -44,6 +44,12 @@ réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions uti
 `temp_store=MEMORY`, `synchronous=FULL` et un cache de pages de 1 Mio par connexion.
 Les seaux numériques sont accumulés dans l’ordre des rowid, sans table de tri
 temporaire ; leur moyenne, minimum, maximum et nombre gardent le contrat SQLite.
+La moyenne du flux Turso utilise la sommation compensée des entrées `REAL`,
+vérifiée contre le SQLite embarqué 3.53.2, pour conserver les petits termes
+lors d'une forte annulation. Ce calcul ne promet pas une moyenne mathématique
+exacte pour toute entrée finie : il conserve aussi les débordements intermédiaires
+du référentiel SQLite. Les régressions comparent les réponses complètes des deux
+façades ; une évolution du SQLite embarqué doit revalider cette parité.
 Le contrôle des totaux d’énergie parcourt les heures sans tri intermédiaire.
 Chaque courbe Turso utilise une transaction de lecture commune au catalogue,
 au compte SQL unique, aux ancres et aux valeurs. Un commit concurrent ne peut

@@ -115,9 +115,11 @@ mini-courbes gardent vingt réponses distinctes. L’empreinte de chaque trace
 figure dans le résultat ; son écriture côté client reste hors temps HTTP mais
 sa charge doit être signalée, de même que les caches et toute charge concurrente.
 
-Avant toute admission, vérifier les réponses complètes et leur couverture.
+Le [complément de préparation et l'oracle indépendant](storage-c2-qualification.md)
+précisent désormais le rattachement des fenêtres à l'URL et aux horloges.
+Avant toute admission, vérifier d'abord ce rattachement, puis les réponses complètes et leur couverture.
 Pour une courbe, comparer aux lectures de référence SQLite **aux mêmes bornes
-effectivement renvoyées**, y compris total, ancres, valeurs, seaux et troncature.
+effectivement renvoyées ET préalablement validées contre la requête**, y compris total, ancres, valeurs, seaux et troncature.
 Ne pas comparer aveuglément deux fenêtres glissantes différentes. Pour l’énergie,
 comparer les compteurs, unités, fuseau, bornes et chaque seau 168 h ; si les
 bornes diffèrent à la frontière d’heure, le couple n’est pas comparable. Garder

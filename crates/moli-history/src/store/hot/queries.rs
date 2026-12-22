@@ -4,6 +4,8 @@ use moli_storage::sql::Row;
 use super::{Store, TS_MAX, key, optional};
 use crate::store::{Bucket, Doomed, HistoryError, Series, SqlResult, lock, sqlite};
 
+mod real_sum;
+
 fn value(row: &Row) -> Result<(u64, Value), moli_storage::StorageError> {
     Ok((
         sqlite::ms(row.get(0)?),
@@ -176,6 +178,7 @@ fn numeric_buckets(
 ) -> Result<Vec<Bucket>, moli_storage::StorageError> {
     let mut buckets = Vec::<Bucket>::new();
     let mut current = None;
+    let mut sum = real_sum::RealSum::default();
     conn.query_each(
         "SELECT ts,num FROM samples WHERE id BETWEEN ?1 AND ?2 AND num IS NOT NULL ORDER BY id",
         (low, high),
@@ -185,29 +188,35 @@ fn numeric_buckets(
             let index = (at - from) / width;
             if current == Some(index) {
                 let bucket = buckets.last_mut().expect("current bucket");
-                bucket.avg += number;
                 bucket.count += 1;
                 bucket.min = bucket.min.min(number);
                 bucket.max = bucket.max.max(number);
             } else {
+                if let Some(previous) = buckets.last_mut() {
+                    previous.avg = sum.value() / previous.count as f64;
+                }
                 current = Some(index);
+                sum = real_sum::RealSum::default();
                 buckets.push(Bucket {
                     ts: at,
-                    avg: number,
+                    avg: 0.0,
                     min: number,
                     max: number,
                     count: 1,
                 });
             }
+            sum.add(number);
             Ok(())
         },
     )?;
-    // Until this point avg stores the running sum, in the same timestamp order as the input.
-    for bucket in &mut buckets {
-        bucket.avg /= bucket.count as f64;
+    if let Some(last) = buckets.last_mut() {
+        last.avg = sum.value() / last.count as f64;
     }
     Ok(buckets)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod averages;
