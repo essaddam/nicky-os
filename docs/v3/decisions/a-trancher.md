@@ -115,7 +115,7 @@ Pour chaque sujet, distinguer l'acquis, le raccordement restant et la décision 
 
 **Alternative :** points ordinaires filtrés partout ; chaque consommateur devient alors une frontière de confidentialité supplémentaire à maintenir. Un compagnon Python n'est pas une alternative retenue : le choix acquis est Moli seul, sans Python.
 
-**Pour lever l'attente :** matrice de lecteurs et de non-divulgation, contrat des erreurs et suppressions, revue du client et des licences, mécanisme d'authentification. Le périmètre acquis reste Pronote emploi du temps/devoirs et Qustodio états/pause/reprise Internet, sans GPS, bonus, routines ou détail d'applications. Les cours photographiés, quiz et tutorat constituent un domaine supplémentaire à cadrer. Voir [confidentialité](../reference/confidentialite.md) et [usages](../domaines/usages.md).
+**Pour lever l'attente :** matrice de lecteurs et de non-divulgation, contrat des erreurs et suppressions, revue du client et des licences, mécanisme d'authentification. Le périmètre acquis reste Pronote emploi du temps/devoirs et Qustodio états/pause/reprise Internet, sans GPS, bonus, routines ou détail d'applications. Les cours photographiés, quiz et tutorat constituent un domaine supplémentaire à cadrer. Voir le [cadrage détaillé des services de la famille](../reference/services-famille.md) (clients examinés, bornes, sous-lots F0 à F3), [confidentialité](../reference/confidentialite.md) et [usages](../domaines/usages.md).
 
 ### A6 — Modes, profils et contexte des personnes
 

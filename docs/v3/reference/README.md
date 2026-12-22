@@ -31,6 +31,7 @@ Les pages ci-dessous conservent les contrats détaillés, exemples, formats et l
 | [Intégrations réseau : contrat de lecture proposé](reseau.md) | Référence et restrictions du domaine |
 | [Réservations ICS et accès invités](reservations.md) | Référence et restrictions du domaine |
 | [Scènes : état voulu et confirmations (AUTO-S1)](scenes.md) | Référence et restrictions du domaine |
+| [Services de la famille : Pronote et Qustodio](services-famille.md) | Référence et restrictions du domaine |
 | [Traduire Moli](traduction.md) | Référence et restrictions du domaine |
 | [Supervision des services Wyoming](wyoming.md) | Référence et restrictions du domaine |
 
