@@ -14,7 +14,7 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -25,17 +25,18 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE: usize = 16 * 1024;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
-pub struct WebSocket {
-    stream: TlsStream<TcpStream>,
+pub struct WebSocket<S = TlsStream<TcpStream>> {
+    stream: S,
     /// Bytes read but not yet consumed (a frame split across reads).
     buf: Vec<u8>,
-    /// A data message whose first fragments arrived ([`WebSocket::recv_data`]).
+    /// A message whose first fragments arrived: kept here, so that a receive
+    /// given up between two of them loses nothing.
     partial: Vec<u8>,
     /// A ping heard by [`WebSocket::recv_data`], answered at the next send.
     pong: Option<Vec<u8>>,
 }
 
-impl std::fmt::Debug for WebSocket {
+impl<S> std::fmt::Debug for WebSocket<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebSocket").finish_non_exhaustive()
     }
@@ -138,7 +139,9 @@ impl WebSocket {
             pong: None,
         })
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     pub async fn send_text(&mut self, text: &str) -> anyhow::Result<()> {
         self.send(0x1, text.as_bytes()).await
     }
@@ -201,7 +204,8 @@ impl WebSocket {
         self.send(0x9, b"moli").await
     }
 
-    /// The next text message (pings answered on the way).
+    /// The next text message (pings answered on the way). After a timeout,
+    /// the next call goes on with the fragments already received.
     pub async fn recv_text(&mut self, limit: Duration) -> anyhow::Result<String> {
         tokio::time::timeout(limit, self.recv_inner())
             .await
@@ -209,17 +213,17 @@ impl WebSocket {
     }
 
     async fn recv_inner(&mut self) -> anyhow::Result<String> {
-        let mut message = Vec::new();
         loop {
             let (fin, opcode, payload) = self.frame().await?;
             match opcode {
                 0x0 | 0x1 => {
                     ensure!(
-                        message.len() + payload.len() <= MAX_MESSAGE,
+                        self.partial.len() + payload.len() <= MAX_MESSAGE,
                         "message too large"
                     );
-                    message.extend_from_slice(&payload);
+                    self.partial.extend_from_slice(&payload);
                     if fin {
+                        let message = std::mem::take(&mut self.partial);
                         return String::from_utf8(message).context("message is not UTF-8");
                     }
                 }
@@ -550,6 +554,32 @@ mod tests {
             .map(|(i, b)| b ^ frame[2 + i % 4])
             .collect();
         assert_eq!(payload, b"fixture");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_cut_by_a_timeout_between_two_fragments_is_not_lost() {
+        let (stream, mut server) = tokio::io::duplex(64);
+        let mut ws = WebSocket {
+            stream,
+            buf: Vec::new(),
+            partial: Vec::new(),
+            pong: None,
+        };
+        let limit = Duration::from_secs(60);
+        // Text, not final: "hel", then a silence longer than the limit.
+        server
+            .write_all(&[0x01, 3, b'h', b'e', b'l'])
+            .await
+            .unwrap();
+        let quiet = ws.recv_text(limit).await.unwrap_err();
+        assert!(quiet.to_string().contains("in time"), "{quiet}");
+        // Continuation, final: "lo", then another message, whole.
+        server
+            .write_all(&[0x80, 2, b'l', b'o', 0x81, 2, b'o', b'k'])
+            .await
+            .unwrap();
+        assert_eq!(ws.recv_text(limit).await.unwrap(), "hello");
+        assert_eq!(ws.recv_text(limit).await.unwrap(), "ok");
     }
 
     #[test]
