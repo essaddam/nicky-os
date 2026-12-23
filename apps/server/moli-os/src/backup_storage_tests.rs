@@ -552,6 +552,140 @@ fn current_history_protections_and_energy_costs_survive_the_round_trip() {
 }
 
 #[test]
+fn a_recent_file_and_the_wal_of_a_killed_process_survive_the_round_trip() {
+    use moli_storage::{HotStore, Limits};
+    let fixture = Fixture::new();
+    let (live, data) = (fixture.path("live"), fixture.path("data"));
+    std::fs::create_dir(&live).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let hot = HotStore::open(&live.join("moli.db"), "UTC", Limits::default()).unwrap();
+    let installation = hot.installation().unwrap();
+    let history = moli_history::Store::open_hot(hot.clone()).unwrap();
+    let point = moli_core::PointId::from("fixture:meter/value");
+    history
+        .insert(
+            &[
+                (point.clone(), moli_core::Value::from(42.0), 1000),
+                (point.clone(), moli_core::Value::EnumCode(7), 2000),
+            ],
+            false,
+        )
+        .unwrap();
+    let config: moli_energy::Config = serde_json::from_value(serde_json::json!({
+        "meter": [{ "id": "fixture", "name": "Fixture", "point": "fixture:meter/energy", "role": "grid", "price": 0.25 }]
+    }))
+    .unwrap();
+    let hour = moli_energy::ImportRow {
+        meter: "fixture".into(),
+        hour: 3_600_000,
+        kwh: 42.0,
+    };
+    moli_energy::import_hot(hot.clone(), &config, &[hour]).unwrap();
+    // A killed process never checkpoints. Copied while its writer is idle,
+    // both files are exactly what the crash leaves behind.
+    for name in ["moli.db", "moli.db-wal"] {
+        std::fs::copy(live.join(name), data.join(name)).unwrap();
+    }
+    assert!(std::fs::metadata(data.join("moli.db-wal")).unwrap().len() > 0);
+    drop((history, hot));
+
+    backup(&data, &fixture.path("saved")).unwrap();
+    check(&fixture.path("saved")).unwrap();
+    assert!(!fixture.path("saved/moli.db-wal").exists());
+    restore(&fixture.path("fresh"), &fixture.path("saved"), false).unwrap();
+
+    let hot = HotStore::open(&fixture.path("fresh/moli.db"), "UTC", Limits::default()).unwrap();
+    assert_eq!(hot.installation().unwrap(), installation);
+    let reader = hot.reader().unwrap();
+    let (next, pending, kwh, cost): (i64, i64, f64, f64) = reader
+        .query_row(
+            "SELECT (SELECT next_seq FROM meta), (SELECT COUNT(*) FROM export_journal), (SELECT SUM(kwh) FROM energy_hour), (SELECT SUM(cost) FROM energy_hour)",
+            (),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (next, pending),
+        (4, 3),
+        "nothing waiting for the archive is lost"
+    );
+    assert!((kwh - 42.0).abs() < f64::EPSILON && (cost - 10.5).abs() < f64::EPSILON);
+    drop(reader);
+    let history = moli_history::Store::open_hot(hot.clone()).unwrap();
+    let series = history.series(point.as_str(), 0, 3000, 10).unwrap();
+    assert_eq!(
+        series.raw,
+        [
+            (1000, moli_core::Value::Float(42.0)),
+            (2000, moli_core::Value::EnumCode(7))
+        ]
+    );
+
+    // Before the disk was lost, the archive received two operations more. The
+    // restored house reuses their numbers: they must never count as archived.
+    let later = [3000, 4000, 5000].map(|at| (point.clone(), moli_core::Value::from(1.0), at));
+    history.insert(&later, false).unwrap();
+    let ahead = moli_storage::journal::ArchiveStatus {
+        durable_upto: 5,
+        published_upto: 5,
+        generation: 1,
+    };
+    let journal = moli_storage::journal::Journal::new(hot);
+    assert!(matches!(
+        journal.acknowledge(ahead, 1),
+        Err(moli_storage::StorageError::ArchiveAhead)
+    ));
+    assert_eq!(journal.stats().unwrap().pending_operations, 6);
+}
+
+#[test]
+fn a_house_without_the_recent_file_keeps_the_manifest_the_previous_version_reads() {
+    let fixture = Fixture::new();
+    let (saved, fresh) = (fixture.path("saved"), fixture.path("fresh"));
+    write(&fixture.path("data"), "labels.toml", b"x = 1\n");
+    backup(&fixture.path("data"), &saved).unwrap();
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(saved.join("manifest.json")).unwrap()).unwrap()
+    };
+    let rewrite = |change: &dyn Fn(&mut Vec<serde_json::Value>)| {
+        let mut manifest = read();
+        change(manifest["absent"].as_array_mut().unwrap());
+        write(
+            &saved,
+            "manifest.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        );
+    };
+    // That version knows 29 files and two databases, and refuses any other
+    // name: this is what makes going back to it possible.
+    let absent = read()["absent"].as_array().unwrap().clone();
+    assert_eq!(absent.len(), 29 + 2 - 1);
+    assert!(!absent.contains(&"moli.db".into()));
+    check(&saved).unwrap();
+    // As with every absent authority, a newer one never survives beside it,
+    // nor does what an interrupted repair left of it.
+    let leftovers = [
+        "moli.db",
+        "moli.db-wal",
+        "moli.db.privacy.tmp",
+        "moli.db.privacy.tmp-wal",
+    ];
+    for name in leftovers {
+        write(&fresh, name, b"newer recent file");
+    }
+    assert!(restore(&fresh, &saved, false).is_err());
+    restore(&fresh, &saved, true).unwrap();
+    for name in leftovers {
+        assert!(!fresh.join(name).exists(), "{name}");
+    }
+    // Naming it as absent stays valid; no other omission is excused.
+    rewrite(&|absent| absent.push("moli.db".into()));
+    check(&saved).unwrap();
+    rewrite(&|absent| absent.retain(|name| name != "people.json"));
+    assert!(check(&saved).is_err());
+}
+
+#[test]
 fn encrypted_sessions_and_invitation_key_reopen_with_the_same_master_key() {
     let fixture = Fixture::new();
     let data = fixture.path("data");

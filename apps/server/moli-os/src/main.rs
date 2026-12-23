@@ -7,6 +7,7 @@ mod modules;
 #[cfg(test)]
 #[path = "../tests/modules_boot/mod.rs"]
 mod modules_boot;
+mod recent;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -250,6 +251,9 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     if cli.module_core {
+        // The bootstrap can be read from stdin only once: a re-exec for the
+        // recent temporary directory has to happen before that.
+        recent::prepare_environment(&Config::load(&cli.config)?)?;
         modules::read_core()?;
     }
     if let Some(Command::Health) = &cli.command {
@@ -259,7 +263,12 @@ fn main() -> anyhow::Result<()> {
         dir, check: true, ..
     }) = &cli.command
     {
-        return backup::check(dir);
+        backup::check(dir)?;
+        // Intact all the same: another build can restore it.
+        if let Some(warning) = recent::restorable(dir, false, moli_storage::ENGINE)? {
+            eprintln!("{warning}");
+        }
+        return Ok(());
     }
     // Profile tools need no configuration (any agent can check a profile
     // anywhere), except approving one: that is for this installation.
@@ -310,6 +319,17 @@ fn main() -> anyhow::Result<()> {
     } else {
         config
     };
+    if local_storage_writer(cli.command.as_ref()) {
+        recent::prepare_environment(&config)?;
+    }
+    if let Some(Command::Restore { dir, .. }) = &cli.command {
+        let resolved = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+        let own = resolved(&config.server.data_dir.join("moli.toml"));
+        let replaced = own.is_some() && own == resolved(&cli.config);
+        if let Some(warning) = recent::restorable(dir, replaced, moli_storage::ENGINE)? {
+            eprintln!("{warning}");
+        }
+    }
     run_command(cli.command.unwrap_or(Command::Serve), config, boot)
 }
 
@@ -478,9 +498,9 @@ fn demo_fresh(config: &Config) -> anyhow::Result<()> {
     let data = &config.server.data_dir;
     std::fs::create_dir_all(data).with_context(|| format!("cannot create {}", data.display()))?;
     let entries = std::fs::read_dir(data)?.collect::<Result<Vec<_>, _>>()?;
-    let empty = entries
-        .iter()
-        .all(|entry| entry.file_name() == backup::STORAGE_LOCK);
+    let empty = entries.iter().all(|entry| {
+        entry.file_name() == backup::STORAGE_LOCK || recent::is_unused_tmp(&entry.path())
+    });
     if !empty && !data.join(DEMO_MARKER).exists() {
         bail!(
             "{} holds data that is not a demo's (no {DEMO_MARKER}): it is never emptied",
@@ -544,15 +564,15 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
     // Every handle is retained outside the fallible startup/serve future.
     // Its failure still closes admission and joins admitted business work.
     let serving = async {
-        let (history, recording) = start_history(&config, &hub, &cancel)?.unzip();
+        let mut recent = recent::open(&config).await;
+        // History first: it must be listening before drivers publish anything.
+        let (history, recording) = recent::start_history(&config, &hub, &mut recent, &cancel)?;
         recorder = recording;
-        let energy = if let Some(energy) = &config.energy {
-            let (energy, task) = moli_energy::Energy::start(
-                &hub, &config.server.data_dir.join("energy.db"), energy.clone(), cancel.clone(),
-            ).context("cannot open the energy database")?;
-            metering = Some(task);
-            Some(energy)
-        } else { None };
+        // Energy too: a reading missed is energy filed in the wrong hour.
+        let (energy, measuring) = recent::start_energy(&config, &hub, &mut recent, &cancel)?;
+        metering = measuring;
+        tasks.extend(recent::export(&config, &hub, &mut recent, &cancel));
+        tasks.extend(recent::watch(&recent, &cancel));
         // Bind and read the PIN before starting any module actor.
         let listener = tokio::net::TcpListener::bind(config.server.listen).await
             .with_context(|| format!("cannot listen on {}", config.server.listen))?;
@@ -571,7 +591,7 @@ async fn serve(config: Config, boot: Instant) -> anyhow::Result<()> {
         automating = Some(task);
         let surfaces = moli_api::Options {
             mqtt: module_runtime.as_ref().map(|running| running.gateway.clone()),
-            allowed_hosts: config.server.allowed_hosts.clone(), ui_pin, history,
+            allowed_hosts: config.server.allowed_hosts.clone(), ui_pin, history, recent,
             bench_path: Some(config.server.data_dir.join("bench.json")), energy,
             home_path: Some(config.server.data_dir.join("home.json")), assistant,
             automations: Some(automations), access: config.server.access.clone(),
@@ -786,7 +806,11 @@ fn energy_import(config: &Config) -> anyhow::Result<()> {
                 .with_context(|| format!("line {}", n + 1))?,
         );
     }
-    let report = moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?;
+    let report = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        recent::import(config, &rows)?
+    } else {
+        moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?
+    };
     println!(
         "{} hours imported, {} priced, {} skipped (known or recorded live), {} invalid",
         report.inserted, report.repriced, report.skipped, report.invalid
@@ -809,7 +833,11 @@ fn energy_demo(config: &Config, days: u32) -> anyhow::Result<()> {
             .into_iter()
             .map(|(meter, hour, kwh)| moli_energy::ImportRow { meter, hour, kwh })
             .collect();
-    let report = moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?;
+    let report = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        recent::import(config, &rows)?
+    } else {
+        moli_energy::import(&config.server.data_dir.join("energy.db"), energy, &rows)?
+    };
     println!(
         "{} hours imported, {} skipped (known or recorded live)",
         report.inserted, report.skipped
@@ -906,6 +934,7 @@ fn fresh(config: &std::path::Path) -> bool {
         "secrets.enc",
         "state.json",
         "history.db",
+        "moli.db",
         "journal.jsonl",
         "master.key",
     ]
@@ -1086,6 +1115,7 @@ async fn stop_history(recorder: moli_history::Recorder) {
 fn start_history(
     config: &Config,
     hub: &Hub,
+    hot: Option<&Arc<moli_storage::HotStore>>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<(moli_history::History, moli_history::Recorder)>> {
     if config.server.history_days == 0 {
@@ -1100,8 +1130,15 @@ fn start_history(
         filter,
         retention,
     };
-    let started = moli_history::History::start(hub, &options, cancel.clone())
-        .context("cannot open the history database")?;
+    let started = if config.storage.hot_backend == moli_history::HotBackend::Turso {
+        let Some(hot) = hot else {
+            return Ok(None);
+        };
+        moli_history::History::start_hot(hub, &options, hot.clone(), cancel.clone())
+    } else {
+        moli_history::History::start(hub, &options, cancel.clone())
+    }
+    .context("cannot open the history database")?;
     Ok(Some(started))
 }
 

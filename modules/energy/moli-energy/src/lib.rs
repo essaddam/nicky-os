@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 pub use config::{Config, MeterConfig, Reset, Role, Tariff};
 use meter::{Integral, Outcome, Reading, Tracker};
 pub use report::{Amount, Bucket, Period, Step};
-pub use store::EnergyError;
+pub use store::{EnergyError, HourRow as PricedHour};
 use store::{HourRow, Store};
 
 /// Cheap handle for the surfaces.
@@ -310,6 +310,34 @@ impl Energy {
         let tz =
             TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
         let store = Arc::new(Store::open(path)?);
+        Self::start_with_store(hub, config, tz, store, cancel)
+    }
+
+    /// Uses the same recent writer as history; never opens the legacy files.
+    pub fn start_hot(
+        hub: &Hub,
+        hot: Arc<moli_storage::HotStore>,
+        config: Config,
+        cancel: CancellationToken,
+    ) -> Result<(Self, JoinHandle<()>), EnergyError> {
+        config.check().map_err(EnergyError::Invalid)?;
+        if !config.periodic.is_empty() {
+            // Before the file is touched: activation errors only become a status.
+            return Err(periodic::Rejected::UnsupportedStorage.into());
+        }
+        let tz =
+            TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
+        let store = Arc::new(Store::open_hot(hot, &config.timezone)?);
+        Self::start_with_store(hub, config, tz, store, cancel)
+    }
+
+    fn start_with_store(
+        hub: &Hub,
+        config: Config,
+        tz: TimeZone,
+        store: Arc<Store>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, JoinHandle<()>), EnergyError> {
         // Subscribe before reading anything: no reading falls in between.
         let events = hub.subscribe();
         for entry in &config.periodic {
@@ -421,9 +449,35 @@ impl Energy {
         let tomorrow = report::next(today, Step::Day, tz)?;
         let from = last_month.min(yesterday);
         let store = Arc::clone(&self.inner.store);
-        let (rows, since) =
-            blocking(move || Ok((store.hours(from, tomorrow)?, store.first_hour()?))).await?;
         let config = &self.inner.config;
+        let settings = config.clone();
+        let (today_period, yesterday_period, month_period, last_month_period, since) =
+            blocking(move || {
+                let rows = if store.is_hot() {
+                    None
+                } else {
+                    Some(store.hours(from, tomorrow)?)
+                };
+                let period = |from, to, step| -> Result<Period, EnergyError> {
+                    match &rows {
+                        Some(rows) => Ok(Period::of(&settings, rows, from, to)),
+                        None => Ok(Period::of(
+                            &settings,
+                            &store.rows_for(from, to, step)?,
+                            from,
+                            to,
+                        )),
+                    }
+                };
+                Ok((
+                    period(today, tomorrow, Step::Day)?,
+                    period(yesterday, today, Step::Day)?,
+                    period(month, month_end, Step::Month)?,
+                    period(last_month, month, Step::Month)?,
+                    store.first_hour()?,
+                ))
+            })
+            .await?;
         let declarations: Vec<_> = config
             .periodic
             .iter()
@@ -462,7 +516,6 @@ impl Energy {
                 };
             }
         }
-        let month_period = Period::of(config, &rows, month, month_end);
         let period = self.period_now();
         Ok(Summary {
             currency: config.currency.clone(),
@@ -474,11 +527,11 @@ impl Energy {
             meters: self.meters(),
             periodic,
             live: self.live(),
-            today: Period::of(config, &rows, today, tomorrow),
-            yesterday: Period::of(config, &rows, yesterday, today),
+            today: today_period,
+            yesterday: yesterday_period,
             month_projection: report::projection(&month_period, now, month_end),
             month: month_period,
-            last_month: Period::of(config, &rows, last_month, month),
+            last_month: last_month_period,
             monthly_fee: config.monthly_fee,
             budget_point: config.budget.clone(),
         })
@@ -529,7 +582,7 @@ impl Energy {
             return Err(EnergyError::Invalid("`to` must be after `from`".into()));
         }
         let store = Arc::clone(&self.inner.store);
-        let rows = blocking(move || store.hours(from, to)).await?;
+        let rows = blocking(move || store.rows_for(from, to, step)).await?;
         let config = &self.inner.config;
         Ok(Report {
             step,
@@ -549,7 +602,7 @@ fn device_of(point: &str) -> Option<moli_core::DeviceId> {
 }
 
 /// One hour of history recorded elsewhere (Home Assistant statistics…).
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRow {
     pub meter: String,
@@ -558,7 +611,7 @@ pub struct ImportRow {
     pub kwh: f64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct ImportReport {
     pub inserted: usize,
     /// Already imported without a cost, now priced.
@@ -583,6 +636,24 @@ pub fn import(
     config: &Config,
     rows: &[ImportRow],
 ) -> Result<ImportReport, EnergyError> {
+    let (report, priced) = prepare_import(config, rows)?;
+    apply_import(&Store::open(path)?, &priced, report)
+}
+
+pub fn import_hot(
+    hot: Arc<moli_storage::HotStore>,
+    config: &Config,
+    rows: &[ImportRow],
+) -> Result<ImportReport, EnergyError> {
+    let (report, priced) = prepare_import(config, rows)?;
+    apply_import(&Store::open_hot(hot, &config.timezone)?, &priced, report)
+}
+
+/// Compute prices over the whole import before dividing it into transactional chunks.
+pub fn prepare_import(
+    config: &Config,
+    rows: &[ImportRow],
+) -> Result<(ImportReport, Vec<PricedHour>), EnergyError> {
     config.check().map_err(EnergyError::Invalid)?;
     let tz = TimeZone::get(&config.timezone).map_err(|e| EnergyError::Invalid(e.to_string()))?;
     let meters: HashMap<&str, &MeterConfig> =
@@ -641,11 +712,45 @@ pub fn import(
             }
         })
         .collect();
-    let (inserted, repriced, skipped) = Store::open(path)?.import(&priced)?;
+    Ok((report, priced))
+}
+
+fn apply_import(
+    store: &Store,
+    priced: &[PricedHour],
+    mut report: ImportReport,
+) -> Result<ImportReport, EnergyError> {
+    let (inserted, repriced, skipped) = store.import(priced)?;
     report.inserted = inserted;
     report.repriced = repriced;
     report.skipped = skipped;
     Ok(report)
+}
+
+impl Energy {
+    /// Local maintenance submits prices computed with the same whole-import profile as the CLI.
+    pub async fn import_priced(&self, rows: Vec<PricedHour>) -> Result<ImportReport, EnergyError> {
+        if rows.len() > 500
+            || rows.iter().any(|row| {
+                !self
+                    .inner
+                    .config
+                    .meters
+                    .iter()
+                    .any(|meter| meter.id == row.meter)
+                    || !row.hour.is_multiple_of(meter::HOUR_MS)
+                    || !row.kwh.is_finite()
+                    || !(0.0..=MAX_KWH_PER_HOUR).contains(&row.kwh)
+                    || row.cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+            })
+        {
+            return Err(EnergyError::Invalid(moli_i18n::tr!(
+                "serveur.archive.configuration"
+            )));
+        }
+        let store = self.inner.store.clone();
+        blocking(move || apply_import(&store, &rows, ImportReport::default())).await
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -712,6 +817,9 @@ struct Recorder {
     by_point: HashMap<String, usize>,
     periodic_by_point: HashMap<String, Vec<periodic_source::Declaration>>,
     trackers: HashMap<String, Tracker>,
+    /// The refusal already logged, on the recent storage: one can last there
+    /// (its export journal is full), for every reading of every meter.
+    refused: Option<String>,
     /// kWh per unit of each meter's point, once its device is known (kW per
     /// unit for an integrated meter).
     factors: HashMap<String, f64>,
@@ -765,6 +873,7 @@ impl Recorder {
                 .into_iter()
                 .map(|(k, r)| (k, Tracker::new(r)))
                 .collect(),
+            refused: None,
             factors: HashMap::new(),
             periods: Periods::default(),
             integrals: HashMap::new(),
@@ -1195,15 +1304,27 @@ impl Recorder {
     /// write is carried by the next reading instead of being lost.
     async fn commit(&mut self, meter: &str, tracker: Tracker, slices: Vec<HourRow>) {
         let (store, id, last) = (Arc::clone(&self.store), meter.to_owned(), tracker.last);
+        let hours = !slices.is_empty();
         match blocking(move || store.record(&id, last, &slices)).await {
             Ok(()) => {
                 self.trackers.insert(meter.to_owned(), tracker);
+                // A reading without an hour takes no room in the journal: it
+                // does not say that the refusal is over.
+                if hours {
+                    self.refused = None;
+                }
             }
-            Err(e) => tracing::warn!(
-                error = %e,
-                meter,
-                "energy reading not written, carried by the next one"
-            ),
+            Err(e) => {
+                let cause = Some(e.to_string());
+                if !self.store.is_hot() || self.refused != cause {
+                    tracing::warn!(
+                        error = %e,
+                        meter,
+                        "energy reading not written, carried by the next one"
+                    );
+                    self.refused = cause;
+                }
+            }
         }
     }
 

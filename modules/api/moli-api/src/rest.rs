@@ -19,9 +19,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 type Humans = Extension<Arc<Sessions>>;
 
-pub(crate) async fn health(State(hub): State<Hub>) -> Response {
+pub(crate) async fn health(
+    State(hub): State<Hub>,
+    Extension(recent): Extension<crate::Recent>,
+) -> Response {
     let snapshot = hub.snapshot();
-    Json(json!({
+    let mut health = json!({
         "name": "moli-os",
         "version": VERSION,
         "stats": hub.stats(),
@@ -29,8 +32,11 @@ pub(crate) async fn health(State(hub): State<Hub>) -> Response {
         "drivers": snapshot.drivers,
         // Journal entries lost on disk since the start: never silently.
         "journal_failures": hub.journal_failures(),
-    }))
-    .into_response()
+    });
+    if recent.selected {
+        health["recent"] = recent.health();
+    }
+    Json(health).into_response()
 }
 
 /// The house; a guest's rooms only, for a guest.

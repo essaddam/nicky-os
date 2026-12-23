@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 
-use super::files::{self, DATABASES, FILES, Scratch};
+use super::files::{self, DATABASES, FILES, RECENT, Scratch};
 use super::format;
 use super::lease::{MARKER, StorageLease};
 
@@ -52,9 +52,12 @@ fn existing(root: &Path) -> anyhow::Result<Vec<String>> {
             );
         }
     }
-    for db in DATABASES {
+    // An interrupted privacy repair leaves its own copy of the recent file.
+    let repair = format!("{RECENT}.privacy.tmp");
+    for db in DATABASES.map(str::to_owned).into_iter().chain([repair]) {
         candidates.insert(format!("{db}-wal"));
         candidates.insert(format!("{db}-shm"));
+        candidates.insert(db);
     }
     // Restoring an older 'until' must never re-enable diagnostic recording.
     if files::metadata(&root.join("recordings"))?.is_some() {

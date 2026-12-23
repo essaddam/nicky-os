@@ -74,6 +74,12 @@ impl Operation {
                                 .as_ref()
                                 .is_some_and(|s| s.chars().count() <= moli_core::MAX_TEXT)
                     }
+                    // A catalogue code: one byte in `num`, categorical.
+                    "e" => {
+                        txt.is_none()
+                            && scalar
+                                .is_some_and(|f| (0.0..=255.0).contains(&f) && f.fract() == 0.0)
+                    }
                     "z" => num.is_none() && txt.is_none(),
                     _ => false,
                 };

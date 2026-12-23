@@ -37,6 +37,150 @@ Les mécanismes détaillés ci-dessous sont organisés avec leurs restrictions d
   couvert, une valeur n'est crue que pendant une fraîcheur réglable, une heure vide n'a pas
   d'agrégat (≠ zéro). Fuseaux dont minuit ne tombe pas sur une heure UTC pleine : refusés.
 
+## Récent partagé Turso (C2)
+
+`[storage] hot_backend = "sqlite"` reste le défaut. Le choix explicite `"turso"`
+ouvre `data/moli.db` pour l’historique et l’énergie, avec un seul rédacteur.
+Il ne copie ni ne remplace les anciennes bases : migration et retour arrière
+restent C3. Les durées B1 et leur validation humaine sont les mêmes, mais la purge
+n’efface que des relevés déjà publiés par l’archive ; aucune rétention courte n’est
+activée par le choix du moteur. Ce que ce choix ne couvre pas encore est listé
+[plus bas](#limites-du-récent-turso).
+
+Le moteur Turso n’est pas dans l’image livrée, qu’il alourdirait d’un tiers
+([mesure](../tests/budget-performance.md#taille-de-limage--mesure-du-23-décembre-2026)) :
+c’est une [option de construction](../exploitation/operations.md#construire-limage). Sans elle,
+`"turso"` est refusé à la vérification de la configuration, avant tout démarrage. Les
+tests du dépôt s’exécutent toujours avec le moteur.
+
+Avant Tokio et l’ouverture du moteur, le binaire prépare `data/tmp` puis se
+réexécute avec `TURSO_TMPDIR` désignant ce dossier. Toutes les connexions utilisent
+`temp_store=MEMORY`, `synchronous=FULL` et un cache de pages de 1 Mio par connexion.
+Les seaux numériques sont accumulés dans l’ordre des rowid, sans table de tri
+temporaire ; leur moyenne, minimum, maximum et nombre gardent le contrat SQLite.
+La moyenne du flux Turso utilise la sommation compensée des entrées `REAL`,
+vérifiée contre le SQLite embarqué 3.53.2, pour conserver les petits termes
+lors d'une forte annulation. Ce calcul ne promet pas une moyenne mathématique
+exacte pour toute entrée finie : il conserve aussi les débordements intermédiaires
+du référentiel SQLite. Les régressions comparent les réponses complètes des deux
+façades ; une évolution du SQLite embarqué doit revalider cette parité.
+Le contrôle des totaux d’énergie parcourt les heures sans tri intermédiaire.
+Chaque courbe Turso utilise une transaction de lecture commune au catalogue,
+au compte SQL unique, aux ancres et aux valeurs. Un commit concurrent ne peut
+pas mélanger deux états dans la même réponse ; la lecture suivante voit le
+nouvel état. Succès, retours anticipés et erreurs ferment cette transaction.
+Le parcours d’un curseur réutilise son waker sur le même thread, sans allocation
+de ce waker à chaque ligne. Arrêt anticipé et erreur libèrent le curseur et
+réinitialisent l’instruction avant réutilisation de la connexion.
+Une panne d’ouverture ou de réparation
+reste visible dans `/api/health` et `/api/system` ; les services de stockage
+concernés restent arrêtés et le reste du hub peut démarrer. Si une autre commande de Moli
+tient encore le fichier, un import par exemple, le démarrage l’attend cinq secondes ; au-delà,
+relancer Moli quand elle est finie.
+
+Une transaction contient ensemble le relevé ou l’heure d’énergie, ses totaux,
+sa séquence, son opération d’outbox et les octets immuables du journal d’export.
+Les lots ordinaires sont bornés à 500 opérations ou 100 ms. Un relevé d’énergie
+couvrant au plus 745 heures reste une intention indivisible. Les imports se
+reprennent par tranches de 500, leur progression étant validée avec les données.
+Les accumulateurs de jours/mois sont vérifiés et leur réparation est reprenable.
+
+Le client est optionnel : sans `[archive]`, aucune tâche réseau d’export n’est
+créée. Présent, le bloc contient `url` (défaut `http://127.0.0.1:8791`),
+`token_secret` (défaut `token`, dans l’instance de coffre `archive`) et
+`max_pending_bytes` (défaut 512 Mio, 1 octet à 1 Tio). Aucune valeur de jeton ne
+figure dans le TOML ni les diagnostics. HTTP est limité aux adresses privées ou
+bouclage, TLS utilise les autorités habituelles ; les redirections sont refusées.
+
+Un lot part à 5 000 opérations ou cinq minutes d’attente de la plus ancienne,
+avec bornes de taille D13, un seul lot en vol et reprise exponentielle de 1 s à
+5 min. Le statut reçu et le statut publié sont distincts : seule la publication
+vide l’outbox. Le journal garde ensuite chaque opération au moins sept jours, comptés en
+temps de marche de Moli : une horloge fausse ou remise à l’heure ne les abrège pas. Une
+génération restaurée rejoue le journal, même après purge métier ;
+une position sous `replay_floor` est refusée. Une archive **en avance** sur le fichier
+l’est aussi : `moli.db` est alors une copie plus ancienne, et ses prochaines séquences
+porteraient des numéros déjà reçus. À chaque ouverture, la table `archive_fence` retient
+donc la dernière séquence du fichier jusqu’à la réponse de l’archive : une sauvegarde
+restaurée comme l’instantané d’un volume ou d’une machine virtuelle est reconnu dès que
+Moli démarre dessus, quoi qu’il ait enregistré entre-temps. Le refus est durable ; il ne
+cesse que devant une archive qui ne dépasse pas la copie, jamais parce que les séquences
+locales l’ont rattrapée. Les diagnostics exposent l’identité d’installation à donner au
+service d’archive, les octets en attente, le plafond, l’alerte à 80 %, les positions et
+les expurgations à vérifier, sans valeur métier. La page Système montre ce qui arrête
+l’export et le remplissage du tampon ; le journal du serveur le dit aussi, une fois par
+cause. Une archive occupée à publier est redemandée sans bruit ; elle n’est signalée que si
+cela dure une minute. Une saturation refuse la transaction ; elle n’efface pas les
+opérations non publiées.
+
+Les courbes REST et les commandes CLI conservent leurs formats. Sur Turso, les
+agents utilisent `history_query`, fermé et borné ; aucun SQL arbitraire n’est
+exécuté. `history_sql` reste disponible sur SQLite. Voir [API](api.md#43-règles-de-history_sql).
+`energy import` calcule les prix sur l’import entier avant ses tranches et adresse
+le processus vivant quand il possède déjà le fichier. `backup` garde sa règle :
+Moli arrêté, `moli.db` et ce que son WAL contient encore sont copiés puis vérifiés
+comme les deux autres bases ([exploitation](../exploitation/operations.md#sauvegarder-et-restaurer)).
+Cette copie ne constitue pas une sauvegarde coordonnée du service d’archive :
+ses pins et vérifications appartiennent à D2.
+
+### Limites du récent Turso
+
+Constat du 22 décembre 2026, à la reprise de C2 dans l’organisation actuelle du dépôt :
+
+- **Maison neuve seulement.** `history.db` et `energy.db` ne sont ni lus ni copiés. Tant
+  que l’un d’eux est présent sans `moli.db`, `"turso"` est refusé au démarrage : la
+  migration (C3) reconnaîtra une maison à reprendre à l’absence de `moli.db`. Ranger ces
+  fichiers hors du dossier de données fait repartir courbes et totaux de zéro. Revenir à
+  `"sqlite"` rouvre les anciens fichiers, sans ce que `moli.db` a reçu entre-temps ; la
+  section `[archive]` est alors refusée, il faut la retirer aussi.
+- **Compteurs périodiques refusés.** Une configuration qui contient `[[energy.periodic]]`
+  avec `"turso"` est refusée à la vérification, avant tout démarrage : leurs tables
+  n’existent que dans `energy.db`.
+- **Journal d’export sans archive.** Chaque relevé alimente le journal, même sans
+  `[archive]`, et rien d’autre qu’une publication ne le vide ni n’autorise la purge B1 :
+  `moli.db` grossit sans rien effacer. Une fois `max_pending_bytes` atteint, les écritures
+  d’historique et d’énergie sont refusées (`archive_buffer_full`), import compris ; un
+  avertissement le rappelle au démarrage.
+- **Restauration sans l’archive.** Restaurer un `moli.db` plus ancien que son archive
+  arrête l’export, sans rien purger ni perdre en silence. Aucun outil ne fusionne encore
+  les deux suites d’opérations : restaurer aussi l’archive à une position compatible (#118).
+  Une archive neuve n’est acceptée que si `replay_floor` vaut zéro, donc avant la première
+  purge du journal : au moins sept jours de marche de Moli après la première publication,
+  davantage si l’export est arrêté. Ensuite, aucune commande n’en relie une autre. Deux
+  machines qui écriraient en même temps à partir du même `moli.db` ne sont pas toujours
+  distinguées : n’en garder qu’une en marche.
+- **Retour en arrière sans redémarrage.** Une machine virtuelle ramenée à un instantané qui
+  contient sa mémoire reprend Moli en marche : le fichier a reculé, mais rien ne l’a rouvert.
+  Si Moli enregistre plus que l’écart avant son prochain échange, l’archive garde les
+  opérations effacées et ne reçoit jamais les nouvelles qui portent les mêmes numéros.
+  Redémarrer Moli aussitôt après un tel retour.
+- **Archive remplacée et plafond bas.** Le journal garde une semaine d’opérations publiées.
+  Une archive neuve ou restaurée fait compter à nouveau dans `max_pending_bytes` tout ce qui
+  lui manque : si le plafond est plus petit, les écritures sont refusées jusqu’à ce qu’elle
+  l’ait repris.
+- **Lot annulé.** Un disque ou un journal plein annule le lot en cours, au plus 500 relevés
+  d’historique, sans emporter les lots suivants. Une valeur que le fichier ne peut pas tenir
+  (nombre non fini, texte de plus de 4 Mio, nom de point vide, trop long ou avec un caractère
+  de contrôle) est laissée de côté seule ; le journal du serveur nomme alors son point.
+- **Énergie calculée par Moli.** Un compteur `integrate` ou `estimate` ne vit qu’en mémoire
+  tant que son relevé est refusé : si le journal d’export est plein et que Moli redémarre,
+  cette énergie est perdue. Un compteur qui compte lui-même la rattrape au relevé suivant.
+- **Import pendant que Moli tourne.** `energy import` passe alors par l’adresse de
+  `[server] listen`. Si elle nomme une adresse du réseau local (ni `127.0.0.1` ni `0.0.0.0`),
+  ou dans une maison de démonstration, le serveur refuse : arrêter Moli, puis importer.
+- **Archive sans catalogue.** Le cœur n’envoie encore ni familles, ni unités, ni règles
+  d’agrégation : l’archive range tous les relevés d’historique dans le groupe `other` et n’en
+  calcule aucun résumé. Seuls les totaux d’énergie sont résumés, marqués estimés.
+- **Textes longs.** Un texte de plus de 4 000 caractères reste entier dans `moli.db`, mais
+  l’archive n’en reçoit que le début ; la fin disparaît avec la purge locale.
+- **Écritures plus fréquentes.** Chaque lot est validé sur le disque (`synchronous = FULL`),
+  jusqu’à dix fois par seconde, contre une fois toutes les deux secondes et en `NORMAL` avec
+  SQLite. L’usure d’une carte SD ou d’un disque flash n’a pas été mesurée.
+- **Non qualifié.** Les [mesures natives](../tests/budget-performance.md#cœur-récent-c2--comparaison-native-du-21-octobre-2026)
+  dépassent le budget de lecture sur trente jours, et les
+  [critères de fin](../tests/budget-performance.md#critères-de-fin-de-c2) ne sont pas tous
+  remplis. Ne pas basculer une maison habitée avant.
+
 <a id="politiques-de-conservation-storage-cratesmoli-historysrcpolicyrs"></a>
 
 ## Politiques de conservation (`[storage]`, `modules/history/moli-history/src/policy.rs`)

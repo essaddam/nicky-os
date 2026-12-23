@@ -78,6 +78,10 @@ fn refused(error: &EnergyError) -> Response {
             StatusCode::CONFLICT,
             moli_i18n::tr!("serveur.energie.periodique.liaison_changee"),
         ),
+        EnergyError::Periodic(Rejected::UnsupportedStorage) => (
+            StatusCode::CONFLICT,
+            moli_i18n::tr!("serveur.energie.periodique.stockage_recent"),
+        ),
         EnergyError::Invalid(c) if c == "periodic.unknown_counter" => (
             StatusCode::NOT_FOUND,
             moli_i18n::tr!("serveur.energie.periodique.inconnu"),
@@ -98,7 +102,7 @@ fn refused(error: &EnergyError) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             moli_i18n::tr!("serveur.energie.periodique.entree_invalide"),
         ),
-        EnergyError::Sql(_) | EnergyError::Internal(_) => (
+        EnergyError::Sql(_) | EnergyError::Recent(_) | EnergyError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             moli_i18n::tr!("serveur.energie.periodique.ecriture_incertaine"),
         ),
@@ -178,5 +182,37 @@ async fn operation(
             }))).into_response()
         }
         Err(error) => refused(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn storage_refusals_have_a_stable_code_and_no_internal_detail() {
+        for (error, status, code) in [
+            (
+                Rejected::UnsupportedStorage.into(),
+                StatusCode::CONFLICT,
+                "periodic.unsupported_storage",
+            ),
+            (
+                EnergyError::Recent(moli_storage::StorageError::Invalid(
+                    "synthetic-detail".into(),
+                )),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "periodic.storage_uncertain",
+            ),
+        ] {
+            let response = refused(&error);
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], code);
+            assert!(!body.to_string().contains("synthetic-detail"));
+        }
     }
 }

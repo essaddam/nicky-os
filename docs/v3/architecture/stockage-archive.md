@@ -94,6 +94,10 @@ Ce que tu as demandé au fil de la journée, dans l'ordre où la proposition y r
 
 ## 2. Ce qui existe (code à `bd1714d`)
 
+> Depuis, C2 est raccordé (22 décembre 2026) : `moli.db` sur Turso et l’export vers l’archive
+> existent comme choix explicite, SQLite restant le défaut, et D13 suit le découpage des
+> tickets du plan. Voir l’[état et les limites](../reference/historique-energie.md#récent-partagé-turso-c2).
+
 | Sujet | Aujourd'hui | Conséquence |
 | --- | --- | --- |
 | Cœur | SQLite (`history.db`, `energy.db`). Turso (`moli.db`, C2) en développement, pas intégré | la proposition vise la cible ; décidée avant C2, rien n'est migré deux fois |

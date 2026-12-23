@@ -2326,6 +2326,15 @@ mod tests {
     /// from `history`. Whether they are home and their zone do.
     #[tokio::test]
     async fn where_someone_is_to_the_metre_never_reaches_the_model() {
+        private_history_backend(false).await;
+    }
+
+    #[tokio::test]
+    async fn turso_history_keeps_location_out_of_the_model() {
+        private_history_backend(true).await;
+    }
+
+    async fn private_history_backend(hot: bool) {
         let number = || moli_core::Kind::Numeric {
             min: None,
             max: None,
@@ -2353,9 +2362,19 @@ mod tests {
             ],
         )]))
         .await;
-        let dir = std::env::temp_dir().join(format!("moli-private-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moli-private-{hot}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = moli_history::Store::open(&dir.join("history.db")).unwrap();
+        let store = if hot {
+            let shared = moli_storage::HotStore::open(
+                &dir.join("moli.db"),
+                "UTC",
+                moli_storage::Limits::default(),
+            )
+            .unwrap();
+            moli_history::Store::open_hot(shared).unwrap()
+        } else {
+            moli_history::Store::open(&dir.join("history.db")).unwrap()
+        };
         let at = moli_core::now_ms() - 60_000;
         store
             .insert(

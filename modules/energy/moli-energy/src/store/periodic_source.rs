@@ -517,7 +517,7 @@ impl Store {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, EnergyError>,
     ) -> Result<T, EnergyError> {
-        let mut conn = self.conn();
+        let mut conn = self.sqlite()?.conn();
         let previous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         let result = (|| {
@@ -617,7 +617,7 @@ impl Store {
         if declarations.len() > MAX_METERS {
             return Err(Rejected::Limit.into());
         }
-        let conn = self.conn();
+        let conn = self.sqlite()?.conn();
         // A missing/unreadable shared schema can fail the whole capture. An
         // individual row's version, size or decoding error must not do so.
         drop(conn.prepare("SELECT checkpoint FROM periodic_source WHERE meter=?1")?);
@@ -796,7 +796,7 @@ impl Store {
     ) -> PeriodicInfo {
         let mut info = PeriodicInfo::empty(declaration, name);
         let result = (|| -> Result<(), EnergyError> {
-            let conn = self.conn();
+            let conn = self.sqlite()?.conn();
             let Some(checkpoint) = load(&conn, &declaration.definition.id)? else {
                 return Ok(());
             };

@@ -286,7 +286,7 @@ Légende « Accès » : **libre** = aucune condition au-delà de la garde `Host`
 
 | Méthode | Chemin | Accès | Entrée | Réponse | Erreurs |
 |---|---|---|---|---|---|
-| GET | `/api/health` | libre | aucune | `{name:"moli-os", version, stats, guard, drivers}` | aucune |
+| GET | `/api/health` | libre | aucune | `{name:"moli-os", version, stats, guard, drivers, journal_failures}`, et `recent` = `{selected, available, error, archive}` si le stockage récent Turso est choisi, sans aucun accès à la base | aucune |
 | GET | `/api/devices` | libre ; un invité : ses pièces seulement (§ 3.1) | aucune | `Snapshot` : `{devices:[DeviceView], drivers:[DriverView], approvals:[ApprovalRequest], guard}` | aucune |
 | GET | `/api/devices/{id}` | libre ; un invité : ses pièces seulement | `id` = device_id | `DeviceView` | `404` unknown device ; `403` invité, hors de ses pièces |
 | GET | `/api/devices/{id}/snapshot` | libre ; **humain** si la caméra est dans une pièce protégée | aucune | image brute, `content-type` de la caméra, `cache-control: no-store` | `403` pièce protégée ; `404` appareil inconnu / pas une caméra ; `502` pas d'image en 20 s ou échec |
@@ -723,7 +723,9 @@ Description du système tel qu'il tourne (rien n'est écrit à la main) :
 - `bricks` : `guard` (pièces protégées, heures calmes, demandes en attente), `history`
   (taille de `history.db`), `energy` (compteurs, kWh du jour, taille de `energy.db`),
   `automations` (`live`, `drafts`, `total`, `runs_24h`), `assistant` (statut de Moli),
-  `cameras` ; chacune `{id, name, active, facts}` ;
+  `cameras`, et `recent` si le stockage récent Turso est choisi (identité d’installation,
+  état et tampon de l’export ; `history` et `energy` donnent alors la taille de `moli.db`) ;
+  chacune `{id, name, active, facts}` ;
 - `surfaces` : liste fixe (`maison`, `atelier`, `mcp`, `rest`) ;
 - `perf` : 20 dernières lignes de `data/perf.jsonl` ; `coverage` : couverture lue dans
   `bench.json` ou `null`.
@@ -877,7 +879,7 @@ exception : `camera_snapshot` renvoie un bloc image (base64 + type MIME).
 Brancher un client : `claude mcp add --transport http moli http://<hôte>:8790/mcp`
 (Claude Code), ou l'équivalent « serveur MCP HTTP » de tout autre agent.
 
-### 4.2 Les 14 outils
+### 4.2 Les principaux outils
 
 | Outil | Paramètres | Renvoie | Notes |
 |---|---|---|---|
@@ -890,6 +892,7 @@ Brancher un client : `claude mcp add --transport http moli http://<hôte>:8790/m
 | `get_journal` | `limit?` (défaut 20) | `[JournalEntry]`, plus récent d'abord | |
 | `history` | `point`, `hours?` (défaut 24, borné 1 min → 366 j) | `{point, from, to, changes, value_before_window, stats:{min, max, avg}\|null, first, last, series (≤ 60 points, brut ou seaux), truncated}` | moyenne pondérée (seaux pesés par leur nombre d'échantillons, valeur d'avant la fenêtre incluse) ; `history is disabled on this instance` |
 | `energy` | `step?` (`hour`/`day`/`month`), `count?` (défaut 24 / 30 / 12) | sans `step` : `Summary` ; avec : `Report` | jours et mois en heure locale ; `no energy meters are configured on this instance` |
+| `history_query` | `query` : sélecteur point/motif, `from`, `to`, opération fermée, `max_rows?` | `{columns, rows, truncated}` | SQLite et Turso ; bornes ci-dessous |
 | `history_sql` | `sql` : **une** requête SQLite en lecture seule | `{columns, rows, truncated}` | voir 4.3 |
 | `list_automations` | aucun | `{automations:[{id, name, summary, enabled, approved, live, author}]}` | `live` = allumé **et** validé par une personne |
 | `get_automation` | `id` | `{automation, check, runs (5 dernières, étape par étape)}` | `unknown automation` |
@@ -902,8 +905,11 @@ dashboard.
 
 ### 4.3 Règles de `history_sql`
 
-Vue interrogeable : `history(point TEXT, ts INTEGER /* ms */, kind TEXT /* b i f t z */,
-num REAL /* booléen 0/1, entier, flottant */, txt TEXT)`.
+Vue interrogeable : `history(point TEXT, ts INTEGER /* ms */, kind TEXT /* b i f e t z */,
+num REAL /* booléen 0/1, entier, flottant, code d’énumération */, txt TEXT)`. Un code (`e`)
+désigne un état du catalogue : le compter ou le filtrer, jamais le moyenner. Outil réservé
+à SQLite : avec le stockage récent Turso, il répond par un refus qui renvoie à
+`history_query`.
 
 - Connexion SQLite dédiée, ouverte en **lecture seule** + `PRAGMA query_only`.
 - Une seule instruction ; elle doit être en lecture seule (`stmt.readonly()`), sinon
@@ -915,6 +921,43 @@ num REAL /* booléen 0/1, entier, flottant */, txt TEXT)`.
 
 Exemple de la description de l'outil : `SELECT COUNT(*) FROM history WHERE point LIKE
 '%/contact' AND num = 0 AND ts > strftime('%s','now','-7 days') * 1000`.
+
+### Requête structurée `history_query`
+
+Sur les deux moteurs, `query` accepte exactement :
+
+```json
+{"selector":{"pattern":"fixture:*/reading"},"from":1000,"to":3000,"operation":{"type":"numeric_buckets","width_ms":1000},"max_rows":200}
+```
+
+`selector` est `{"point":"instance:appareil/clé"}` ou `{"pattern":"instance:*/clé"}`.
+Seul `*` est un caractère de motif. `from` et `to` sont des millisecondes Unix
+inclusives ; aucun SQL ou nom de fonction n’est transmis au moteur. Opérations :
+
+- `{"type":"values"}` : colonnes `point, ts, value`, avec `truncated=true` si la limite de sortie coupe les valeurs.
+- `{"type":"numeric_buckets","width_ms":1000}` : `point, ts, mean, min, max, count`, seaux ancrés à `from`, valeurs numériques uniquement.
+- `{"type":"counts"}` : `point, value, count`, comptage des changements enregistrés par valeur et type.
+- `{"type":"first_last"}` : `point, first_ts, first, last_ts, last`, premières et dernières valeurs dans la fenêtre.
+
+Un code d’énumération se lit `enum_code:N` : il ne se confond ni avec l’entier `N` ni avec
+un texte, et n’entre dans aucun seau numérique.
+
+Bornes : `max_rows` de 1 à 200 (défaut 200), 128 points sélectionnés,
+4 096 entrées de catalogue examinées pour un motif, 100 000 relevés examinés,
+deux secondes de travail, 64 Kio par texte et 1 Mio par réponse. Un agrégat ou
+un texte dépassant une borne produit une erreur explicite ; aucun agrégat partiel
+ni remplacement silencieux par `null`. Le SQL libre sur Turso est refusé, même
+sur une connexion interne `query_only`.
+
+### Maintenance locale du stockage récent
+
+`POST /api/storage/energy-import` (`{"database":"/source/canonique/moli.db","rows":[...]}`,
+au plus 500 heures pré-tarifées) sert à la commande `moli-os energy import` quand un
+serveur possède déjà le fichier. Seul un appel issu de cette machine, sans relais,
+est accepté ; le LAN, les invités et les proxys ne reçoivent pas ce droit.
+Une base attendue différente de celle du processus est refusée avant toute écriture (409).
+Cette route n’est pas un outil agent et n’ouvre aucune exécution SQL. Il n’existe pas de
+route de sauvegarde à chaud : `backup` reste une commande, Moli arrêté.
 
 ### 4.4 Exemple `curl`
 
@@ -950,7 +993,7 @@ La configuration est chargée et validée pour toutes les commandes **sauf** `pr
 |---|---|---|
 | *(aucune)* ou `serve` | aucun | lance le hub, les pilotes, l'historique, l'énergie, les automatismes, Moli et toutes les surfaces |
 | `check-config` | aucun | valide la configuration et chaque pilote, affiche `configuration OK (N driver(s))` |
-| `secrets set <instance> <name>` | instance de pilote (ou `assistant`, `automations`), nom du secret | lit la valeur sur **l'entrée standard**, refuse un terminal interactif et une valeur vide, chiffre dans `data/secrets.enc`, n'affiche que la longueur |
+| `secrets set <instance> <name>` | instance de pilote (ou `assistant`, `automations`, `archive`), nom du secret | lit la valeur sur **l'entrée standard**, refuse un terminal interactif et une valeur vide, chiffre dans `data/secrets.enc`, n'affiche que la longueur |
 | `secrets forget <instance> <name>` | idem | supprime le secret, affiche `forgotten` ou `not found` ; redémarrer ensuite |
 | `profile check <profile>` | fichier de profil ou id intégré | valide un profil déclaratif et affiche variables, requêtes et points (la porte que tout profil écrit par un agent doit passer) ; sans configuration |
 | `profile list` | aucun | liste les profils intégrés ; sans configuration |

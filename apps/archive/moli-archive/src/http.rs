@@ -112,7 +112,8 @@ impl App {
     }
 }
 fn error(state: Option<&App>, status: StatusCode, code: &str) -> Response {
-    if status.is_server_error() {
+    // Busy is an ordinary answer, given to the client: nothing is wrong here.
+    if status.is_server_error() && code != "busy" {
         eprintln!(
             "{}: HTTP {} {code}",
             tr!("archive.storage_error"),
@@ -123,8 +124,8 @@ fn error(state: Option<&App>, status: StatusCode, code: &str) -> Response {
         StatusCode::UNAUTHORIZED => "archive.unauthorized",
         StatusCode::CONFLICT => "archive.conflict",
         StatusCode::PAYLOAD_TOO_LARGE => "archive.limit",
-        StatusCode::SERVICE_UNAVAILABLE => "archive.busy",
-        StatusCode::INTERNAL_SERVER_ERROR => "archive.storage_error",
+        StatusCode::SERVICE_UNAVAILABLE if code == "busy" => "archive.busy",
+        _ if status.is_server_error() => "archive.storage_error",
         _ => "archive.invalid_request",
     };
     let mut body = serde_json::json!({"error":code,"message":tr!(key)});

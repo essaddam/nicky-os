@@ -151,7 +151,13 @@ fn value(row: &Record) -> Result<Value> {
             }
             "f" => Value::Float(num.and_then(|n| n.as_f64()).context("missing_float")?),
             "t" => Value::Text(txt.context("missing_text")?.into()),
-            _ => Value::Null,
+            // The core sends its scalar column as is: `7.0`, not `7`.
+            "e" => {
+                let code = num.and_then(|n| n.as_f64()).context("missing_enum_code")?;
+                Value::EnumCode(u8::try_from(code as i64).context("invalid_enum_code")?)
+            }
+            "z" => Value::Null,
+            _ => anyhow::bail!("unknown_sample_kind"),
         }),
         Operation::EnergyHour { kwh, .. } => Ok(Value::Float(kwh)),
     }

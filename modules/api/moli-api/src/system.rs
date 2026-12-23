@@ -22,6 +22,7 @@ pub(crate) async fn system(
     Extension(Metered(energy)): Extension<Metered>,
     Extension(crate::assistant::Moli(moli)): Extension<crate::assistant::Moli>,
     Extension(Autos(autos)): Extension<Autos>,
+    Extension(recent): Extension<crate::Recent>,
 ) -> Response {
     let snapshot = hub.snapshot();
     let data_dir = bench_path
@@ -40,7 +41,14 @@ pub(crate) async fn system(
     let files = |db: &str| json!({ "db_bytes": size(db), "wal_bytes": size(&format!("{db}-wal")), "free_bytes": free_bytes });
 
     let history_facts = match &history {
-        Some(h) => merged(files("history.db"), Some(h.growth().await)),
+        Some(h) => merged(
+            files(if recent.selected {
+                "moli.db"
+            } else {
+                "history.db"
+            }),
+            Some(h.growth().await),
+        ),
         None => json!({}),
     };
     let energy_facts = match &energy {
@@ -50,7 +58,14 @@ pub(crate) async fn system(
                 |s| json!({ "meters": s.meters.len(), "today_kwh": s.today.total.kwh }),
             );
             merged(
-                merged(facts, Some(files("energy.db"))),
+                merged(
+                    facts,
+                    Some(files(if recent.selected {
+                        "moli.db"
+                    } else {
+                        "energy.db"
+                    })),
+                ),
                 Some(e.storage().await),
             )
         }
@@ -69,7 +84,7 @@ pub(crate) async fn system(
             })
         },
     );
-    let bricks = json!([
+    let mut bricks = json!([
         {
             "id": "guard", "name": moli_i18n::tr!("serveur.systeme.brique.guard"), "active": true,
             "facts": {
@@ -89,6 +104,9 @@ pub(crate) async fn system(
         { "id": "cameras", "name": moli_i18n::tr!("serveur.systeme.brique.cameras"), "active": cameras > 0, "facts": { "cameras": cameras } },
     ]);
 
+    if recent.selected {
+        bricks.as_array_mut().expect("array").push(json!({"id":"recent","name":moli_i18n::tr!("serveur.archive.recent"),"active":recent.store.is_some(),"facts":recent.facts().await}));
+    }
     axum::Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "stats": hub.stats(),

@@ -620,9 +620,37 @@ async fn only_a_person_validates_a_history_reduction() {
 
 #[tokio::test]
 async fn history_over_rest_and_mcp() {
-    let dir = std::env::temp_dir().join(format!("moli-api-history-{}", std::process::id()));
+    history_backend(false).await;
+}
+
+#[tokio::test]
+async fn turso_history_keeps_rest_and_uses_the_closed_mcp_query() {
+    history_backend(true).await;
+}
+
+/// The same history on either engine, and what the API is told of the choice.
+fn history_store(dir: &std::path::Path, hot: bool) -> (moli_api::Recent, Arc<moli_history::Store>) {
+    let mut recent = moli_api::Recent::default();
+    let store = if hot {
+        let shared = moli_storage::HotStore::open(
+            &dir.join("moli.db"),
+            "UTC",
+            moli_storage::Limits::default(),
+        )
+        .unwrap();
+        recent.selected = true;
+        recent.store = Some(shared.clone());
+        moli_history::Store::open_hot(shared).unwrap()
+    } else {
+        moli_history::Store::open(&dir.join("history.db")).unwrap()
+    };
+    (recent, Arc::new(store))
+}
+
+async fn history_backend(hot: bool) {
+    let dir = std::env::temp_dir().join(format!("moli-api-history-{hot}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let store = Arc::new(moli_history::Store::open(&dir.join("history.db")).unwrap());
+    let (recent, store) = history_store(&dir, hot);
     let now = moli_core::now_ms();
     store
         .insert(
@@ -635,6 +663,7 @@ async fn history_over_rest_and_mcp() {
         .unwrap();
     let hub = Hub::new(HubOptions::default()).unwrap();
     let options = moli_api::Options {
+        recent,
         history: Some(moli_history::History::from_store(store).unwrap()),
         bench_path: Some(dir.join("bench.json")),
         ..moli_api::Options::default()
@@ -664,7 +693,27 @@ async fn history_over_rest_and_mcp() {
     );
     let (status, body) = request(&addr, "POST", "/mcp", Some(&call)).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(r#"\"rows\":[[1]]"#), "{body}");
+    // Turso has no authorizer to bound free SQL: it names the closed tool.
+    let refusal = if hot { "history_query" } else { "read-only" };
+    if hot {
+        assert!(body.contains(refusal), "{body}");
+    } else {
+        assert!(body.contains(r#"\"rows\":[[1]]"#), "{body}");
+    }
+    let closed = rpc(
+        3,
+        "tools/call",
+        &json!({"name":"history_query","arguments":{"query":{
+            "selector":{"point":"fake:lamp/state"},"from":now-60000,"to":now,
+            "operation":{"type":"counts"},"max_rows":200
+        }}}),
+    );
+    let (status, body) = request(&addr, "POST", "/mcp", Some(&closed)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#"\"rows\":[[\"fake:lamp/state\",false,1],[\"fake:lamp/state\",true,1]]"#),
+        "{body}"
+    );
 
     let write = rpc(
         2,
@@ -672,7 +721,13 @@ async fn history_over_rest_and_mcp() {
         &json!({"name": "history_sql", "arguments": {"sql": "DELETE FROM samples"}}),
     );
     let (_, body) = request(&addr, "POST", "/mcp", Some(&write)).await;
-    assert!(body.contains("read-only"), "{body}");
+    assert!(body.contains(refusal), "{body}");
+
+    // Only a house that chose recent storage sees its state.
+    let (status, body) = request(&addr, "GET", "/api/health", None).await;
+    assert_eq!(status, 200, "{body}");
+    let health: Json = serde_json::from_str(&body).unwrap();
+    assert_eq!(health.get("recent").is_some(), hot, "{body}");
 
     // How it grows: sizes, the last 24 hours, the chattiest points.
     let (status, body) = request(&addr, "GET", "/api/system", None).await;
@@ -2554,4 +2609,126 @@ async fn auto_k3_http_duration_is_draft_until_pin_and_exposes_durable_coverage()
     assert_eq!(summary["observing"], false);
     assert!(summary["as_of_ms"].as_u64().is_some());
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn recent_import_uses_the_live_writer_and_refuses_relayed_calls() {
+    let dir = std::env::temp_dir().join(format!("moli-api-recent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shared =
+        moli_storage::HotStore::open(&dir.join("moli.db"), "UTC", moli_storage::Limits::default())
+            .unwrap();
+    let hub = Hub::new(HubOptions::default()).unwrap();
+    let config:moli_energy::Config=serde_json::from_value(json!({"timezone":"UTC","meter":[{"id":"total","name":"Total","point":"fixture:meter/e","role":"total","price":0.2}]})).unwrap();
+    let cancel = CancellationToken::new();
+    let (energy, metering) =
+        moli_energy::Energy::start_hot(&hub, shared.clone(), config, cancel.clone()).unwrap();
+    let addr = serve(
+        &hub,
+        &moli_api::Options {
+            energy: Some(energy),
+            recent: moli_api::Recent {
+                selected: true,
+                store: Some(shared.clone()),
+                ..moli_api::Recent::default()
+            },
+            ..moli_api::Options::default()
+        },
+    )
+    .await;
+    let route = "/api/storage/energy-import";
+    let hour = moli_core::now_ms() / 3_600_000 * 3_600_000;
+    let rows = json!([{"meter":"total","hour":hour,"kwh":1.5,"cost":0.3}]);
+    let body = json!({"database":shared.path(),"rows":rows});
+    let (status, _) = request_with(
+        &addr,
+        "POST",
+        route,
+        Some(&body),
+        "x-forwarded-for: 203.0.113.8\r\n",
+    )
+    .await;
+    assert!(matches!(status, 401 | 403));
+    let other = json!({"database":dir.join("other").join("moli.db"),"rows":rows});
+    let (status, body) = request(&addr, "POST", route, Some(&other)).await;
+    assert_eq!(status, 409, "{body}");
+    assert_recent_import_retries_and_bounds(&addr, shared.path(), &rows).await;
+    let (status, body) = request(&addr, "GET", "/api/energy", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Json>(&body).unwrap()["today"]["total"]["kwh"],
+        1.5
+    );
+    // Backups are taken offline: no route may copy a live database.
+    let target = dir.join("copy").join("moli.db");
+    std::fs::create_dir(target.parent().unwrap()).unwrap();
+    let copy = json!({"database":shared.path(),"target":target});
+    let (status, _) = request(&addr, "POST", "/api/storage/snapshot", Some(&copy)).await;
+    assert_eq!(status, 404);
+    assert!(!target.exists());
+    shared.snapshot(&target).unwrap();
+    let snapshot =
+        rusqlite::Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    for table in ["energy_hour", "outbox", "export_journal"] {
+        let count: i64 = snapshot
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    let (status, body) = request(&addr, "GET", "/api/health", None).await;
+    assert_eq!(status, 200, "{body}");
+    let health = serde_json::from_str::<Json>(&body).unwrap();
+    assert_eq!(health["recent"]["available"], true);
+    // The open route never names the installation; the diagnostics do, for
+    // whoever starts the archive service.
+    let installation = shared.installation().unwrap();
+    assert!(!body.contains(&installation), "{body}");
+    let (status, body) = request(&addr, "GET", "/api/system", None).await;
+    assert_eq!(status, 200, "{body}");
+    let system = serde_json::from_str::<Json>(&body).unwrap();
+    let bricks = system["bricks"].as_array().unwrap();
+    let recent = bricks.iter().find(|brick| brick["id"] == "recent").unwrap();
+    assert_eq!(recent["facts"]["installation"], installation.as_str());
+    assert_eq!(recent["facts"]["export"]["pending_operations"], 1);
+    cancel.cancel();
+    metering.await.unwrap();
+    drop(snapshot);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn assert_recent_import_retries_and_bounds(
+    addr: &str,
+    database: &std::path::Path,
+    rows: &Json,
+) {
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":rows})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["inserted"], 1);
+    let (status, body) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":rows})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Json>(&body).unwrap()["skipped"], 1);
+    let huge = Json::Array(vec![rows[0].clone(); 501]);
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/api/storage/energy-import",
+        Some(&json!({"database":database,"rows":huge})),
+    )
+    .await;
+    assert_eq!(status, 400);
 }

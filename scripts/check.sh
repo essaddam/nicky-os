@@ -5,6 +5,8 @@ mkdir -p clients/web/dist
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked \
     --features moli-master/contract-test,moli-os/v7-image-contract -- -D warnings
+# Tests always have the recent storage engine, the image never does: lint its absence too.
+cargo clippy --locked -p moli-storage -- -D warnings
 # Integration fixtures must use the executables built from this checkout.
 cargo build --locked -p moli-os -p moli-master -p moli-module-host
 MOLI_V7_BIN_DIR="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)"

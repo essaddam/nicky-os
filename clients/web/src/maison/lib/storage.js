@@ -1,4 +1,5 @@
-// The « Stockage » lines of a brick (history, energy) on the System page:
+// The « Stockage » lines of a brick (history, energy, and the recent storage
+// they share when Turso is chosen) on the System page:
 // translation keys and their values, formatted by `num` and `when`. A figure
 // the server did not give is said unavailable, never shown as zero.
 
@@ -6,6 +7,18 @@
 export function storageLines(id, facts, { num, when }) {
   const f = facts ?? {};
   const lines = [];
+  if (id === 'recent') {
+    // What stops the export ends up stopping the recording: said first.
+    const message = [...new Set([f.error, f.archive?.last_error, f.diagnostic_error])].filter(Boolean).join(' ');
+    if (message) lines.push({ key: 'systeme.stockage.recent', params: { message }, alert: true });
+    const { pending_operations: waiting, pending_bytes: used, max_bytes: max, warning } = f.export ?? {};
+    if (waiting != null && max) {
+      lines.push({ key: 'systeme.stockage.archive', params: { count: waiting, n: num(waiting), part: num((100 * used) / max) }, alert: warning });
+      if (!f.archive) lines.push({ key: 'systeme.stockage.sans_archive', alert: true });
+      if (!f.archive || warning) lines.push({ key: 'systeme.stockage.archive_pleine', alert: warning });
+    }
+    return lines;
+  }
   if (f.volume_error != null) {
     lines.push({ key: 'systeme.stockage.indisponible', params: { message: f.volume_error }, alert: true });
   } else if (f.rows_24h != null) {

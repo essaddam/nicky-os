@@ -13,6 +13,7 @@
 
 mod policy;
 mod privacy;
+pub mod query;
 mod retention;
 pub use moli_rollup as rollup;
 mod store;
@@ -31,13 +32,16 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use policy::{
-    Family, Filter, HistoryRules, Keep, PointKeep, Retention, StorageConfig, family, glob,
+    Family, Filter, HistoryRules, HotBackend, Keep, PointKeep, Retention, StorageConfig, family,
+    glob,
 };
 pub use retention::{Policies, PolicyError, Reduced, Reduction};
 pub use store::{Bucket, Cut, Doomed, Floors, HistoryError, Series, SqlResult, Store, Validation};
 
 const BATCH_EVERY: Duration = Duration::from_secs(2);
 const BATCH_MAX: usize = 1_000;
+const HOT_BATCH_MAX: usize = 500;
+const HOT_BATCH_EVERY: Duration = Duration::from_millis(100);
 const WRITER_QUEUE: usize = 64;
 const RETENTION_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Rows the recorder holds at most while the writer is saturated.
@@ -132,6 +136,26 @@ impl History {
         cancel: CancellationToken,
     ) -> Result<(Self, Recorder), HistoryError> {
         let store = Arc::new(Store::open(&options.path)?);
+        Self::start_with_store(hub, options, store, cancel)
+    }
+
+    /// Records into the same recent database as the energy recorder.
+    pub fn start_hot(
+        hub: &Hub,
+        options: &Options,
+        hot: Arc<moli_storage::HotStore>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, Recorder), HistoryError> {
+        let store = Arc::new(Store::open_hot(hot)?);
+        Self::start_with_store(hub, options, store, cancel)
+    }
+
+    fn start_with_store(
+        hub: &Hub,
+        options: &Options,
+        store: Arc<Store>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, Recorder), HistoryError> {
         store.open_run()?;
         let hub_families = hub.clone();
         let policy = retention::Policy::open(
@@ -253,6 +277,11 @@ impl History {
         let (store, sql) = (Arc::clone(&self.store), sql.to_owned());
         blocking(move || store.query_sql(&sql, max_rows)).await
     }
+
+    pub async fn query(&self, request: query::Query) -> Result<SqlResult, HistoryError> {
+        let store = Arc::clone(&self.store);
+        blocking(move || store.query(&request)).await
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -318,7 +347,12 @@ async fn record(
         .send((present(&source.hub, filter, &history.policy), true))
         .await;
     let mut batch = Vec::new();
-    let mut flush = tokio::time::interval(BATCH_EVERY);
+    let (batch_max, batch_every) = if history.store.is_hot() {
+        (HOT_BATCH_MAX, HOT_BATCH_EVERY)
+    } else {
+        (BATCH_MAX, BATCH_EVERY)
+    };
+    let mut flush = tokio::time::interval(batch_every);
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -334,7 +368,7 @@ async fn record(
                         continue;
                     }
                     batch.push((point, value, ts));
-                    if batch.len() >= BATCH_MAX {
+                    if batch.len() >= batch_max {
                         hand_over(&batches, &mut batch, counters);
                     }
                 }
@@ -422,21 +456,41 @@ async fn write_loop(
     policy: Arc<retention::Policy>,
 ) -> Result<(), HistoryError> {
     let mut failed = None;
+    let mut refused = String::new();
     while let Some((rows, restate)) = queue.recv().await {
         let count = rows.len();
         let (db, rules) = (Arc::clone(&store), Arc::clone(&policy));
         let written = blocking(move || {
             let floors = |point: &str| rules.floors(point);
-            db.record(&rows, restate, Some(&floors))
+            if db.is_hot() {
+                let metadata = |point: &str| rules.metadata(point);
+                // Each chunk is its own transaction: one refused must not
+                // take the following ones with it.
+                let mut outcome = Ok(());
+                for chunk in rows.chunks(HOT_BATCH_MAX) {
+                    let chunk = db.record_described(chunk, restate, Some(&floors), &metadata);
+                    outcome = outcome.and(chunk);
+                }
+                outcome
+            } else {
+                db.record(&rows, restate, Some(&floors))
+            }
         });
         match written.await {
             Ok(()) => {
                 counters.batches_written.fetch_add(1, Relaxed);
+                refused.clear();
             }
             Err(e) => {
-                tracing::warn!(error = %e, count, "history batch not written");
+                let cause = e.to_string();
+                // Ten batches a second on the recent storage: a refusal that
+                // lasts (its export journal is full) is logged once.
+                if !store.is_hot() || refused != cause {
+                    tracing::warn!(error = %e, count, "history batch not written");
+                    refused.clone_from(&cause);
+                }
                 counters.batches_failed.fetch_add(1, Relaxed);
-                *store::lock(&counters.last_error) = Some((now_ms(), e.to_string()));
+                *store::lock(&counters.last_error) = Some((now_ms(), cause));
                 // The batch's floor may have failed too, even before the
                 // bus recorder has consumed the corresponding publication.
                 // Keep the run unfinished and block every later purge lot.
@@ -881,6 +935,51 @@ mod tests {
         assert!(
             store.suspended().unwrap(),
             "an unwritten floor blocks every later purge lot"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_chunk_leaves_the_following_ones_recorded() {
+        let dir = std::env::temp_dir().join(format!("moli-history-chunks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hot = moli_storage::HotStore::open(
+            &dir.join("moli.db"),
+            "UTC",
+            moli_storage::Limits::default(),
+        )
+        .unwrap();
+        let store = Arc::new(Store::open_hot(hot).unwrap());
+        store.set_up_floors(30, 1).unwrap();
+        let policy = Arc::new(
+            retention::Policy::open(
+                &store,
+                Filter::default(),
+                Retention::uniform(30),
+                Box::new(|_| Some(Family::Climate)),
+                None,
+            )
+            .unwrap(),
+        );
+        // The hub's clock never gives such an instant: it stands for any
+        // refusal of the first transaction.
+        let mut rows = vec![(PointId::from("d/refused"), Value::Int(0), u64::MAX)];
+        rows.resize(HOT_BATCH_MAX, (PointId::from("d/lost"), Value::Int(0), 1));
+        rows.push((PointId::from("d/kept"), Value::Int(1), 2));
+        let (tx, queue) = mpsc::channel(1);
+        tx.send((rows, false)).await.unwrap();
+        drop(tx);
+        let counters = Arc::new(Counters::default());
+        let ended = write_loop(Arc::clone(&store), queue, Arc::clone(&counters), policy).await;
+        assert!(ended.is_err(), "a loss is never reported as a clean end");
+        assert_eq!(counters.batches_failed.load(Relaxed), 1);
+        assert_eq!(counters.batches_written.load(Relaxed), 0);
+        assert!(store::lock(&counters.last_error).is_some());
+        let points = store.points().unwrap();
+        assert_eq!(
+            points.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(),
+            ["d/kept"]
         );
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

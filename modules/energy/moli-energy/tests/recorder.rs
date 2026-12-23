@@ -101,9 +101,16 @@ async fn today_kwh(energy: &Energy) -> (f64, Option<f64>) {
 
 #[tokio::test]
 async fn readings_become_priced_hours_that_survive_restarts() {
-    let dir = std::env::temp_dir().join(format!("moli-energy-{}", std::process::id()));
+    exercise(false).await;
+}
+#[tokio::test]
+async fn hot_readings_become_priced_hours_that_survive_restarts() {
+    exercise(true).await;
+}
+async fn exercise(turso: bool) {
+    let dir = std::env::temp_dir().join(format!("moli-energy-{}-{turso}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let db = dir.join("energy.db");
+    let db = dir.join(if turso { "moli.db" } else { "energy.db" });
     let hub = Hub::new(HubOptions::default()).unwrap();
     let drivers = CancellationToken::new();
     spawn_driver(
@@ -117,8 +124,16 @@ async fn readings_become_priced_hours_that_survive_restarts() {
     }
     let config: Config = toml::from_str(CONFIG).unwrap();
 
+    let hot = turso.then(|| {
+        moli_storage::HotStore::open(&db, &config.timezone, moli_storage::Limits::default())
+            .unwrap()
+    });
     let cancel = CancellationToken::new();
-    let (energy, task) = Energy::start(&hub, &db, config.clone(), cancel.clone()).unwrap();
+    let (energy, task) = match &hot {
+        Some(hot) => Energy::start_hot(&hub, hot.clone(), config.clone(), cancel.clone()),
+        None => Energy::start(&hub, &db, config.clone(), cancel.clone()),
+    }
+    .unwrap();
     set(&hub, "ptec", Value::from("HP..")).await;
     set(&hub, "e", Value::Float(1000.0)).await; // reference
     set(&hub, "e", Value::Float(3500.0)).await; // +2.5 kWh at 0.2
@@ -136,7 +151,11 @@ async fn readings_become_priced_hours_that_survive_restarts() {
     cancel.cancel();
     task.await.unwrap();
     let cancel = CancellationToken::new();
-    let (energy, _task) = Energy::start(&hub, &db, config, cancel.clone()).unwrap();
+    let (energy, task) = match &hot {
+        Some(hot) => Energy::start_hot(&hub, hot.clone(), config, cancel.clone()),
+        None => Energy::start(&hub, &db, config, cancel.clone()),
+    }
+    .unwrap();
     set(&hub, "e", Value::Float(600.0)).await; // +0.4 kWh
     let (kwh, _) = today_kwh(&energy).await;
     assert!((kwh - 3.2).abs() < 1e-9, "{kwh}");
@@ -163,15 +182,27 @@ async fn readings_become_priced_hours_that_survive_restarts() {
         "{storage:?}"
     );
     assert!(storage.rows_24h.is_some_and(|n| n >= 1), "{storage:?}");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch("ALTER TABLE energy_hour RENAME TO gone")
-        .unwrap();
+    match &hot {
+        Some(hot) => {
+            hot.writer()
+                .lock()
+                .unwrap()
+                .execute_batch("ALTER TABLE energy_hour RENAME TO gone")
+                .unwrap();
+        }
+        None => {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch("ALTER TABLE energy_hour RENAME TO gone")
+                .unwrap();
+        }
+    }
     let broken = energy.storage().await;
     assert_eq!(broken.rows_24h, None);
     assert!(broken.volume_error.is_some(), "{broken:?}");
     assert_eq!(broken.writes_ok, storage.writes_ok);
     cancel.cancel();
+    task.await.unwrap();
     drivers.cancel();
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -136,9 +136,20 @@ struct HistoryArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SqlArgs {
     /// One read-only SQL statement (SQLite) over the view
-    /// `history(point TEXT, ts INTEGER /* ms since epoch */, kind TEXT /* b i f t z */, num REAL, txt TEXT)`.
+    /// `history(point TEXT, ts INTEGER /* ms since epoch */, kind TEXT /* b i f e t z */, num REAL, txt TEXT)`.
     /// Example: `SELECT COUNT(*) FROM history WHERE point LIKE '%/contact' AND num = 0 AND ts > strftime('%s','now','-7 days') * 1000`
     sql: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HistoryQueryArgs {
+    /// Closed history question: selector {point: "instance:device/key"} or {pattern: "instance:*/key"};
+    /// from/to are inclusive Unix milliseconds; operation is {type:"values"|"counts"|"first_last"}
+    /// or {type:"numeric_buckets",width_ms:positive integer}. max_rows=1..200 (default 200).
+    /// Bounds: 128 points, 100000 inspected samples, 2 s, 64 KiB per text, 1 MiB answer.
+    /// Counts and buckets fail rather than return partial aggregates when a bound is exceeded.
+    #[schemars(with = "serde_json::Value")]
+    query: moli_history::query::Query,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -633,7 +644,23 @@ impl MoliMcp {
     }
 
     #[tool(
-        description = "Run ONE read-only SQL query (SQLite) over the recorded history. View: history(point, ts ms, kind b/i/f/t/z, num, txt). Writes, ATTACH and PRAGMA are refused; 2 s and 200 rows max. Use it for questions the other tools cannot answer (counts, durations, comparisons)."
+        description = "Ask a closed, bounded question about history on SQLite or Turso: values, numeric buckets (mean/min/max/count), counts per value, or first/last. A categorical code reads enum_code:N. Select one point or a '*' pattern, an inclusive time window and at most 200 output rows. No SQL is evaluated. Raw value results explicitly mark truncation; aggregates exceeding a bound fail."
+    )]
+    async fn history_query(
+        &self,
+        Parameters(args): Parameters<HistoryQueryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(history) = &self.history else {
+            return Ok(fail("history is disabled on this instance"));
+        };
+        match history.query(args.query).await {
+            Ok(result) => ok(&serde_json::to_value(result).unwrap_or_default()),
+            Err(error) => Ok(fail(&error.to_string())),
+        }
+    }
+
+    #[tool(
+        description = "Run ONE read-only SQL query (SQLite) over the recorded history. View: history(point, ts ms, kind b/i/f/e/t/z, num, txt); kind e is a categorical code kept in num, never a measurement to average. Writes, ATTACH and PRAGMA are refused; 2 s and 200 rows max. Use it for questions the other tools cannot answer (counts, durations, comparisons)."
     )]
     async fn history_sql(
         &self,

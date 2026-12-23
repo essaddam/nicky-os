@@ -369,8 +369,13 @@ dernier état).</p>
 </tbody>
 </table>
 <h3 id="d13--stockage--le-récent-sur-turso-le-long-terme-dans-un-service-darchive-17-octobre-2026">D13 — Stockage : le récent sur Turso, le long terme dans un service d'archive (17 octobre 2026)</h3>
-<p>Décidé. Les tickets de la vague 1 l'appliquent : C1 (bascule du cœur), C2 (lectures et outils),
-C3 (service d'archive). Chaque affirmation ci-dessous est prouvée à la version figée par le
+<p>Décidé. Les tickets du chantier stockage l'appliquent : C1 (service d'archive),
+C2 (cœur récent sur Turso, journal d'export, outil structuré), C3 (bascule et retour
+arrière), D1 (lecture unifiée). C2 est raccordé depuis le 22 décembre 2026 comme choix
+explicite, <code>[storage] hot_backend = "turso"</code>, et comme option de construction, pour ne pas
+alourdir l'image livrée ; SQLite reste le défaut, et C3 comme D1 restent
+à faire (<a href="../reference/historique-energie.html#r%C3%A9cent-partag%C3%A9-turso-c2">état et limites</a>).
+Chaque affirmation ci-dessous est prouvée à la version figée par le
 banc <a href="../../../tests/benchmarks/storage-bench/README.md"><code>tests/benchmarks/storage-bench/</code></a> (une commande, hors workspace) ;
 les chiffres, leur dispersion et la façon de les rejouer sont dans
 <a href="../tests/stockage-d13.html">l'annexe</a>. La référence est la mesure redb de l'étude de
@@ -479,7 +484,9 @@ meter_state  (id ≤ 1023, meter UNIQUE, last_kwh, last_ts, first_ts, imported_u
 energy_hour  (id = heure·1024 + compteur, meter_id, hour, kwh, cost, seq)      -- aucun index secondaire
 energy_total (id, span 'day'|'month', start, meter_id, kwh, cost)  UNIQUE (span, start, meter_id)
 outbox       (seq PRIMARY KEY, kind, ref)                           -- attente de publication
-export_journal (seq PRIMARY KEY, payload, published_at)               -- contenu immuable
+export_journal (seq PRIMARY KEY, payload, published_at, truncated)    -- contenu immuable hors expurgation
+redactions   (seq PRIMARY KEY, point, ts, uncertain, alerted)         -- suivi sans valeur privée
+archive_fence (id = 1, last_seq)                                      -- dernière séquence à l'ouverture, jusqu'à la réponse de l'archive
 archive_ack  (id = 1, durable_upto, published_upto, generation, at, replay_floor)
 </code></pre>
 <ul>
@@ -488,8 +495,11 @@ rowid = <code>point_id · 2^44 + ts</code> (524 288 points, millisecondes jusqu'
 <code>CHECK</code>). Une courbe, une ancre, une purge sont des plages de rowid. Avec un rowid
 ordinaire et un index secondaire <code>(point_id, ts)</code>, chaque ligne coûte un aller-retour
 index → table : la courbe 7 jours du point actif était six fois plus lente (mesure
-exploratoire, annexe). Deux relevés d'un point à la même milliseconde : le second est
-ignoré (<code>ON CONFLICT (id) DO NOTHING</code>), comme aujourd'hui, et ne consomme pas de séquence.</li>
+exploratoire, annexe). Deux relevés d'un point à la même milliseconde, comme aujourd'hui :
+un changement prend la milliseconde libre suivante (16 essais au plus, au-delà il est
+abandonné) ; une réénonciation (<code>restate</code>) n'essaie que son instant et s'efface si la case
+est prise. Seule une insertion effective consomme une séquence et une opération d'outbox ;
+l'instant exporté est l'instant enregistré. Les bornes sont vérifiées sur cet instant.</li>
 <li><strong><code>energy_hour</code></strong> est rangée par heure puis par compteur (rowid = <code>heure · 1024 + compteur</code>) :
 un graphique horaire est une plage, l'UPSERT additif de <code>moli-energy</code> une recherche de rowid,
 sans <code>RETURNING</code> : la clé est connue d'avance, l'outbox la reçoit telle quelle.</li>
@@ -501,7 +511,8 @@ donnée ajoute aussi une ligne à <strong><code>export_journal</code></strong> :
 (séquence, type, point ou compteur nommé, valeurs) est sérialisé une seule fois.
 Ce contenu reste immuable, même si la même heure d'énergie change à la séquence
 suivante. Un export copie ces octets dans l'ordre des séquences ; il ne joint
-jamais l'outbox aux tables métier mutables.</li>
+jamais l'outbox aux tables métier mutables.
+La seule exception est l'expurgation de confidentialité décrite ci-dessous.</li>
 <li><strong><code>seq</code></strong> vient de <code>meta.next_seq</code>, mis à jour dans la transaction : un
 <code>INTEGER PRIMARY KEY</code> seul réutilise les numéros libérés (prouvé). Le <code>seq</code> des
 tables métier sert au suivi et à la purge ; le rejeu vient du journal immuable.</li>
@@ -513,11 +524,39 @@ avance par préfixes contigus de 10 000 opérations au plus et persiste
 purge pas avant publication ni au simple accusé de réception durable.</li>
 <li><strong><code>meta</code></strong> : version du schéma (migrations en avant seulement, vérifiées à l'ouverture),
 identité de l'installation (128 bits tirés au hasard à la création, jamais un nom ni une
-adresse), prochaine séquence, première heure d'énergie (le « depuis » de l'écran).</li>
+adresse), prochaine séquence, première heure d'énergie (le « depuis » de l'écran),
+et <code>privacy_version</code>, révision des règles d'admission déjà appliquées au fichier.</li>
 <li><strong>L'index d'expiration est la clé</strong> : la purge, une transaction courte par point, supprime
 <code>[point · 2^44, ancre)</code>, l'ancre étant la dernière valeur avant la limite (une valeur stable
 garde son « avant ») ; pour une famille archivée, seulement <code>seq ≤ published_upto</code>.</li>
 </ul>
+<p><strong>Confidentialité et réparation.</strong> Les prédicats communs de <code>moli_core::privacy</code>
+examinent le point et la valeur entière avant toute écriture de catalogue, donnée,
+séquence, outbox ou journal. <code>export_journal.truncated</code> mémorise si le texte a été
+tronqué à l'admission. Un préfixe JSON est ensuite une chaîne opaque : une réouverture
+à la même révision vérifie la structure des opérations, sans reclasser ce préfixe
+comme un JSON incomplet.</p>
+<p>Une extension des prédicats augmente <code>privacy_version</code>. Avant d'ouvrir les lecteurs,
+le recorder ou l'export, la réparation retire les données devenues privées et remplace
+les opérations correspondantes du journal par un <code>sample</code> de même séquence, point et
+instant, avec <code>kind = z</code>, <code>num = null</code>, <code>txt = null</code>. Elle inscrit les séquences dans
+<code>redactions</code>, y compris celles déjà reçues par l'archive : une nouvelle génération
+ne doit jamais réémettre l'ancien contenu privé. Elle ne consomme aucune séquence
+et ne modifie pas les accusés.</p>
+<p>La valeur source entière sert au classement lorsqu'elle existe encore. Un orphelin
+non tronqué peut être examiné intégralement ; un orphelin tronqué reste indéterminé,
+devient un tombstone et porte <code>uncertain = 1</code>. La purge métier n'est pas retardée
+pour conserver ces sources. Après un statut distant frais, les séquences expurgées
+déjà durables déclenchent une alerte persistante, sans contenu privé ; les cas
+indéterminés demandent une vérification humaine. Un 409 impose une relecture du
+statut avant la reprise ; les autres opérations continuent à s'exporter.</p>
+<p>Turso 0.8.3 n'a pas <code>secure_delete</code> : le DELETE logique est suivi d'un <code>VACUUM INTO</code>
+un fichier neuf, synchronisé puis renommé atomiquement, avec nettoyage du WAL.
+La révision source reste ancienne jusqu'au remplacement ; la nouvelle révision
+est écrite dans le fichier neuf, pour reprendre une interruption après le DELETE.
+Le verrou de processus reste tenu pendant la fermeture et le remplacement du fichier.
+Une panne de réparation est visible et empêche l'accès au stockage concerné,
+sans arrêter le reste du cœur. C3 copie les anciennes bases après leur réparation.</p>
 <p><strong>Totaux de période : accumulateurs persistants.</strong> Option écartée : garder deux mois civils
 d'heures et <code>Energy::summary()</code> inchangé. À la charge ×2, <code>summary()</code> lit 127 452 heures
 (p95 49,30–53,31 ms) ; depuis les totaux, 456 lignes (p95 0,48–0,52 ms), même réponse. <code>energy_total</code> est
@@ -591,7 +630,9 @@ passe par HTTP.</li>
 NDJSON compressé gzip, au plus 5 000 opérations et 1 Mio compressé (8 Mio décompressé),
 séquences <strong>contiguës</strong> depuis <code>durable_upto + 1</code>. Chaque opération est autonome : le point
 ou le compteur y est nommé (les identifiants locaux ne sortent pas). Un relevé est un ajout ;
-une heure d'énergie est un état (la plus grande séquence gagne), donc idempotente.</li>
+une heure d'énergie est un état (la plus grande séquence gagne), donc idempotente.
+Le texte exporté est tronqué à <code>moli_core::MAX_TEXT</code> caractères Unicode (4 000),
+avant l'écriture du journal immuable ; le texte de l'historique local reste entier.</li>
 <li><strong>Lot idempotent</strong> : identité = installation + plage + SHA-256 du <strong>NDJSON
 décompressé</strong>, concaténation des contenus persistés et d'un saut de ligne par
 opération. L'en-tête gzip ne participe pas à l'identité. Pour une même plage,
@@ -615,13 +656,19 @@ anciens dont les lignes locales ont été purgées. Les opérations au-delà du
 nouveau <code>published_upto</code> perdent leur ancien <code>published_at</code> : leur republication
 ouvre une nouvelle fenêtre de 7 jours. Une sauvegarde à <code>durable_upto</code> inférieur
 à <code>replay_floor</code> est explicitement refusée comme hors fenêtre ; aucune reprise
-sans perte n'est alors promise. Une séquence absente du journal bloque aussi
+sans perte n'est alors promise. À l'inverse, <code>durable_upto &gt; next_seq - 1</code> prouve
+que <code>moli.db</code> est une copie plus ancienne que l'archive : <code>archive_fence</code> retient,
+à chaque ouverture et jusqu'à la réponse de l'archive, la dernière séquence de cette
+copie, et garde le refus après que les séquences locales, réutilisées, ont rattrapé
+celles de l'archive. Une séquence absente du journal bloque aussi
 l'envoi, sans fabriquer de remplacement depuis les tables métier.</li>
 <li><strong>Jeton</strong> : un porteur aléatoire, dans le coffre de Moli côté cœur (règle 6), dans un
 fichier secret côté archive ; jamais dans <code>moli.toml</code>.</li>
 <li><strong>Délais</strong> : connexion 5 s, lot 30 s, un seul lot en vol, reprise exponentielle de 1 s à
 5 min avec gigue ; lectures interactives 2 s, bornées en durée et en points comme
-<code>/api/history</code>.</li>
+<code>/api/history</code>.
+Un lot part quand 5 000 opérations attendent ou quand la plus ancienne attend depuis
+cinq minutes. Cette cadence est constante ; les bornes de taille restent applicables.</li>
 <li><strong>Passage sur un VPS</strong> : même image derrière TLS (le cœur refuse <code>http://</code> hors adresse
 privée), nouveau jeton ; arrêter l'archive locale, copier son dossier, démarrer sur le VPS,
 vérifier que <code>status</code> rend les mêmes <code>durable_upto</code>, <code>published_upto</code> et <code>generation</code>,
@@ -641,7 +688,7 @@ valeur, première / dernière), 200 lignes au plus, servi par le cœur et l'arch
 tape plus de SQL.</p>
 <p><strong>Bascule et retour arrière</strong></p>
 <ol>
-<li><strong>Bascule</strong> (C1), au démarrage, avant le hub : si <code>moli.db</code> manque et que <code>history.db</code> ou
+<li><strong>Bascule</strong> (C3), au démarrage, avant le hub : si <code>moli.db</code> manque et que <code>history.db</code> ou
 <code>energy.db</code> existe, copie dans <code>moli.db.tmp</code> (une séquence et une entrée d'outbox par
 ligne : l'archive reçoit l'historique existant ; totaux recalculés depuis les heures), fsync,
 renommage. Les anciens fichiers ne sont plus jamais écrits. Mesure : 100 200 opérations
@@ -672,7 +719,10 @@ noter hors de ce ticket : un compilateur 1.91 refuse déjà le dépôt (gardes <
 linux/arm64 musl avec le profil de release de Moli (<code>strip = "debuginfo"</code>) : Moli aujourd'hui
 23,1 Mo mesurés ; le delta des sondes Turso/SQLite est de +11,4 Mo : projection
 <strong>34,4 Mo</strong>, ou <strong>35,7 Mo</strong> avec les deux moteurs pendant le retour arrière.
-L’image réelle du cœur intégré reste à mesurer en C1. Le budget de 25 Mo ne tenait dans aucune
+Constat du 23 décembre 2026 sur le cœur intégré, en linux/x86-64 : <code>moli-os</code> seul fait
+37,7 Mo, et 51,5 Mo avec les deux moteurs ; l’image entière, 44,1 et 57,9 Mo. Elle dépassait
+déjà 40 Mo avant C2 (<a href="../tests/budget-performance.html#taille-de-limage--mesure-du-23-d%C3%A9cembre-2026">mesure</a>).
+L’image linux/arm64 reste à mesurer. Le budget de 25 Mo ne tenait dans aucune
 configuration : <code>turso_core</code> réduit à ses fonctions minimales ne gagne qu'environ 1 Mo
 (collation Unicode, chiffrement et vecteurs ne se désactivent pas en 0.8.3), un strip
 complet donne encore 26,6 Mo. Retenu : les symboles restent (des traces lisibles en
@@ -682,13 +732,13 @@ montée de Turso. Ce sont des pages de fichier, pas de la mémoire anonyme : le 
 <p><strong>Réserves avant bascule (série complète avec journal immuable, 18 octobre 2026).</strong>
 Le graphique d'énergie sur 168 h reste à 30,37–31,83 ms au p95 sur un CPU,
 avant HTTP ; la rafale vise 974 op/s et en atteint 949,24–965,17 avec cinq
-lecteurs. C1/C2 doivent prouver le budget de lecture et la capacité requise
+lecteurs. C2 doit prouver le budget de lecture et la capacité requise
 sur le cœur intégré avant mise en service. Pic RSS du processus comparant
 toutes les options : 53,21–54,32 Mio ; le budget de 32 Mio anonymes reste
 à mesurer avec les seuls chemins retenus. Le journal immuable porte le fichier
 à 465,14 Mo sur la charge ×2, contre 151,74 Mo sans ce journal : cette
 rétention locale est le coût de la reprise bornée. La projection de taille
-reste à vérifier sur l'image réelle de C1. Réserves aussi consignées dans
+n'est pas tenue en linux/x86-64 (constat ci-dessus). Réserves aussi consignées dans
 <a href="../tests/budget-performance.html">PERFORMANCE.md</a> ; choix et plafonds du propriétaire inchangés.</p>
 <p><strong>Ce qui invaliderait cette décision</strong></p>
 <ul>
@@ -696,7 +746,8 @@ reste à vérifier sur l'image réelle de C1. Réserves aussi consignées dans
 mémoire anonyme au-delà de 32 Mio, que le cache de pages ne suffit pas à ramener.</li>
 <li>Une version de Turso qui casse la compatibilité de fichier avec SQLite ou un essai du banc,
 sans version maintenue qui le tienne ; ou la fin de la crate Rust embarquée.</li>
-<li>L'image au-delà de 40 Mo.</li>
+<li>L'image au-delà de 40 Mo : c'est le cas en linux/x86-64, avec ou sans Turso. Au
+propriétaire de trancher ; d'ici là, le moteur reste hors de l'image livrée.</li>
 <li>Un besoin d'agent que l'outil structuré ne sait pas servir et qui exigerait du SQL libre.</li>
 <li>Un service d'archive qui aurait besoin du disque du cœur.</li>
 </ul>

@@ -16,9 +16,12 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
 COPY --from=web /clients/web/dist clients/web/dist
+# Left out by default: moli-os/turso, the engine of `hot_backend = "turso"`.
+ARG MOLI_FEATURES=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p moli-os -p moli-master -p moli-module-host && \
+    cargo build --release --locked -p moli-os -p moli-master -p moli-module-host \
+        --features "$MOLI_FEATURES" && \
     cp target/release/moli-os /moli-os && \
     cp target/release/moli-master /moli-master && \
     cp target/release/moli-module-host /moli-module-host

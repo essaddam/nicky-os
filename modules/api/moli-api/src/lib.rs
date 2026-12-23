@@ -42,11 +42,13 @@ mod whereabouts;
 pub use whereabouts::INSTANCE as PEOPLE_INSTANCE;
 mod phones;
 mod plan;
+mod recent;
 mod rest;
 mod session;
 pub mod settings;
 mod sse;
 mod system;
+pub use recent::Recent;
 mod weather;
 
 use std::sync::Arc;
@@ -120,6 +122,8 @@ pub struct Options {
     pub ui_pin: Option<UiPin>,
     /// Recorded history, when enabled.
     pub history: Option<History>,
+    /// Process-owned optional recent database and archive diagnostics.
+    pub recent: Recent,
     /// Comparison with Home Assistant, written by a host script
     /// (`bench.json` in the data directory), served as-is when present.
     pub bench_path: Option<std::path::PathBuf>,
@@ -312,6 +316,23 @@ fn native_integration_routes(humans: &Arc<session::Sessions>, options: &Options)
         .merge(netatmo::routes(humans, options))
 }
 
+/// History, energy and their storage diagnostics share the outer caller/session layers.
+fn storage_routes() -> Router<Hub> {
+    Router::new()
+        .route("/api/history", get(rest::history))
+        .route("/api/history/retention", get(rest::retention))
+        .route(
+            "/api/history/retention/validate",
+            post(rest::validate_retention),
+        )
+        .route("/api/bench", get(rest::bench))
+        .route("/api/system", get(system::system))
+        .merge(recent::routes())
+        .route("/api/energy", get(rest::energy))
+        .route("/api/energy/series", get(rest::energy_series))
+        .merge(energy_periodic::routes())
+}
+
 pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Router {
     let allowed = guard::AllowedHosts::new(&options.allowed_hosts);
     let (humans, gate, persons) = people(&hub, options);
@@ -334,19 +355,9 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
             "/api/session",
             get(rest::session).post(rest::login).delete(rest::logout),
         )
-        .route("/api/history", get(rest::history))
-        .route("/api/history/retention", get(rest::retention))
-        .route(
-            "/api/history/retention/validate",
-            post(rest::validate_retention),
-        )
-        .route("/api/bench", get(rest::bench))
+        .merge(storage_routes())
         .route("/api/home", get(rest::home))
         .merge(house_routes(&humans, options))
-        .route("/api/system", get(system::system))
-        .route("/api/energy", get(rest::energy))
-        .route("/api/energy/series", get(rest::energy_series))
-        .merge(energy_periodic::routes())
         .merge(assistant_routes())
         .route(
             "/api/automations",
@@ -386,6 +397,7 @@ pub fn router(hub: Hub, shutdown: CancellationToken, options: &Options) -> Route
         .fallback(assets::serve)
         .layer(Extension(shutdown))
         .layer(Extension(sse::Streams::default()))
+        .layer(Extension(options.recent.clone()))
         .layer(Extension(rest::Recorded(options.history.clone())))
         .layer(Extension(rest::BenchFile(options.bench_path.clone())))
         .layer(Extension(rest::HomeFile(options.home_path.clone())))

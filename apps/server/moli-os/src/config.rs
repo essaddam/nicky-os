@@ -60,6 +60,26 @@ pub struct Config {
     /// everything, `[server] history_days` days).
     #[serde(default)]
     pub storage: moli_history::StorageConfig,
+    /// Optional archive client. Its credential is read only from the vault.
+    #[serde(default)]
+    pub archive: Option<ArchiveConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArchiveConfig {
+    pub url: String,
+    pub token_secret: String,
+    pub max_pending_bytes: u64,
+}
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:8791".into(),
+            token_secret: "token".into(),
+            max_pending_bytes: 512 * 1024 * 1024,
+        }
+    }
 }
 
 /// Where and when agents need a human's approval. Edited by humans only:
@@ -317,8 +337,9 @@ impl Config {
                     driver.id
                 );
             }
-            // `assistant` holds the assistant's key in the secret store;
-            // `energie` is the « Énergie » device Moli runs itself.
+            // `assistant` holds the assistant's key in the secret store (and
+            // `archive` the export's, once configured); `energie` is the
+            // « Énergie » device Moli runs itself.
             if [
                 moli_runtime::CORE_NAMESPACE,
                 "assistant",
@@ -329,6 +350,7 @@ impl Config {
                 moli_api::ALARM_SECRET_NAMESPACE,
             ]
             .contains(&driver.id.as_str())
+                || (driver.id == crate::recent::VAULT && self.archive.is_some())
             {
                 bail!("driver id {:?} is reserved", driver.id);
             }
@@ -345,6 +367,36 @@ impl Config {
                 .check()
                 .map_err(|e| anyhow::anyhow!("[energy] {e}"))?;
         }
+        if self.storage.hot_backend == moli_history::HotBackend::Turso && !moli_storage::ENGINE {
+            bail!("{}", moli_i18n::tr!("serveur.archive.moteur_absent"));
+        }
+        if self.storage.hot_backend == moli_history::HotBackend::Turso
+            && self
+                .energy
+                .as_ref()
+                .is_some_and(|energy| !energy.periodic.is_empty())
+        {
+            bail!(
+                "{}",
+                moli_i18n::tr!("serveur.energie.periodique.stockage_recent")
+            );
+        }
+        if let Some(archive) = &self.archive {
+            if self.storage.hot_backend != moli_history::HotBackend::Turso {
+                bail!("{}", moli_i18n::tr!("serveur.archive.sans_recent"));
+            }
+            if archive.token_secret.is_empty()
+                || archive.token_secret.len() > 64
+                || !archive
+                    .token_secret
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                || !(1..=1_u64 << 40).contains(&archive.max_pending_bytes)
+            {
+                bail!("{}", moli_i18n::tr!("serveur.archive.configuration"));
+            }
+            moli_storage::archive::validate_url(&archive.url)?;
+        }
         moli_lights::check(&self.fixtures).map_err(|e| anyhow::anyhow!("[[fixture]] {e}"))?;
         self.storage
             .compile(self.server.history_days)
@@ -355,6 +407,51 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_storage_archive_is_optional_and_sqlite_remains_the_default() {
+        let config: super::Config = toml::from_str("").unwrap();
+        assert_eq!(config.storage.hot_backend, moli_history::HotBackend::Sqlite);
+        assert!(config.check().is_ok());
+        let config = toml::from_str::<super::Config>("[storage]\nhot_backend='turso'\n[archive]\n");
+        assert!(config.is_ok(), "{config:?}");
+        assert!(config.unwrap().check().is_ok());
+        // Back on SQLite with the section left behind: the refusal names it.
+        let config: super::Config = toml::from_str("[archive]\n").unwrap();
+        assert_eq!(
+            config.check().unwrap_err().to_string(),
+            moli_i18n::tr!("serveur.archive.sans_recent")
+        );
+    }
+
+    #[test]
+    fn the_archive_name_is_only_taken_once_an_archive_is_configured() {
+        let driver = "[[driver]]\nid='archive'\nkind='z2m'\n";
+        let module =
+            "[modules]\nmode='merged'\n[[modules.modules]]\nid='archive'\nkind='fixture'\n";
+        let export = "[storage]\nhot_backend='turso'\n[archive]\n";
+        for owner in [driver, module] {
+            let check = |text: &str| toml::from_str::<Config>(text).unwrap().check();
+            check(owner).unwrap();
+            assert!(check(&format!("{export}{owner}")).is_err(), "{owner}");
+        }
+    }
+
+    #[test]
+    fn periodic_counters_are_refused_with_recent_storage_before_anything_starts() {
+        let meter = "[[energy.meter]]\nid='index'\nname='Index'\npoint='fixture:meter/index'\nrole='total'\nreset='never'\n";
+        let periodic = "[[energy.periodic]]\nid='day'\nname='Daily'\nmeter='index'\ncycle='day'\n";
+        let recent = "[storage]\nhot_backend='turso'\n";
+        let check = |text: &str| toml::from_str::<Config>(text).unwrap().check();
+        check(&format!("{meter}{periodic}")).unwrap();
+        check(&format!("{recent}{meter}")).unwrap();
+        assert_eq!(
+            check(&format!("{recent}{meter}{periodic}"))
+                .unwrap_err()
+                .to_string(),
+            moli_i18n::tr!("serveur.energie.periodique.stockage_recent")
+        );
+    }
+
     use super::*;
 
     #[test]

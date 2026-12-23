@@ -29,8 +29,29 @@ test('a healthy history and energy', () => {
   assert.deepEqual(keys(energy), ['systeme.stockage.lignes_24h', 'systeme.stockage.releves']);
 });
 
+test('the recent storage says what stops the export, then how full its buffer is', () => {
+  const counters = { pending_operations: 1200, pending_bytes: 50, max_bytes: 200, warning: false };
+  const healthy = storageLines('recent', { error: null, archive: { last_success: 1, last_error: null }, export: counters }, fmt);
+  assert.deepEqual(keys(healthy), ['systeme.stockage.archive']);
+  assert.deepEqual(healthy[0].params, { count: 1200, n: '1200', part: '25' });
+  assert.ok(!healthy[0].alert);
+  // Refused by the archive, and nearly full: said before the recording stops.
+  const stuck = storageLines('recent', { archive: { last_error: 'refused' }, export: { ...counters, pending_bytes: 170, warning: true } }, fmt);
+  assert.deepEqual(keys(stuck), ['systeme.stockage.recent', 'systeme.stockage.archive', 'systeme.stockage.archive_pleine']);
+  assert.ok(stuck.every((l) => l.alert));
+  // Nothing connected: nothing will ever empty it.
+  const alone = storageLines('recent', { archive: null, export: counters }, fmt);
+  assert.deepEqual(keys(alone), ['systeme.stockage.archive', 'systeme.stockage.sans_archive', 'systeme.stockage.archive_pleine']);
+  // Several reasons share one line: the page lists the lines by key.
+  const both = storageLines('recent', { error: 'a.', archive: { last_error: 'b.' }, diagnostic_error: 'a.' }, fmt);
+  assert.deepEqual(both.map((l) => l.params.message), ['a. b.']);
+  // Unusable file: the reason alone, no invented figure.
+  assert.deepEqual(keys(storageLines('recent', { error: 'stopped', archive: null }, fmt)), ['systeme.stockage.recent']);
+});
+
 test('every line is worded in French and in English', () => {
   const all = [
+    ...storageLines('recent', { error: 'x', archive: null, export: { pending_operations: 1, pending_bytes: 1, max_bytes: 1, warning: true } }, fmt),
     ...storageLines('history', { volume_error: 'x', batches_written: 1, batches_failed: 0, rows_dropped: 1, last_prune: null, last_error: [1, 'x'] }, fmt),
     ...storageLines('history', { rows_24h: 1, query_ms: 1, last_prune: { at: 1, ms: 1, rows: 1 } }, fmt),
     ...storageLines('energy', { writes_ok: 1, writes_failed: 0 }, fmt),

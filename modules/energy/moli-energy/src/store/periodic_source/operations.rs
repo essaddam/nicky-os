@@ -396,7 +396,7 @@ impl Store {
         observation: Option<&Observation>,
         cycle: Option<u64>,
     ) -> Result<ControlView, EnergyError> {
-        let conn = self.conn();
+        let conn = self.sqlite()?.conn();
         let checkpoint = load(&conn, &declaration.definition.id)?
             .ok_or_else(|| EnergyError::Invalid("periodic.not_activated".into()))?;
         if checkpoint.declaration != *declaration {
@@ -1109,8 +1109,8 @@ mod tests {
     fn owned_periodic_migration_is_idempotent_and_wrong_schema_refuses() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE periodic_balance(meter TEXT,cycle INTEGER,tariff TEXT,consumed REAL,correction REAL,cost REAL,estimated INTEGER) STRICT;").unwrap();
-        crate::store::periodic_quality_schema(&mut conn).unwrap();
-        crate::store::periodic_quality_schema(&mut conn).unwrap();
+        crate::store::sqlite::periodic_quality_schema(&mut conn).unwrap();
+        crate::store::sqlite::periodic_quality_schema(&mut conn).unwrap();
         conn.execute_batch("INSERT INTO periodic_balance(meter,cycle,tariff,consumed,correction,estimated) VALUES('x',1,'',1,0,0)").unwrap();
         assert_eq!(
             conn.query_row("SELECT quality FROM periodic_balance", [], |r| r
@@ -1121,7 +1121,7 @@ mod tests {
         let mut bad = Connection::open_in_memory().unwrap();
         bad.execute_batch("CREATE TABLE periodic_balance(quality REAL)")
             .unwrap();
-        assert!(crate::store::periodic_quality_schema(&mut bad).is_err());
+        assert!(crate::store::sqlite::periodic_quality_schema(&mut bad).is_err());
     }
 
     #[test]

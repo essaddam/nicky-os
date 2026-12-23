@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail, ensure};
 use ring::digest::{Context, SHA256};
 
-pub(super) const DATABASES: [&str; 2] = ["history.db", "energy.db"];
+/// The recent file is SQLite-compatible: with every writer excluded, it is
+/// copied and checked exactly like the two others.
+pub(super) const RECENT: &str = "moli.db";
+pub(super) const DATABASES: [&str; 3] = ["history.db", "energy.db", RECENT];
 pub(super) const FILES: [&str; 29] = [
     "moli.toml",
     "plan.json",

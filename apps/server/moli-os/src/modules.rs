@@ -63,7 +63,8 @@ pub fn validate(config: &crate::config::Config) -> Result<()> {
                     "lumieres",
                     "personnes"
                 ]
-                .contains(&module.id.as_str()),
+                .contains(&module.id.as_str())
+                    && (config.archive.is_none() || module.id != crate::recent::VAULT),
                 "reserved module identity"
             );
             ensure!(

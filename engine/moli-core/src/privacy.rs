@@ -132,6 +132,9 @@ pub fn redact_journal_action(action: &mut crate::Action, outcome: &mut crate::Ou
 
 mod json_text;
 
+/// Bump when extending the admission predicates; recent storage repairs older files.
+pub const VERSION: i64 = 1;
+
 /// Maximum JSON text inspected or restored as a public value.
 pub const MAX_JSON_TEXT_BYTES: usize = 4 * 1024 * 1024;
 

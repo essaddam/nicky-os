@@ -34,6 +34,8 @@ L’[autorité d’écriture](../../../engine/moli-runtime/src/write_authority.r
 
 Le démarrage utilise [`moli-history`](../../../modules/history/moli-history/src/lib.rs) et [`moli-energy`](../../../modules/energy/moli-energy/src/lib.rs). Les caches d’état, fichiers métier, journal et coffre possèdent leurs propres règles. Voir [historique et énergie](../reference/historique-energie.md) et [exploitation](../exploitation/operations.md).
 
+Les deux modules ouvrent `history.db` et `energy.db` avec SQLite, sauf si la configuration choisit `[storage] hot_backend = "turso"` : ils partagent alors `moli.db` par [`moli-storage`](../../../modules/storage/moli-storage/src/lib.rs), qui tient aussi le journal d’export et le client de l’archive. Aucune installation ne bascule sans ce choix, rien n’est migré, et l’image livrée ne contient pas ce moteur.
+
 Le [contrat D13](stockage-archive.md) organise une cible de stockage différente. Les mesures de Turso ou de Parquet sont des preuves de leurs bancs ; elles ne constituent pas, seules, la preuve d’un raccordement complet à `serve`.
 
 ## Pont HA et migration

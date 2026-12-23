@@ -472,3 +472,115 @@ fn core_scalar_boundaries_publish_and_round_trip_without_loss() {
     assert_eq!(reply.series[0].values[0]["txt"], text);
     assert_eq!(reply.series[1].values[0]["num"], 1_i64 << 60);
 }
+
+/// Half a second of a standby power: a row is read back and compared with
+/// itself before it is published, so a single digit lost in between would stop
+/// the publication for good.
+#[test]
+fn every_number_is_published_to_its_last_digit() {
+    use std::fmt::Write as _;
+    const HOUR: i64 = 3_600_000;
+    let mut numbers = vec![
+        2.029_840_927_100_893_2e-7,
+        6.588_728_600_416_302_4e-9,
+        5.192_188_870_665_400_4e-20,
+        0.1 + 0.2,
+    ];
+    numbers.extend((1..=500).map(|n| 5.3 * f64::from(n) / 977.0 / 3_600_000.0));
+    let mut body = String::new();
+    for (seq, number) in (1_i64..).zip(&numbers) {
+        writeln!(
+            body,
+            r#"{{"type":"energy_hour","seq":{seq},"meter":"demo.meter","hour":{},"kwh":{number:e},"cost":null}}"#,
+            seq * HOUR
+        )
+        .unwrap();
+    }
+    let last = i64::try_from(numbers.len()).unwrap();
+    let d = Dir::new();
+    let mut archive = Archive::open(&d.0, INSTALL).unwrap();
+    archive.receive(1, last, body.as_bytes()).unwrap();
+    assert_eq!(archive.publish().unwrap().published_upto, last);
+    let reply = archive
+        .snapshot()
+        .query(&Query {
+            to: (last + 1) * HOUR,
+            max_points: 600,
+            ..query()
+        })
+        .unwrap();
+    let published: Vec<u64> = reply.series[0]
+        .values
+        .iter()
+        .map(|value| value["kwh"].as_f64().unwrap().to_bits())
+        .collect();
+    let sent: Vec<u64> = numbers.iter().map(|number| number.to_bits()).collect();
+    assert_eq!(published, sent);
+}
+
+/// `1801439850948199.0` read one digit off is a fraction, hence a refused batch.
+#[test]
+fn a_whole_number_of_sixteen_digits_may_come_with_its_decimal_part() {
+    let d = Dir::new();
+    let mut archive = Archive::open(&d.0, INSTALL).unwrap();
+    let line = r#"{"type":"sample","seq":1,"point":"demo.index","ts":0,"kind":"i","num":1801439850948199.0,"txt":null}"#;
+    archive
+        .receive(1, 1, format!("{line}\n").as_bytes())
+        .unwrap();
+    assert_eq!(archive.publish().unwrap().published_upto, 1);
+}
+
+#[test]
+fn enum_codes_are_archived_as_states_and_never_as_measurements() {
+    use moli_archive::protocol::{Catalog, CatalogUpdate, PointRule};
+    use moli_rollup::{Aggregation, Origin};
+    let d = Dir::new();
+    let mut a = Archive::open(&d.0, INSTALL).unwrap();
+    a.set_catalog(CatalogUpdate {
+        expected_revision: 0,
+        catalog: Catalog {
+            timezone: "UTC".into(),
+            points: vec![PointRule {
+                id: "demo.mode".into(),
+                family: "states".into(),
+                unit: None,
+                aggregation: Some(Aggregation::Durations),
+                freshness_ms: None,
+                origin: Origin::Recorded,
+            }],
+            meters: vec![],
+        },
+    })
+    .unwrap();
+    // The core sends its scalar column as is: a code travels as `7.0`.
+    let line = |seq: i64, ts: i64, num: &str, txt: &str| {
+        format!("{{\"type\":\"sample\",\"seq\":{seq},\"point\":\"demo.mode\",\"ts\":{ts},\"kind\":\"e\",\"num\":{num},\"txt\":{txt}}}\n").into_bytes()
+    };
+    for (num, txt) in [
+        ("-1.0", "null"),
+        ("256.0", "null"),
+        ("1.5", "null"),
+        ("null", "null"),
+        ("null", "\"7\""),
+        ("7.0", "\"7\""),
+    ] {
+        assert!(
+            a.receive(1, 1, &line(1, 0, num, txt)).is_err(),
+            "{num} {txt}"
+        );
+    }
+    let mut bytes = line(1, 0, "7.0", "null");
+    bytes.extend(line(2, 1_200_000, "255", "null"));
+    bytes.extend(line(3, 3_600_000, "0.0", "null"));
+    a.receive(1, 3, &bytes).unwrap();
+    assert_eq!(a.publish().unwrap().published_upto, 3);
+    let mut q = query();
+    q.source = Source::Samples;
+    q.points = vec!["demo.mode".into()];
+    q.resolution = Resolution::Hour;
+    let answer = a.snapshot().query(&q).unwrap();
+    let durations = &answer.series[0].values[0]["stat"]["aggregate"]["ms"];
+    assert_eq!(durations["enum_code:7"], 1_200_000);
+    assert_eq!(durations["enum_code:255"], 2_400_000);
+    assert_eq!(durations.as_object().unwrap().len(), 2);
+}

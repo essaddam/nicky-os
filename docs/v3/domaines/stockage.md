@@ -144,7 +144,7 @@ La séquence reste non réattribuée après purge ; le lot rendu pour le réseau
 
 **Repère `donnees-turso-contrat` · Qualification restante.**
 
-D13 décidé et banc à Turso 0.8.3 ; bascule du cœur non constatée.
+D13 décidé et banc à Turso 0.8.3 ; bascule du cœur non constatée. Depuis le 22 décembre 2026, le récent Turso est raccordé comme choix explicite, sans migration : [état et limites](../reference/historique-energie.md#récent-partagé-turso-c2).
 
 Le choix conserve un rédacteur, des lecteurs séparés et un schéma portable SQLite. Le banc montre aussi ce que Turso ne sait pas faire, ce qui borne migration, outils d’agents et exploitation.
 

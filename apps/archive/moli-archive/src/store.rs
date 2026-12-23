@@ -294,7 +294,7 @@ impl Archive {
                     protocol::Operation::Sample { point, kind, .. } => {
                         if !self.current.catalog.points.iter().any(|p| p.id == *point) {
                             "other"
-                        } else if matches!(kind.as_str(), "b" | "t" | "z") {
+                        } else if matches!(kind.as_str(), "b" | "e" | "t" | "z") {
                             "events"
                         } else {
                             "numeric"

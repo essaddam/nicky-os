@@ -121,6 +121,9 @@ fn battery_voltage(key: &str, millivolts: bool) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
+    /// The recent store. SQLite remains the default until migration.
+    #[serde(default)]
+    pub hot_backend: HotBackend,
     #[serde(default)]
     pub history: HistoryRules,
     /// `[storage.policy.<family>]`
@@ -129,6 +132,15 @@ pub struct StorageConfig {
     /// `[[storage.point]]`, the first matching one wins.
     #[serde(default, rename = "point")]
     pub points: Vec<PointKeep>,
+}
+
+/// The local storage engine; selecting it never selects shorter durations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotBackend {
+    #[default]
+    Sqlite,
+    Turso,
 }
 
 /// `[storage.history]`: which points are written at all.

@@ -166,7 +166,7 @@ impl Store {
     ) -> Result<Receipt, EnergyError> {
         definition.zone()?;
         input.check()?;
-        let mut conn = self.conn();
+        let mut conn = self.sqlite()?.conn();
         // Hold the connection lock through durability and policy restoration.
         // A periodic commit uses FULL without changing legacy write policy.
         let previous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
@@ -197,7 +197,7 @@ impl Store {
         definition: &Definition,
     ) -> Result<Option<Snapshot>, EnergyError> {
         definition.zone()?;
-        load(&self.conn(), definition).map(|state| state.map(|s| s.snapshot))
+        load(&self.sqlite()?.conn(), definition).map(|state| state.map(|s| s.snapshot))
     }
 
     pub(crate) fn periodic_balances(
@@ -210,7 +210,7 @@ impl Store {
         if from >= to || to > i64::MAX as u64 {
             return Err(Rejected::InvalidInput.into());
         }
-        let conn = self.conn();
+        let conn = self.sqlite()?.conn();
         // Also verify provenance and immutable configuration on reads.
         if load(&conn, definition)?.is_none() {
             return Ok(Vec::new());

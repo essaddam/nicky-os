@@ -155,6 +155,9 @@ pub enum Rejected {
     Limit,
     #[error("periodic.busy")]
     Busy,
+    /// Balances live in `energy.db` only; the recent writer has no table for them.
+    #[error("periodic.unsupported_storage")]
+    UnsupportedStorage,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

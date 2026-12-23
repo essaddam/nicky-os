@@ -11,7 +11,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 
-use super::files::{self, DATABASES, FILES};
+use super::files::{self, DATABASES, FILES, RECENT};
 use super::lease::StorageLease;
 
 const FORMAT: u32 = 2;
@@ -110,8 +110,11 @@ impl Manifest {
                 moli_i18n::tr!("backup.invalid")
             );
         }
+        // The recent file joined this inventory later and is only named when
+        // saved: any other omission is a damaged manifest.
+        let missing = FILES.len() + DATABASES.len() - inventory.len();
         ensure!(
-            inventory.len() == FILES.len() + DATABASES.len(),
+            missing == 0 || (missing == 1 && !inventory.contains(RECENT)),
             "{}",
             moli_i18n::tr!("backup.invalid")
         );
@@ -253,10 +256,12 @@ pub(super) fn take(data_dir: &Path, dir: &Path) -> anyhow::Result<()> {
         consistency: CONSISTENCY.into(),
         files: BTreeMap::new(),
         sha256: BTreeMap::new(),
+        // Never listed when absent: a house that keeps SQLite writes exactly the
+        // inventory the version before the recent file reads, and can go back.
         absent: FILES
             .into_iter()
             .chain(DATABASES)
-            .filter(|n| !names.iter().any(|present| present == n))
+            .filter(|n| *n != RECENT && !names.iter().any(|present| present == n))
             .map(str::to_owned)
             .collect(),
     };

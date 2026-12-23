@@ -106,7 +106,7 @@
   const driverName = (d) => (d.kind === 'profile' ? d.instance.charAt(0).toUpperCase() + d.instance.slice(1) : (kindWord(d.kind, 'nom') ?? d.kind));
 
   // Bricks: their icon here, their description in the catalog (systeme.briques.<id>.desc).
-  const BRICKS = { guard: 'shield', history: 'history', energy: 'bolt', automations: 'robot', assistant: 'sparkles', cameras: 'cctv' };
+  const BRICKS = { guard: 'shield', history: 'history', energy: 'bolt', automations: 'robot', assistant: 'sparkles', cameras: 'cctv', recent: 'history' };
   const brickWord = (id) => (Object.hasOwn(BRICKS, id) ? t(`systeme.briques.${id}.desc`) : '');
   const SURFACES = { maison: 'home', atelier: 'atelier', mcp: 'robot', rest: 'branch' };
 
@@ -135,6 +135,8 @@
         return b.active ? t('systeme.briques.faits.modele', { model: f.model }) : t('systeme.briques.faits.sans_cle');
       case 'cameras':
         return t('systeme.briques.faits.cameras', { count: f.cameras ?? 0 });
+      case 'recent':
+        return f.error ?? f.archive?.last_error ?? (f.export ? t('systeme.briques.faits.archive', { count: f.export.pending_operations, n: num(f.export.pending_operations) }) : '');
       default:
         return '';
     }
@@ -151,7 +153,8 @@
   const statusText = (s) => (STATES.includes(s?.state) ? t(`systeme.page.statut.${s.state}`) : (s?.state ?? '?'));
 
   // Storage: how the databases grow (history, energy), counted on demand.
-  const storage = $derived(sys?.bricks?.filter((b) => (b.id === 'history' || b.id === 'energy') && b.active) ?? []);
+  // The recent storage they share is there even stopped: it says why.
+  const storage = $derived(sys?.bricks?.filter((b) => (b.id === 'history' || b.id === 'energy') && b.active || b.id === 'recent') ?? []);
   const bytes = (n) => (n == null ? '—' : n >= 1e9 ? t('systeme.format.go', { value: num(n / 1e9, 1) }) : t('systeme.format.mo', { value: num(n / 1e6, 1) }));
   const when = (ms) => new Date(ms).toLocaleString(locale(), { dateStyle: 'short', timeStyle: 'short' });
   const pointName = (point) => {
@@ -340,7 +343,7 @@
           {@const f = b.facts}
           <div>
             <small>{b.name}</small>
-            <p><b class="num">{bytes((f.db_bytes ?? 0) + (f.wal_bytes ?? 0))}</b> <span class="muted">{t('systeme.stockage.fichiers', { db: bytes(f.db_bytes), wal: bytes(f.wal_bytes ?? 0) })}</span></p>
+            {#if b.id !== 'recent'}<p><b class="num">{bytes((f.db_bytes ?? 0) + (f.wal_bytes ?? 0))}</b> <span class="muted">{t('systeme.stockage.fichiers', { db: bytes(f.db_bytes), wal: bytes(f.wal_bytes ?? 0) })}</span></p>{/if}
             {#each storageLines(b.id, f, { num, when }) as l (l.key)}
               <p class:alert={l.alert}>{t(l.key, l.params)}{#if l.note} <span class="muted">{t(l.note.key, l.note.params)}</span>{/if}</p>
             {/each}
