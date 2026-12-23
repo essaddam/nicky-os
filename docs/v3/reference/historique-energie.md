@@ -305,6 +305,9 @@ laisser un état durable avancé malgré l'erreur, sans garantir le retour à NO
 
 Doublons, conflits à timestamp identique, désordre et futur sont filtrés avant le
 normaliseur. Les baisses suspectes restent confirmables (100→99→101 peut reprendre).
+Un index plus bas de ses seuls derniers chiffres (au plus quatre epsilons `f64`) est le
+même index : une version antérieure relisait parfois un peu trop haut celui qu’elle avait
+gardé.
 Un Rebase confirmé ou une liaison remplacée suspend ce compteur sans Reset implicite,
 sans perte de ses balances et sans mécanisme de réinitialisation dans la tranche C8.
 Le raccord explicite post-C8 préparé est décrit plus bas, avec contrôles NOT_RUN.

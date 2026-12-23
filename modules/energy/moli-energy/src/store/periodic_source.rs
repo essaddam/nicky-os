@@ -967,6 +967,76 @@ mod tests {
             .unwrap();
         serde_json::json!([checkpoints, states, amounts])
     }
+    /// An index in Wh becomes kWh with up to seventeen digits. Kept, then read
+    /// back, it is still the same: seen again at once it contradicts nothing,
+    /// and seen again later the meter has not gone backwards.
+    #[test]
+    fn an_index_kept_then_read_back_is_still_the_same() {
+        for later in [0, H / 2] {
+            let store = Store::memory();
+            let d = declaration("day", Cycle::Day);
+            store.source_activate(&d, H).unwrap();
+            for step in 0..100_u32 {
+                let at = (2 + u64::from(step)) * H;
+                let kwh = (12_345_678.008 + f64::from(step)) * 0.001;
+                assert_eq!(sample(&store, &d, at, kwh).unwrap(), "ready");
+                let again = sample(&store, &d, at + later, kwh).unwrap();
+                assert_eq!(again, "ready", "{kwh} kWh, {later} ms later");
+            }
+        }
+    }
+
+    /// An earlier version read numbers back a last digit or so away, and kept
+    /// them so in the tracker, in the reducer or in both. Its meter, at rest
+    /// during the update, has not gone backwards: it is ready, and used nothing.
+    #[test]
+    fn an_index_kept_a_few_digits_too_high_is_still_the_same() {
+        let kwh = 93_677.93 * 0.001;
+        let high = |digits| (0..digits).fold(kwh, |kwh: f64, _| kwh.next_up());
+        for (tracker, reducer) in [(1, 1), (3, 3), (1, 0), (0, 1)] {
+            let store = Store::memory();
+            let d = declaration("day", Cycle::Day);
+            store.source_activate(&d, H).unwrap();
+            assert_eq!(sample(&store, &d, 2 * H, kwh).unwrap(), "ready");
+            let mut kept = serde_json::to_value(checkpoint(&store, &d)).unwrap();
+            if tracker > 0 {
+                kept["tracker"]["last"]["kwh"] = serde_json::json!(high(tracker));
+                kept["tracker"]["suspect"] = serde_json::json!([{ "kwh": kwh, "ts": 3 * H }, 1]);
+                kept["last_seen"] = serde_json::json!({ "kwh": kwh, "ts": 3 * H });
+            }
+            save(&store.conn(), &serde_json::from_value(kept).unwrap()).unwrap();
+            let state = "SELECT state FROM periodic_state WHERE meter = ?1";
+            let id = &d.definition.id;
+            let text: String = store
+                .conn()
+                .query_row(state, [id], |row| row.get(0))
+                .unwrap();
+            let mut kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+            kept["anchor"][1] = serde_json::json!(high(reducer));
+            kept["snapshot"]["source_kwh"] = serde_json::json!(high(reducer));
+            store
+                .conn()
+                .execute(
+                    "UPDATE periodic_state SET state = ?2 WHERE meter = ?1",
+                    params![id, kept.to_string()],
+                )
+                .unwrap();
+            // First seen again two days later: each of them used nothing.
+            for at in 50..55 {
+                let status = sample(&store, &d, at * H, kwh).unwrap();
+                assert_eq!(status, "ready", "{tracker} {reducer}, hour {at}");
+                assert_eq!(store.source_info(&d, "Day", at * H).status, "ready");
+            }
+            let days = balances(&store, &d);
+            assert_eq!(days.len(), 3);
+            for day in days {
+                assert_eq!(day.consumed_kwh, 0.0);
+                assert!(!day.allocation_estimated);
+            }
+            assert_eq!(sample(&store, &d, 55 * H, kwh + 0.007).unwrap(), "ready");
+        }
+    }
+
     #[test]
     fn source_activation_absence_equal_zero_and_observation_filters() {
         let store = Store::memory();

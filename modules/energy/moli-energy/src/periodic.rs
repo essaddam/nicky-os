@@ -9,6 +9,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::EnergyError;
+use crate::meter::kept_too_high;
 use crate::report::{self, Step};
 
 pub const MAX_METERS: usize = 128;
@@ -270,13 +271,13 @@ impl State {
                         tz,
                     )?);
                 } else if let Some((from, was)) = self.anchor {
-                    if *kwh < was {
+                    if *kwh < was && !kept_too_high(was, *kwh) {
                         return Err(Rejected::SourceDecrease.into());
                     }
                     if input.ts == from && *kwh > was {
                         return Err(Rejected::ZeroDuration.into());
                     }
-                    changes = self.spread(from, input.ts, *kwh - was, tz)?;
+                    changes = self.spread(from, input.ts, (*kwh - was).max(0.0), tz)?;
                 }
                 self.snapshot.available = true;
                 if self.definition.source == Source::Cumulative {

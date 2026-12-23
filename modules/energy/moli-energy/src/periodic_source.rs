@@ -442,7 +442,6 @@ impl Checkpoint {
             self.first_anchor = Some(next.ts);
             return Ok(true);
         };
-        let equal = same_index(next.kwh, tracker.last.kwh);
         match tracker.observe(
             next,
             crate::Reset::Never,
@@ -453,7 +452,7 @@ impl Checkpoint {
                 Ok(false)
             }
             Outcome::Consumed { .. } => Ok(true),
-            Outcome::Hold => Ok(equal),
+            Outcome::Hold => Ok(same_index(next.kwh, tracker.last.kwh)),
         }
     }
     pub fn valid(&self) -> bool {

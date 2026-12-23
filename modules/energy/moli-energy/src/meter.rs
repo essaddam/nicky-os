@@ -54,6 +54,12 @@ fn plausible(kwh: f64, from: u64, to: u64, max_kw: f64) -> bool {
     kwh <= max_kw * hours + SLACK_KWH
 }
 
+/// An earlier version read back what it had kept a few last digits away. When
+/// that made it higher, the meter has not gone backwards: the index is the same.
+pub(crate) fn kept_too_high(kept: f64, next: f64) -> bool {
+    next < kept && kept - next <= kept * (4.0 * f64::EPSILON)
+}
+
 impl Tracker {
     #[must_use]
     pub fn new(last: Reading) -> Self {
@@ -76,6 +82,12 @@ impl Tracker {
     pub fn observe(&mut self, next: Reading, reset: Reset, max_kw: f64) -> Outcome {
         let last = self.last;
         if next.ts <= last.ts || !next.kwh.is_finite() || next.kwh < 0.0 {
+            return Outcome::Hold;
+        }
+        if kept_too_high(last.kwh, next.kwh) {
+            // Unchanged since the older reading, and right from now on.
+            self.last.kwh = next.kwh;
+            self.suspect = None;
             return Outcome::Hold;
         }
         let delta = next.kwh - last.kwh;
@@ -333,6 +345,14 @@ mod tests {
         // Nothing eligible: by time.
         let s = spread_weighted(2.0, 20 * H, 22 * H, |_, _| 0);
         assert_eq!(s, vec![(20 * H, 1.0), (21 * H, 1.0)]);
+    }
+
+    #[test]
+    fn a_first_reading_out_of_proportion_is_left_behind() {
+        let after = [(12.0, H), (12.5, 2 * H), (13.0, 3 * H)];
+        let (out, last) = feed(r(f64::MAX, 0), Reset::Never, &after);
+        assert_eq!(out, vec![Outcome::Hold, Outcome::Hold, Outcome::Rebase]);
+        assert_eq!(last, r(13.0, 3 * H));
     }
 
     #[test]
